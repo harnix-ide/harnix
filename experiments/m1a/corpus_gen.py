@@ -10,6 +10,7 @@
     python3 corpus_gen.py lines-100k <out.txt>
     python3 corpus_gen.py file-5mb <out.txt>
     python3 corpus_gen.py file-100mb <out.txt>
+    python3 corpus_gen.py singleline-5mb <out.txt>
     python3 corpus_gen.py repo-100k <outdir>
 """
 
@@ -92,6 +93,20 @@ def write_file(out_path, target_bytes):
     print(f"{out_path} bytes={written} lines={lines} sha256={digest.hexdigest()}")
 
 
+def write_single_line(out_path, target_bytes):
+    rng = random.Random(SEED)
+    parts = []
+    written = 0
+    while written < target_bytes:
+        piece = WORDS[int(rng.random() * len(WORDS))] + " "
+        parts.append(piece)
+        written += len(piece.encode("utf-8"))
+    data = "".join(parts).encode("utf-8")
+    digest = hashlib.sha256(data)
+    Path(out_path).write_bytes(data)
+    print(f"{out_path} bytes={len(data)} lines=1 sha256={digest.hexdigest()}")
+
+
 def write_repo(outdir):
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
@@ -124,6 +139,8 @@ def main(argv):
         write_file(out, 5 * mib)
     elif profile == "file-100mb":
         write_file(out, 100 * mib)
+    elif profile == "singleline-5mb":
+        write_single_line(out, 5 * mib)
     elif profile == "repo-100k":
         write_repo(out)
     else:
