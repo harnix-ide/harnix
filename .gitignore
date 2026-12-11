@@ -1,1 +1,4 @@
 /target
+
+# M-1a 生成的语料文件不入仓（生成器在 experiments/m1a/corpus_gen.py）
+experiments/m1a/corpus/

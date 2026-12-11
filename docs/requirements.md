@@ -7,7 +7,7 @@
 | 项 | 值 |
 | --- | --- |
 | 文档类型 | 产品需求规格说明书（PRD / SRS 合体） |
-| 版本 | v0.30（M-1a 预注册判据草案落地（docs/spikes/），待所有者确认冻结后启动测量；工具链锁定 Rust 1.100.1 并采用其新 API（D57 修订）；仓库重置与本地重初始化（D68）；第四轮核实：单人判据与提前砍单（SVN 入 V2、DAP 降可选、L2/L3 后置）、移动场景收窄、D66 预热配置缝隙修复、信任继承、Track 0 判据模板与 D01 no-go 分支、AI 测试策略；一致性修正见 v0.27 变更行） |
+| 版本 | v0.31（M-1a 预注册草案按复核修订为 v2（见 docs/spikes/ 修订记录）；M-1a 预注册判据草案落地（docs/spikes/），待所有者确认冻结后启动测量；工具链锁定 Rust 1.100.1 并采用其新 API（D57 修订）；仓库重置与本地重初始化（D68）；第四轮核实：单人判据与提前砍单（SVN 入 V2、DAP 降可选、L2/L3 后置）、移动场景收窄、D66 预热配置缝隙修复、信任继承、Track 0 判据模板与 D01 no-go 分支、AI 测试策略；一致性修正见 v0.27 变更行） |
 | 日期 | 2026-12-11 |
 | 状态 | v0.24 起安全模型按 D16+D65+D66+D67（沙箱两档降级、构建画像与凭据代理、审批令牌绑定、快照外存、审计脱敏）；crate 发布按 D64（V1 零发布）；产品名称统一为 Harnix（无中文名）；标识以 1.5 与 6.2 为准，迁移状态见 D63，仓库重置见 D68；V1.0 首发线 M1–M3+M4a，兜底线 M1–M3（无 Agent，见第 6 章） |
 | 适用范围 | 桌面端（Windows/Linux/macOS）、移动 Web/PWA（V1）；原生 iOS/Android 与 HarmonyOS 为 V2 候选 |
@@ -1101,7 +1101,8 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 | `crates/harnix-core/Cargo.toml` | 首个 crate 清单（`publish = false`，D64） |
 | `crates/harnix-core/src/lib.rs` | 文档模型基元：字节偏移 ↔（行，UTF-16 列）映射（`LineMap` / `TextPosition`），含 5 个单测及 1 个 proptest 不变量测试（FR-A15） |
 | `docs/requirements.md` | 本文档（D58） |
-| `docs/spikes/M-1a-preregistration.md` | M-1a 预注册判据：Track 0–4 与 NFR 测量口径（草案，冻结后启动测量） |
+| `docs/spikes/M-1a-preregistration.md` | M-1a 预注册判据：Track 0–4 与 NFR 测量口径（草案 v2，冻结后启动测量） |
+| `experiments/m1a/corpus_gen.py` | M-1a 确定性语料生成器（参数已冻结，语料文件不入仓） |
 | `README.md` | 产品定位、架构、仓库结构、标识符表与文档索引 |
 | `LICENSE` | Apache-2.0 逐字原文（附录版权行为 Copyright 2026 The Harnix Authors） |
 | `NOTICE` | 第三方归属说明；当前无随包分发的第三方二进制，老条目随远程基线一并作废 |
@@ -1345,7 +1346,8 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 | v0.28 | 2026-12-11 | 仓库重置与本地重初始化（D68）：确认不存在 lodestar-ide/lodestar 仓库与任何组织基线，D52–D56 的远程部分、1.5.1/1.5.2/6.2 的现存组织与仓库表述全部作废并按实态改写（团队 / ruleset / CODEOWNERS / 必需检查改为建仓待办）；项目在本地按 harnix 命名重新初始化（harnix-core 首个 crate、publish=false、CI 工作流文件、Apache-2.0 逐字 LICENSE、本文移入 docs/）；既往 changelog 与 D48–D58 历史表述保留作史实，不回溯改写 |
 | v0.29 | 2026-12-11 | 工具链升级至 Rust 1.100.1（D57 修订）：rust-toolchain 锁定 1.100.1、workspace 声明 rust-version 1.100、CI 三个 job 同步锁定 1.100.1；harnix-core 采用 1.100 新 API（`Vec::from_fn` 与 `str::trim_suffix` 重写行表构建，语义与测试不变）；启用 Cargo 1.100 lint（`unused_dependencies`）与依赖冷却（`.cargo/config.toml` 的 global-min-publish-age 3 天，对齐 NFR-S 供应链条款）；never type、Allocator、DropGuard、bool::toggle 等其余 1.100 API 当前无适用调用点，`conjure_zst` 与 UnsafeCell 非安全 API 受 unsafe_code = forbid 约束不采用，随相应模块落地时再引入 |
 | v0.30 | 2026-12-11 | M-1a 预注册判据草案落地（新增 `docs/spikes/M-1a-preregistration.md`）：Track 0 能力清单三档定义与远程键入延迟分档（50/150ms）、D01 重审触发条件与 no-go 分支、第 1 轨对接成本阈值与回退 A/B 操作化、第 2 轨四级降标档位的可测口径与选用/停研规则、russh 与 protobuf 轨道通过线、opencode-rune 解耦评估判据、NFR-P1/P2/P3/P5/P6/P11 测量协议与判据修订规则；草案待所有者确认数值后冻结，冻结前不启动任何一轨测量 |
+| v0.31 | 2026-12-11 | M-1a 预注册草案按复核修订（`docs/spikes/M-1a-preregistration.md` v2）：第 2 轨档位改回规格三档可组合的预设组合 A/B/C 并修正四档表述；russh 轨 ProxyJump 恢复必测口径（无环境标未测，不记通过）；NFR 出口与 5.1 对齐（P1/P2/P3/P5 在 M-1a 出数值，P6 为唯一可延期项）；语料生成器 `experiments/m1a/corpus_gen.py` 落地并冻结参数；Track 0 补扩展 API 可驱动性判据、往返计时为主测量方法、D01 触发限定核心项；Track 1 补录屏证据与差分归因、对接成本改行为判据；Track 4 补分档结论映射与预热规则；解耦 50% 分母按模块定义；环境表补存储与 GPU 并加脱敏。仍为草案，数值待所有者确认后冻结 |
 
 ---
 
-> 下一步建议（v0.30）：决策计数 68 条；仓库已按 D68 在本地重新初始化（`harnix-core` 首个 crate、CI 工作流文件、Apache-2.0 逐字 LICENSE、`docs/requirements.md`，`publish = false`），无远程组织/仓库，`harnix-ide` 与 `harnix-ide/harnix` 待创建（建仓清单见 6.2，建成后回填地址、分支保护与必需状态检查）。1 人 + AI 单线，不排工期，只按顺序、出口标准与继续/转向判据验收。下一步先确认并冻结 **M-1a 预注册判据草案**（`docs/spikes/M-1a-preregistration.md`：Track 0 判据表、R2 降指标四档、rune-edit 对接成本阈值、NFR 测量口径），冻结后启动测量，再按顺序跑 Track 0 → 第 1/2 轨（rune-edit 对接 / rope 可行性闸门）→ 第 4 轨 protobuf → 第 3 轨 russh，产出 D01 ADR 后做 M0 剩余（harnixd 最小无头进程、协议 v1 hello、rune 适配层）；M-1b 沙箱轨在 M0 后、M4a 前完成，机制层与集成演示层分开裁决。兜底线为 M1–M3 无 Agent；V1.0 首发线 M1–M3+M4a。
+> 下一步建议（v0.31）：决策计数 68 条；仓库已按 D68 在本地重新初始化（`harnix-core` 首个 crate、CI 工作流文件、Apache-2.0 逐字 LICENSE、`docs/requirements.md`，`publish = false`），无远程组织/仓库，`harnix-ide` 与 `harnix-ide/harnix` 待创建（建仓清单见 6.2，建成后回填地址、分支保护与必需状态检查）。1 人 + AI 单线，不排工期，只按顺序、出口标准与继续/转向判据验收。下一步先确认并冻结 **M-1a 预注册判据草案**（`docs/spikes/M-1a-preregistration.md`：Track 0 判据表、R2 降指标预设组合、rune-edit 对接成本阈值、NFR 测量口径），冻结后启动测量，再按顺序跑 Track 0 → 第 1/2 轨（rune-edit 对接 / rope 可行性闸门）→ 第 4 轨 protobuf → 第 3 轨 russh，产出 D01 ADR 后做 M0 剩余（harnixd 最小无头进程、协议 v1 hello、rune 适配层）；M-1b 沙箱轨在 M0 后、M4a 前完成，机制层与集成演示层分开裁决。兜底线为 M1–M3 无 Agent；V1.0 首发线 M1–M3+M4a。
