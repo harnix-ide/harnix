@@ -1,0 +1,45 @@
+{
+  "name": "harnix-probe",
+  "displayName": "Harnix Probe",
+  "description": "Track 0 probe extension: checks what the VS Code extension API can do over Remote-SSH. Not a product extension.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.142.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "harnixProbe.runAll",
+        "title": "Harnix Probe: Run All Checks"
+      },
+      {
+        "command": "harnixProbe.readRemoteFile",
+        "title": "Harnix Probe: Read Remote File"
+      },
+      {
+        "command": "harnixProbe.writeRemoteFile",
+        "title": "Harnix Probe: Write Remote File"
+      },
+      {
+        "command": "harnixProbe.runTerminalCommand",
+        "title": "Harnix Probe: Terminal Command"
+      },
+      {
+        "command": "harnixProbe.invokeCommand",
+        "title": "Harnix Probe: Invoke VS Code Command"
+      },
+      {
+        "command": "harnixProbe.subscribeEvents",
+        "title": "Harnix Probe: Subscribe Events"
+      }
+    ]
+  }
+}
