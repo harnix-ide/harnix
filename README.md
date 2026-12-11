@@ -1,0 +1,49 @@
+# Harnix
+
+Harnix is a cross-platform, plugin-based, AI-native remote development environment: a headless Rust IDE Server (`harnixd`) with thin desktop and mobile clients. See [docs/requirements.md](docs/requirements.md) for the product requirements specification (v0.28).
+
+## Status
+
+Local initialization (spec decision D68): **no GitHub organization or remote repository exists yet**. The target remote is `harnix-ide/harnix` (organization and repository to be created; see section 6.2 of the specification). Until then this directory is the sole source of truth — do not reference any `lodestar-ide` address.
+
+This workspace currently contains the first crate only:
+
+```text
+Cargo.toml                  workspace (resolver 3, edition 2024, unsafe_code = forbid)
+rust-toolchain.toml         stable toolchain + rustfmt / clippy
+crates/harnix-core/         document model primitives: byte offset <-> (line, UTF-16 column) mapping
+docs/requirements.md        requirements specification v0.28
+.github/workflows/ci.yml    fmt / clippy / test jobs (required status checks once a remote exists)
+LICENSE                     Apache-2.0
+NOTICE                      third-party attribution (none bundled yet)
+vendor/licenses/            verbatim license texts of bundled third parties
+CONTRIBUTING.md             DCO sign-off and local verification commands
+```
+
+All crates declare `publish = false`: V1 publishes nothing to crates.io (D64).
+
+## Development
+
+The three commands below mirror CI exactly (spec section 6.2 / FR-A15):
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-features
+```
+
+Contributions require DCO sign-off (`git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Identifiers
+
+| Thing | Value |
+| --- | --- |
+| Product | Harnix |
+| Desktop / mobile client binaries | harnix / harnix-mobile |
+| Headless server binary | harnixd |
+| Project config directory | .harnix/ |
+| Crate prefix | harnix- (root crate: harnix-core) |
+| GitHub organization / repository | harnix-ide / harnix-ide/harnix (**to be created**, D68) |
+| crates.io account | login `osenberg-x` (display name change to `harnix` pending; see spec 1.5.2) |
+
+`lodestar` / `lodestar-core` are historical names (spec D48-D58 and changelog). They are not current identifiers, and no repository exists under them.

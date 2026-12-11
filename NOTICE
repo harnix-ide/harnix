@@ -1,0 +1,17 @@
+Harnix
+Copyright 2026 The Harnix Authors
+
+This product is licensed under the Apache License, Version 2.0. A copy of
+the license is included in the LICENSE file of this repository and in
+vendor/licenses/Apache-2.0.txt.
+
+Third-party components bundled with binary distributions
+----------------------------------------------------------
+None yet. This repository currently bundles no third-party binaries.
+When a distribution starts bundling a third-party binary (for example
+ripgrep for full-text search, spec D47), its name, version, and license
+text must be recorded here and in vendor/licenses/ before release.
+
+Third-party crates used as build dependencies are listed in Cargo.lock
+and carry their own licenses; they are not redistributed as part of
+this source tree.
