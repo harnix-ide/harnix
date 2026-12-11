@@ -10,7 +10,7 @@ This workspace currently contains the first crate only:
 
 ```text
 Cargo.toml                  workspace (resolver 3, edition 2024, unsafe_code = forbid)
-rust-toolchain.toml         stable toolchain + rustfmt / clippy
+rust-toolchain.toml         Rust 1.100.1 pinned + rustfmt / clippy
 crates/harnix-core/         document model primitives: byte offset <-> (line, UTF-16 column) mapping
 docs/requirements.md        requirements specification v0.28
 .github/workflows/ci.yml    fmt / clippy / test jobs (required status checks once a remote exists)
@@ -24,7 +24,7 @@ All crates declare `publish = false`: V1 publishes nothing to crates.io (D64).
 
 ## Development
 
-The three commands below mirror CI exactly (spec section 6.2 / FR-A15):
+The toolchain is pinned to Rust 1.100.1 (see rust-toolchain.toml; workspace rust-version is 1.100). The three commands below mirror CI exactly (spec section 6.2 / FR-A15):
 
 ```sh
 cargo fmt --all -- --check

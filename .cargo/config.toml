@@ -1,0 +1,7 @@
+# Supply-chain cooldown (Cargo 1.100 min-publish-age; spec NFR-S / 6.2):
+# the resolver skips crate versions published less than 3 days ago,
+# unless the version is already recorded in Cargo.lock. To force one
+# update anyway: CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update <pkg>
+
+[registry]
+global-min-publish-age = "3 days"

@@ -63,33 +63,39 @@ impl Default for LineMap {
 }
 
 impl LineMap {
-    /// Indexes `text`. A document always has at least one line.
-    #[must_use]
+    /// Indexes text. A document always has at least one line.
     pub fn new(text: &str) -> Self {
-        let bytes = text.as_bytes();
-        let mut lines = Vec::new();
+        // One line per '\n', plus a final line (empty when the text is
+        // empty or ends with '\n'), so this count is exact.
+        let line_count = text.matches('\n').count() + 1;
+        let mut chunks = text.split_inclusive('\n');
         let mut start = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\n' {
-                let content_end = if i > start && bytes[i - 1] == b'\r' {
-                    i - 1
-                } else {
-                    i
-                };
-                lines.push(LineInfo { start, content_end });
-                start = i + 1;
-            }
-        }
-        lines.push(LineInfo {
-            start,
-            content_end: text.len(),
+        // Rust 1.100: Vec::from_fn builds the exact-size table without a
+        // growable push loop. split_inclusive yields None for the final
+        // synthetic empty line, which unwrap_or("") handles.
+        let lines = Vec::from_fn(line_count, |_| {
+            let chunk = chunks.next().unwrap_or("");
+            // Rust 1.100: str::trim_suffix strips the terminator. The
+            // '\r' of a CRLF pair is stripped only when a '\n' followed
+            // it, so a lone trailing '\r' stays content.
+            let body = chunk.trim_suffix('\n');
+            let body = if chunk.ends_with('\n') {
+                body.trim_suffix('\r')
+            } else {
+                body
+            };
+            let info = LineInfo {
+                start,
+                content_end: start + body.len(),
+            };
+            start += chunk.len();
+            info
         });
         Self {
             text: text.to_owned(),
             lines,
         }
     }
-
     /// The indexed document text.
     #[must_use]
     pub fn text(&self) -> &str {

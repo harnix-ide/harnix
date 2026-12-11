@@ -7,7 +7,7 @@
 | 项 | 值 |
 | --- | --- |
 | 文档类型 | 产品需求规格说明书（PRD / SRS 合体） |
-| 版本 | v0.28（仓库重置与本地重初始化（D68）；第四轮核实：单人判据与提前砍单（SVN 入 V2、DAP 降可选、L2/L3 后置）、移动场景收窄、D66 预热配置缝隙修复、信任继承、Track 0 判据模板与 D01 no-go 分支、AI 测试策略；一致性修正见 v0.27 变更行） |
+| 版本 | v0.29（工具链锁定 Rust 1.100.1 并采用其新 API（D57 修订）；仓库重置与本地重初始化（D68）；第四轮核实：单人判据与提前砍单（SVN 入 V2、DAP 降可选、L2/L3 后置）、移动场景收窄、D66 预热配置缝隙修复、信任继承、Track 0 判据模板与 D01 no-go 分支、AI 测试策略；一致性修正见 v0.27 变更行） |
 | 日期 | 2026-12-11 |
 | 状态 | v0.24 起安全模型按 D16+D65+D66+D67（沙箱两档降级、构建画像与凭据代理、审批令牌绑定、快照外存、审计脱敏）；crate 发布按 D64（V1 零发布）；产品名称统一为 Harnix（无中文名）；标识以 1.5 与 6.2 为准，迁移状态见 D63，仓库重置见 D68；V1.0 首发线 M1–M3+M4a，兜底线 M1–M3（无 Agent，见第 6 章） |
 | 适用范围 | 桌面端（Windows/Linux/macOS）、移动 Web/PWA（V1）；原生 iOS/Android 与 HarmonyOS 为 V2 候选 |
@@ -1095,9 +1095,9 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 
 | 路径 | 说明 |
 | --- | --- |
-| `Cargo.toml` | workspace 根清单（resolver 3、edition 2024、`workspace.lints` 含 `unsafe_code = forbid`） |
+| `Cargo.toml` | workspace 根清单（resolver 3、edition 2024、`rust-version = "1.100"`、`workspace.lints` 含 `unsafe_code = forbid` 与 Cargo lint `unused_dependencies`） |
 | `Cargo.lock` | 锁定 workspace 依赖（骨架阶段无外部依赖，本地构建生成） |
-| `rust-toolchain.toml` | 固定 stable 工具链 + rustfmt / clippy 组件 |
+| `rust-toolchain.toml` | 锁定 Rust 1.100.1 + rustfmt / clippy 组件（D57 修订，v0.29） |
 | `crates/harnix-core/Cargo.toml` | 首个 crate 清单（`publish = false`，D64） |
 | `crates/harnix-core/src/lib.rs` | 文档模型基元：字节偏移 ↔（行，UTF-16 列）映射（`LineMap` / `TextPosition`），含 5 个单测及 1 个 proptest 不变量测试（FR-A15） |
 | `docs/requirements.md` | 本文档（D58） |
@@ -1342,7 +1342,8 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 | v0.26 | 2026-12-11 | 复用复查增补（3.9）：IME 平台桥与字段级编辑实现位于 rune 上游 crates/rune-edit 而非 opencode-rune 应用层（TextEdit/Ime 事件/Clause/DisplayMap/撤销史/多光标/密钥掩码，经 rune 依赖获得）；opencode-rune 应用层 IME 面为 terminal-surface 的 grid preedit 渲染与分发、browser-pane 转发、composer 复用内置字段，仅终端面可参照；opencode-code-view 虚拟化代码/diff 渲染定级设计参照+纯函数可摘录；编辑器内核组合态改对标 rune-edit 语义实现，M-1 第 1 轨改为对接成本验证，rune-edit 字段模型不作编辑器文档模型（FR-C1/R2 口径同步收窄） |
 | v0.27 | 2026-12-11 | 第四轮 Review 核实修订：单人前提落地——每里程碑加继续/转向预注册判据（第 6 章）、M1 出口加「能编辑自身源码（含 IME）」、M1 移除 L2/L3 骨架（FR-B1/6.1 同步，dogfood 后补）、SVN 整体入 V2 与 DAP 降可选尾巴现在定案（不等告急）、AI 开发三组件 proptest/模糊测试进 nightly（FR-A15）、新增 R48；rune-edit 对接三补：R17 改写为「不依赖渲染 API、IME 口径经适配层转换」、R1 已知缺陷清单加修复路径、M-1 第 1 轨预注册对接成本阈值与两条回退；移动场景三选一取收窄声明（1.3/FR-A3/NFR-S 同步，通勤场景入 V1.x）；D66 堵预热缝隙（缓存根 config.toml 不可信、预热独立只读快照）与 ssh-agent 按操作挂载；信任继承规则入 F.2 第 8 条；Track 0 判据模板与 D01 no-go 分支写入 M-1a；M-1b 出口拆机制/集成两层；兜底线更名（原「最低可发布线」，对内风险兜底专用名）；一致性修正：FR 计数 99→100/F 域 31→32、FR-C3 英文改韩、OQ-18 去签名校验、D16 两档命名、附录 C 变更行按升序重排、本科轨笔误修正 |
 | v0.28 | 2026-12-11 | 仓库重置与本地重初始化（D68）：确认不存在 lodestar-ide/lodestar 仓库与任何组织基线，D52–D56 的远程部分、1.5.1/1.5.2/6.2 的现存组织与仓库表述全部作废并按实态改写（团队 / ruleset / CODEOWNERS / 必需检查改为建仓待办）；项目在本地按 harnix 命名重新初始化（harnix-core 首个 crate、publish=false、CI 工作流文件、Apache-2.0 逐字 LICENSE、本文移入 docs/）；既往 changelog 与 D48–D58 历史表述保留作史实，不回溯改写 |
+| v0.29 | 2026-12-11 | 工具链升级至 Rust 1.100.1（D57 修订）：rust-toolchain 锁定 1.100.1、workspace 声明 rust-version 1.100、CI 三个 job 同步锁定 1.100.1；harnix-core 采用 1.100 新 API（`Vec::from_fn` 与 `str::trim_suffix` 重写行表构建，语义与测试不变）；启用 Cargo 1.100 lint（`unused_dependencies`）与依赖冷却（`.cargo/config.toml` 的 global-min-publish-age 3 天，对齐 NFR-S 供应链条款）；never type、Allocator、DropGuard、bool::toggle 等其余 1.100 API 当前无适用调用点，`conjure_zst` 与 UnsafeCell 非安全 API 受 unsafe_code = forbid 约束不采用，随相应模块落地时再引入 |
 
 ---
 
-> 下一步建议（v0.28）：决策计数 68 条；仓库已按 D68 在本地重新初始化（`harnix-core` 首个 crate、CI 工作流文件、Apache-2.0 逐字 LICENSE、`docs/requirements.md`，`publish = false`），无远程组织/仓库，`harnix-ide` 与 `harnix-ide/harnix` 待创建（建仓清单见 6.2，建成后回填地址、分支保护与必需状态检查）。1 人 + AI 单线，不排工期，只按顺序、出口标准与继续/转向判据验收。下一步启动 **M-1a 预注册**（Track 0 判据表、R2 降指标三档、rune-edit 对接成本阈值、NFR 测量口径在测量前冻结），再按顺序跑 Track 0 → 第 1/2 轨（rune-edit 对接 / rope 可行性闸门）→ 第 4 轨 protobuf → 第 3 轨 russh，产出 D01 ADR 后做 M0 剩余（harnixd 最小无头进程、协议 v1 hello、rune 适配层）；M-1b 沙箱轨在 M0 后、M4a 前完成，机制层与集成演示层分开裁决。兜底线为 M1–M3 无 Agent；V1.0 首发线 M1–M3+M4a。
+> 下一步建议（v0.29）：决策计数 68 条；仓库已按 D68 在本地重新初始化（`harnix-core` 首个 crate、CI 工作流文件、Apache-2.0 逐字 LICENSE、`docs/requirements.md`，`publish = false`），无远程组织/仓库，`harnix-ide` 与 `harnix-ide/harnix` 待创建（建仓清单见 6.2，建成后回填地址、分支保护与必需状态检查）。1 人 + AI 单线，不排工期，只按顺序、出口标准与继续/转向判据验收。下一步启动 **M-1a 预注册**（Track 0 判据表、R2 降指标三档、rune-edit 对接成本阈值、NFR 测量口径在测量前冻结），再按顺序跑 Track 0 → 第 1/2 轨（rune-edit 对接 / rope 可行性闸门）→ 第 4 轨 protobuf → 第 3 轨 russh，产出 D01 ADR 后做 M0 剩余（harnixd 最小无头进程、协议 v1 hello、rune 适配层）；M-1b 沙箱轨在 M0 后、M4a 前完成，机制层与集成演示层分开裁决。兜底线为 M1–M3 无 Agent；V1.0 首发线 M1–M3+M4a。

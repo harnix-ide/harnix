@@ -2,6 +2,7 @@
 name = "harnix-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 description = "Shared document model primitives for Harnix (byte offset to line / UTF-16 column mapping)"
