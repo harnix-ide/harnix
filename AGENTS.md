@@ -10,14 +10,14 @@
 
 ## 这个项目现在是什么样子
 
-- Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（harnixd），桌面端和移动网页端只是看和操作的界面。完整说法见 `docs/requirements.md`（当前 v0.30）。
+- Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（harnixd），桌面端和移动网页端只是看和操作的界面。完整说法看索引页 `docs/requirements.md`（v0.33 起拆分结构：决策在 `docs/decisions.md`，需求在 `docs/requirements/`，技术机制在 `docs/design/`）。
 - 现在仓库里只有一个 crate：`crates/harnix-core`，里面是文本位置换算（字节偏移和行、UTF-16 列互相换算），有 5 个单元测试和 1 个 proptest 不变量测试。
-- 还没有 GitHub 组织和远程仓库。目标是 `harnix-ide` 组织和 `harnix-ide/harnix` 仓库，待创建，见规格 6.2。不要引用任何 lodestar 的地址，那些已经不存在（D68）。
+- 还没有 GitHub 组织和远程仓库。目标是 `harnix-ide` 组织和 `harnix-ide/harnix` 仓库，待创建，见 `docs/design/security-and-ops.md`。不要引用任何 lodestar 的地址，那些已经不存在（D68）。
 
 ## 动手之前先看什么
 
-- 总规格：`docs/requirements.md`。第 0 章是全部已确认的决策（D01-D68）。改了哪条决策，就回头查第 4 章对应的功能需求有没有跟着改。
-- M-1a 的预注册草案：`docs/spikes/M-1a-preregistration.md`。这份草案确认冻结之前，不要开始任何一轨的测量。里面有几处数值在等项目所有者拍板。
+- 总规格索引：`docs/requirements.md`。全部已确认的决策（D01-D68）在 `docs/decisions.md`，功能需求按模块在 `docs/requirements/`，技术机制在 `docs/design/`。改了哪条决策，就回头查对应模块有没有跟着改。
+- M-1a 的预注册：`docs/spikes/M-1a-preregistration.md`，已冻结 v1.0。Track 0 正式测量在等测试主机，当前只有经验值（见 `docs/spikes/track0-report.md`）。
 - 做实验验证的代码放在 `experiments/` 目录，不要直接塞进 workspace 的 crate。经过裁决批准复用之后，才搬进正式代码。
 
 ## 怎么验证改动

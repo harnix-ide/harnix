@@ -1,6 +1,6 @@
 # Harnix
 
-Harnix is a cross-platform, plugin-based, AI-native remote development environment: a headless Rust IDE Server (`harnixd`) with thin desktop and mobile clients. See [docs/requirements.md](docs/requirements.md) for the product requirements specification (v0.28).
+Harnix is a cross-platform, plugin-based, AI-native remote development environment: a headless Rust IDE Server (`harnixd`) with thin desktop and mobile clients. See [docs/requirements.md](docs/requirements.md) (index page) for the split specification: `docs/requirements/`, `docs/design/`, `docs/decisions.md`, `docs/history.md` (content since v0.32, restructured 2026-12-12).
 
 ## Status
 
@@ -12,7 +12,11 @@ This workspace currently contains the first crate only:
 Cargo.toml                  workspace (resolver 3, edition 2024, unsafe_code = forbid)
 rust-toolchain.toml         Rust 1.100.1 pinned + rustfmt / clippy
 crates/harnix-core/         document model primitives: byte offset <-> (line, UTF-16 column) mapping
-docs/requirements.md        requirements specification v0.28
+docs/requirements.md        index page (see it first)
+docs/decisions.md           D01-D68 decisions
+docs/history.md             history records
+docs/requirements/          requirements by module
+docs/design/                technical design by module
 .github/workflows/ci.yml    fmt / clippy / test jobs (required status checks once a remote exists)
 LICENSE                     Apache-2.0
 NOTICE                      third-party attribution (none bundled yet)
