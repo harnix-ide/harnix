@@ -2,7 +2,7 @@
 
 Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无头服务端加几个瘦客户端。原来的单文件（v0.32）已经按模块拆开，本页只做目录和对照，正文不在这里。
 
-当前状态：本地仓库刚按新结构初始化完成（决策见 `docs/decisions.md` 的 D68），只有 `harnix-core` 一个 crate；远程组织和仓库还没建，建仓清单在 `docs/design/security-and-ops.md`。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。
+当前状态：本地仓库的代码仍只有 `harnix-core` 一个 crate，文档已按本页结构拆分完成（决策见 `docs/decisions.md` 的 D68）；远程组织和仓库还没建，建仓清单在 `docs/design/security-and-ops.md`。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。
 
 ## 文档地图
 
@@ -88,6 +88,7 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | SFTP | 基于 SSH 的加密文件传输 |
 | 背压 | 对方收得慢时发送方放慢节奏、别把对方撑爆的办法 |
 | 灰度发布 | 新版本不一下子全量，先放一小部分人用，没问题再扩大（V1 不做，见 D44） |
+| CRDT | 多人同时编辑同一份文件、改动自动合并的技术（本产品 V1 不做，见 D19） |
 
 ## 附录 B：参考资料
 
