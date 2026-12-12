@@ -90,7 +90,7 @@ flowchart TB
 | SSH | russh（D43）+ 自研多路复用 | 需可控的 channel 复用 | 需自研的部分较多，过 M-1 第 3 轨门控（D59） |
 | 终端 | portable-pty / wezterm-term + Windows ConPTY | 跨平台 PTY 抽象 | Windows 行为差异 |
 | 版本控制 | git2（libgit2）+ 必要时调 CLI | 结构化访问 + 覆盖长尾命令 | libgit2 与 git CLI 行为差异 |
-| SVN | 官方 svn CLI 封装；V1 只探测系统 svn 并引导安装、不内置二进制（D37，见 4.4.1） | 全协议覆盖、行为一致、Agent 可直接调用 | 二进制分发风险已由「不内置」消解，余为引导成功率与状态扫描性能，见 R22 |
+| SVN | 官方 svn CLI 封装；V1 只探测系统 svn 并引导安装、不内置二进制（D37，见 [4.4.1](plugins.md)） | 全协议覆盖、行为一致、Agent 可直接调用 | 二进制分发风险已由「不内置」消解，余为引导成功率与状态扫描性能，见 R22 |
 | LSP / DAP | 自研客户端（D42） | 需与调试会话、Agent 上下文、角色路由打通 | 生态兼容工作量 |
 | Provider 适配层 | 自研（D41） | 统一语义层须处理推理内容 / 工具调用 / 流事件差异 | 现成 Rust 抽象库均不满足 D13 |
 | 全文检索 | ripgrep 进程外（V1，D47）；自研 trigram 倒排索引入 V2 | ripgrep 保证覆盖率与正确性 | V1 只一个第三方二进制（ripgrep）；V2 索引另行评估，见 R31/R32 |

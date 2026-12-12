@@ -60,7 +60,7 @@ crates.io API /api/v1/users/osenberg-x 返回：id 439458、创建于 2026-08-28
 ---
 ## 6.2 本地基线（v0.28 重初始化，D68；取代 v0.13 外部基线）
 
-v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodestar` 仓库，不存在任何 GitHub 组织、团队、ruleset 或 CODEOWNERS 基线**；旧组织 id、旧 CI 运行号、旧分支保护配置等一律作废，不再引用。GitHub 组织 `harnix-ide` 与仓库 `harnix-ide/harnix` 为待创建目标（见 1.5.1），建成后把真实地址、默认分支与保护配置回填本节。
+v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodestar` 仓库，不存在任何 GitHub 组织、团队、ruleset 或 CODEOWNERS 基线**；旧组织 id、旧 CI 运行号、旧分支保护配置等一律作废，不再引用。GitHub 组织 `harnix-ide` 与仓库 `harnix-ide/harnix` 为待创建目标（见 [1.5.1](../history.md)），建成后把真实地址、默认分支与保护配置回填本节。
 
 **GitHub 与 crates.io（当前状态）**
 

@@ -20,7 +20,7 @@ sequenceDiagram
     SSH->>D: 转发
 ~~~
 
-- 单条 SSH 连接承载终端、SFTP、端口转发、Server 控制面，避免多次握手（对应 D11 的 SSH 建连 <2s）；应用层 stream mux 才是语义层，SSH channel 只作传输映射（见 3.3）。
+- 单条 SSH 连接承载终端、SFTP、端口转发、Server 控制面，避免多次握手（对应 D11 的 SSH 建连 <2s）；应用层 stream mux 才是语义层，SSH channel 只作传输映射（见 [3.3](protocol.md)）。
 - 已知主机校验（known_hosts）、跳板机（ProxyJump）、SSH agent 转发、密钥管理必须原生支持。
 - 连接保活与断线重连：心跳 + 会话保持，重连后复用同一逻辑会话。
 **约束**

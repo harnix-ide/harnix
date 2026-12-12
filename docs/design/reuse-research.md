@@ -40,7 +40,7 @@ OpenCode 的 agent 定义为 description + mode + model + prompt + permission + 
 **使用纪律**
 
 - 仅作参照与模块级代码复用来源，**不形成运行期依赖**（不以 git 依赖引入其 workspace），避免与上游实现分叉；复用范围与边界按 D62 与 3.9。
-- 摘录代码须落到 Harnix 自己的抽象层之后（能力模型、协议、权限授权），公共 API 不出现上游类型；Agent 执行核心无可摘录物，仍按 D41/D42 自研（见 3.9）。
+- 摘录代码须落到 Harnix 自己的抽象层之后（能力模型、协议、权限授权），公共 API 不出现上游类型；Agent 执行核心无可摘录物，仍按 D41/D42 自研（见本文件 3.9 节）。
 
 ## 3.9 opencode-rune 复用专项调研：Agent 邻接模块（v0.19 新增，D62）
 

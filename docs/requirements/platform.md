@@ -10,7 +10,7 @@
 
 产品名称为 **Harnix**（v0.21 定案：原中文名与原英文名 Lodestar 一并弃用，产品名统一为 Harnix，见 D63）。
 
-代码、配置与二进制标识统一用小写 harnix 形式，行文用 Harnix。本节 harnix 命名空间为空闲实测（2026-12-11 复查，见 1.5.1），原 lodestar 命名空间的占用史实保留在 1.5.1 末尾备查；原中文名仅见于 D48 与既往 changelog 的历史记录。
+代码、配置与二进制标识统一用小写 harnix 形式，行文用 Harnix。本节 harnix 命名空间为空闲实测（2026-12-11 复查，见 [1.5.1](../history.md)），原 lodestar 命名空间的占用史实保留在 [1.5.1](../history.md) 末尾备查；原中文名仅见于 D48 与既往 changelog 的历史记录。
 
 | 标识 | 取值 |
 | --- | --- |
@@ -19,7 +19,7 @@
 | 无头服务端二进制 | harnixd |
 | 项目级配置目录 | .harnix/ |
 | crate 前缀 | harnix-（如 harnix-core、harnix-protocol） |
-| 事实根 crate | harnix-core（沿用前缀制，见 1.5.1；精确名 harnix 当前空闲，根包是否切换见 1.5.1 结论） |
+| 事实根 crate | harnix-core（沿用前缀制，见 [1.5.1](../history.md)；精确名 harnix 当前空闲，根包是否切换见 [1.5.1](../history.md) 结论） |
 | crates.io 发布账号 | 登录名 osenberg-x（= GitHub 用户名，既有账号无改名入口）；显示名当前为 lodestar，改名为 harnix 为迁移待办（核验史实见 `docs/history.md`，账号现行规则见 `docs/design/security-and-ops.md`） |
 | GitHub 组织 | harnix-ide（github.com/harnix 已被现有账号占用，实测 200；组织名用 harnix-ide，待创建；v0.28 重置后无任何现存组织，见 D68） |
 

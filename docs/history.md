@@ -82,10 +82,10 @@
 
 1. **精确名约束解除，但根包仍用 harnix-core。** harnix 精确名当前空闲，不再被迫用后缀名；仍定事实根包为 harnix-core 以保持前缀一致并最小化迁移改动（D57 的 lodestar-core 对应迁移为 harnix-core）。精确名 harnix 的登记随 V2 对外 SDK 首发一并办理（根 crate 或保留名，见 D64），V1 窗口期被抢注的风险接受；根包是否切换精确名于迁移时复核。
 2. **统一前缀策略继续。** 全部 crate 使用 harnix-* 前缀；二进制名 harnix/harnixd 与 crate 名解耦照常使用。安装文档仍需提示用户勿误装同名的第三方 crate（历史上为 lodestar，迁移后以 harnix 检索结果为准）。
-3. **GitHub 组织用 harnix-ide。** github.com/harnix 已被现有账号占用；v0.28 重置后无现存组织与仓库，不存在迁移对象；新建 harnix-ide 组织与 harnix-ide/harnix 仓库为待办项，见 6.2 与 D68。
+3. **GitHub 组织用 harnix-ide。** github.com/harnix 已被现有账号占用；v0.28 重置后无现存组织与仓库，不存在迁移对象；新建 harnix-ide 组织与 harnix-ide/harnix 仓库为待办项，见 [6.2](design/security-and-ops.md) 与 D68。
 4. **发布账号与仓库名分离。** crates.io 登录名仍为 osenberg-x（既有账号无改名入口，见本文件“注册执行状态”节和 `docs/design/security-and-ops.md` 的发布账号现行规则），显示名现为 lodestar、待改为 harnix；GitHub 组织目标为 harnix-ide。两者分属不同命名空间，互不影响。
 5. **存在抢占窗口。** harnix 精确名与 harnix-ide 组织名均先到先得、无保留机制。须先分清：crates.io 无「登记占名」机制——不发布含该名的版本，名字就无人占用（crates.io 使用政策为发布即归属、先到先得），故「办理精确名登记」不可执行；本项目按 D64 取舍——接受 V1 窗口期被抢注的风险，不为占名破例发布。迁移首批可执行动作只剩两件：创建 harnix-ide 组织、把 crates.io 显示名改 harnix（登录名锁定不可改，见 `docs/design/security-and-ops.md`）。v0.24 修：删「精确名登记」表述，与结论 1 及 D64 对齐。
-**注册执行状态（2026-12-11 实测终态）**
+## 注册执行状态（2026-12-11 实测终态）
 
 | 对象 | 目标名 | 实测结果 |
 | --- | --- | --- |
@@ -96,7 +96,9 @@
 | crates.io publish token | 发布凭据 | **已创建**：publish-token；scopes = change-owners、crate-owner-invitations、publish-new、publish-update、trusted-publishing、yank；Never used；创建于 2026-12-11；**3 个月后过期**；crates.io 只存哈希，token 值仅创建时显示一次 |
 | crates.io 用户名空闲位 | harnix | 存在被抢占风险；既有账号登录名锁定 osenberg-x 无法占用（与原 lodestar 槽位的处境相同） |
 | crates.io crate 名（原名） | lodestar | 已被他人占用（语义源码索引与向量检索 crate，111 次下载，未声明许可证），crate 名永久不可回收；本项目已改名 Harnix 不再受其约束，harnix 精确名空闲（见 1.5.1） |
-**曾备选（v0.8 命名轮次，未采用，已作废）**：金声玉振/Chorus、榫卯/Tenon、格物/Inquiry——该轮次为「中文名+英文名」成对命名，现中文名整体弃用（v0.21），备选同时作废，仅作历史记录。
+## 曾备选的产品名（v0.8 轮次，未采用、已作废）
+
+金声玉振/Chorus、榫卯/Tenon、格物/Inquiry——该轮次为「中文名+英文名」成对命名，现中文名整体弃用（v0.21），备选同时作废，仅作历史记录。
 ## 8. 待确认问题
 
 截至 v0.6，19 项全部收口（v0.4 关闭 15 项，v0.6 关闭 OQ-16–OQ-19）。下表保留问题原文与结论，便于回溯（v0.19 修订 OQ-2/OQ-8/OQ-10/OQ-19，见表内注记）。

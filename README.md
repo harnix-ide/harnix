@@ -4,7 +4,7 @@ Harnix is a cross-platform, plugin-based, AI-native remote development environme
 
 ## Status
 
-Local initialization (spec decision D68): **no GitHub organization or remote repository exists yet**. The target remote is `harnix-ide/harnix` (organization and repository to be created; see section 6.2 of the specification). Until then this directory is the sole source of truth — do not reference any `lodestar-ide` address.
+Local initialization (spec decision D68): **no GitHub organization or remote repository exists yet**. The target remote is `harnix-ide/harnix` (organization and repository to be created; see [section 6.2](docs/design/security-and-ops.md) of the specification). Until then this directory is the sole source of truth — do not reference any `lodestar-ide` address.
 
 This workspace currently contains the first crate only:
 
@@ -28,7 +28,7 @@ All crates declare `publish = false`: V1 publishes nothing to crates.io (D64).
 
 ## Development
 
-The toolchain is pinned to Rust 1.100.1 (see rust-toolchain.toml; workspace rust-version is 1.100). The three commands below mirror CI exactly (spec section 6.2 / FR-A15):
+The toolchain is pinned to Rust 1.100.1 (see rust-toolchain.toml; workspace rust-version is 1.100). The three commands below mirror CI exactly (spec [section 6.2](docs/design/security-and-ops.md) / FR-A15):
 
 ```sh
 cargo fmt --all -- --check

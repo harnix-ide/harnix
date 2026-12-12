@@ -4,7 +4,7 @@
 
 ## 1.1 一句话定义
 
-**Harnix** 是**跨平台、插件化、AI 原生的远程开发环境**：以 Rust 实现的无头 IDE Server 为核心，桌面与移动端均为瘦客户端，内置可与调试器、终端、语言服务无缝衔接的多 Agent 协作体系。
+**Harnix** 是**跨平台、插件化、AI 原生的远程开发环境**：以 Rust 实现的无头 IDE Server 为核心，桌面与移动端均为瘦客户端，内置多 Agent 协作体系，和调试器、终端、语言服务连在一起工作。
 
 ## 1.2 为什么是"Server + 客户端"而不是"桌面应用 + 手机版"
 
@@ -36,7 +36,7 @@
 - IDE Server（无头，可本地或远端运行）
 - 移动端 Web/PWA 客户端（V1；iOS/Android 原生入 V2）
 - 编辑器内核、插件宿主、Agent 体系、调试集成、语言服务、版本控制、终端与文件传输
-- 首期语言：Rust、Go 第一批（LSP/DAP 优先支持），TypeScript / JavaScript、Python 第二批跟进（v0.23 批次互换，见 4.3.1）
+- 首期语言：Rust、Go 第一批（LSP/DAP 优先支持），TypeScript / JavaScript、Python 第二批跟进（v0.23 批次互换，见 [4.3.1](editor.md)）
 
 **明确不在范围内（V1）**
 
@@ -77,7 +77,7 @@
 | 4 | Agent 支持任意 provider | F | FR-F1~F4 | 改写：统一语义中间层 |
 | 5 | 文件编辑器 | C | FR-C1~C5 | 细化：自研内核 |
 | 6 | Git/SVN 管理 | D | FR-D1~D7 | 改写：Git 内置，SVN 插件 |
-| 7 | 调试与 Agent 无缝衔接 | E | FR-E1~E5 | 细化：DAP + 受控求值 |
+| 7 | 调试与 Agent 的配合 | E | FR-E1~E5 | 细化：DAP + 受控求值 |
 | 8 | LSP 语言跳转 | C | FR-C6~C9 | 细化：Server 侧统一托管 |
 | 9 | Markdown 渲染 | C | FR-C10~C12 | 细化：同源渲染器 |
 | 10 | 顾问模式/多 Agent/任务流转 | F | FR-F5~F14 | 细化：supervisor 模型 |

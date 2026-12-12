@@ -41,7 +41,7 @@
 - 第三方依赖准入：仅允许引入纯数据结构 / 算法类 crate，禁止引入含渲染、IO 或共享状态的 crate（与 FR-C14 同源约束）。
 - crate 发布纪律（D64）：V1 全部 workspace crate 在 Cargo.toml 声明 publish = false，禁止误发到 crates.io；仅 V2 对外 SDK 门面 crate 例外，走 Trusted Publishing（D51，启用时重新签发凭据）。
 - 插件 SDK 在 V1 只对内（内部 SDK + 内部示例，FR-B13/D39）；对外 SDK 与市场入 V2，先稳内核 API 再对外承诺。
-**4.4.1 SVN 实现路径定案（v0.4）**
+## SVN 实现路径定案（原 4.4.1）
 
 **方案对比**
 
