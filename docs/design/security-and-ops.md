@@ -31,16 +31,16 @@ crates.io 已在 [RFC 3946](https://github.com/rust-lang/rfcs/pull/3946)（2026-
 
 **实测（2026-12-11）：crates.io 登录名绑定 GitHub 用户名，且既有账号无改名入口**
 
-crates.io API /api/v1/users/osenberg-x 返回：id 439458、创建于 2026-08-28、login=osenberg-x、name=lodestar（当前显示名，改名为 harnix 为迁移待办）、github_username_matches=true。据此确定 crates.io 的两条身份字段：
+当前发布账号登录名为 xqumax（与 GitHub 用户名一致），显示名改名为 harnix 为迁移待办；2026-12-11 的旧实测（login=osenberg-x、显示名 lodestar）记录在 `docs/history.md` 的注册执行状态节。据此确定 crates.io 的两条身份字段：
 
 | 字段 | 来源 | 本项目取值 | 能否单独修改 |
 | --- | --- | --- | --- |
-| 登录名（login，crates.io 命名空间） | GitHub 用户名 | osenberg-x | **否**——crates.io 设置页无用户名字段；GitHub 用户名又因 github.com/harnix 被他人占用而无法改成 harnix |
+| 登录名（login，crates.io 命名空间） | GitHub 用户名 | xqumax | 既有账号登录名锁定，改名要新建账号并在注册时自选（见下方说明） |
 | 显示名（name） | GitHub 显示名 | lodestar（当前值，待改 harnix） | **是**——改 GitHub 显示名后退出重登 crates.io 即同步（待办） |
 
 由此修正一条操作规则：
 
-- **对 crate 添加所有者的消歧前缀是 cratesio:osenberg-x**，与品牌改名无关（登录名不随品牌改，显示名改 harnix 后亦然）；原「不是 cratesio:lodestar」的消歧结论不变。
+- **对 crate 添加所有者的消歧前缀是 cratesio:xqumax**，与品牌改名无关（登录名不随品牌改，显示名改 harnix 后亦然）；原「不是 cratesio:lodestar」的消歧结论不变。
 - 本账号 github_username_matches=true，不带名称不一致标记（该标记只会出现在 github.com/harnix 那位同名者身上）。
 - 若未来发布账号必须以 harnix 作为 crates.io 登录名，只能新建账号并在注册时自选用户名；既有账号无此路径。
 **发布前置条件（2026-12-11 已全部满足）**
@@ -69,7 +69,7 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 | GitHub 组织 | **已创建（2026-12-13）**：`harnix-ide`，Free 计划，归属个人账号 xqumax；创建前的空闲核验记录在 `docs/history.md` 的 1.5.1 节 |
 | GitHub 仓库 | **已创建并已推送（2026-12-13）**：https://github.com/harnix-ide/harnix（Public，默认分支 main，空仓库创建后推送本地提交，远程 HEAD 与本地一致） |
 | 本地仓库 | 本地工作区（git，main）跟踪 origin/main；后续推送以本地为准，远程是已建仓库的镜像 |
-| crates.io 账号 | 个人账号不变：登录名 `osenberg-x`、显示名待改 `harnix`（见本文件“发布账号的现行规则”节）；与组织/仓库无关 |
+| crates.io 账号 | 个人账号不变：登录名 `xqumax`、显示名待改 `harnix`（见本文件“发布账号的现行规则”节）；与组织/仓库无关 |
 | crates.io 凭据 | V1 零发布（D64），全部 crate `publish = false`；旧静态 publish-token 不续期，V2 对外发布时按 D51 重新签发并走 Trusted Publishing |
 
 **仓库文件基线（本地已初始化）**
@@ -146,7 +146,7 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 2. ~~**创建仓库**~~ → **已完成（2026-12-13）**：`harnix-ide/harnix`（Public、默认分支 main）已创建并推送本地 `main`，远程 HEAD 与本地一致。
 3. **建团队与 CODEOWNERS**：创建 `@harnix-ide/maintainers`（Closed + write），再添加 `.github/CODEOWNERS` 指向该团队并确认文件页无 errors。
 4. **配置分支保护**：按上表建 ruleset `protect main`，并把 fmt / clippy / test 设为必需状态检查；验证首次 CI 全绿后回填运行结果。
-5. **crates.io 显示名**：把显示名由 lodestar 改为 harnix（登录名锁定 `osenberg-x` 不可改，见本文件“发布账号的现行规则”节）；V1 零发布期间不配置 Trusted Publishing、不续用静态 token（D64/D51）。
+5. **crates.io 显示名**：把显示名改为 harnix（登录名 xqumax，见本文件“发布账号的现行规则”节）；V1 零发布期间不配置 Trusted Publishing、不续用静态 token（D64/D51）。
 6. ~~**补贡献者合规**~~ → **已完成（v0.28 本地）**：`CONTRIBUTING.md` 已写明 DCO（Signed-off-by）要求；CI 的 DCO 检查待远程仓库建立后随工作流增补，在此之前不公开接受外部 PR 或由所有者逐个确认。
 
 ---

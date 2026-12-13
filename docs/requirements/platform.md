@@ -20,8 +20,8 @@
 | 项目级配置目录 | .harnix/ |
 | crate 前缀 | harnix-（如 harnix-core、harnix-protocol） |
 | 事实根 crate | harnix-core（沿用前缀制，见 [1.5.1](../history.md)；精确名 harnix 当前空闲，根包是否切换见 [1.5.1](../history.md) 结论） |
-| crates.io 发布账号 | 登录名 osenberg-x（= GitHub 用户名，既有账号无改名入口）；显示名当前为 lodestar，改名为 harnix 为迁移待办（核验史实见 `docs/history.md`，账号现行规则见 `docs/design/security-and-ops.md`） |
-| GitHub 组织 | harnix-ide（github.com/harnix 已被现有账号占用，实测 200；组织名用 harnix-ide，待创建；v0.28 重置后无任何现存组织，见 D68） |
+| crates.io 发布账号 | 登录名 xqumax（= GitHub 用户名）；显示名改名为 harnix 为迁移待办（核验史实见 `docs/history.md`，账号现行规则见 `docs/design/security-and-ops.md`） |
+| GitHub 组织 | harnix-ide（github.com/harnix 已被现有账号占用，实测 200；组织名用 harnix-ide，已于 2026-12-13 创建，见 D68） |
 
 **命名原则**：代码、配置与二进制标识符统一使用小写 harnix 形式，保证跨平台文件系统大小写敏感、脚本工具链、URL 与包名的一致性；产品名称统一为 Harnix，无中文名。
 ## 4.1 A. 平台与运行时

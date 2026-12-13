@@ -75,7 +75,7 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | 项目级指令文件 | 随仓库分发的 Markdown 约定，用于向 Agent 注入项目上下文（D31 / FR-F28） |
 | AccessKit | 跨平台无障碍桥接层，rune 已接入，Harnix 复用（D30 / FR-A10） |
 | cratesio: 前缀 | cargo owner 等命令中用于消歧 crates.io 账号名的前缀（D50） |
-| 项目命名 | 产品名称 **Harnix**（无中文名，v0.20 改名、v0.21 补正，见 D63）：客户端 harnix、服务端 harnixd、项目级配置目录 .harnix/、crate 前缀 harnix-（事实根包 harnix-core）、crates.io 登录名 osenberg-x（显示名待改 harnix，消歧前缀 cratesio:osenberg-x）、GitHub 组织目标 harnix-ide |
+| 项目命名 | 产品名称 **Harnix**（无中文名，v0.20 改名、v0.21 补正，见 D63）：客户端 harnix、服务端 harnixd、项目级配置目录 .harnix/、crate 前缀 harnix-（事实根包 harnix-core）、crates.io 登录名 xqumax（显示名待改 harnix，消歧前缀 cratesio:xqumax）、GitHub 组织 harnix-ide（已创建） |
 | crate 命名 | 统一使用 `harnix-*` 前缀，规避 crates.io 上的同名精确名 |
 | 数据三模式 | 工作区级出端策略（D60）：本地/私有端点、客户端代理、云端直连，默认最严 |
 | M-1 | M0 之前的 Track 0 对照原型 + 五轨技术验证（拆 M-1a/M-1b，D59/D65/D67）：VS Code 对照（判据预注册）、rune+rune-edit IME 对接、rope（可行性闸门，降指标预注册）、russh、protobuf、沙箱（含冷缓存构建门槛）；兜底线 M1–M3 无 Agent |

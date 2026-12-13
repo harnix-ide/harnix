@@ -48,6 +48,6 @@ Contributions require DCO sign-off (`git commit -s`); see [CONTRIBUTING.md](CONT
 | Project config directory | .harnix/ |
 | Crate prefix | harnix- (root crate: harnix-core) |
 | GitHub organization / repository | harnix-ide / harnix-ide/harnix (created 2026-12-13, D68) |
-| crates.io account | login `osenberg-x` (display name change to `harnix` pending; see spec 1.5.2) |
+| crates.io account | login `xqumax` (display name change to `harnix` pending; see spec 1.5.2) |
 
 `lodestar` / `lodestar-core` are historical names (spec D48-D58 and changelog). They are not current identifiers, and no repository exists under them.
