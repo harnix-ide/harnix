@@ -2,13 +2,13 @@
 
 Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无头服务端加几个瘦客户端。原来的单文件（v0.32）已经按模块拆开，本页只做目录和对照，正文不在这里。
 
-当前状态：本地仓库的代码仍只有 `harnix-core` 一个 crate，文档已按本页结构拆分完成（决策见 `docs/decisions.md` 的 D68）；远程组织和仓库还没建，建仓清单在 `docs/design/security-and-ops.md`。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。
+当前状态：本地仓库的代码仍只有 `harnix-core` 一个 crate，文档已按本页结构拆分完成（决策见 `docs/decisions.md` 的 D68）；远程组织和仓库还没建，建仓清单在 `docs/design/security-and-ops.md`。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。
 
 ## 文档地图
 
 | 路径 | 装什么 |
 | --- | --- |
-| `docs/decisions.md` | D01-D68 全部决策，编号不变。改决策只改这里 |
+| `docs/decisions.md` | D01-D69 全部决策，编号不变。改决策只改这里 |
 | `docs/history.md` | 历史记录：被推翻的假设、OQ 收口、变更记录、命名史实。不代表现行口径 |
 | `docs/requirements/overview.md` | 定位、用户、范围、能力总览 |
 | `docs/requirements/platform.md` | 平台条文（FR-A）和现行命名标识 |
