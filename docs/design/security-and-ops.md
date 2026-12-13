@@ -31,12 +31,12 @@ crates.io 已在 [RFC 3946](https://github.com/rust-lang/rfcs/pull/3946)（2026-
 
 **实测（2026-12-11）：crates.io 登录名绑定 GitHub 用户名，且既有账号无改名入口**
 
-当前发布账号登录名为 xqumax（与 GitHub 用户名一致），显示名改名为 harnix 为迁移待办；2026-12-11 的旧实测（login=osenberg-x、显示名 lodestar）记录在 `docs/history.md` 的注册执行状态节。据此确定 crates.io 的两条身份字段：
+当前发布账号登录名为 xqumax（与 GitHub 用户名一致），显示名改名为 harnix 为迁移待办。据此确定 crates.io 的两条身份字段：
 
 | 字段 | 来源 | 本项目取值 | 能否单独修改 |
 | --- | --- | --- | --- |
 | 登录名（login，crates.io 命名空间） | GitHub 用户名 | xqumax | 既有账号登录名锁定，改名要新建账号并在注册时自选（见下方说明） |
-| 显示名（name） | GitHub 显示名 | lodestar（当前值，待改 harnix） | **是**——改 GitHub 显示名后退出重登 crates.io 即同步（待办） |
+| 显示名（name） | GitHub 显示名 | 待改 harnix | **是**——改 GitHub 显示名后退出重登 crates.io 即同步（待办） |
 
 由此修正一条操作规则：
 

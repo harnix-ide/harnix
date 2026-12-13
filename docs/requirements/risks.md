@@ -38,12 +38,12 @@
 | R30 | 单写多读限制下的体验冲突（手机想审批，桌面却占着写权限） | 中 | 中高 | 写权限按工作区计，不同工作区互不影响；同一工作区写权可显式交接并广播，只读客户端可发起审批请求与建议，写入由持有者代执行 |
 | R31 | 第三方二进制依赖（V1 只 ripgrep；svn 不再内置，见 D37）使分发与许可证合规负担上升 | 中 | 中 | ripgrep 统一分发清单与 NOTICE 汇总、签名校验与集中版本锁定，禁止各插件私自捆绑；许可宽松（MIT/Unlicense 类）可再分发；V2 自研索引与 svn 内置若立项须重新登记本风险 |
 | R32 | 自研全文检索索引的质量与一致性风险（V2）：索引结果可能与 ripgrep 结果不一致，用户在不同路径下看到不同答案 | 中 | 中 | V1 只 ripgrep 不触发本风险；V2 索引建成时双路径并存并建质量回归集比对命中差异（FR-C15），结果标注新鲜度与来源，增量更新可强制重建 |
-| R33 | 命名被抢占：GitHub 的 harnix 已被他人占用；crates.io 的 harnix 空闲（404）但无占名机制、有抢注窗口（v0.24 修标题，与 1.5.1 实测对齐） | 中 | 中 | 统一使用 harnix-* 前缀与 harnix-ide 组织名（待创建，2026-12-11 实测 404；v0.28 重置后无现存组织，见 D68 与 1.5.1）；crates.io 用户名空闲位 harnix 无法由既有账号占用，需在 README 说明发布账号实际为 osenberg-x；README 与安装引导中明确区分同名的第三方 crate（语义源码索引工具），避免误装 |
+| R33 | 命名被抢占：GitHub 的 harnix 已被他人占用；crates.io 的 harnix 空闲（404）但无占名机制、有抢注窗口（v0.24 修标题，与 1.5.1 实测对齐） | 中 | 中 | 统一使用 harnix-* 前缀与 harnix-ide 组织名（已创建，见 D68 与 1.5.1）；crates.io 用户名空闲位 harnix 无法由既有账号占用，需在 README 说明发布账号实际为 xqumax；README 与安装引导中明确区分同名的第三方 crate（语义源码索引工具），避免误装 |
 | R34 | crates.io 用户名跨平台同名歧义：账号名 harnix 与他人 GitHub 账号 harnix 冲突，cargo owner 等命令需消歧前缀 | 中 | 中 | 按 D50 统一使用 cratesio: 前缀；发布脚本与协作者流程固化该写法；必要时在发布文档中给出 cargo owner --add 的完整示例与报错解释 |
-| R35 | crates.io 用户名 harnix 空闲位可能被他人抢占（邮箱与 publish token 已就绪，本风险仅剩用户名槽位） | 低 | 中 | crate 名全部带 harnix- 前缀，登录名不可改不影响发布；README 说明发布账号实际为 osenberg-x；如必须占用该用户名需新建账号并自选 |
+| R35 | crates.io 用户名 harnix 空闲位可能被他人抢占（邮箱与 publish token 已就绪，本风险仅剩用户名槽位） | 低 | 中 | crate 名全部带 harnix- 前缀，登录名不可改不影响发布；README 说明发布账号实际为 xqumax；如必须占用该用户名需新建账号并自选 |
 | R36 | 发布凭据过期或泄露：publish-token 仅 3 个月有效期，且 crates.io 只存哈希、值仅显示一次 | 中高 | 中 | 首选 Trusted Publishing（OIDC）取消长期凭据；过渡期把 token 注入 CI 环境变量而非仓库，并建立到期前轮换提醒；token 泄露时立即 Revoke 并重新生成，审计流水中标记该期间的发布事件；v0.22 定案 V1 零发布（D64）后本风险在 V1 不触发，静态 token 不续期，V2 启用发布时重新签发 |
-| R37 | 强制 1 个审批与"作者自审"冲突，导致仓库所有者无法合并自己的 PR | 高（建仓配置时） | 低（按 6.2 清单配置后） | 建仓时在 ruleset 绕过列表加入 osenberg-x（Always allow），所有者可自行合并；外部贡献者仍受 1 审批约束（v0.28 注：当前无远程仓库与组织，本条为建仓配置要求，见 D68 与 6.2）。团队成型后按实际人数调整审批数与绕过名单 |
-| R38 | CODEOWNERS 指向个人账号，团队化后规则失效 | 中 | 中 | 组织建立 maintainers 团队后替换 CODEOWNERS 中的 @osenberg-x，并在 ruleset 启用 "Require review from Code Owners"；在此之前由仓库所有者本人承担评审 |
+| R37 | 强制 1 个审批与"作者自审"冲突，导致仓库所有者无法合并自己的 PR | 高（建仓配置时） | 低（按 6.2 清单配置后） | 建仓时在 ruleset 绕过列表加入 xqumax（Always allow），所有者可自行合并；外部贡献者仍受 1 审批约束（v0.28 注：当前无远程仓库与组织，本条为建仓配置要求，见 D68 与 6.2）。团队成型后按实际人数调整审批数与绕过名单 |
+| R38 | CODEOWNERS 指向个人账号，团队化后规则失效 | 中 | 中 | 组织建立 maintainers 团队后替换 CODEOWNERS 中的 @xqumax，并在 ruleset 启用 "Require review from Code Owners"；在此之前由仓库所有者本人承担评审 |
 | R39 | CODEOWNERS 静默失效：团队为 Secret、只读权限或引用个人账号时，GitHub 仅在文件页提示 errors，规则不会真正拦截 PR | 中 | 中 | 团队保持 Closed 可见 + write 权限；CODEOWNERS 只引用团队；把"文件页无 errors 提示"纳入 CI 检查项，防止回归 |
 | R40 | 状态检查与 job 名强耦合：必需检查的 context 必须与 GitHub Actions 的 job 名一致，重命名 job 会让门禁失效或卡住 PR | 中 | 中 | job 名集中定义并保持稳定；改动 job 名时同步更新 ruleset 的 required_status_checks；新增 crate 后确认 --workspace / --all-features 覆盖到位 |
 | R41 | 复用 opencode-rune 模块的耦合与节奏风险：多数 crate 依赖其 workspace 锚定的 rune rev，与 D08 不锁 rev 策略冲突；上游迭代快、摘录代码与上游分叉 | 中 | 中高 | 只摘录纯模块（opencode-search 等，见 [3.9](../design/reuse-research.md)），耦合模块只作参照；摘录置于适配层后并登记复用清单（crate+commit+许可证），逐模块过 M-1 解耦评估、超预算降为参照；不以 git 依赖引入其 workspace（D62） |
