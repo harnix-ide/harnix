@@ -2,7 +2,7 @@
 
 Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无头服务端加几个瘦客户端。原来的单文件（v0.32）已经按模块拆开，本页只做目录和对照，正文不在这里。
 
-当前状态：本地仓库的代码仍只有 `harnix-core` 一个 crate，文档已按本页结构拆分完成（决策见 `docs/decisions.md` 的 D68）；远程组织和仓库还没建，建仓清单在 `docs/design/security-and-ops.md`。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。
+当前状态：本地仓库的代码仍只有 `harnix-core` 一个 crate，文档已按本页结构拆分完成（决策见 `docs/decisions.md` 的 D68）；远程仓库已建在 https://github.com/harnix-ide/harnix（2026-12-13 创建并推送，待办完成情况见 `docs/design/security-and-ops.md` 的 6.2 节）。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。
 
 ## 文档地图
 
@@ -54,7 +54,7 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 
 | 术语 | 含义 |
 | --- | --- |
-| 仓库基线 | 本地 Git 仓库（main 分支）及其文件基线；远程组织 harnix-ide 与仓库 harnix-ide/harnix 待创建，建成后按 6.2 待办补齐公开可见性、默认分支 main 与 ruleset protect main（D68） |
+| 仓库基线 | 本地 Git 仓库（main 分支）及其文件基线；远程组织 harnix-ide 与仓库 harnix-ide/harnix 已创建（2026-12-13），ruleset protect main 等按 6.2 待办补齐（D68） |
 | 逐字许可证原文 | 上游发布的许可证文件原文，不做任何措辞改动，以保证 SPDX 识别与法务引用准确 |
 | IDE Server / harnixd | 无头 Rust 进程，承载全部业务能力 |
 | 瘦客户端 | 仅渲染与采集输入的客户端（桌面 / 移动） |

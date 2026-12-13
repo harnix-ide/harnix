@@ -12,7 +12,7 @@
 
 - Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（harnixd），桌面端和移动网页端只是看和操作的界面。完整说法看索引页 `docs/requirements.md`（v0.33 起拆分结构：决策在 `docs/decisions.md`，需求在 `docs/requirements/`，技术机制在 `docs/design/`）。
 - 现在仓库里只有一个 crate：`crates/harnix-core`，里面是文本位置换算（字节偏移和行、UTF-16 列互相换算），有 5 个单元测试和 1 个 proptest 不变量测试。
-- 还没有 GitHub 组织和远程仓库。目标是 `harnix-ide` 组织和 `harnix-ide/harnix` 仓库，待创建，见 `docs/design/security-and-ops.md`。不要引用任何 lodestar 的地址，那些已经不存在（D68）。
+- GitHub 组织和仓库已建：`harnix-ide/harnix`（2026-12-13 创建并推送，细节见 `docs/design/security-and-ops.md`）。不要引用任何 lodestar 的地址，那些已经不存在（D68）。
 
 ## 动手之前先看什么
 

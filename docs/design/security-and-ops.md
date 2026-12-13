@@ -55,20 +55,20 @@ crates.io API /api/v1/users/osenberg-x 返回：id 439458、创建于 2026-08-28
 
 在 Trusted Publishing 配置完成前，CI 暂用 CARGO_REGISTRY_TOKEN 环境变量注入 publish-token；因该 token 3 个月过期，需建立轮换提醒（见 R36）。
 
-**GitHub 组织与仓库现状（v0.28 更新）**：无现存组织、无远程仓库（D68）；本地项目已按 6.2 新基线初始化，远程组织 harnix-ide 与仓库 harnix-ide/harnix 待创建，创建后把地址与分支保护配置登记回本节。LICENSE 采用 Apache-2.0 逐字原文（D52 许可证部分继续有效，商业化复核见 OQ-4）。
+**GitHub 组织与仓库现状（2026-12-13 更新）**：组织 harnix-ide 和仓库 harnix-ide/harnix 已创建并推送（D68 的“待创建”只是当时的状态）；分支保护配置仍按本节待办后续办理。LICENSE 采用 Apache-2.0 逐字原文（D52 许可证部分继续有效，商业化复核见 OQ-4）。
 
 ---
 ## 6.2 本地基线（v0.28 重初始化，D68；取代 v0.13 外部基线）
 
-v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodestar` 仓库，不存在任何 GitHub 组织、团队、ruleset 或 CODEOWNERS 基线**；旧组织 id、旧 CI 运行号、旧分支保护配置等一律作废，不再引用。GitHub 组织 `harnix-ide` 与仓库 `harnix-ide/harnix` 为待创建目标（见 [1.5.1](../history.md)），建成后把真实地址、默认分支与保护配置回填本节。
+v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodestar` 仓库，不存在任何 GitHub 组织、团队、ruleset 或 CODEOWNERS 基线**；旧组织 id、旧 CI 运行号、旧分支保护配置等一律作废，不再引用。GitHub 组织 `harnix-ide` 已于 2026-12-13 创建（Free 计划），仓库 `harnix-ide/harnix` 已创建并推送本地提交（见下表）；团队、ruleset 和 CODEOWNERS 仍按本节待办后续办理。
 
 **GitHub 与 crates.io（当前状态）**
 
 | 项 | 值 |
 | --- | --- |
-| GitHub 组织 | **不存在（待创建）**：目标名 `harnix-ide` 已实测空闲（2026-12-11，404），创建后登记到 1.5.1 |
-| GitHub 仓库 | **不存在（待创建）**：目标 `harnix-ide/harnix`（Public，默认分支 main）；创建后推送本地 `main` |
-| 本地仓库 | 本地工作区已按本节文件基线初始化（git，默认分支 main）；远程创建前本地即唯一事实源 |
+| GitHub 组织 | **已创建（2026-12-13）**：`harnix-ide`，Free 计划，归属个人账号 xqumax；创建前的空闲核验记录在 `docs/history.md` 的 1.5.1 节 |
+| GitHub 仓库 | **已创建并已推送（2026-12-13）**：https://github.com/harnix-ide/harnix（Public，默认分支 main，空仓库创建后推送本地提交，远程 HEAD 与本地一致） |
+| 本地仓库 | 本地工作区（git，main）跟踪 origin/main；后续推送以本地为准，远程是已建仓库的镜像 |
 | crates.io 账号 | 个人账号不变：登录名 `osenberg-x`、显示名待改 `harnix`（见本文件“发布账号的现行规则”节）；与组织/仓库无关 |
 | crates.io 凭据 | V1 零发布（D64），全部 crate `publish = false`；旧静态 publish-token 不续期，V2 对外发布时按 D51 重新签发并走 Trusted Publishing |
 
@@ -142,8 +142,8 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 
 **待办**
 
-1. **创建 GitHub 组织** `harnix-ide`（名字已实测空闲），并回填 `docs/history.md` 的命名核验节与本节登记表。
-2. **创建仓库** `harnix-ide/harnix`（Public，默认分支 main），把本地 `main` 推上去；创建前不引用任何远程地址为现行基线。
+1. ~~**创建 GitHub 组织**~~ → **已完成（2026-12-13）**：`harnix-ide` 已创建，地址登记在本节与索引页现状段；`docs/history.md` 的核验表保持历史原样。
+2. ~~**创建仓库**~~ → **已完成（2026-12-13）**：`harnix-ide/harnix`（Public、默认分支 main）已创建并推送本地 `main`，远程 HEAD 与本地一致。
 3. **建团队与 CODEOWNERS**：创建 `@harnix-ide/maintainers`（Closed + write），再添加 `.github/CODEOWNERS` 指向该团队并确认文件页无 errors。
 4. **配置分支保护**：按上表建 ruleset `protect main`，并把 fmt / clippy / test 设为必需状态检查；验证首次 CI 全绿后回填运行结果。
 5. **crates.io 显示名**：把显示名由 lodestar 改为 harnix（登录名锁定 `osenberg-x` 不可改，见本文件“发布账号的现行规则”节）；V1 零发布期间不配置 Trusted Publishing、不续用静态 token（D64/D51）。

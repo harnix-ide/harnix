@@ -4,7 +4,7 @@ Harnix is a cross-platform, plugin-based, AI-native remote development environme
 
 ## Status
 
-Local initialization (spec decision D68): **no GitHub organization or remote repository exists yet**. The target remote is `harnix-ide/harnix` (organization and repository to be created; see [section 6.2](docs/design/security-and-ops.md) of the specification). Until then this directory is the sole source of truth — do not reference any `lodestar-ide` address.
+Local initialization (spec decision D68): **GitHub organization and remote repository created 2026-12-13** — [harnix-ide/harnix](https://github.com/harnix-ide/harnix) (public, default branch `main`; see [section 6.2](docs/design/security-and-ops.md) of the specification). Do not reference any `lodestar-ide` address.
 
 This workspace currently contains the first crate only:
 
@@ -47,7 +47,7 @@ Contributions require DCO sign-off (`git commit -s`); see [CONTRIBUTING.md](CONT
 | Headless server binary | harnixd |
 | Project config directory | .harnix/ |
 | Crate prefix | harnix- (root crate: harnix-core) |
-| GitHub organization / repository | harnix-ide / harnix-ide/harnix (**to be created**, D68) |
+| GitHub organization / repository | harnix-ide / harnix-ide/harnix (created 2026-12-13, D68) |
 | crates.io account | login `osenberg-x` (display name change to `harnix` pending; see spec 1.5.2) |
 
 `lodestar` / `lodestar-core` are historical names (spec D48-D58 and changelog). They are not current identifiers, and no repository exists under them.
