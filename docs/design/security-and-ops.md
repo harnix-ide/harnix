@@ -82,7 +82,7 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 | `crates/harnix-core/Cargo.toml` | 首个 crate 清单（`publish = false`，D64） |
 | `crates/harnix-core/src/lib.rs` | 文档模型基元：字节偏移 ↔（行，UTF-16 列）映射（`LineMap` / `TextPosition`），含 5 个单测及 1 个 proptest 不变量测试（FR-A15） |
 | `docs/requirements.md` | 索引页（原单文件拆分后保留原路径，见顶部对照表） |
-| `docs/decisions.md` | D01-D68 决策原文 |
+| `docs/decisions.md` | D01-D69 决策原文 |
 | `docs/history.md` | 历史记录（变更记录、命名史实等） |
 | `docs/requirements/*.md` | 需求侧 11 个模块文件 |
 | `docs/design/*.md` | 技术侧 8 个模块文件 |
