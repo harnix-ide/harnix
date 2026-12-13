@@ -10,8 +10,8 @@ sequenceDiagram
     participant SSH as SSH 单连接
     participant D as harnixd（远端）
     C->>SSH: 建立连接（密钥 / 密码 / agent）
-    C->>SSH: 开 channel 3 → Server 控制面 RPC
-    SSH->>D: 转发
+    C->>SSH: 开端口转发通道 → 远端回环 TCP（控制面）
+    SSH->>D: 转发到远端回环端口
     C->>SSH: 开 channel 0 → PTY 交互
     SSH->>D: 转发
     C->>SSH: 开 channel 1 → sftp 传输
