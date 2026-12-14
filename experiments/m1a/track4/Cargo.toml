@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "harnix-track4-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crop = { version = "0.4", features = ["utf16-metric"] }
+futures = "0.3"
+prost = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+yamux = "0.13"

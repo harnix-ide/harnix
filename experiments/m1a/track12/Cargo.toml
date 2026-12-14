@@ -1,0 +1,32 @@
+# 上游依赖定位说明：
+#   rune: https://github.com/anomalyco/rune (branch = dev, rev = ae4d6ab25fc0e73576005435a2f52af0942fe314)
+#   本地先浅克隆至 /tmp/rune-ref 以避免 Cargo 对 git 依赖全历史拉取过慢（详见 README.md）。
+[workspace]
+
+[package]
+name = "harnix-track12-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crop = { version = "0.4", features = ["utf16-metric"] }
+rune = { path = "/tmp/rune-ref/crates/rune", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "wgpu-metal-fallback"] }
+
+[patch.crates-io]
+wgpu-hal = { path = "/tmp/rune-ref/vendor/wgpu-hal" }
+naga = { path = "/tmp/rune-ref/vendor/naga" }
+winit = { path = "/tmp/rune-ref/vendor/winit" }
+sctk-adwaita = { path = "/tmp/rune-ref/vendor/sctk-adwaita" }
+parley_engine = { path = "/tmp/rune-ref/vendor/parley_engine" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = false
+codegen-units = 16
+debug = false
