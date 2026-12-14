@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "harnix-track3-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+futures = "0.3"
+prost = "0.13"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+yamux = "0.13"

@@ -2,36 +2,29 @@
 
 | 项 | 值 |
 | --- | --- |
-| 状态 | **准备完成，经验值已定，正式测量延期**：探针能跑；测试主机暂无，按所有者 2026-12-12 决定先填经验值（未测，不作裁决证据） |
+| 状态 | **VM 测试主机与探针就绪，经验值已定，待桌面实操完成正式测量**：轻量 Linux VM（`harnix-test`）与仓库同步、VS Code 探针均已就绪；当前仍只记录经验值（未测，不作裁决证据） |
 | 判据依据 | `docs/spikes/M-1a-preregistration.md` v1.1 第 1 节（已冻结） |
-| 日期 | 2026-12-11（准备） |
+| 日期 | 2026-12-11（准备）；2026-12-14（轻量 Linux VM 就绪） |
 
 ## 现在卡在哪
 
-Track 0 的判据要求连一台同网段的 LAN 测试主机做 Remote-SSH 对照。本机盘点结果：VS Code 已装（1.142.0），Node 可用，但 SSH 配置里只有 github.com 这一个别名，没有任何测试主机；本机也没有 Docker 和常见虚拟机工具（查过 utmctl/prlctl/VBoxManage/lima/colima/qemu，都没有）。用本机回环（给这台 Mac 自己开 SSH 服务）冒充远程能测功能行不行，但延迟分档会失真（回环往返天然接近零），按预注册不能拿来定档，所以不采用。
-
-往下测需要以下四选一（定了以后在本报告记决定日期）：
-
-1. 在本机安装轻量 Linux 虚拟机（如 Lima / UTM，推荐：可同时做第 3 轨 SSH 隧道和后续 Linux 沙箱验证，也可在本机注入模拟 LAN 延迟）；
-2. 提供一台同网段、能 SSH 登入的测试主机（推荐，延迟档才有意义）；
-3. 批准给这台 Mac 开远程登录，只测功能行（PTY、diff、LSP、文件监视、输出流、扩展 API），延迟标“未测（回环不适用）”；
-4. 提供一个现成云主机或测试主机地址。
-
-**所有者决定（2026-12-12）**：现在还没有虚拟主机，先按经验值定（见下节）。正式测量延期到有测试主机时补做；延期不阻塞其余轨道的原型工作（第 1/2 轨原型不需要远程主机）。预注册判据本身不变。
+- **早期状态（2026-12-11 / 12-12）**：当时本机无测试主机、也无 Docker/虚拟机工具，所有者决定先按经验值填表，正式测量延期。
+- **当前就绪状态（2026-12-14 更新）**：已在本机通过 `limactl 2.2.1`（Apple `Virtualization.framework` `vz` 后端）装好并启动轻量 Ubuntu 26.04.1 LTS 虚拟机 `harnix-test`（2 vCPU / 2 GiB / 15 GiB，已同步本仓至 `~/harnix`，已安装 `rustc 1.93.1`、`iproute2`、`bubblewrap 0.11.1`），并已将探针扩展 `/tmp/harnix-probe.vsix` 安装进本机 VS Code。
+- **剩余卡点**：Track 0 的六项功能需要**真实桌面 VS Code GUI 交互**（vim/top、git diff、F12 LSP 跳转、观察文件树刷新、120fps 键入核对）与探针命令面板触发，尚未运行。另外，本机 VM 网络往返天然低于真实跨机局域网：若只用来核对能力清单和探针 API 足够，但若要测真实 LAN 延迟档（A/B/C），仍需在 VM 内用 `tc netem` 注入受控延迟或改用独立同网段测试主机（不拿零延迟回环直接冒充真实 LAN）。
 
 ## 环境（准备阶段已能填的，测量时补全）
 
 | 字段 | 值 |
 | --- | --- |
-| 日期与测量者 | 2026-12-11 准备；测量者待定（项目所有者 + AI） |
-| 本机（客户端） | Intel(R) Core(TM) i5-1038NG7 CPU @ 2.00GHz；内存约 17 GB；macOS 26.5.1（Darwin 25.5.0，x86_64） |
-| 存储介质与型号 | 待测量时填 |
-| GPU 型号与驱动版本 | 待测量时填 |
-| 网络 | 待测试主机确定后填（只记速率与拓扑类型，不记内网地址与主机名） |
+| 日期与测量者 | 2026-12-11 准备；2026-12-14 VM 就绪；测量者待定（项目所有者 + AI） |
+| 本机（客户端） | Intel(R) Core(TM) i5-1038NG7 CPU @ 2.00GHz；16 GiB RAM；macOS 26.5.1（Build 25F80，x86_64） |
+| 存储介质与型号 | 本机内置 PCI-Express NVMe SSD |
+| GPU 型号与驱动版本 | Intel Iris Plus Graphics（动态显存上限 1536 MB，Metal 3） |
+| 网络 | 当前未测；已有轻量 VM 为本机 Apple `Virtualization.framework` 虚拟网络（`vsock:22` 转发），若测远程往返需配合 `tc netem` 或换独立 LAN 主机 |
 | VS Code 版本 | 1.142.0 |
-| Remote-SSH 扩展 | ms-vscode-remote.remote-ssh@0.128.0（已安装） |
-| 测试主机规格 | 未定（卡点） |
-| 探针扩展 | `experiments/track0/probe-extension`（纯 JS，无依赖）；语法检查 node --check 通过；已打包：`/tmp/harnix-probe.vsix`（本机文件，不入仓），可用 `code --install-extension /tmp/harnix-probe.vsix` 安装后跑。 |
+| Remote-SSH 扩展 | `ms-vscode-remote.remote-ssh@0.128.0`、`rust-lang.rust-analyzer@0.4.3102`（均已安装） |
+| 测试主机规格 | 轻量 Linux VM `harnix-test`（Lima 2.2.1 `vz`）：Ubuntu 26.04.1 LTS（Linux 7.0.0-34-generic x86_64），2 vCPU / 2 GiB RAM / 15 GiB 稀疏盘，OpenSSH 10.2p1，`rustc 1.93.1`，仓库已同步至 `~/harnix` |
+| 探针扩展 | `experiments/track0/probe-extension`（纯 JS，无依赖）；语法检查 `node --check` 通过；`/tmp/harnix-probe.vsix` 已安装进本机 VS Code。 |
 
 ## 经验值（未测，仅作规划假设，不作裁决证据）
 
