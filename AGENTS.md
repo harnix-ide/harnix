@@ -11,7 +11,7 @@
 ## 这个项目现在是什么样子
 
 - Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（harnixd），桌面端和移动网页端只是看和操作的界面。完整说法看索引页 `docs/requirements.md`（v0.33 起拆分结构：决策在 `docs/decisions.md`，需求在 `docs/requirements/`，技术机制在 `docs/design/`）。
-- 现在仓库里只有一个 crate：`crates/harnix-core`，里面是文本位置换算（字节偏移和行、UTF-16 列互相换算），有 5 个单元测试和 1 个 proptest 不变量测试。
+- 现在仓库工作区有 5 个 crate：`crates/harnix-core`（文本位置换算）、`crates/harnix-theme`（界面色彩与布局令牌）、`crates/harnix-protocol`（`yamux` + protobuf 协议与运行信息文件）、`crates/harnixd`（无头服务端）和 `crates/harnix-desktop`（`rune` 桌面外壳）。
 - GitHub 组织和仓库已建：`harnix-ide/harnix`（2026-12-13 创建并推送，细节见 `docs/design/security-and-ops.md`）。不要引用任何 lodestar 的地址，那些已经不存在（D68）。
 
 ## 动手之前先看什么
@@ -35,4 +35,4 @@ cargo test --workspace --all-features
 - 业务、核心与协议 crate 保持 `unsafe_code = forbid`，不要关，也不要想办法绕过它；后续 OS 沙箱/PTY 等底层系统调用若必须用 `unsafe`，单独收进极薄的平台封装 crate 并单列代码审查清单（D57 补注）。
 - 所有 crate 都写了 `publish = false`，不往 crates.io 发东西（D64）。要改，先改规格。
 - 提交时带上签名：`git commit -s`。要求见 `CONTRIBUTING.md`。
-- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a 已完成并签批 ADR 0001（`docs/adr/0001-d01-product-form.md`），当前处于 M0 前的 UI 骨架定稿阶段。
+- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a（已签批 ADR 0001）和 M0（工作区地基、协议握手、无头 `harnixd` 与桌面首帧联调）已完成，接下来按顺序推进 M-1b（Codex 沙箱接入验证）和 M1（本地编辑与工作区闭环）。
