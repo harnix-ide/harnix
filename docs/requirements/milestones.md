@@ -8,13 +8,13 @@
 
 | 里程碑 | 主题 | 关键交付物 | 出口标准（可测） |
 | --- | --- | --- | --- |
-| M-1a | 技术验证（第一段，D59/D67；不估周数） | **Track 0 对照原型（判据预注册）**：测量开始前先冻结判据表（能力清单逐项「可达/需变通/不可达」+ 远程键入延迟分档 + 触发 D01 重审的条件；判据表结构预注册为能力清单（PTY、diff 视图、LSP 跳转、文件监视、终端输出流）逐项三档结论（可达/需变通/不可达）+ 远程键入延迟分档；D01 no-go 分支预写：转向「VS Code 扩展 + harnixd」时协议/Agent/沙箱/审计章节保留，插件宿主/编辑器内核/rune 适配层作废（v0.27）），再测 VS Code Remote-SSH + 最小 Agent 扩展，与第 1–4 轨数据共同写入 D01 ADR（无预注册判据不启动测量；判据草案见 `docs/spikes/M-1a-preregistration.md`，确认冻结后启动测量）；**第 1 轨** rune+rune-edit IME 对接（编辑器组合态原型 + 字段级 IME 在搜索/命令面板等界面控件直接可用性，见 [3.9 增补](../design/reuse-research.md)）；对接成本阈值预注册：若需在自研 rope 上复制 DisplayMap 级逻辑（等于重写组合态-展示映射）即触发回退评估——回退 A：编辑器视口内直接复用 TextEdit 模型 + 大文件分块外挂；回退 B：触发 R2 降指标；二选一在 M-1a 内定案（v0.27）。**第 2 轨** 自研 rope/编辑器内核——本轨是**产品可行性闸门**而非纯降级开关：M-1 启动前冻结全规格目标与判据（见 R2 修订（v0.32）与 docs/spikes/track2-large-file-rendering-research.md：不设文件与行数上限降级，IME 不降），no-go 时按预注册判据判停研或再设计，不许会后现编；**第 3 轨** russh；**第 4 轨** protobuf（含本地模式单次键入往返延迟与乐观回显路径必测，不只是吞吐）；含 opencode-rune 解耦评估子任务（D62/[3.9](../design/reuse-research.md)） | Track 0 + 第 1–4 轨裁决落定；D01 ADR 以预注册判据 + 对照数据定案；NFR-P1/P2/P3/P5/P6/P11 复核后定稿，此前不冻结；第 2 轨已按全规格冻结（不设降级上限，见 docs/spikes/ 预注册 v1.0 与大文件渲染调研） |
-| M-1b | 沙箱轨道（第二段，D65/D66；不估周数，在 M0 之后、M4a 之前完成） | **第 5 轨** 沙箱三平台机制（Linux Landlock 文件 + seccomp/本地代理管网络 / macOS Seatbelt 与 Virtualization 备选 / Windows AppContainer 与受限令牌分开选型）、两档降级 UX、构建画像+缓存重定向+凭据代理原型、读拒绝+环境清洗、执行面逐面处置（含人执行触发器）、快照机制与位置选型 | 出口分两层：**机制演示层**——三平台各自演示写限工作区、读 ~/.ssh 被拒、画像外网络被拒、机制不可用时默认拒绝（第一档）；**集成演示层**——冷缓存 cargo build 在默认构建画像下成功。集成层失败不推翻机制结论、只阻塞 M4a 开工；机制层任一平台演示不齐则该平台 Agent 能力按第一档封顶并入风险册（v0.27 拆分） |
-| M0 | 架构地基（瘦身版） | Rust workspace 与首个 crate harnix-core、CI 工作流文件（v0.28 本地重初始化，见 D68）、harnixd 最小无头进程、协议 v1 hello 链路、rune 适配层接入 | 桌面壳可启动并连接 Server；一帧请求/响应互通（原「三层运行时骨架」移 M1） |
-| M1 | 编辑器内核与交互骨架 | 文本模型、语法高亮、视口虚拟化、IME、多光标、文件树、L1 插件运行时骨架（L2/L3 移至 dogfood 之后，见 FR-B1 v0.27）、轻量模式（单文件直开、不起服务端，见 FR-A17/A18）、命令注册表与面板、键位映射、AccessKit 通道、双语资源表 | 100MB 打开<2s；轻量模式打开典型 Markdown 冷启 P95 <500ms；IME 中日韩测试集在 Win/macOS 通过（Linux 跟进项明示）；读屏可遍历核心元素；L1 内部插件跑通一个；**能用本编辑器（含 IME）编辑 Harnix 自身源码**（dogfood 体验提前点，不需要 LSP） |
-| M2 | 开发基础能力 | LSP 客户端（Rust/Go 第一批，v0.23 互换；rust-analyzer/gopls 的执行面处置随第一批进入，见 D65）、Git 面板与操作、本地终端、Markdown 渲染、ripgrep 全文检索+workspace symbol、三级配置体系 | NFR-P6/P11（ripgrep 口径）达标；LSP 跳转可用；搜索可定位行列；Git 提交/差异可用 |
+| M-1a | 技术验证（第一段，D59/D67；不估周数） | **Track 0 对照原型（判据预注册）**：测量开始前先冻结判据表（能力清单逐项「可达/需变通/不可达」+ 远程键入延迟分档 + 触发 D01 重审的条件；判据表结构预注册为能力清单（PTY、diff 视图、LSP 跳转、文件监视、终端输出流）逐项三档结论（可达/需变通/不可达）+ 远程键入延迟分档；D01 no-go 分支预写：转向「VS Code 扩展 + harnixd」时协议/Agent/沙箱/审计章节保留，插件宿主/编辑器内核/rune 适配层作废），再测 VS Code Remote-SSH + 最小 Agent 扩展，与第 1–4 轨数据共同写入 D01 ADR（判据见 `docs/spikes/M-1a-preregistration.md` v1.1）；**第 1 轨** rune+rune-edit IME 对接（编辑器组合态原型 + 字段级 IME 在搜索/命令面板等界面控件直接可用性，见 [3.9 增补](../design/reuse-research.md)）；对接成本阈值预注册：若需在编辑器 rope 上复制 DisplayMap 级逻辑（等于重写组合态-展示映射）或出现不可修复的 CJK 硬伤即触发回退评估——回退 A：视口内直接复用 TextEdit 模型 + 大文件分块外挂；回退 B：评估原生桌面备选 `GPUI`；二选一在 M-1a 内定案。**第 2 轨** 编辑器内核可行性闸门——允许底层 rope 优先评估成熟纯数据结构 crate（如 `crop`），M-1 启动前冻结全规格目标与判据（见 R2 修订与 docs/spikes/track2-large-file-rendering-research.md：不设文件与行数上限降级，IME 不降），no-go 时按预注册判据判停研或再设计；**第 3 轨** 系统 `ssh` 单隧道 + UDS 转发与 ProxyJump（`russh` 降可选对照）；**第 4 轨** `yamux` + protobuf（含本地模式单次键入往返延迟、中小文件本地副本同步与高流量终端输出下按键流优先级防队头阻塞）；含 opencode-rune 解耦评估子任务（D62/[3.9](../design/reuse-research.md)） | Track 0 + 第 1–4 轨裁决落定；D01 ADR 以预注册判据 + 对照数据定案；NFR-P1/P2/P3/P5/P6/P11 复核后定稿，此前不冻结；第 2 轨已按全规格冻结（不设降级上限，见 docs/spikes/ 预注册 v1.1 与大文件渲染调研） |
+| M-1b | 沙箱轨道（第二段，D65/D66；不估周数，在 M0 之后、M4a 之前完成） | **第 5 轨** 摘录集成 `openai/codex`（`codex-rs`，Apache-2.0）沙箱与网络代理模块到 Harnix `SandboxBackend` 适配层之后（Linux `codex-linux-sandbox` / macOS `.sbpl` 与 `microsandbox` 备选 / Windows 强隔离走 WSL2 内 `harnixd` + 原生 `windows-sandbox-rs`）、两档降级 UX、构建画像 + `codex-network-proxy` 叠加只读 HTTP 缓存 + 凭据代理原型、读拒绝（空 tmpfs）+ 环境清洗、执行面逐面处置（含人执行触发器）、快照机制与位置选型、合规归档（`vendor/licenses/` 与 `NOTICE`） | 出口分两层：**机制演示层**——各目标平台按设计能力演示写限工作区、读 ~/.ssh 被拒、画像外网络被拒、机制不可用时默认拒绝（第一档）；**集成演示层**——冷缓存 cargo build 在默认构建画像下经本地只读缓存代理成功。集成层失败不推翻机制结论、只阻塞 M4a 开工；机制层任一平台演示不齐则该平台 Agent 能力按第一档封顶并入风险册 |
+| M0 | 架构地基（瘦身版） | Rust workspace 与首个 crate harnix-core、CI 工作流文件（v0.28 本地重初始化，见 D68）、harnixd 最小无头进程、协议 v1 hello 链路（UDS/Named Pipe + `yamux` + protobuf）、桌面适配层接入 | 桌面壳可启动并连接 Server；一帧请求/响应互通 |
+| M1 | 编辑器内核与交互骨架 | 文本模型（共用 `DocumentBackend`）、语法高亮、视口虚拟化、IME、多光标、文件树、L1 内部模块骨架（L2/L3 整体入 V2，见 FR-B1）、轻量模式（单文件直开、不起服务端，见 FR-A17/A18）、命令注册表与面板、键位映射、AccessKit 通道、双语资源表 | 100MB 打开<2s；轻量模式打开典型 Markdown 冷启 P95 <500ms；IME 中日韩测试集在 Win/macOS 通过（Linux 跟进项明示）；读屏可遍历核心元素；L1 内部模块跑通一个；**能用本编辑器（含 IME）编辑 Harnix 自身源码**（dogfood 体验提前点，不需要 LSP） |
+| M2 | 开发基础能力 | LSP 客户端（按工作区隔离；Rust/Go 第一批，rust-analyzer/gopls 的执行面处置随第一批进入，见 D65）、Git 面板与操作、本地终端、Markdown 渲染、ripgrep 全文检索+workspace symbol、三级配置体系 | NFR-P6/P11（ripgrep 口径）达标；LSP 跳转可用；搜索可定位行列；Git 提交/差异可用 |
 | M2.5 | 内部 dogfood | 用 Harnix 开发 Harnix（本地编辑+LSP+终端+Git） | 持续自用，阻塞级缺陷清零（以真实使用记录覆盖完整开发任务为准，不设周数下限，v0.25 删时长口径） |
-| M3 | 远程化 | SSH 客户端、单连接多路复用、SFTP、端口转发、断线重连、LSP 第二批（TS/JS、Python） | NFR-P4 达标；4 类通道复用单连接；断网重连会话不丢 |
+| M3 | 远程化 | 系统 `ssh` 单隧道接入（含 ProxyJump）、远端 `harnixd` 自动拉起/附加、应用层多路复用（控制面/PTY/文件传输流）、断线重连不丢终端、LSP 第二批（TS/JS、Python） | NFR-P4 达标；单隧道复用全部业务子流；断网重连会话与 PTY 进程不丢 |
 | M4a | 单 Agent 顾问模式首发线（v0.23 拆分） | Provider 两类适配器（兼容层+Anthropic 原生）、沙箱命令模型（D16/D65）、顾问模式、审批基础与防篡改审计（含 checkpoint）、任务溯源、项目指令文件 | 顾问模式在默认构建画像下冷缓存跑通构建与测试命令（cargo build/test 类），越界用例效果受限（python -c 类无画像外网络、`~/.ssh` 读取被拒、人执行触发器写入在 diff 中被高亮）；审计篡改与尾部截断可检测、日志无明文密钥样本；**V1.0 首发线 = M1–M3 + M4a**，顾问模式可独立对外发布 |
 | M4b | 执行模式与生态跟进（V1.x） | 执行模式、完整审批流、MCP 托管、Web/PWA 移动端审批、手动验签更新 | 执行模式端到端可用；Web 端可审阅与审批（真实输入事件）；更新验签+回滚可用 |
 | V1 收尾 | 通用调试与对内生态 | DAP 通用客户端（人工调试，四语言适配）、内部插件 SDK 文档 | DAP 断点/栈帧/变量可用；内部插件按文档可开发 |
@@ -37,17 +37,16 @@ OQ-5 现状为 1 人 + AI 开发、零既有代码资产（v0.25 修订）。v0.
 | 全局搜索 | ripgrep 全文检索（V1）+ workspace symbol | 自研 trigram 索引、跨仓库索引、语义搜索 | 单路径保正确性（D47 v0.19） |
 | 三级配置体系 | 用户 / 项目 / 工作区 | 组织级策略下发 | 与 OQ-7 一致（D36） |
 | 项目级指令文件 + MCP 托管 | 完整 | 完整 MCP client（resources / prompts / sampling） | Agent 生态入口（D31 / D32） |
-| 插件 SDK + 示例 | 内部 SDK + 内部示例（仅对内） | 对外 SDK、插件市场与组织级签名分发 | 先稳内核 API（D39 v0.19） |
-| 自动更新器 | 内置手动更新（验签+原子替换+回滚），落地里程碑 M4b（V1.x，首发后跟进） | 渠道灰度与差分包 | 灰度入 V2（D44 v0.19）；v0.24 注：与 M4a 首发线关系（自动更新不进首发关键路径） |
-| 插件运行时 L1 / L2 | L1 完整（M1）；L2 于 dogfood 后实现（M2.5 后、M3 前） | — | 内部能力；热路径禁 L2/L3 约束不变（v0.27 后置 L2） |
-| 插件运行时 L3（进程外二进制协议） | 最小实现（dogfood 后落地，v0.27） | 完整 SDK、插件市场、签名分发 | 生态是 V2 重点 |
-| LSP（Rust、Go 第一批优先；TS/JS、Python 第二批） | 四语言分两批（Rust/Go 先，TS/JS、Python 跟进，v0.23 批次互换） | 其他语言 | 新语言以插件扩展；RA 过程宏执行面随第一批进入（D65） |
-| 调试 DAP | 可选尾巴：通用 DAP 客户端先行（人工调试，第一批语言适配；终端 lldb/gdb 可长期替代过渡，v0.27 定案） | 四语言全适配、Agent 调试衔接、更多调试器 | 衔接随多 Agent 入 V2 |
-| Git | 完整 | — | 核心只内置 Git |
-| SVN 插件 | —（整体入 V2，v0.27 定案：P2 用户群对 dogfood 零价值，不等告急） | 命令行封装最小集（FR-D6），只探测系统 svn 并引导安装；merge / externals / 属性 / 分支等完整特性、内置二进制 | 路径见 [4.4.1](../design/plugins.md)（D37 v0.19）；FR-D5–D7 条文保留作 V2 规格 |
-| 终端 | PTY + shell 集成 | tmux 集成、GPU 图形协议 | OQ-10 v0.19 定案入 V2（不再可裁剪） |
-| SSH / 远程 | 单连接多路复用 | 跳板机矩阵、批量主机管理 | — |
-| SFTP / SCP | 基础传输 | 目录同步差异合并 | — |
+| 插件运行时 L1 / L2 / L3 | V1 仅 L1 内部模块（M1，静态链接 trait 解耦） | L2（WASM）与 L3（进程外二进制协议）整体移入 V2 | V1 无对外生态且 LSP/DAP/MCP 已走各自标准协议，不做无人用的 WASM/L3 宿主（D05/D39 v0.37） |
+| 插件 SDK + 示例 | V1 只保 L1 内部模块约定 | L2/L3 示例、对外 SDK、插件市场与签名分发 | 先稳内核与核心模块（D39） |
+| 自动更新器 | 内置手动更新（验签+原子替换+回滚），落地里程碑 M4b（V1.x，首发后跟进） | 渠道灰度与差分包 | 灰度入 V2（D44 v0.19）；与 M4a 首发线关系（自动更新不进首发关键路径） |
+| LSP（Rust、Go 第一批优先；TS/JS、Python 第二批） | 四语言分两批（Rust/Go 先，TS/JS、Python 跟进） | 其他语言 | 按工作区隔离实例；RA 过程宏执行面随第一批进入（D65） |
+| 调试 DAP | 可选尾巴：通用 DAP 客户端先行（人工调试，第一批语言适配；终端 lldb/gdb 可长期替代过渡） | 四语言全适配、Agent 调试衔接、更多调试器 | 衔接随多 Agent 入 V2 |
+| Git | 完整 | — | 核心内置 |
+| SVN 插件 | —（整体入 V2） | 命令行封装最小集（FR-D6），只探测系统 svn 并引导安装；merge / externals 等 | 路径见 [4.4.1](../design/plugins.md)（D37）；FR-D5–D7 保留作 V2 规格 |
+| 终端 | `harnixd` 托管 PTY + shell 集成（断线天然存活） | tmux 集成、GPU 图形协议 | OQ-10 定案入 V2 |
+| SSH / 远程 | 系统 `ssh` 单隧道 + `harnixd` 应用层 `yamux` 复用（UDS 转发） | `russh` 可选后端、跳板机矩阵、批量主机管理 | 业务全收进 `harnixd`（D43 v0.37） |
+| 文件传输 | `harnixd` 统一传输流（大文件分片/断点续传 + 纯 SSH 工具模式） | 目录同步差异合并 | 进权限与审计流（FR-G9） |
 | Agent：provider 层 + 单 agent + 顾问模式 | 完整 | — | 差异化核心，优先级最高 |
 | Agent：角色化模型路由 | 五类角色配置模板 + 手工绑定（不做派发） | supervisor 派发、自动路由、角色级成本优化 | D24–D27；D26 v0.19 调序 |
 | Agent：多 agent supervisor | 不做（V1 单 agent） | 串行派发基础版、并行调度、冲突自动合并 | R19 成本与并发风险 |

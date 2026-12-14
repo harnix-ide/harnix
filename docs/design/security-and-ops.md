@@ -4,8 +4,9 @@
 
 ## 安全机制索引
 
-- 沙箱两档降级、读拒绝清单、环境清洗、执行面枚举：见决策 D65 和 `docs/design/agent.md` 的命令权限部分。
-- 构建通路、缓存重定向、凭据代理、授予画像：见决策 D66。
+- 沙箱机制与降级（复用 `openai/codex` 沙箱模块：Linux `bwrap`+`seccomp`/Landlock 兜底、Windows WSL2+`windows-sandbox-rs`、macOS `.sbpl`）、读拒绝、环境清洗、执行面枚举：见决策 D65、`docs/design/reuse-research.md` 3.10 节与 `docs/design/agent.md` 的命令权限部分。
+- 构建通路、代理层只读 HTTP 缓存、凭据代理、授予画像：见决策 D66。
+- Unix `0600` UDS 本地端点、流优先级防队头阻塞：见 `docs/design/protocol.md`。
 - 审批令牌绑动作哈希、快照存沙箱外、审计写前脱敏：见决策 D67。
 - 审计防篡改（序号哈希链、链头 checkpoint）与凭据保管状态机：见决策 D61。
 - 数据出端三模式：见决策 D60；指标和承诺条文在 `docs/requirements/nonfunctional.md`。
@@ -51,7 +52,7 @@ crates.io 已在 [RFC 3946](https://github.com/rust-lang/rfcs/pull/3946)（2026-
 
 **CI 凭据策略（D51）**
 
-首选 **crates.io Trusted Publishing（OIDC）**：由 GitHub Actions 以 OIDC 身份向 crates.io 换取短期发布凭据，CI 不需要长期 token，也就不存在 3 个月轮换问题——这与组织 harnix-ide（待创建，见 D68）正好配套（trusted publisher 按 仓库 + workflow 维度配置，需要仓库先存在）。当前 token 已具备 trusted-publishing scope，可用于在 crates.io 侧登记 trusted publisher。
+首选 **crates.io Trusted Publishing（OIDC）**：由 GitHub Actions 以 OIDC 身份向 crates.io 换取短期发布凭据，CI 不需要长期 token，也就不存在 3 个月轮换问题——这与已建成的组织 `harnix-ide` 和仓库 `harnix-ide/harnix`（2026-12-13 创建）配套（trusted publisher 按 仓库 + workflow 维度配置）。当前 token 已具备 trusted-publishing scope，V2 对外发布时再按 D51/D64 配置。
 
 在 Trusted Publishing 配置完成前，CI 暂用 CARGO_REGISTRY_TOKEN 环境变量注入 publish-token；因该 token 3 个月过期，需建立轮换提醒（见 R36）。
 
@@ -76,7 +77,7 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 
 | 路径 | 说明 |
 | --- | --- |
-| `Cargo.toml` | workspace 根清单（resolver 3、edition 2024、`rust-version = "1.100"`、`workspace.lints` 含 `unsafe_code = forbid` 与 Cargo lint `unused_dependencies`） |
+| `Cargo.toml` | workspace 根清单（resolver 3、edition 2024、`rust-version = "1.100"`、`workspace.lints` 含 `unsafe_code = forbid` 与 Cargo lint `unused_dependencies`；注：后续 OS 沙箱/PTY 等底层系统调用单独进极薄封装 crate 并单列审计，其余业务/核心/协议 crate 保持禁 `unsafe`） |
 | `Cargo.lock` | 锁定 workspace 依赖（骨架阶段无外部依赖，本地构建生成） |
 | `rust-toolchain.toml` | 锁定 Rust 1.100.1 + rustfmt / clippy 组件（D57 修订，v0.29） |
 | `crates/harnix-core/Cargo.toml` | 首个 crate 清单（`publish = false`，D64） |
@@ -86,7 +87,7 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 | `docs/history.md` | 历史记录（变更记录、命名史实等） |
 | `docs/requirements/*.md` | 需求侧 11 个模块文件 |
 | `docs/design/*.md` | 技术侧 8 个模块文件 |
-| `docs/spikes/M-1a-preregistration.md` | M-1a 预注册判据：Track 0–4 与 NFR 测量口径（已冻结 v1.0，2026-12-11） |
+| `docs/spikes/M-1a-preregistration.md` | M-1a 预注册判据：Track 0–4 与 NFR 测量口径（已冻结 v1.1，v0.37 按审核修订） |
 | `docs/spikes/track2-large-file-rendering-research.md` | 大文件渲染成熟方案调研（第 2 轨设计要求的依据，不设上限） |
 | `experiments/m1a/corpus_gen.py` | M-1a 确定性语料生成器（参数已冻结，语料文件不入仓） |
 | `README.md` | 产品定位、架构、仓库结构、标识符表与文档索引 |
@@ -96,9 +97,9 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 | `CONTRIBUTING.md` | DCO（Signed-off-by）要求与本地验证命令（6.2 旧待办 5 已落地） |
 | `vendor/licenses/Apache-2.0.txt` | Apache-2.0 逐字原文（NOTICE 引用） |
 
-**尚未建立（建仓时按此清单补齐，不得跳过）**
+**尚未在 GitHub 生效的仓库配置（已建仓，按待办 3–4 补齐）**
 
-*分支保护（目标配置，建仓后以 ruleset `protect main` 落地）*
+*分支保护（目标配置，在已建仓库 `harnix-ide/harnix` 上以 ruleset `protect main` 落地）*
 
 | 项 | 目标配置 |
 | --- | --- |
@@ -110,9 +111,9 @@ v0.28 起本节以本地工作区实态为准。**不存在 `lodestar-ide/lodest
 | 生命周期 | 禁止创建 / 更新 / 删除目标分支，禁止 force push |
 | 代码所有者评审 | 启用（`require_code_owner_review = true`）；CODEOWNERS 须指向公开可见且有 write 权限的团队 |
 | 绕过列表 | 所有者个人账号（Always allow），保证单人项目可自合；外部贡献者仍受 1 审批约束（D53） |
-| 状态检查 | 建仓后把 fmt / clippy / test 设为必需状态检查（context 与 job 名一致，见 R40）；在此之前仅工作流文件就位 |
+| 状态检查 | 在已建仓库上把 fmt / clippy / test 设为必需状态检查（context 与 job 名一致，见 R40） |
 
-*团队与代码所有权（目标配置，建仓时落地）*
+*团队与代码所有权（目标配置，在 `harnix-ide` 组织内落地）*
 
 | 项 | 目标配置 |
 | --- | --- |
@@ -134,11 +135,11 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 
 | 项 | 值 |
 | --- | --- |
-| 工作流 | `.github/workflows/ci.yml`（push 与 PR 均触发，job 名为 fmt / clippy / test 且保持稳定）；远程仓库建立前不运行 |
+| 工作流 | `.github/workflows/ci.yml`（push 与 PR 均触发，job 名为 fmt / clippy / test 且保持稳定） |
 | fmt | `cargo fmt --all -- --check` |
 | clippy | `cargo clippy --workspace --all-targets -- -D warnings` |
 | test | `cargo test --workspace --all-features` |
-| 本地复现 | 三条命令与工作流完全一致，本地全绿才算基线成立；必需状态检查待建仓后启用（见上表） |
+| 本地复现 | 三条命令与工作流完全一致，本地全绿才算基线成立；必需状态检查待按待办 4 在 `harnix-ide/harnix` 启用 |
 
 **待办**
 

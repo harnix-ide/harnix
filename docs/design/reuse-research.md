@@ -1,6 +1,6 @@
 # 参考实现与复用调研（技术）
 
-这里原样保留两份调研：opencode-rune 这套现成实现的结构、哪些结论值得学、每个模块能不能摘过来用、摘的边界和许可证登记规矩。调研类文档的价值是划清“可摘录”和“只能参考”的界线，Agent 执行核心不在那个仓库里、仍要自研，这条结论不变。
+这里保留三份调研与复用定案：`opencode-rune` 这套现成实现的结构、哪些结论值得学、每个模块能不能摘过来用；以及 **v0.37 拍板采用的 `openai/codex`（`codex-rs`，Apache-2.0）Agent 沙箱与本地代理复用定案**。调研类文档的价值是划清“可摘录”和“只能参考”的界线，Agent 执行核心不在 `opencode-rune` 里、仍要自研，这条结论不变。
 
 ## 3.8 参考实现：opencode-rune
 
@@ -64,3 +64,26 @@ OpenCode 的 agent 定义为 description + mode + model + prompt + permission + 
 **复查增补（v0.26，HEAD d35c2b6 复查）**：用户问 IME 等界面实现能否复用 opencode-rune，核查结论分三层——① **平台 IME 桥与字段级编辑在 rune 上游 `crates/rune-edit`**（不在 opencode-rune 内，但 Harnix 经 D07/D08 的 rune 依赖自动获得，无额外供应链）：TextEdit 模型（锚点/焦点字节偏移、preedit 未提交不进正文——与 3.1 不变量 1 的 v0.24 例外同构）、Ime 事件（Preedit 带光标字节区间、Clause 分段、Commit、Disabled）、DisplayMap+PreeditMapCache、版本号分组的撤销史、SecondaryCaret 多光标、密钥掩码字段；测试量大（ime/input/history/rich 等模块各有数千行测试）。② **opencode-rune 应用层 IME 面**：composer 走 rune 内置文本字段（app 层只查 preedit 状态定制菜单）；terminal-surface 有真实现——以字符格在光标处渲染 preedit、多行 commit 转 paste、preedit 哈希脏检查，可参照用于 FR-G3 终端；browser-pane 是把 IME 转发给内嵌浏览器，与编辑器无关。③ **`opencode-code-view` 虚拟化代码/diff 渲染**（128 行分块 prepared、增量高亮池、5 万行级 diff）：只读视图渲染与查找条，定级为设计参照，纯函数（制表展开、视觉列、滚动度量）可摘录，文档模型不搬。结论：编辑器内核的**平台 IME 不必自研**（归 rune-edit），**字段级组合态语义对标其 Ime/Clause/DisplayMap**，M-1 第 1 轨的验证对象改为「编辑器文档模型（rope）与 rune-edit 事件口径的对接成本」；rune-edit 的字段模型（单文档 String+稀疏块）不充当编辑器文档模型，大文件 rope 仍自研（见 FR-C1、R2）。
 
 **复用纪律**：逐模块登记复用清单（来源 crate、commit、许可证、摘录范围）入 vendor/licenses/ 与 NOTICE；摘录代码一律置于适配层之后、不进公共 API 签名（与 FR-C14 同源）；不跟随上游节奏（与 D08「对 rune 本体不锁 rev」分开，由复用清单按模块定复查点）；Agent 核心自研面不变——provider 兼容层与 Anthropic 原生适配、工具注册与调用循环、沙箱权限强制、五角色模板与 V2 supervisor 均自研。M-1 增设子任务：对上表「可直接摘录/可摘录其模式」两项做解耦与合规核验并落复用清单，其余项维持参照级。
+
+## 3.10 Agent 沙箱复用定案：openai/codex（codex-rs，v0.37 新增）
+
+v0.37 调研并拍板：不再从零编写三平台沙箱与策略网络代理，改为**按模块源码摘录复用 `openai/codex`（`codex-rs`）的沙箱与代理实现**（见 D65/D66）。其仓库许可证为 **Apache-2.0**，与 Harnix 许可证完全同源，无任何传染性或商业化冲突。
+
+**模块处置清单**
+
+| `codex-rs` 模块 | 覆盖内容 | 复用定级 | 在 Harnix 中的用途与改造边界 |
+| --- | --- | --- | --- |
+| `codex-linux-sandbox` | `bwrap`（Namespace/Mount 遮蔽）+ `seccomp`（禁 `io_uring`/`ptrace`/危险 socket）+ Landlock 补充与透明代理导流 | **源码摘录** | 收敛在 `SandboxBackend` 适配层之后，负责 Linux 真 `denyRead`（空 `tmpfs`）与 `.git/hooks` 只读覆写 |
+| macOS Seatbelt `.sbpl` 模板 | 基础系统只读、动态偏好与网络控制规则模板 | **源码摘录** | 省去手工摸索 macOS `rustc`/`clang`/`dyld` 运行必需规则的试错成本 |
+| `windows-sandbox-rs` | 受限令牌、自定义 SID/ACL、WFP 规则及原生执行容器原语 | **源码摘录** | 配合 WSL2 主路径，直接解决原生 Windows 沙箱构建工具链的硬骨头 |
+| `codex-network-proxy` | 本地 HTTP / SOCKS5 代理、域名白名单/黑名单、动态回环端口注入 | **源码摘录并增强** | 在其之上叠加 D66 只读 HTTP 包归档缓存，并按 Harnix 策略禁止整体放行 `github.com` |
+| `execpolicy` | 命令规则结构与策略表达 | **设计参照** | 只借鉴命令类规则写法；Harnix 仍坚持自身固定优先级裁决序（D16/D67 审批令牌绑定） |
+
+**复用纪律与备选排除说明**
+
+- **不挂运行期 workspace 依赖**：只摘录上述沙箱与代理独立模块源码，不以 git 依赖引入 `codex-rs` 整仓，全部封装在 Harnix 自有 `SandboxBackend` 适配层与极薄 OS 封装 crate 之后（符合 D57 补注的 `unsafe` 审查边界）。
+- **合规登记**：M-1b 正式摘录落地时，必须在 `vendor/licenses/` 归档上游 Apache-2.0 许可证及 `NOTICE` 原文，并在复用清单登记精确 commit 哈希与摘录范围；建立定期同步机制，及时吸收上游沙箱绕过修复（R43）。
+- **其他候选方案结论**：
+  - `nono`（Apache-2.0）：也是纯 Rust Agent 沙箱，带快照与审计，但 Linux 侧以 Landlock 为核心，三平台与透明代理打磨深度不如 `codex-rs`；仅作思路参照。
+  - `microsandbox`（Apache-2.0，KVM / Apple Hypervisor / WHP）：太重不适合高频命令，保留为 macOS Seatbelt 失效或 V2 高危仓库的硬件隔离备选。
+  - `hakoniwa`（**LGPL-3.0-only WITH LGPL-3.0-linking-exception** / CLI `GPL-3.0`）：因许可证不兼容 Apache-2.0 单向合规与未来商业化预留（OQ-4），明确排除。

@@ -14,12 +14,12 @@
 | D02 | 交付形式 | Markdown 需求文档 | 本文 |
 | D03 | 移动端定位 | 远程瘦客户端，不跑插件、不做本地调试；**V1 以响应式 Web/PWA 覆盖移动场景（观察与干预：看代码/diff/进度、下指令、审批），原生 iOS/Android 入 V2**（v0.19 修订） | 产品实质不变（IDE Server + 多客户端）；Web 端复用同一协议，apps/web 为先例（见 [3.9](design/reuse-research.md)） |
 | D04 | 插件模型 | 两级：内核内嵌（可信）+ 进程外（沙箱） | 性能与隔离不再二选一 |
-| D05 | 插件运行时 | 三层：Rust 原生内嵌 + WASM 组件 + 进程外二进制协议 | 热路径零 IPC，第三方生态靠 WASM/进程外 |
+| D05 | 插件运行时（v0.37 修订） | **V1 只做 L1 内部模块（Rust 静态链接与 trait 边界）**；L2（WASM 组件）与 L3（自定义进程外二进制协议）整体推迟至 V2 | V1 砍掉 L2/L3 宿主开发与维护，LSP/DAP/MCP 走各自标准协议由 harnixd 托管 |
 | D06 | 实现语言 | Rust（自研编辑器内核） | 跨语言边界仅存在于移动端原生层 |
-| D07 | 桌面 GUI | rune（原生 GPU 渲染） | 见 D08 的依赖策略 |
+| D07 | 桌面 GUI（v0.37 修订） | 自研原生桌面端：主线仍为 `rune`（消费 dev.N 快照）；**若 M-1a 第 1 轨遇到适配层无法绕过的 CJK IME 或平台硬伤，把 `GPUI` 列为原生桌面端备选** | 见 D08 依赖策略与 R1；避免单押一个 0 Release 框架被卡死 |
 | D08 | rune 依赖策略（v0.2 修订） | **不锁 rev**：消费上游官方 dev.N 快照，跟随 dev 分支定期合并；rune 调用全部收敛在适配层 | 上游特性可及时跟进，代价是每次上游变更都要做回归；v0.19 增合并成本阈值，v0.25 改相对基线（删绝对人日数）：以首次同步演练耗时为基线，后续单次超过基线 2 倍计为超阈值，连续两次超阈值则改低频同步并锁至验证快照 |
 | D09 | 渲染层分叉 | 桌面用 rune；**V1 移动用 Web/PWA 响应式视图**；原生 iOS/Android、HarmonyOS 入 V2 用平台原生 | 协议层解耦要求不变 |
-| D10 | 编辑器内核 | 自研（不基于 CodeMirror/Monaco） | 需自建文本模型、高亮、IME、虚拟化渲染 |
+| D10 | 编辑器内核（v0.37 修订） | 核心自研（增量布局、IME 对接、虚拟化渲染，不基于 CodeMirror/Monaco）；中小文件（<10MB）客户端持本地副本与本地 tree-sitter 高亮，超大文件切服务端按视口分块；完整与轻量模式共用同一套编辑器核心（抽象 `DocumentBackend`） | 底层 rope 优先评估成熟纯数据结构 crate（见 D28）；打字本地零延迟，两套模式不重复造轮子 |
 | D11 | 性能基线 | 冷启 <1.5s；10 万行 60fps；空闲内存 <600MB；SSH 建连 <2s | 可写进验收标准 |
 | D12 | Agent 执行位置 | Agent 跑在远端 server，模型请求由远端发出 | 移动端零算力；密钥落在远端（保管模式见 D61）；出端范围受 D60 数据模式约束 |
 | D13 | Provider 验收标准 | 统一流式 / 工具调用 / 推理内容 / 多模态语义 | 需自建 provider 中间层，非简单 SDK 适配 |
@@ -37,22 +37,22 @@
 | D25 | 角色与权限正交（v0.3 新增） | 角色只决定职责与模型，不携带权限差异；权限仍由 D16 的统一能力模型裁决 | 刻意偏离 OpenCode 的"角色携带 permission"，避免把已统一的权限分级绕回来 |
 | D26 | 模型绑定覆盖链（v0.19 修订） | 全局默认 → 角色绑定（仅默认值）→ 项目覆盖 → 任务级临时覆盖，后者覆盖前者；项目为仓库所有者显式政策，压过角色模板默认 | 对标 OpenCode 的 user / project / session 三级覆盖并扩展；修订理由见 F.4 |
 | D27 | review 模型独立性（v0.3 新增） | 不做强制约束，由用户配置；系统仅在 review 与 implement 绑定同一模型时给出一次软提示 | 自我确认偏差风险由用户承担，系统不阻断 |
-| D28 | 编辑器内核自研边界（v0.5 新增） | 核心自研（文本模型 / 增量布局 / IME / 渲染），局部引入纯数据结构类 crate | 准入规则见 FR-C14，避免引入含渲染 / IO / 共享状态的依赖 |
+| D28 | 编辑器内核自研边界（v0.5 新增，v0.37 修订） | 核心自研（增量布局 / IME / 渲染），**底层 rope 等纯数据结构优先评估成熟 crate（如 `crop`），不合适再自写** | 准入规则见 FR-C14，避免引入含渲染 / IO / 共享状态的依赖 |
 | D29 | 国际化范围（v0.5 新增） | V1 仅英文 + 简体中文；渲染层预留 bidi 能力，RTL 与更多语言入 V2 | RTL 双向文字算法成本高，架构预留可避免后期重写渲染层 |
 | D30 | 无障碍（v0.5 新增） | V1 接入 rune 的 AccessKit 通道（Win UIA / macOS NSAccessibility / Linux AT-SPI） | 上游已支持，早做成本低，事后补需回改所有控件 |
 | D31 | 项目级 AI 指令文件（v0.5 新增） | 支持 AGENTS.md 类指令文件 + .harnix/ 目录约定 | 把项目上下文随仓库分发，是 Agent 协作的基础设施 |
 | D32 | MCP 接入形态（v0.5 新增） | 托管 MCP server 进程 + 工具目录；不实现 resources / prompts / sampling | 以最小代价接入外部工具生态 |
 | D33 | 全局搜索（v0.5 新增） | V1 含全文检索 + workspace symbol | IDE 基础能力，workspace symbol 复用 LSP |
 | D34 | 命令系统与键位（v0.5 新增） | V1 两者都做：命令注册表 + 命令面板 + 键位映射与自定义 | 插件注册命令与快捷键的前提 |
-| D35 | 多客户端并发（v0.5 新增） | 单写多读：每个工作区同时只允许一个可写客户端，同一工作区的其余客户端只读旁观；不同工作区互不影响，可同时各有一个可写客户端（2026-12-13 修订，见 FR-A12） | 规避协同编辑（CRDT）的复杂度，写权限可显式交接 |
+| D35 | 多客户端并发（v0.5 新增，v0.37 修订） | 单写多读拆清两层：**工作区级控制权租约**（同一工作区同时只有一个可写客户端负责下指令和审批，不同工作区互不影响；父子目录重叠按路径边界限写权，避免子目录锁死父仓库）+ **文档级版本号乐观并发**（人在编辑产生未保存脏缓冲时，Agent 对该文件的改动先入暂存/diff 预览队列，不硬插） | 规避 CRDT 复杂度，同时避免人打字到一半和 Agent 写入互相覆盖 |
 | D36 | 配置体系（v0.5 新增） | 三级：用户 → 项目 → 工作区；JSON / TOML + JSON Schema 校验 | 插件、项目、角色均需独立配置入口 |
 | D37 | SVN 二进制分发（v0.19 修订） | **只探测系统 svn 并引导安装，不内置二进制**；插件 CLI 封装不变 | 删除为 P2 用户群预付的签名/分发成本；与 [4.4.1](design/plugins.md) 配套约定第 2 条统一 |
 | D38 | 自动更新（v0.5 新增） | 内置更新器：手动检查、下载、签名校验、原子安装、可回滚（自动检查可配开）；灰度与差分入 V2 | 用户体验与安全修补的通道 |
-| D39 | 插件 SDK 交付（v0.19 修订） | **V1 只对内交付**：内部 SDK、第一方 L1 静态链接插件、L2/L3 内部协议与示例；**对外 SDK、市场与签名分发入 V2** | 先稳内核 API 再对外承诺；FR-B6 兼容窗口承诺推迟至 1.0 |
-| D40 | 协议序列化（v0.5 自定） | protobuf 为控制面主格式；Cap'n Proto 仅作大数据量流的可选优化 | 五端跨语言代码生成成熟度最高 |
+| D39 | 插件 SDK 交付（v0.19 修订，v0.37 再修） | **V1 只保内部 L1 模块接口约定**；L2/L3 宿主、对外 SDK、插件市场与签名分发一并入 V2 | 先稳内核与核心模块，不把未定型的接口承诺出去；FR-B6 兼容窗口推迟至 1.0 |
+| D40 | 协议序列化与复用（v0.37 修订） | **统一用 `yamux` 多路复用 + protobuf 序列化**（加流优先级调度防队头阻塞；大数据流用 protobuf `bytes` 64KB 分片），取消 Cap'n Proto | 减少一套序列化工具链，现成流控和背压直接可用 |
 | D41 | Provider 适配层（v0.5 自定） | 自研，不复用现成 Rust LLM 抽象库 | D13 的统一语义层（推理内容 / 工具调用 / 流事件）现成库均不满足 |
 | D42 | LSP / DAP 客户端（v0.5 自定） | 自研 | 需与调试会话、Agent 上下文与角色路由打通 |
-| D43 | SSH 库（v0.5 自定） | russh 优先 | 需要可控的 channel 多路复用（FR-G2），绑定层能力不足 |
+| D43 | 远程传输与 SSH（v0.37 修订） | **SSH 只做加密隧道**，控制面、PTY、文件传输与端口转发管理全部收进 `harnixd` 应用层多路复用；Unix 本机与远端优先用 `0600` Unix Domain Socket（Windows 用 Named Pipe 或回环 TCP）；**V1 隧道优先调用系统 `ssh`**（原生兼容 `~/.ssh/config`、ProxyJump 与硬件密钥），`russh` 降为可选/V2 替换项 | 断网时远端 PTY 由 `harnixd` 托管不挂断，文件传输统一进权限与审计，V1 不重造 OpenSSH 客户端 |
 | D44 | 自动更新的签名与发布策略（v0.19 修订） | 签名密钥托管在 CI，客户端只做验签；**渠道灰度与差分包入 V2** | V1 无用户基数，灰度无收益；R29 风险同期降级 |
 | D45 | 指令文件文件名兼容（v0.6 新增，OQ-17） | 以 AGENTS.md 为主，另允许配置额外文件名列表 | 兼容 CLAUDE.md 等既有生态约定，不锁死单一文件名 |
 | D46 | MCP server 信任模型（v0.19 修订） | 不做内置推荐清单；**取消签名强制**，改为来源锁定（lockfile 含完整性哈希）+用户显式信任+能力声明+运行时监管（默认无网络、可熔断、全审计）；签名仅作简化确认的可选增强 | 与主流 MCP 脚本生态对齐；信任由锁定与显式确认承担（见 F.5） |
@@ -66,19 +66,19 @@
 | D54 | 代码所有权归属团队（v0.15 新增；v0.28 注：团队待建，见 D68 与 6.2） | 团队 @lodestar-ide/maintainers 为唯一代码所有者；CODEOWNERS 全部条目指向该团队，不引用个人账号 | CODEOWNERS 的"Code Owners 评审"规则只认团队；个人账号无法满足强制评审 |
 | D55 | 团队可见性与仓库权限（v0.15 新增；v0.28 注：作为建仓配置要求保留，见 D68 与 6.2） | 团队必须为 **Closed 可见**（Secret 不被 CODEOWNERS 接受）且对目标仓库有 **write** 权限 | 实测：Secret 团队会使 CODEOWNERS 校验失败并显示"contains errors"，规则形同虚设 |
 | D56 | CI 与状态检查基线（v0.16 新增；v0.28 注：CI 工作流文件已本地就位，必需状态检查待远程仓库建立后启用，见 D68 与 6.2） | CI 由三个 job 组成：fmt（cargo fmt --all -- --check）、clippy（cargo clippy --workspace --all-targets -- -D warnings）、test（cargo test --workspace --all-features）；三者均为 main 的**必需状态检查**（required_status_checks.context = fmt / clippy / test） | 让"本地可复现的三条命令"成为合并门禁，与 D53 的审批门禁叠加；状态检查名与 job 名绑定，改名需同步更新 ruleset |
-| D57 | M0 仓库骨架与首个 crate（v0.16 新增） | 建立 Rust workspace（resolver 3、edition 2024、unsafe_code = forbid）与首个 crate `harnix-core`（v0.28 按 D68 在本地重建；文档模型 + 字节偏移 ↔ 行/UTF-16 列映射，含 5 个单测）；其余 crate 按 6.1 规划增量交付 | crates.io 的 `lodestar` 精确名不可用，故根 crate 固定为 `lodestar-core`；先把"文本位置映射"这一所有消费者共用的原语做实，避免各层重复推导 |
+| D57 | M0 仓库骨架与首个 crate（v0.16 新增，v0.37 补注） | 建立 Rust workspace（resolver 3、edition 2024、默认 `unsafe_code = forbid`）与首个 crate `harnix-core`（v0.28 按 D68 在本地重建；文档模型 + 字节偏移 ↔ 行/UTF-16 列映射，含 5 个单测）；其余 crate 按 6.1 规划增量交付。**v0.37 补注**：业务、核心与协议 crate 保持 `unsafe_code = forbid`；OS 平台底层系统调用（Linux namespace/pre_exec、Windows 受限令牌/Job Object、macOS 沙箱或 PTY）单独收进极薄的平台封装 crate，允许受审计的 `unsafe` 并单列审查清单 | 避免全仓禁 `unsafe` 与 OS 沙箱/PTY 底层调用自相矛盾，把风险圈在最小边界内 |
 | D58 | 需求规格文档纳入仓库（v0.17 新增） | 本文档以 docs/requirements.md 纳入主仓库并随代码版本化，README 提供索引链接 | 规格与实现同仓演进，避免文档与代码分叉；CI 已就绪，文档改动同样受 PR / 审批 / 状态检查约束 |
-| D59 | M-1 技术验证门控（v0.19 新增） | M0 之前设 M-1 spike（v0.24 拆 M-1a/M-1b，v0.25 删全部周数估计，只定顺序：先 M-1a 后 M-1b，M-1b 在 M0 之后、M4a 之前完成，不按人力并行排布）：Track 0 对照原型（判据预注册）+ rune+rune-edit IME 对接、自研 rope（可行性闸门）、russh、protobuf、沙箱五轨，每轨预设 go 门槛与 no-go 路线（见 D65/D66）；spike 结束前不冻结 NFR 数字 | 里程碑前置 M-1（见 [第 6 章](requirements/milestones.md)）；任一轨不过须先验证降级路线再进 M0；含 opencode-rune 逐模块解耦评估子任务（D62） |
+| D59 | M-1 技术验证门控（v0.19 新增，v0.37 同步） | M0 之前设 M-1 spike（拆 M-1a/M-1b，只定顺序先 M-1a 后 M-1b，M-1b 在 M0 之后、M4a 之前完成，不估工期）：Track 0 对照原型（判据预注册）+ 第 1 轨 `rune+rune-edit` IME（`GPUI` 为原生备选）、第 2 轨编辑器内核（允许优先测成熟纯数据结构 rope crate）、第 3 轨系统 `ssh` 隧道与 UDS 转发（`russh` 降可选对照）、第 4 轨 `yamux`+protobuf 与流优先级、第 5 轨三平台沙箱；每轨预设 go 门槛与 no-go 路线；spike 结束前不冻结 NFR 数字 | 里程碑前置 M-1（见 [第 6 章](requirements/milestones.md)）；任一轨不过须先走预注册回退或备选方案；含 opencode-rune 逐模块解耦评估子任务（D62） |
 | D60 | 数据出端三模式（v0.19 新增） | 按工作区三选一：模式一本地/私有端点（默认，代码不出客户环境）、模式二客户端代理（转发清单 UI 明示并入审计）、模式三云端直连（显式开启并留痕出端清单）；遥测仅本地不变 | 修订 OQ-8 笼统表述；NFR-S 新增数据模式条款 |
 | D61 | 审计防篡改与凭据保管状态机（v0.19 新增） | 审计 append-only+序号哈希链、JSONL 导出、保留轮转，篡改可检测；凭据保管双模式（远端 keyring 默认/客户端保管）切换走状态机：用户确认、加密迁移、旧副本销毁、吊销失效、入审计；与出网代理分开定义 | FR-F9 补验收；R9 缓解细化 |
 | D62 | opencode-rune Agent 邻接模块复用（v0.19 新增，专项调研见 [3.9](design/reuse-research.md)） | 允许模块级代码复用（MIT，源码摘录+署名归档），不形成运行期依赖：纯模块（opencode-search 等）可直接摘录，耦合 rune 的模块（opencode-kit/opencode-runtime）仅作设计参照或摘录后解耦评估；Agent 执行核心不在该仓库，仍自研（D41/D42 不变） | 复用须逐模块登记（crate+commit+许可证+范围），耦合模块过 M-1 解耦工时评估，超预算降为参照 |
 | D63 | 项目改名（v0.20 新增，v0.21 补正） | 英文名 Lodestar 改为 **Harnix**，代码标识同步切换：客户端 harnix、服务端 harnixd、配置目录 .harnix/、crate 前缀 harnix-、事实根包 harnix-core；中文名北辰同步弃用（v0.21 补正） | 1.5 命名节中文名表述全部移除、6.2 外部基线按迁移状态更新（v0.28 注：旧 lodestar-ide 地址已不存在，无迁移对象，见 D68）；第三方占用的原 lodestar 精确名/github.com/lodestar 史实与 D48–D58、既往 changelog 保留原名不回溯改写 |
 | D64 | crate 发布纪律（v0.22 新增） | **V1 零发布**：全部 workspace crate（含 harnix-core 等内部组件）声明 publish = false，不上 crates.io；二进制经 GitHub Releases/安装器与 FR-A13 更新器分发；**仅 V2 对外 SDK 门面 crate（harnix-plugin-sdk 等 1–2 个）例外发布**，走 D51 的 Trusted Publishing 路径，启用时重新签发凭据 | crates.io 仅为生态选配而非工程必需；免除 semver 兼容义务（FR-B6 承诺推迟至 1.0）与静态 token 轮换负担（R36 在 V1 不触发）；精确名 harnix 的登记随 SDK 首发一并办理，窗口期风险接受（见 [1.5.1](history.md) 结论 1） |
 
-| D65 | 沙箱机制与执行面（v0.23 新增，第二轮 Review P0-1 落地） | **沙箱是 D16 的承重机制，单独设 M-1 第 5 轨门控**：三平台机制选型（Linux Landlock 管文件 + seccomp/本地代理管网络 / macOS Seatbelt（无官方支持承诺，no-go 见第 5 轨）/ Windows AppContainer 与受限令牌拆开选型）、沙箱建立失败时 proc.exec **默认拒绝执行（第一档）**；仅当服务端确认处于容器/VM 外层隔离内，才允许第二档显式风险接受（逐次审批、入审计、默认关闭）——第二档是放行不是 fail-closed，命名不得混用（v0.24 统一 D65 与 R43）；沙箱同时限制读（拒绝清单含 `~/.ssh`、系统凭据库、`.harnix/` 凭据、CI 配置）并清洗子进程环境变量（provider 密钥不继承）；全部 Agent 触发执行面（proc.exec、Agent 驱动的 PTY 工具、MCP server 子进程、L3 插件代执行、语言服务器 build script/过程宏）逐面定性：进同一沙箱、工作区信任门控（对标 Zed trusted worktree）、或明文接受风险并限定模式 | 沙箱与授予/审批是正交两轴（对标 Codex sandbox_mode × approval_policy）：沙箱管 OS 强制边界，授予管是否放行，顾问/执行模式只管结果是否落地；独立成轨产出三平台选型 + 降级 UX（见 [F.2](design/agent.md)、NFR-S、M-1 第 5 轨） |
+| D65 | 沙箱机制与执行面（v0.23 新增，v0.37 修正机制并拍板复用 Codex） | **沙箱是 D16 的承重机制，单独设 M-1b 第 5 轨门控；底层实现拍板按模块源码摘录复用 `openai/codex`（`codex-rs`，Apache-2.0），置于 Harnix 自有 `SandboxBackend` 适配层之后**：① **Linux** 摘录 `codex-linux-sandbox`（基于 `bwrap` 的 User+Mount+Net Namespace + `seccomp` + Landlock 补充）：只读挂载系统目录、空 tmpfs 屏蔽敏感路径实现真 `denyRead`、只读 bind-mount 覆盖 `.git/hooks` 与 `.git/config`、`--unshare-net` 断直连出网并导流进本地代理；Landlock 仅作无 userns 容器下的降级兜底并明示无法排除子路径；② **macOS** 复用经过打磨的 Seatbelt `.sbpl` 模板，并保留 `microsandbox` 等 Virtualization 备选；③ **Windows** 强隔离优先走 WSL2 内的 `harnixd`（复用 Linux 沙箱），原生 Windows 摘录 `windows-sandbox-rs`（受限令牌、自定义 SID/ACL 与原生执行容器支持），大幅降低手写成本。沙箱建立失败时 proc.exec **默认拒绝执行（第一档）**；仅当服务端确认处于容器/VM 外层隔离内，才允许第二档显式风险接受（逐次审批、入审计、默认关闭）。读拒绝清单与环境变量清洗（provider 密钥不继承）、执行面枚举与工作区信任门控不变；沿用 D52/D62 署名与许可证归档纪律 | 纠正原“Linux Landlock 单做读拒绝”的不可行假设，并复用与 Harnix 同为 Apache-2.0 的 `codex-rs` 现成沙箱底座砍掉底层重复研发；沙箱管 OS 强制边界，授予管是否放行，模式只管是否落地（见 [F.2](design/agent.md)、[3.10](design/reuse-research.md)、NFR-S、M-1b 第 5 轨） |
 
-| D66 | 沙箱可用性与授予流程（v0.24 新增，第三轮 Review P0-1/P1-5 落地） | 沙箱必须配通路才可用：构建网络画像（包注册表域名白名单，仅 build/test/install 类经本地代理出网，代理负责放行/审计/限流，对标 Claude Code 本地代理与 Cursor sandbox.json networkPolicy）；构建缓存重定向（CARGO_HOME、npm_config_cache、GOCACHE/GOMODCACHE、PIP_CACHE_DIR 等环境键指向 harnixd 托管的沙箱外缓存根，冷启动由代理预热）；凭据代理（git push/fetch、注册表凭据由 harnixd 在审批后代为认证，SSH 只经 ssh-agent 套接字签名，密钥文件永不进沙箱，与 provider key 独立通道同模式）；授予模板一次批准覆盖一类（build-net/test-temp/sdk-read/credential-op 等画像）+ 单任务授予申请预算上限（超限停下问人）+ 拒绝原因可读化（说明缺哪类通路而非裸 EPERM） | 无此层则 cargo build 冷缓存必然失败、D16 在真实任务不可用；M4a 首条验收改为「冷缓存构建在默认画像下成功」（见 [第 6 章](requirements/milestones.md) M-1b/M4a） |
+| D66 | 沙箱可用性与授予流程（v0.24 新增，v0.37 简化缓存并复用代理） | 沙箱必须配通路才可用：构建网络画像（包注册表纯下载域名白名单，仅 build/test/install 类经本地代理出网；禁止把可写入外发的通用托管域名如 `github.com` 整体放进出网白名单，git 依赖由代理在沙箱外只读代拉）；**本地网络代理基于 `codex-network-proxy`（Apache-2.0）摘录改造，叠加只读 HTTP 包归档缓存**（HTTP/SOCKS5 白名单放行与流量导流复用现成代码，沙箱内用独立临时目录、代理层按校验和缓存包归档并彻底隔离配置，取消共享宿主可写 `$CARGO_HOME`，根除 `$CARGO_HOME/config.toml` 投毒面）；凭据代理（git push/fetch、注册表凭据由 harnixd 审批后代为认证，SSH 只经 ssh-agent 套接字签名，密钥永不进沙箱）；授予模板一次批准覆盖一类 + 单任务预算上限 + 拒绝原因可读化 | 用现成策略代理叠加只读包缓存，既省掉从头造代理轮子，又能过冷缓存构建并消除宿主配置投毒（见 [第 6 章](requirements/milestones.md) M-1b/M4a） |
 | D67 | 审批完整性与痕迹保护（v0.24 新增，第三轮 Review P1-6/P1-7/P1-8 落地） | 审批令牌 = HMAC(规范化动作哈希，会话密钥)，哈希覆盖命令行、cwd、环境差异、写入目标与内容哈希，服务端执行前重算比对、不一致即拒并审计（对标审批令牌绑定研究，密钥由 harnixd 持有不下发 Agent）；快照存沙箱可写根之外、由沙箱外进程在写入前完成，失败阻断写入；审计写入前脱敏（密钥模式+用户规则，留哈希指纹不留明文）、at-rest 加密、导出二次确认并加水印头 | 哈希链解决「改没改」，本条解决「批的是不是这件事」与「日志里装了什么」；快照在根内会被 Agent 一并删掉（见 R46） |
 | D68 | 仓库重置与本地重初始化（v0.28 新增） | **作废 lodestar 时代全部远程基线**：不存在 `lodestar-ide/lodestar` 仓库，不存在团队 / ruleset / CODEOWNERS 等组织基线（D52–D55 的远程部分与 [6.2](design/security-and-ops.md) 旧基线一律以本条为准）；项目在本地工作区按 D63 命名重新初始化：`harnix-core` 为首个 crate（D57 修订）、全部 crate `publish = false`（D64）、CI 工作流文件就位但必需状态检查待远程仓库建立后启用（D56 修订）、本文移入 `docs/requirements.md`（D58）；GitHub 组织 `harnix-ide` 与仓库 `harnix-ide/harnix` 待创建，创建前不引用任何远程地址作为现行基线 | 远程基线已失效是既成事实，规格必须与实态一致（见 [6.2](design/security-and-ops.md)）；先本地初始化、后建远程，避免在不存在的基线上继续累积决策 |
 
-| D69 | 轻量模式（本地直开） | 只打开一个文件、没带项目时默认进轻量模式：同一个 harnix 程序不起 harnixd 服务端，客户端直接读写本地文件，只装编辑器和 Markdown 渲染，不加载插件宿主、LSP、Agent、Git 和终端。Markdown 默认看渲染、能切回源码编辑，任意文本文件都能打开编辑保存。想用完整功能时存盘后重启进全模式。轻量模式冷启硬线 500ms。这是架构不变量的明文例外，完整模式的服务端权威和单一协议不变 | 解决“只想快速看改个 Markdown”却要等全套模块启动的问题；代价是一条本地直写路径与服务端权威路径并存，交接靠存盘重启而不是内存接管，避免丢字 |
+| D69 | 轻量模式与冲突安全（v0.34 新增，v0.37 修订） | 只打开一个文件、没带项目时默认进轻量模式：同一个 harnix 程序不起 harnixd 服务端，客户端直接读写本地文件，只装编辑器和 Markdown 渲染，不加载插件宿主、LSP、Agent、Git 和终端。Markdown 默认看渲染、能切回源码编辑，任意文本文件都能打开编辑保存。想用完整功能时存盘后重启进全模式。轻量模式冷启硬线 500ms。**v0.37 修订**：轻量与完整模式共用同一套编辑器核心（仅切换 `DocumentBackend`）；外部改动只有在本方无未保存改动（clean）时才自动静默重载，本方有未保存改动（dirty）时保留缓冲与撤销栈并提示用户选重载/覆盖/看 diff | 解决快开单文件诉求的同时，共用编辑器核心不重复写代码，并杜绝静默丢掉用户未保存代码和数据 |

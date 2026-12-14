@@ -13,7 +13,7 @@ Cargo.toml                  workspace (resolver 3, edition 2024, unsafe_code = f
 rust-toolchain.toml         Rust 1.100.1 pinned + rustfmt / clippy
 crates/harnix-core/         document model primitives: byte offset <-> (line, UTF-16 column) mapping
 docs/requirements.md        index page (see it first)
-docs/decisions.md           D01-D68 decisions
+docs/decisions.md           D01-D69 decisions
 docs/history.md             history records
 docs/requirements/          requirements by module
 docs/design/                technical design by module

@@ -2,7 +2,7 @@
 
 Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无头服务端加几个瘦客户端。原来的单文件（v0.32）已经按模块拆开，本页只做目录和对照，正文不在这里。
 
-当前状态：本地仓库的代码仍只有 `harnix-core` 一个 crate，文档已按本页结构拆分完成（决策见 `docs/decisions.md` 的 D68）；远程仓库已建在 https://github.com/harnix-ide/harnix（2026-12-13 创建并推送，待办完成情况见 `docs/design/security-and-ops.md` 的 6.2 节）。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。
+当前状态：本地仓库的代码仍只有 `harnix-core` 一个 crate，文档已按本页结构拆分完成（决策见 `docs/decisions.md` 的 D68）；远程仓库已建在 https://github.com/harnix-ide/harnix（2026-12-13 创建并推送，待办完成情况见 `docs/design/security-and-ops.md` 的 6.2 节）。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。当前总规格基线为 **v0.37**（已完成独立架构审核后的纠偏与简化）。
 
 ## 文档地图
 
@@ -78,8 +78,8 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | 项目命名 | 产品名称 **Harnix**（无中文名，v0.20 改名、v0.21 补正，见 D63）：客户端 harnix、服务端 harnixd、项目级配置目录 .harnix/、crate 前缀 harnix-（事实根包 harnix-core）、crates.io 登录名 xqumax（显示名待改 harnix，消歧前缀 cratesio:xqumax）、GitHub 组织 harnix-ide（已创建） |
 | crate 命名 | 统一使用 `harnix-*` 前缀，规避 crates.io 上的同名精确名 |
 | 数据三模式 | 工作区级出端策略（D60）：本地/私有端点、客户端代理、云端直连，默认最严 |
-| M-1 | M0 之前的 Track 0 对照原型 + 五轨技术验证（拆 M-1a/M-1b，D59/D65/D67）：VS Code 对照（判据预注册）、rune+rune-edit IME 对接、rope（可行性闸门，降指标预注册）、russh、protobuf、沙箱（含冷缓存构建门槛）；兜底线 M1–M3 无 Agent |
-| 写租约 | 单写多读下按工作区计的 Server 侧写权凭证（FR-A12）：客户端/Agent/审批代理三方统一记名 |
+| M-1 | M0 之前的 Track 0 对照原型 + 五轨技术验证（拆 M-1a/M-1b，D59/D65/D67）：VS Code 对照（判据预注册）、rune+rune-edit IME 对接（`GPUI` 为原生备选）、编辑器内核/rope（可行性闸门，可先评估成熟纯数据结构 crate）、系统 `ssh` 隧道（`russh` 降可选）、`yamux`+protobuf、沙箱（Linux Namespace 为主、代理只读 HTTP 缓存）；兜底线 M1–M3 无 Agent |
+| 写租约 | 两层并发模型（FR-A12/D35）：工作区控制权租约（每工作区同时一个可写客户端负责指令与审批）+ 文档级版本号乐观并发（人有脏缓冲时 Agent 写入进暂存/diff 预览） |
 | rope | 分块存文本的大树结构，在中间改字不用搬整篇 |
 | 沙箱 | 把命令关在限定范围里跑的隔离层，超出范围的读写和出网会被挡住 |
 | DAP | 编辑器和调试器之间对接的通用协议，断点、栈帧、变量都从它传 |

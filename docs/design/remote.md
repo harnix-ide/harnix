@@ -2,27 +2,26 @@
 
 这里装机制：一条 SSH 连接怎么同时承载终端、文件传输、端口转发和控制面；应用层多路复用和 SSH 通道是一层还是两层；连接保活和重连怎么复用同一个逻辑会话。先说清一个词：多路复用是一条连接上同时跑好几路互不干扰的通信。
 
-## 3.4 SSH 作为传输底座
+## 3.4 SSH 作为传输隧道（v0.37 统合单层化）
 
 ~~~mermaid
 sequenceDiagram
     participant C as Harnix Client
-    participant SSH as SSH 单连接
+    participant SSH as 系统 ssh 单隧道
     participant D as harnixd（远端）
-    C->>SSH: 建立连接（密钥 / 密码 / agent）
-    C->>SSH: 开端口转发通道 → 远端回环 TCP（控制面）
-    SSH->>D: 转发到远端回环端口
-    C->>SSH: 开 channel 0 → PTY 交互
-    SSH->>D: 转发
-    C->>SSH: 开 channel 1 → sftp 传输
-    SSH->>D: 转发
-    C->>SSH: 开 channel 2 → TCP 端口转发
-    SSH->>D: 转发
+    C->>SSH: 建连（~/.ssh/config / ProxyJump / 硬件密钥 / known_hosts）
+    SSH->>D: 单条 streamlocal 转发 → 远端 harnixd UDS（或回环端口）
+    Note over C,D: 隧道之上全部走 harnixd 应用层 yamux + protobuf（按流优先级调度）
+    C->>D: yamux 子流 A（高优）：控制面 / 编辑 delta / 审批
+    C->>D: yamux 子流 B（中优）：LSP 查询 / 端口转发管理
+    C->>D: yamux 子流 C（低优）：harnixd 托管的 PTY 输出流
+    C->>D: yamux 子流 D（低优）：harnixd 统一文件传输流（分片/续传）
 ~~~
 
-- 单条 SSH 连接承载终端、SFTP、端口转发、Server 控制面，避免多次握手（对应 D11 的 SSH 建连 <2s）；应用层 stream mux 才是语义层，SSH channel 只作传输映射（见 [3.3](protocol.md)）。
-- 已知主机校验（known_hosts）、跳板机（ProxyJump）、SSH agent 转发、密钥管理必须原生支持。
-- 连接保活与断线重连：心跳 + 会话保持，重连后复用同一逻辑会话。
+- **单层化原则**：SSH 只做加密与跳板机隧道，**不再**在 `sshd` 上另开 PTY（channel 0）或 SFTP（channel 1）两套通道。所有业务流统一由远端 `harnixd` 通过 `yamux` 多路复用承载（D43 v0.37）。
+- **断线不杀终端、操作进审计**：因为 PTY 进程和文件读写都由远端 `harnixd` 托管，SSH 断线只断隧道，远端终端进程天然存活（V1 不用等 tmux 就支持断线保持），文件传输天然经过工作区权限与审计流水。
+- **V1 隧道实现**：优先调用系统 `ssh` 子进程建隧道，直接继承 `~/.ssh/config`、ProxyJump、ProxyCommand、FIDO2 硬件密钥和 `known_hosts` 强校验；`russh` 降为后续可选/V2 替换项，不再阻塞 M3 主线。对未部署 `harnixd` 的纯 SSH 主机，保留独立 SFTP 工具模式（明示为非工作区模式）。
+- 连接保活与断线重连：客户端检测心跳超时或隧道断开后自动重拉系统 `ssh` 隧道，重读远端运行信息文件，通过 `yamux` 新连接向常驻 `harnixd` 按游标补拉增量事件。
 **约束**
 
 - D21（v0.2）确认 V1 不支持 FTP，传输能力仅 SFTP / SCP。若后续出现嵌入式固件升级等硬需求，以受限插件形式单独提供，不进入核心默认路径。
