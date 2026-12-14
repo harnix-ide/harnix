@@ -269,7 +269,19 @@
       color: var(--fg-muted);
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    .session-meta > span {
+      white-space: nowrap;
+    }
+    .session-meta > span:first-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .session-meta > span:last-child {
+      flex-shrink: 0;
     }
 
     .rail-footer {
@@ -487,6 +499,45 @@
       align-items: center;
       gap: 6px;
       flex-wrap: wrap;
+    }
+
+    .host-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 1px 6px 1px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-canvas);
+      font-size: 11px;
+    }
+    .host-pill select {
+      border: none;
+      padding: 1px 2px;
+      background: transparent;
+      font-weight: 500;
+    }
+    .host-pill select:hover { background: transparent; }
+    .host-pill.connected {
+      border-color: rgba(45, 212, 191, 0.45);
+      background: var(--signal-remote-soft);
+      color: var(--signal-remote);
+    }
+    .host-pill.disconnected {
+      border-color: rgba(242, 95, 92, 0.55);
+      background: var(--signal-danger-soft);
+      color: var(--signal-danger);
+    }
+    .host-pill.local {
+      border-color: var(--border-strong);
+      color: var(--fg-secondary);
+    }
+    .host-state-tag {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 0 4px;
+      border-radius: 3px;
+      white-space: nowrap;
     }
 
     .lease-pill {
@@ -892,6 +943,103 @@
       line-height: 20px;
     }
 
+    /* SFTP 远程文件树传输 Tab */
+    .sftp-view {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .sftp-bar {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .sftp-split {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+    .sftp-pane {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid var(--border-subtle);
+    }
+    .sftp-pane:last-child { border-right: none; }
+    .sftp-pane.collapsed { display: none; }
+    .sftp-pane-head {
+      padding: 6px 10px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .sftp-list {
+      flex: 1;
+      overflow: auto;
+      padding: 4px 0;
+    }
+    .sftp-row {
+      padding: 4px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+    .sftp-row:hover { background: var(--bg-elevated); }
+    .sftp-queue {
+      height: 132px;
+      flex-shrink: 0;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      display: flex;
+      flex-direction: column;
+    }
+    .sftp-queue-list {
+      flex: 1;
+      overflow: auto;
+      padding: 4px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      font-size: 11px;
+    }
+    .progress-track {
+      width: 96px;
+      height: 5px;
+      border-radius: 3px;
+      background: var(--bg-elevated);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--signal-remote);
+    }
+
     /* 设置页 */
     .settings-view {
       flex: 1;
@@ -1014,8 +1162,9 @@
         <button class="demo-pill" data-scene="files" onclick="setScene('files')">2. 打开文件 + 折叠文件树</button>
         <button class="demo-pill" data-scene="approval" onclick="setScene('approval')">3. Diff + 触发器审批</button>
         <button class="demo-pill" data-scene="ssh" onclick="setScene('ssh')">4. SSH 连接 Tab</button>
-        <button class="demo-pill" data-scene="conflict" onclick="setScene('conflict')">5. 外部修改冲突 (FR-A18)</button>
-        <button class="demo-pill" data-scene="lite" onclick="setScene('lite')">6. 轻量模式 (D69)</button>
+        <button class="demo-pill" data-scene="sftp" onclick="setScene('sftp')">5. 文件传输 (SFTP)</button>
+        <button class="demo-pill" data-scene="conflict" onclick="setScene('conflict')">6. 外部修改冲突 (FR-A18)</button>
+        <button class="demo-pill" data-scene="lite" onclick="setScene('lite')">7. 轻量模式 (D69)</button>
       </div>
       <div class="demo-group">
         <button class="demo-pill" id="themeBtn" onclick="toggleTheme()">切换亮色</button>
@@ -1065,7 +1214,6 @@
           <div class="stage-title-group">
             <button id="showLeftBtn" style="display:none" onclick="toggleLeftRail()" title="展开左栏">◧</button>
             <span class="stage-title" id="stageTitle">harnix · 实现 M0 UDS + yamux 握手链路</span>
-            <span class="badge remote" id="stageHostPill"><span class="dot"></span><span id="stageHostPillText">ssh:gpu-dev-01</span></span>
           </div>
 
           <div class="stage-actions">
@@ -1091,11 +1239,15 @@
               <!-- 控制权收进会话框顶部 -->
               <div class="composer-top-controls">
                 <div class="ctrl-group">
-                  <select id="hostSelect" onchange="onHostChange()">
-                    <option value="ssh-gpu">🖥 ssh:gpu-dev-01 (UDS 0600)</option>
-                    <option value="local">🖥 本机 (This Computer)</option>
-                    <option value="ssh-jump">🖥 ssh:prod-bastion (ProxyJump)</option>
-                  </select>
+                  <div class="host-pill connected" id="hostPill">
+                    <span class="dot"></span>
+                    <select id="hostSelect" onchange="onHostChange()">
+                      <option value="ssh-gpu">ssh:gpu-dev-01 (UDS 0600)</option>
+                      <option value="local">本机 (This Computer)</option>
+                      <option value="ssh-jump">ssh:prod-bastion (ProxyJump)</option>
+                    </select>
+                    <span class="host-state-tag" id="hostStateTag" onclick="if(state.host!=='local')openRightTab('ssh')" title="点击查看 SSH 隧道详情">已连接</span>
+                  </div>
                   <select id="projectSelect" onchange="onProjectChange()">
                     <option value="harnix">📁 harnix</option>
                     <option value="infra-sandbox">📁 infra-sandbox</option>
@@ -1198,6 +1350,13 @@
       role: 'implementer',
       sshConnected: true,
       sshDrawerSubTab: 'pty',
+      sftpMode: 'harnixd',
+      sftpLocalOpen: true,
+      sftpRemoteFilter: '',
+      sftpQueue: [
+        { id: 1, dir: 'up', name: 'target-bundle.tar.zst', size: '18.4 MiB', pct: 64, status: 'running', sha: '' },
+        { id: 2, dir: 'down', name: 'crates/harnix-core/src/lib.rs', size: '14.2 KiB', pct: 100, status: 'done', sha: 'sha256:9d4a..e2' }
+      ],
       approvalState: 'pending',
       conflictState: 'dirty',
       activeSession: 0,
@@ -1228,11 +1387,25 @@
       { id: 'pre-push', path: '.git/hooks/pre-push', git: '⚠', desc: '人执行触发器' }
     ];
 
+    const localTransferFiles = [
+      { name: 'target-bundle.tar.zst', size: '18.4 MiB' },
+      { name: 'docs/adr/0001-d01-product-form.md', size: '6.8 KiB' },
+      { name: 'crates/harnix-core/Cargo.toml', size: '0.4 KiB' }
+    ];
+
+    const remoteTransferFiles = [
+      { name: 'harnix-remote.sock', size: '0 B', mode: 'srw------- 0600' },
+      { name: 'target/release/harnixd', size: '14.6 MiB', mode: '-rwxr-xr-x 0755' },
+      { name: 'logs/audit-20261214.jsonl', size: '412 KiB', mode: '-rw------- 0600' },
+      { name: 'crates/harnix-core/src/lib.rs', size: '14.2 KiB', mode: '-rw-r--r-- 0644' }
+    ];
+
     const tabLabels = {
       launcher: { zh: '＋ 快捷入口', en: '＋ Quick Open' },
       files: { zh: '打开文件', en: 'Files' },
       diff: { zh: 'Diff 与审批', en: 'Diff & Review' },
       ssh: { zh: 'SSH 连接', en: 'SSH & PTY' },
+      sftp: { zh: '文件传输 (SFTP)', en: 'SFTP Transfer' },
       search: { zh: 'ripgrep 搜索', en: 'Search (rg)' },
       settings: { zh: '设置', en: 'Settings' }
     };
@@ -1241,6 +1414,7 @@
       { title: '打开文件: protocol.rs (yamux + prost)', tag: 'File · 0.99', run: () => { state.activeFile = 'protocol.rs'; openRightTab('files'); } },
       { title: '打开 Diff 与审批 (.git/hooks/pre-push)', tag: 'Review · ⌃⌘R', run: () => { setScene('approval'); } },
       { title: '打开 SSH 连接与保活 PTY (pts/1)', tag: 'SSH · ⌃⌥T', run: () => { setScene('ssh'); } },
+      { title: '打开远程文件树传输 (SFTP / harnixd 流)', tag: 'SFTP · ⌃⌥F', run: () => { setScene('sftp'); } },
       { title: '切换为 轻量模式 (D69 README 预览)', tag: 'Lite Mode', run: () => { setScene('lite'); } },
       { title: '打开系统设置 (模型 / 沙箱 / 出端)', tag: 'Settings', run: () => { openRightTab('settings'); } },
       { title: '切换 暗色 / 亮色主题', tag: 'Theme', run: () => { toggleTheme(); } }
@@ -1278,9 +1452,15 @@
         state.leftOpen = true;
         state.drawerOpen = true;
         state.drawerWide = false;
-        state.openTabs = ['ssh', 'files'];
+        state.openTabs = ['ssh', 'sftp', 'files'];
         state.activeDrawerTab = 'ssh';
         state.sshDrawerSubTab = 'pty';
+      } else if (scene === 'sftp') {
+        state.leftOpen = true;
+        state.drawerOpen = true;
+        state.drawerWide = false;
+        state.openTabs = ['sftp', 'ssh', 'files'];
+        state.activeDrawerTab = 'sftp';
       } else if (scene === 'conflict') {
         state.leftOpen = true;
         state.drawerOpen = true;
@@ -1393,6 +1573,33 @@
       `).join('');
     }
 
+    function enqueueTransfer(dir, name, size) {
+      const id = Date.now() + Math.floor(Math.random() * 100);
+      state.sftpQueue.unshift({ id, dir, name, size, pct: 45, status: 'running', sha: '' });
+      renderDrawer();
+    }
+
+    function toggleTransferPause(id) {
+      const item = state.sftpQueue.find(x => x.id === id);
+      if (!item || item.status === 'done') return;
+      item.status = item.status === 'paused' ? 'running' : 'paused';
+      renderDrawer();
+    }
+
+    function finishTransfer(id) {
+      const item = state.sftpQueue.find(x => x.id === id);
+      if (!item) return;
+      item.pct = 100;
+      item.status = 'done';
+      item.sha = 'sha256:4f1b..c8';
+      renderDrawer();
+    }
+
+    function cancelTransfer(id) {
+      state.sftpQueue = state.sftpQueue.filter(x => x.id !== id);
+      renderDrawer();
+    }
+
     function renderAgentStage() {
       const isLite = state.scene === 'lite';
       const stage = document.getElementById('agentStage');
@@ -1402,17 +1609,17 @@
       const cur = sessions.find(s => s.id === state.activeSession) || sessions[0];
       document.getElementById('stageTitle').textContent = `${state.project} / ${cur.title}`;
 
-      const hostPill = document.getElementById('stageHostPill');
-      const hostPillText = document.getElementById('stageHostPillText');
+      const hostPill = document.getElementById('hostPill');
+      const hostStateTag = document.getElementById('hostStateTag');
       if (state.host === 'local') {
-        hostPill.className = 'badge';
-        hostPillText.textContent = t('本机', 'Local');
-      } else if (!state.sshConnected) {
-        hostPill.className = 'badge danger';
-        hostPillText.textContent = t('SSH 断线 · 重连中', 'SSH Reconnecting');
+        hostPill.className = 'host-pill local';
+        hostStateTag.textContent = t('本机', 'Local');
+      } else if (state.sshConnected) {
+        hostPill.className = 'host-pill connected';
+        hostStateTag.textContent = t('已连接', 'Connected');
       } else {
-        hostPill.className = 'badge remote';
-        hostPillText.textContent = state.host === 'ssh-jump' ? 'ssh:prod-bastion (ProxyJump)' : 'ssh:gpu-dev-01';
+        hostPill.className = 'host-pill disconnected';
+        hostStateTag.textContent = t('已断开', 'Disconnected');
       }
 
       document.getElementById('toggleDrawerBtn').textContent = state.drawerOpen ? t('收起右侧抽屉', 'Hide Drawer') : t('展开工作抽屉', 'Show Drawer');
@@ -1520,6 +1727,10 @@
             <button class="launcher-card" onclick="setScene('ssh')">
               <div class="launcher-left"><span>⇄</span><div><div><strong>${t('SSH 连接与保活终端 (PTY)','SSH Connections & Live PTY')}</strong></div><div class="launcher-sub">${t('单隧道 0600 UDS、ProxyJump、断线保活 PTY、LSP 诊断','Single-tunnel UDS, ProxyJump, surviving PTY & LSP')}</div></div></div>
               <span class="kbd">⌃⌥T</span>
+            </button>
+            <button class="launcher-card" onclick="openRightTab('sftp')">
+              <div class="launcher-left"><span>⇅</span><div><div><strong>${t('远程文件树传输 (SFTP / harnixd 流)','Remote File Transfer (SFTP)')}</strong></div><div class="launcher-sub">${t('远端/本机双目录树、分片续传、SHA-256 原子校验（D21 无明文 FTP）','Dual directory trees, resumable chunks & SHA-256 verify')}</div></div></div>
+              <span class="kbd">⌃⌥F</span>
             </button>
             <button class="launcher-card" onclick="openRightTab('search')">
               <div class="launcher-left"><span>🔍</span><div><div><strong>${t('全文检索 (ripgrep)','Full-Text Search (ripgrep)')}</strong></div><div class="launcher-sub">${t('10 万行仓库 P95 47.5ms，直达行列','100k-line repo search in ~47ms')}</div></div></div>
@@ -1670,6 +1881,7 @@
                   </div>
                 </div>
                 <div style="display:flex;gap:6px">
+                  <button class="btn-outline" onclick="openRightTab('sftp')">${t('文件传输','SFTP')}</button>
                   <button class="btn-outline" onclick="state.sshConnected=!state.sshConnected;renderAll()">
                     ${state.sshConnected ? t('模拟断线 (SIGKILL)','Simulate Drop') : t('重连恢复','Reconnect')}
                   </button>
@@ -1715,6 +1927,96 @@
                   <div>#0042  [implementer] proc.exec  cargo test --workspace  bwrap=OK  42ms</div>
                   <div>#0043  [checkpoint]  OS Keychain 链头签名归档（防止审计尾部截断）</div>
                 `}
+              </div>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (state.activeDrawerTab === 'sftp') {
+        const fq = state.sftpRemoteFilter.trim().toLowerCase();
+        const remoteList = remoteTransferFiles.filter(f => f.name.toLowerCase().includes(fq));
+        content.innerHTML = `
+          <div class="sftp-view">
+            <div class="sftp-bar">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong>${t('远程文件树传输','Remote File Transfer')}</strong>
+                <button class="btn-outline" style="${state.sftpMode==='harnixd'?'border-color:var(--signal-remote);color:var(--signal-remote)':''}" onclick="state.sftpMode='harnixd';renderDrawer()">
+                  ${t('harnixd 统一传输流 (推荐·审计)','harnixd Stream (Audited)')}
+                </button>
+                <button class="btn-outline" style="${state.sftpMode==='pure-sftp'?'border-color:var(--signal-advisor);color:var(--signal-advisor)':''}" onclick="state.sftpMode='pure-sftp';renderDrawer()">
+                  ${t('纯 SSH SFTP 模式 (非工作区)','Pure SSH SFTP')}
+                </button>
+              </div>
+              <div style="display:flex;gap:6px">
+                <button class="btn-outline" onclick="state.sftpLocalOpen=!state.sftpLocalOpen;renderDrawer()">${state.sftpLocalOpen ? t('折叠本机目录','Hide Local') : t('展开本机目录','Show Local')}</button>
+              </div>
+            </div>
+
+            ${state.sftpMode === 'pure-sftp' ? `<div class="banner-slot visible advisor"><div>${t('当前为纯 SSH SFTP 工具模式（FR-G9）：不经过工作区策略与 Agent 权限，仅按 SSH 账号权限直接传输。','Pure SSH SFTP tool mode (FR-G9): non-workspace direct transfer.')}</div></div>` : ''}
+
+            <div class="sftp-split">
+              <div class="sftp-pane ${state.sftpLocalOpen ? '' : 'collapsed'}">
+                <div class="sftp-pane-head">
+                  <span class="mono"><strong>${t('本机','Local')}</strong> ~/ws/harnix</span>
+                  <span class="badge">${localTransferFiles.length}</span>
+                </div>
+                <div class="sftp-list">
+                  ${localTransferFiles.map(f => `
+                    <div class="sftp-row">
+                      <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                        <div class="mono">${f.name}</div>
+                        <div style="font-size:10px;color:var(--fg-muted)">${f.size}</div>
+                      </div>
+                      <button class="btn-outline" onclick="enqueueTransfer('up','${f.name}','${f.size}')">${t('↑ 上传','↑ Upload')}</button>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div class="sftp-pane">
+                <div class="sftp-pane-head">
+                  <span class="mono"><strong>${state.host === 'local' ? 'local' : 'gpu-dev-01'}</strong> ~/harnix</span>
+                  <input class="tree-filter-input" style="width:130px" id="sftpFilterInp" value="${state.sftpRemoteFilter}" placeholder="${t('过滤远端文件...','Filter remote...')}" oninput="state.sftpRemoteFilter=this.value;renderDrawer();const el=document.getElementById('sftpFilterInp');el.focus();el.setSelectionRange(el.value.length,el.value.length);" />
+                </div>
+                <div class="sftp-list">
+                  ${remoteList.map(f => `
+                    <div class="sftp-row">
+                      <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                        <div class="mono">${f.name}</div>
+                        <div class="mono" style="font-size:10px;color:var(--fg-muted)">${f.mode} · ${f.size}</div>
+                      </div>
+                      <button class="btn-outline" onclick="enqueueTransfer('down','${f.name}','${f.size}')">${t('↓ 下载','↓ Download')}</button>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+
+            <div class="sftp-queue">
+              <div class="sftp-pane-head">
+                <strong>${t('传输队列（FR-G9/G11 分片续传 + SHA-256 原子落盘）','Transfer Queue (Resumable + SHA-256)')}</strong>
+                <span class="mono" style="color:var(--fg-muted)">${state.sftpQueue.length} items</span>
+              </div>
+              <div class="sftp-queue-list">
+                ${state.sftpQueue.map(q => `
+                  <div class="queue-item">
+                    <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                      <span class="badge ${q.status==='done'?'safe':(q.status==='paused'?'advisor':'remote')}">${q.dir==='up'?'↑':'↓'} ${q.status==='done'?t('完成','Done'):q.status==='paused'?t('已暂停','Paused'):t('传输中','Active')}</span>
+                      <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${q.name}</span>
+                      <span class="mono" style="color:var(--fg-muted)">${q.size}</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                      ${q.status === 'done'
+                        ? `<span class="mono" style="color:var(--signal-safe)">✓ ${q.sha} 原子落盘</span>`
+                        : `<div class="progress-track"><div class="progress-fill" style="width:${q.pct}%"></div></div>
+                           <button class="btn-outline" onclick="toggleTransferPause(${q.id})">${q.status==='paused'?t('续传','Resume'):t('暂停','Pause')}</button>
+                           <button class="btn-outline" onclick="finishTransfer(${q.id})">${t('完成','Finish')}</button>
+                           <button class="btn-outline" onclick="cancelTransfer(${q.id})">${t('取消','Cancel')}</button>`}
+                    </div>
+                  </div>
+                `).join('')}
               </div>
             </div>
           </div>
