@@ -17,7 +17,7 @@
 ## 动手之前先看什么
 
 - 总规格索引：`docs/requirements.md`。全部已确认的决策（D01-D69）在 `docs/decisions.md`，功能需求按模块在 `docs/requirements/`，技术机制在 `docs/design/`。改了哪条决策，就回头查对应模块有没有跟着改。
-- M-1a 的预注册：`docs/spikes/M-1a-preregistration.md`，已冻结 v1.1。Track 0 正式测量在等测试主机或本地轻量 VM，当前只有经验值（见 `docs/spikes/track0-report.md`）。
+- M-1a 裁决：`docs/adr/0001-d01-product-form.md`（已签批，保留自研 `rune` + `harnixd` 路线；预注册规范见 `docs/spikes/M-1a-preregistration.md` v1.1）。UI 骨架见 `docs/design/ui-architecture.md`。
 - 做实验验证的代码放在 `experiments/` 目录，不要直接塞进 workspace 的 crate。经过裁决批准复用之后，才搬进正式代码。
 
 ## 怎么验证改动
@@ -35,4 +35,4 @@ cargo test --workspace --all-features
 - 业务、核心与协议 crate 保持 `unsafe_code = forbid`，不要关，也不要想办法绕过它；后续 OS 沙箱/PTY 等底层系统调用若必须用 `unsafe`，单独收进极薄的平台封装 crate 并单列代码审查清单（D57 补注）。
 - 所有 crate 都写了 `publish = false`，不往 crates.io 发东西（D64）。要改，先改规格。
 - 提交时带上签名：`git commit -s`。要求见 `CONTRIBUTING.md`。
-- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。当前在 M-1a 预注册阶段。
+- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a 已完成并签批 ADR 0001（`docs/adr/0001-d01-product-form.md`），当前处于 M0 前的 UI 骨架定稿阶段。

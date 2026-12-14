@@ -29,6 +29,8 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | `docs/design/remote.md` | SSH 传输底座与通道映射 |
 | `docs/design/security-and-ops.md` | 安全机制索引、仓库运维基线、发布账号规则 |
 | `docs/design/reuse-research.md` | opencode-rune 参照与复用调研 |
+| `docs/design/ui-architecture.md` | 桌面与轻量模式 UI 骨架、设计 Token、焦点路由与安全信号落点 |
+| `docs/design/ui-prototype.html` | 可离线打开的交互式 HTML UI 原型（5 个核心场景 + 暗/亮色 + 中英文切换） |
 
 ## 旧章节去哪了
 

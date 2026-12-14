@@ -3,7 +3,7 @@
 | 项 | 值 |
 | --- | --- |
 | 日期 | 2026-12-14 |
-| 状态 | **待所有者签批（签批后正式关闭 M-1a，进入 M0 架构地基）** |
+| 状态 | **已签批（2026-12-14 所有者确认，M-1a 正式关闭；按所有者决定先完成轻量 UI 原型确认后再启动 M0）** |
 | 依据 | [requirements.md](file:///Users/xdo/ws/harnix/docs/requirements.md)、[decisions.md](file:///Users/xdo/ws/harnix/docs/decisions.md)（D01 / D10 / D40 / D43 / D57 / D59 / D62 / D68 / D69）、[M-1a-preregistration.md](file:///Users/xdo/ws/harnix/docs/spikes/M-1a-preregistration.md) v1.1 |
 
 ---

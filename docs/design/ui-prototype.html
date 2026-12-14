@@ -1,0 +1,1646 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harnix UI 原型预览 · 精密冷石板工业风</title>
+  <style>
+    :root,
+    [data-theme="dark"] {
+      --bg-canvas: #111317;
+      --bg-panel: #16191F;
+      --bg-elevated: #1D212A;
+      --bg-overlay: #222733;
+      --border-subtle: #262B36;
+      --border-strong: #343B4A;
+      --fg-primary: #E6EAF2;
+      --fg-secondary: #9AA4B5;
+      --fg-muted: #667085;
+      --accent-primary: #4C9AFF;
+      --accent-soft: rgba(76, 154, 255, 0.14);
+      --signal-remote: #2DD4BF;
+      --signal-remote-soft: rgba(45, 212, 191, 0.13);
+      --signal-advisor: #F5A524;
+      --signal-advisor-soft: rgba(245, 165, 36, 0.14);
+      --signal-danger: #F25F5C;
+      --signal-danger-soft: rgba(242, 95, 92, 0.14);
+      --signal-safe: #3ECF8E;
+      --signal-safe-soft: rgba(62, 207, 142, 0.12);
+      --syntax-kw: #7AA2F7;
+      --syntax-type: #2DD4BF;
+      --syntax-str: #9ECE6A;
+      --syntax-fn: #BB9AF7;
+      --syntax-num: #F5A524;
+      --syntax-cmt: #667085;
+      --shadow-overlay: 0 12px 32px rgba(0, 0, 0, 0.48);
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #FFFFFF;
+      --bg-panel: #F6F7F9;
+      --bg-elevated: #ECEFF4;
+      --bg-overlay: #FFFFFF;
+      --border-subtle: #E2E6EE;
+      --border-strong: #CBD2DF;
+      --fg-primary: #141820;
+      --fg-secondary: #556070;
+      --fg-muted: #8A94A6;
+      --accent-primary: #2563EB;
+      --accent-soft: rgba(37, 99, 235, 0.11);
+      --signal-remote: #0D9488;
+      --signal-remote-soft: rgba(13, 148, 136, 0.11);
+      --signal-advisor: #D97706;
+      --signal-advisor-soft: rgba(217, 119, 6, 0.12);
+      --signal-danger: #DC2626;
+      --signal-danger-soft: rgba(220, 38, 38, 0.11);
+      --signal-safe: #16A34A;
+      --signal-safe-soft: rgba(22, 163, 74, 0.10);
+      --syntax-kw: #2563EB;
+      --syntax-type: #0D9488;
+      --syntax-str: #15803D;
+      --syntax-fn: #7C3AED;
+      --syntax-num: #B45309;
+      --syntax-cmt: #8A94A6;
+      --shadow-overlay: 0 12px 32px rgba(15, 23, 42, 0.14);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-canvas);
+      color: var(--fg-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+      font-size: 12px;
+      line-height: 18px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, "Cascadia Mono", monospace;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      cursor: pointer;
+      padding: 2px 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+    }
+
+    button:hover {
+      background: var(--bg-elevated);
+    }
+
+    .app-root {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* ── 原型预览控制条（仅用于审阅交互原型） ── */
+    .demo-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 10px;
+      background: var(--bg-overlay);
+      border-bottom: 1px solid var(--border-strong);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    .demo-bar.hidden {
+      display: none;
+    }
+
+    .demo-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .demo-tag {
+      color: var(--fg-muted);
+      font-weight: 600;
+      margin-right: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .demo-pill {
+      padding: 2px 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      color: var(--fg-secondary);
+      border-radius: 4px;
+      font-size: 11px;
+    }
+
+    .demo-pill.active {
+      border-color: var(--accent-primary);
+      background: var(--accent-soft);
+      color: var(--fg-primary);
+      font-weight: 600;
+    }
+
+    /* ── 32px 顶栏 ── */
+    .topbar {
+      height: 32px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 8px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      font-size: 12px;
+      color: var(--fg-primary);
+      padding: 0 4px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--fg-secondary);
+      white-space: nowrap;
+    }
+
+    .badge.remote {
+      border-color: rgba(45, 212, 191, 0.35);
+      background: var(--signal-remote-soft);
+      color: var(--signal-remote);
+    }
+
+    .badge.danger {
+      border-color: rgba(242, 95, 92, 0.45);
+      background: var(--signal-danger-soft);
+      color: var(--signal-danger);
+    }
+
+    .badge.advisor {
+      border-color: rgba(245, 165, 36, 0.42);
+      background: var(--signal-advisor-soft);
+      color: var(--signal-advisor);
+    }
+
+    .badge.safe {
+      border-color: rgba(62, 207, 142, 0.35);
+      background: var(--signal-safe-soft);
+      color: var(--signal-safe);
+    }
+
+    .badge.accent {
+      border-color: rgba(76, 154, 255, 0.35);
+      background: var(--accent-soft);
+      color: var(--accent-primary);
+    }
+
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .quick-open {
+      flex: 1;
+      max-width: 420px;
+      min-width: 180px;
+      height: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      color: var(--fg-muted);
+      font-size: 11px;
+    }
+
+    .quick-open:hover {
+      border-color: var(--border-strong);
+      color: var(--fg-secondary);
+    }
+
+    .kbd {
+      font-size: 10px;
+      padding: 0 4px;
+      border-radius: 3px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      color: var(--fg-muted);
+    }
+
+    .icon-btn {
+      height: 22px;
+      padding: 0 7px;
+      font-size: 11px;
+      border: 1px solid var(--border-subtle);
+      background: transparent;
+      color: var(--fg-secondary);
+    }
+
+    .icon-btn.active {
+      background: var(--bg-elevated);
+      border-color: var(--border-strong);
+      color: var(--fg-primary);
+    }
+
+    .primary-btn {
+      background: var(--accent-primary);
+      color: #ffffff;
+      border-color: var(--accent-primary);
+      font-weight: 600;
+    }
+
+    .primary-btn:hover {
+      opacity: 0.92;
+      background: var(--accent-primary);
+    }
+
+    /* ── 主工作区体 ── */
+    .workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    /* 36px 活动条 */
+    .activity-bar {
+      width: 36px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 6px 0;
+      gap: 4px;
+    }
+
+    .activity-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      justify-content: center;
+      color: var(--fg-muted);
+      border-radius: 4px;
+      border: 1px solid transparent;
+      font-size: 13px;
+    }
+
+    .activity-btn.active {
+      color: var(--fg-primary);
+      background: var(--bg-elevated);
+      border-color: var(--border-subtle);
+      box-shadow: inset 2px 0 0 var(--accent-primary);
+    }
+
+    /* 240px 左侧栏 */
+    .sidebar {
+      width: 240px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sidebar.collapsed,
+    .activity-bar.hidden,
+    .agent-pane.collapsed,
+    .bottom-drawer.collapsed {
+      display: none;
+    }
+
+    .pane-header {
+      height: 28px;
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--fg-secondary);
+      flex-shrink: 0;
+    }
+
+    .pane-body {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 6px 0;
+    }
+
+    .tree-item {
+      height: 24px;
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      color: var(--fg-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .tree-item:hover {
+      background: var(--bg-elevated);
+      color: var(--fg-primary);
+    }
+
+    .tree-item.active {
+      background: var(--accent-soft);
+      color: var(--fg-primary);
+    }
+
+    .tree-item .indent-1 { padding-left: 12px; }
+    .tree-item .indent-2 { padding-left: 24px; }
+
+    .git-m { color: var(--signal-advisor); font-weight: 600; font-size: 11px; }
+    .git-a { color: var(--signal-safe); font-weight: 600; font-size: 11px; }
+    .git-warn { color: var(--signal-danger); font-weight: 600; font-size: 11px; }
+
+    /* 中央编辑柱 */
+    .center-col {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-canvas);
+    }
+
+    /* 30px 标签栏 */
+    .tab-bar {
+      height: 30px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      padding-right: 8px;
+    }
+
+    .tab-list {
+      display: flex;
+      align-items: stretch;
+      height: 100%;
+      overflow-x: auto;
+    }
+
+    .tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 12px;
+      height: 100%;
+      border-right: 1px solid var(--border-subtle);
+      color: var(--fg-secondary);
+      cursor: pointer;
+      white-space: nowrap;
+      font-size: 12px;
+      background: var(--bg-panel);
+    }
+
+    .tab.active {
+      background: var(--bg-canvas);
+      color: var(--fg-primary);
+      box-shadow: inset 0 2px 0 var(--accent-primary);
+    }
+
+    .tab-dirty {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--signal-advisor);
+    }
+
+    .tab-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .seg-btn {
+      padding: 2px 7px;
+      font-size: 11px;
+      border: 1px solid var(--border-subtle);
+      color: var(--fg-secondary);
+      background: var(--bg-elevated);
+    }
+
+    .seg-btn.active {
+      border-color: var(--accent-primary);
+      background: var(--accent-soft);
+      color: var(--fg-primary);
+      font-weight: 600;
+    }
+
+    /* 唯一顶部横幅槽 */
+    .banner-slot {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .banner-slot.visible {
+      display: flex;
+    }
+
+    .banner-slot.advisor {
+      background: var(--signal-advisor-soft);
+      border-bottom-color: rgba(245, 165, 36, 0.35);
+    }
+
+    .banner-slot.danger {
+      background: var(--signal-danger-soft);
+      border-bottom-color: rgba(242, 95, 92, 0.45);
+    }
+
+    .banner-slot.safe {
+      background: var(--signal-safe-soft);
+      border-bottom-color: rgba(62, 207, 142, 0.35);
+    }
+
+    .banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn-outline {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-panel);
+      color: var(--fg-primary);
+      padding: 3px 9px;
+      font-size: 11px;
+    }
+
+    .btn-danger {
+      border: 1px solid rgba(242, 95, 92, 0.55);
+      background: var(--signal-danger);
+      color: #ffffff;
+      padding: 3px 9px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .btn-safe {
+      border: 1px solid rgba(62, 207, 142, 0.55);
+      background: var(--signal-safe);
+      color: #0b1410;
+      padding: 3px 9px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    /* 编辑视口 / Diff / Markdown 预览 */
+    .editor-viewport {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      background: var(--bg-canvas);
+      position: relative;
+    }
+
+    .code-view {
+      padding: 8px 0;
+      font-size: 13px;
+      line-height: 22px;
+    }
+
+    .code-line {
+      display: flex;
+      align-items: center;
+      padding: 0 12px;
+      min-height: 22px;
+      white-space: pre;
+    }
+
+    .code-line.current {
+      background: rgba(76, 154, 255, 0.08);
+    }
+
+    .code-line.diff-add {
+      background: var(--signal-safe-soft);
+      box-shadow: inset 3px 0 0 var(--signal-safe);
+    }
+
+    .code-line.diff-del {
+      background: var(--signal-danger-soft);
+      box-shadow: inset 3px 0 0 var(--signal-danger);
+    }
+
+    .ln {
+      width: 44px;
+      flex-shrink: 0;
+      text-align: right;
+      padding-right: 16px;
+      color: var(--fg-muted);
+      user-select: none;
+    }
+
+    .kw { color: var(--syntax-kw); }
+    .ty { color: var(--syntax-type); }
+    .st { color: var(--syntax-str); }
+    .fn { color: var(--syntax-fn); }
+    .nm { color: var(--syntax-num); }
+    .cm { color: var(--syntax-cmt); }
+
+    .caret-bar {
+      display: inline-block;
+      width: 2px;
+      height: 15px;
+      background: var(--accent-primary);
+      vertical-align: middle;
+      margin-left: 1px;
+    }
+
+    .diff-split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      height: 100%;
+    }
+
+    .diff-col {
+      overflow: auto;
+      border-right: 1px solid var(--border-subtle);
+      padding: 8px 0;
+      font-size: 13px;
+      line-height: 22px;
+    }
+
+    .diff-col:last-child {
+      border-right: none;
+    }
+
+    .diff-col-title {
+      padding: 4px 12px;
+      font-size: 11px;
+      color: var(--fg-muted);
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+    }
+
+    .md-preview {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 24px 32px;
+      line-height: 1.65;
+      color: var(--fg-primary);
+    }
+
+    .md-preview h1 {
+      font-size: 20px;
+      margin: 0 0 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .md-preview h2 {
+      font-size: 15px;
+      margin: 20px 0 8px;
+      color: var(--fg-primary);
+    }
+
+    .md-preview p, .md-preview li {
+      font-size: 13px;
+      color: var(--fg-secondary);
+    }
+
+    .md-preview pre {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 12px;
+      overflow-x: auto;
+      color: var(--fg-primary);
+    }
+
+    /* 200px 底部抽屉 */
+    .bottom-drawer {
+      height: 185px;
+      flex-shrink: 0;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .drawer-tabs {
+      height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .drawer-tab-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .drawer-tab {
+      font-size: 11px;
+      padding: 2px 8px;
+      color: var(--fg-secondary);
+      border-radius: 4px;
+    }
+
+    .drawer-tab.active {
+      background: var(--bg-elevated);
+      color: var(--fg-primary);
+      font-weight: 600;
+    }
+
+    .drawer-body {
+      flex: 1;
+      overflow: auto;
+      padding: 8px 12px;
+      font-size: 12px;
+      line-height: 19px;
+      background: var(--bg-canvas);
+    }
+
+    /* 360px 右侧 Agent 栏 */
+    .agent-pane {
+      width: 360px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .agent-controls {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .agent-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    select {
+      background: var(--bg-elevated);
+      color: var(--fg-primary);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      padding: 2px 6px;
+      font-size: 11px;
+    }
+
+    .budget-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--fg-muted);
+    }
+
+    .budget-bar {
+      flex: 1;
+      height: 5px;
+      border-radius: 3px;
+      background: var(--bg-elevated);
+      overflow: hidden;
+    }
+
+    .budget-fill {
+      width: 42%;
+      height: 100%;
+      background: var(--accent-primary);
+    }
+
+    .agent-stream {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .msg-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--fg-muted);
+      margin-bottom: 4px;
+    }
+
+    .tool-card {
+      border-left: 3px solid var(--signal-safe);
+      background: var(--bg-canvas);
+      border-top: 1px solid var(--border-subtle);
+      border-right: 1px solid var(--border-subtle);
+      border-bottom: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      padding: 6px 8px;
+      margin-top: 6px;
+      font-size: 11px;
+    }
+
+    /* 置顶审批确认条 */
+    .approval-bar {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      margin: 0 10px 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--signal-advisor-soft);
+      border: 1px solid rgba(245, 165, 36, 0.5);
+      flex-shrink: 0;
+    }
+
+    .approval-bar.visible {
+      display: flex;
+    }
+
+    .approval-bar.high-risk {
+      background: var(--signal-danger-soft);
+      border-color: rgba(242, 95, 92, 0.6);
+    }
+
+    .agent-input-wrap {
+      padding: 0 10px 10px;
+      flex-shrink: 0;
+    }
+
+    .agent-input-box {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .agent-textarea {
+      width: 100%;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--fg-primary);
+      font: inherit;
+      resize: none;
+      min-height: 38px;
+    }
+
+    /* 24px 状态栏 */
+    .statusbar {
+      height: 24px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-subtle);
+      font-size: 11px;
+      color: var(--fg-secondary);
+    }
+
+    .status-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      white-space: nowrap;
+    }
+
+    /* 命令面板浮层 */
+    .palette-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.42);
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: 72px;
+      z-index: 40;
+    }
+
+    .palette-backdrop.open {
+      display: flex;
+    }
+
+    .palette-modal {
+      width: 520px;
+      max-width: 92vw;
+      background: var(--bg-overlay);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      box-shadow: var(--shadow-overlay);
+      overflow: hidden;
+    }
+
+    .palette-input {
+      width: 100%;
+      padding: 10px 14px;
+      border: none;
+      border-bottom: 1px solid var(--border-subtle);
+      background: transparent;
+      color: var(--fg-primary);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .palette-list {
+      max-height: 260px;
+      overflow: auto;
+      padding: 4px;
+    }
+
+    .palette-item {
+      padding: 6px 10px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+    }
+
+    .palette-item:hover, .palette-item.active {
+      background: var(--accent-soft);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-root">
+    <!-- 顶部原型场景控制条 -->
+    <div class="demo-bar" id="demoBar">
+      <div class="demo-group">
+        <span class="demo-tag" id="demoLabel">原型场景</span>
+        <button class="demo-pill active" data-scene="full" onclick="setScene('full')">1. 完整工作台 · 远端 SSH</button>
+        <button class="demo-pill" data-scene="approval" onclick="setScene('approval')">2. Agent 审批 + Diff</button>
+        <button class="demo-pill" data-scene="lite" onclick="setScene('lite')">3. 轻量模式 (D69)</button>
+        <button class="demo-pill" data-scene="conflict" onclick="setScene('conflict')">4. 外部文件冲突 (FR-A18)</button>
+        <button class="demo-pill" data-scene="reconnect" onclick="setScene('reconnect')">5. SSH 断线重连 (FR-A5)</button>
+      </div>
+      <div class="demo-group">
+        <button class="demo-pill" id="themeBtn" onclick="toggleTheme()">切换亮色</button>
+        <button class="demo-pill" id="langBtn" onclick="toggleLang()">EN</button>
+        <button class="demo-pill" onclick="document.getElementById('demoBar').classList.add('hidden')">隐藏控制条</button>
+      </div>
+    </div>
+
+    <!-- 32px 顶栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark">HARNIX</span>
+        <span class="badge remote" id="hostBadge">
+          <span class="dot"></span>
+          <span id="hostBadgeText">ssh:gpu-dev-01 · UDS 0600</span>
+        </span>
+        <span class="badge accent" id="leaseBadge">控制权: 可写</span>
+      </div>
+
+      <button class="quick-open" onclick="openPalette()">
+        <span id="quickOpenText">搜索文件或输入命令 (opencode-search)...</span>
+        <span class="kbd">⌘K</span>
+      </button>
+
+      <div class="topbar-right">
+        <button class="icon-btn active" id="btnToggleLeft" onclick="togglePane('left')">左栏</button>
+        <button class="icon-btn active" id="btnToggleBottom" onclick="togglePane('bottom')">底抽屉</button>
+        <button class="icon-btn active" id="btnToggleAgent" onclick="togglePane('agent')">Agent</button>
+        <span class="badge" id="egressBadge">出端: 本地端点</span>
+        <span class="badge safe" id="sandboxBadge">沙箱: bwrap 正常</span>
+        <button class="primary-btn" id="litePromoteBtn" style="display:none" onclick="setScene('full')">存盘切入完整模式</button>
+      </div>
+    </header>
+
+    <!-- 主工作区 -->
+    <div class="workspace">
+      <!-- 36px 活动条 -->
+      <nav class="activity-bar" id="activityBar" aria-label="Primary Views">
+        <button class="activity-btn active" data-side="files" title="文件树" onclick="setSideTab('files')">📁</button>
+        <button class="activity-btn" data-side="search" title="全文搜索 (ripgrep)" onclick="setSideTab('search')">🔍</button>
+        <button class="activity-btn" data-side="git" title="Git 变更" onclick="setSideTab('git')">⌥</button>
+      </nav>
+
+      <!-- 240px 左侧栏 -->
+      <aside class="sidebar" id="sidebar">
+        <div class="pane-header">
+          <span id="sidebarTitle">工作区 · harnix</span>
+          <span class="mono" style="font-size:10px;color:var(--fg-muted)" id="sidebarMeta">3 目录</span>
+        </div>
+        <div class="pane-body" id="sidebarBody"></div>
+      </aside>
+
+      <!-- 中央编辑 + 底部抽屉 -->
+      <main class="center-col">
+        <div class="tab-bar">
+          <div class="tab-list" id="tabList"></div>
+          <div class="tab-actions" id="tabActions"></div>
+        </div>
+
+        <div class="banner-slot" id="bannerSlot"></div>
+
+        <div class="editor-viewport" id="editorViewport"></div>
+
+        <!-- 底部抽屉 -->
+        <section class="bottom-drawer" id="bottomDrawer">
+          <div class="drawer-tabs">
+            <div class="drawer-tab-group">
+              <button class="drawer-tab active" data-drawer="pty" onclick="setDrawerTab('pty')" id="tabPty">终端 (PTY)</button>
+              <button class="drawer-tab" data-drawer="diag" onclick="setDrawerTab('diag')" id="tabDiag">诊断 (LSP)</button>
+              <button class="drawer-tab" data-drawer="audit" onclick="setDrawerTab('audit')" id="tabAudit">审计流水 (D61)</button>
+            </div>
+            <span class="badge remote" id="ptyAliveBadge" style="height:18px;font-size:10px">harnixd 托管 · 断线保活 pts/1</span>
+          </div>
+          <div class="drawer-body mono" id="drawerBody"></div>
+        </section>
+      </main>
+
+      <!-- 360px 右侧 Agent 栏 -->
+      <aside class="agent-pane" id="agentPane">
+        <div class="pane-header">
+          <span id="agentTitle">Agent 协作台</span>
+          <div style="display:flex;gap:4px">
+            <button class="seg-btn active" id="modeAdvisorBtn" onclick="setAgentMode('advisor')">顾问</button>
+            <button class="seg-btn" id="modeExecBtn" onclick="setAgentMode('exec')">执行</button>
+          </div>
+        </div>
+
+        <div class="agent-controls">
+          <div class="agent-row">
+            <label style="color:var(--fg-muted);font-size:11px" id="roleLabel">角色模板</label>
+            <select id="roleSelect" onchange="onRoleChange()">
+              <option value="implementer">implementer（落地）</option>
+              <option value="designer">designer（方案）</option>
+              <option value="diagnoser">diagnoser（排障）</option>
+              <option value="fixer">fixer（修复）</option>
+              <option value="reviewer">reviewer（审查）</option>
+            </select>
+            <span class="badge" id="modelChainBadge" style="height:20px;font-size:10px">角色覆盖 · gpt-5.2</span>
+          </div>
+          <div class="budget-wrap">
+            <span id="budgetLabel">上下文预算 42%</span>
+            <div class="budget-bar"><div class="budget-fill"></div></div>
+            <span class="mono">54k / 128k</span>
+          </div>
+        </div>
+
+        <div class="agent-stream" id="agentStream"></div>
+
+        <!-- 独立置顶审批确认条 -->
+        <div class="approval-bar" id="approvalBar"></div>
+
+        <div class="agent-input-wrap">
+          <div class="agent-input-box">
+            <textarea class="agent-textarea" id="agentInput" placeholder="以顾问模式向 implementer 下指令（产补丁由你确认）..."></textarea>
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span style="font-size:10px;color:var(--fg-muted)" id="inputHint">沙箱执行 · 需确认才写工作区</span>
+              <button class="primary-btn" onclick="sendDemoPrompt()" id="sendBtn">发送</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- 24px 底部状态栏 -->
+    <footer class="statusbar">
+      <div class="status-group">
+        <span class="mono" id="statusTunnel">SSH 单隧道 · yamux 3 流</span>
+        <span id="statusBranch">main (+2/-0)</span>
+        <span id="statusToast" style="color:var(--signal-safe)"></span>
+      </div>
+      <div class="status-group mono">
+        <span id="statusCursor">Ln 14, Col 28 (UTF-16)</span>
+        <span id="statusEnc">UTF-8 · LF</span>
+        <span id="statusMem">本体 111 MiB | RA 210 MiB</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ⌘K 命令面板 -->
+  <div class="palette-backdrop" id="paletteBackdrop" onclick="if(event.target===this)closePalette()">
+    <div class="palette-modal">
+      <input class="palette-input" id="paletteInput" placeholder="输入文件名或命令，如 protocol / diff / lite..." oninput="renderPalette()" />
+      <div class="palette-list" id="paletteList"></div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      scene: 'full',
+      theme: 'dark',
+      lang: 'zh',
+      sideTab: 'files',
+      drawerTab: 'pty',
+      activeFile: 'protocol.rs',
+      mdView: 'preview',
+      diffLayout: 'split',
+      agentMode: 'advisor',
+      role: 'implementer',
+      leftOpen: true,
+      bottomOpen: true,
+      agentOpen: true,
+      approvalState: 'pending',
+      conflictResolved: false,
+      reconnected: false
+    };
+
+    const roleModels = {
+      implementer: { chain: '角色覆盖 · claude-sonnet', enChain: 'Role · claude-sonnet' },
+      designer: { chain: '项目覆盖 · o3-pro', enChain: 'Project · o3-pro' },
+      diagnoser: { chain: '角色覆盖 · claude-opus', enChain: 'Role · claude-opus' },
+      fixer: { chain: '全局默认 · gpt-5.2', enChain: 'Global · gpt-5.2' },
+      reviewer: { chain: '角色覆盖 · o3-mini', enChain: 'Role · o3-mini' }
+    };
+
+    const paletteEntries = [
+      { title: 'crates/harnix-protocol/src/protocol.rs', tag: 'File · 0.99', action: () => { state.activeFile = 'protocol.rs'; renderAll(); } },
+      { title: 'crates/harnix-core/src/lib.rs', tag: 'File · 0.94', action: () => { state.activeFile = 'lib.rs'; renderAll(); } },
+      { title: 'README.md', tag: 'Markdown · Lite', action: () => { setScene('lite'); } },
+      { title: '切换 Diff 审核场景（人执行触发器警示）', tag: 'Scene', action: () => { setScene('approval'); } },
+      { title: '模拟外部修改冲突保护 (FR-A18)', tag: 'Scene', action: () => { setScene('conflict'); } },
+      { title: '模拟 SSH 断线 30s 保活恢复 (FR-A5)', tag: 'Scene', action: () => { setScene('reconnect'); } },
+      { title: '切换 暗色 / 亮色主题', tag: 'Theme', action: () => { toggleTheme(); } }
+    ];
+
+    function t(zh, en) {
+      return state.lang === 'zh' ? zh : en;
+    }
+
+    function setScene(scene) {
+      state.scene = scene;
+      state.approvalState = 'pending';
+      state.conflictResolved = false;
+      state.reconnected = false;
+
+      if (scene === 'lite') {
+        state.activeFile = 'README.md';
+        state.mdView = 'preview';
+        state.leftOpen = true;
+        state.bottomOpen = false;
+        state.agentOpen = false;
+      } else if (scene === 'approval') {
+        state.activeFile = 'pre-push';
+        state.leftOpen = true;
+        state.bottomOpen = true;
+        state.agentOpen = true;
+      } else if (scene === 'conflict') {
+        state.activeFile = 'protocol.rs';
+        state.leftOpen = true;
+        state.bottomOpen = true;
+        state.agentOpen = true;
+      } else if (scene === 'reconnect') {
+        state.activeFile = 'protocol.rs';
+        state.leftOpen = true;
+        state.bottomOpen = true;
+        state.agentOpen = true;
+        state.drawerTab = 'pty';
+      } else {
+        state.activeFile = 'protocol.rs';
+        state.leftOpen = true;
+        state.bottomOpen = true;
+        state.agentOpen = true;
+      }
+      renderAll();
+    }
+
+    function toggleTheme() {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', state.theme);
+      renderAll();
+    }
+
+    function toggleLang() {
+      state.lang = state.lang === 'zh' ? 'en' : 'zh';
+      renderAll();
+    }
+
+    function togglePane(which) {
+      if (state.scene === 'lite') {
+        if (which === 'left') state.leftOpen = !state.leftOpen;
+        renderAll();
+        return;
+      }
+      if (which === 'left') state.leftOpen = !state.leftOpen;
+      if (which === 'bottom') state.bottomOpen = !state.bottomOpen;
+      if (which === 'agent') state.agentOpen = !state.agentOpen;
+      renderAll();
+    }
+
+    function setSideTab(tab) {
+      if (state.sideTab === tab && state.leftOpen) {
+        state.leftOpen = false;
+      } else {
+        state.sideTab = tab;
+        state.leftOpen = true;
+      }
+      renderAll();
+    }
+
+    function setDrawerTab(tab) {
+      state.drawerTab = tab;
+      state.bottomOpen = true;
+      renderAll();
+    }
+
+    function setAgentMode(mode) {
+      state.agentMode = mode;
+      renderAll();
+    }
+
+    function onRoleChange() {
+      state.role = document.getElementById('roleSelect').value;
+      renderAll();
+    }
+
+    function renderTopbar() {
+      const isLite = state.scene === 'lite';
+      const isDisconnect = state.scene === 'reconnect' && !state.reconnected;
+
+      document.querySelectorAll('.demo-pill[data-scene]').forEach(el => {
+        el.classList.toggle('active', el.dataset.scene === state.scene);
+      });
+
+      document.getElementById('themeBtn').textContent = state.theme === 'dark' ? t('切换亮色', 'Light') : t('切换暗色', 'Dark');
+      document.getElementById('langBtn').textContent = state.lang === 'zh' ? 'EN' : '中文';
+
+      const hostBadge = document.getElementById('hostBadge');
+      const hostText = document.getElementById('hostBadgeText');
+      const leaseBadge = document.getElementById('leaseBadge');
+      const egressBadge = document.getElementById('egressBadge');
+      const sandboxBadge = document.getElementById('sandboxBadge');
+      const promoteBtn = document.getElementById('litePromoteBtn');
+
+      document.getElementById('btnToggleBottom').style.display = isLite ? 'none' : '';
+      document.getElementById('btnToggleAgent').style.display = isLite ? 'none' : '';
+      document.getElementById('btnToggleLeft').textContent = isLite ? t('大纲', 'Outline') : t('左栏', 'Sidebar');
+      document.getElementById('btnToggleLeft').classList.toggle('active', state.leftOpen);
+      document.getElementById('btnToggleBottom').classList.toggle('active', state.bottomOpen);
+      document.getElementById('btnToggleAgent').classList.toggle('active', state.agentOpen);
+
+      if (isLite) {
+        hostBadge.className = 'badge';
+        hostText.textContent = t('轻量模式 · 本地单文件', 'Lite Mode · Local File');
+        leaseBadge.style.display = 'none';
+        egressBadge.style.display = 'none';
+        sandboxBadge.style.display = 'none';
+        promoteBtn.style.display = '';
+        promoteBtn.textContent = t('存盘切入完整模式', 'Promote to Full IDE');
+      } else {
+        leaseBadge.style.display = '';
+        egressBadge.style.display = '';
+        sandboxBadge.style.display = '';
+        promoteBtn.style.display = 'none';
+        if (isDisconnect) {
+          hostBadge.className = 'badge danger';
+          hostText.textContent = t('SSH 断线 · 重连中 (4s)', 'SSH Lost · Reconnecting (4s)');
+          leaseBadge.className = 'badge advisor';
+          leaseBadge.textContent = t('控制权: 暂离缓冲', 'Lease: Buffered');
+        } else {
+          hostBadge.className = 'badge remote';
+          hostText.textContent = 'ssh:gpu-dev-01 · UDS 0600';
+          leaseBadge.className = 'badge accent';
+          leaseBadge.textContent = t('控制权: 可写', 'Lease: Writer');
+        }
+        egressBadge.textContent = t('出端: 本地端点', 'Egress: Local');
+        sandboxBadge.textContent = t('沙箱: bwrap 正常', 'Sandbox: bwrap OK');
+      }
+
+      document.getElementById('quickOpenText').textContent = t('搜索文件或输入命令 (opencode-search)...', 'Search files or commands (opencode-search)...');
+    }
+
+    function renderSidebar() {
+      const isLite = state.scene === 'lite';
+      document.getElementById('activityBar').classList.toggle('hidden', isLite);
+      document.getElementById('sidebar').classList.toggle('collapsed', !state.leftOpen);
+
+      document.querySelectorAll('.activity-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.side === state.sideTab);
+      });
+
+      const title = document.getElementById('sidebarTitle');
+      const meta = document.getElementById('sidebarMeta');
+      const body = document.getElementById('sidebarBody');
+
+      if (isLite) {
+        title.textContent = t('文档大纲', 'Outline');
+        meta.textContent = 'GFM';
+        body.innerHTML = `
+          <div class="tree-item active"><span># Harnix 架构总览</span></div>
+          <div class="tree-item"><span class="indent-1">## 1. 无头 Server 核心</span></div>
+          <div class="tree-item"><span class="indent-1">## 2. 轻量与完整模式</span></div>
+          <div class="tree-item"><span class="indent-1">## 3. 安全与沙箱边界</span></div>
+        `;
+        return;
+      }
+
+      if (state.sideTab === 'files') {
+        title.textContent = t('工作区 · harnix', 'Workspace · harnix');
+        meta.textContent = t('3 目录', '3 dirs');
+        body.innerHTML = `
+          <div class="tree-item"><span>▾ crates/harnix-core/src</span></div>
+          <div class="tree-item ${state.activeFile==='lib.rs'?'active':''}" onclick="state.activeFile='lib.rs';renderAll()">
+            <span class="indent-1">lib.rs</span><span class="git-m">M</span>
+          </div>
+          <div class="tree-item"><span>▾ crates/harnix-protocol/src</span></div>
+          <div class="tree-item ${state.activeFile==='protocol.rs'?'active':''}" onclick="state.activeFile='protocol.rs';renderAll()">
+            <span class="indent-1">protocol.rs</span>${state.scene==='conflict'?'<span class="git-m">!</span>':''}
+          </div>
+          <div class="tree-item ${state.activeFile==='README.md'?'active':''}" onclick="state.activeFile='README.md';renderAll()">
+            <span>README.md</span>
+          </div>
+          <div class="tree-item ${state.activeFile==='pre-push'?'active':''}" onclick="state.activeFile='pre-push';renderAll()">
+            <span>.git/hooks/pre-push</span>${state.scene==='approval'?'<span class="git-warn">⚠</span>':''}
+          </div>
+        `;
+      } else if (state.sideTab === 'search') {
+        title.textContent = t('全文搜索 (ripgrep)', 'Search (ripgrep)');
+        meta.textContent = '47.5ms';
+        body.innerHTML = `
+          <div style="padding:4px 10px 8px">
+            <input style="width:100%;padding:4px 8px;border-radius:4px;border:1px solid var(--border-strong);background:var(--bg-canvas);color:var(--fg-primary);font-size:11px" value="yamux_config" />
+          </div>
+          <div class="tree-item active" onclick="state.activeFile='protocol.rs';renderAll()">
+            <span>protocol.rs:14</span><span class="mono" style="font-size:10px;color:var(--fg-muted)">4096</span>
+          </div>
+          <div class="tree-item" onclick="state.activeFile='lib.rs';renderAll()">
+            <span>lib.rs:28</span><span class="mono" style="font-size:10px;color:var(--fg-muted)">UTF-16</span>
+          </div>
+        `;
+      } else {
+        title.textContent = t('Git 变更', 'Git Changes');
+        meta.textContent = '2';
+        body.innerHTML = `
+          <div class="tree-item active" onclick="state.activeFile='protocol.rs';renderAll()">
+            <span>protocol.rs</span><span class="git-m">M</span>
+          </div>
+          <div class="tree-item" onclick="state.activeFile='pre-push';renderAll()">
+            <span>.git/hooks/pre-push</span><span class="git-warn">! 触发器</span>
+          </div>
+        `;
+      }
+    }
+
+    function renderCenter() {
+      const isLite = state.scene === 'lite';
+      const tabs = isLite
+        ? [{ id: 'README.md', label: 'README.md', dirty: false }]
+        : [
+            { id: 'protocol.rs', label: 'protocol.rs', dirty: state.scene === 'conflict' && !state.conflictResolved, conflict: state.scene === 'conflict' && !state.conflictResolved },
+            { id: 'lib.rs', label: 'lib.rs', dirty: false },
+            ...(state.scene === 'approval' ? [{ id: 'pre-push', label: '.git/hooks/pre-push', dirty: true, danger: true }] : [])
+          ];
+
+      document.getElementById('tabList').innerHTML = tabs.map(tb => `
+        <div class="tab ${state.activeFile === tb.id ? 'active' : ''}" onclick="state.activeFile='${tb.id}';renderAll()">
+          <span>${tb.label}</span>
+          ${tb.dirty ? '<span class="tab-dirty"></span>' : ''}
+          ${tb.conflict ? '<span class="badge advisor" style="height:16px;padding:0 5px;font-size:10px">! 冲突</span>' : ''}
+          ${tb.danger ? '<span class="badge danger" style="height:16px;padding:0 5px;font-size:10px">触发器</span>' : ''}
+        </div>
+      `).join('');
+
+      const tabActions = document.getElementById('tabActions');
+      if (state.activeFile === 'README.md') {
+        tabActions.innerHTML = `
+          <button class="seg-btn ${state.mdView==='preview'?'active':''}" onclick="state.mdView='preview';renderAll()">${t('预览','Preview')}</button>
+          <button class="seg-btn ${state.mdView==='source'?'active':''}" onclick="state.mdView='source';renderAll()">${t('源码','Source')}</button>
+          <button class="seg-btn ${state.mdView==='split'?'active':''}" onclick="state.mdView='split';renderAll()">${t('分屏','Split')}</button>
+        `;
+      } else if (state.scene === 'approval' && state.activeFile === 'pre-push') {
+        tabActions.innerHTML = `
+          <button class="seg-btn ${state.diffLayout==='split'?'active':''}" onclick="state.diffLayout='split';renderAll()">${t('并排 Diff','Split Diff')}</button>
+          <button class="seg-btn ${state.diffLayout==='inline'?'active':''}" onclick="state.diffLayout='inline';renderAll()">${t('行内 Diff','Inline Diff')}</button>
+        `;
+      } else {
+        tabActions.innerHTML = `<span class="badge" style="height:18px;font-size:10px">crop::Rope · O(log N)</span>`;
+      }
+
+      // 横幅槽
+      const banner = document.getElementById('bannerSlot');
+      banner.className = 'banner-slot';
+      banner.innerHTML = '';
+
+      if (state.scene === 'approval') {
+        banner.className = 'banner-slot visible danger';
+        banner.innerHTML = `
+          <div><strong>⚠ ${t('人执行触发器写入警示（NFR-S / F.2 第12条）','Human-Execution Trigger Write Alert')}</strong>：${t('目标文件属于仓库执行钩子 (.git/hooks/pre-push)，不在只读沙箱保护自动覆盖内，请在下方 Diff 逐行核查后再批准。','This hook executes automatically on git push. Review every line before approving.')}</div>
+          <span class="badge danger">hmac:9f3a1c</span>
+        `;
+      } else if (state.scene === 'conflict' && !state.conflictResolved) {
+        banner.className = 'banner-slot visible advisor';
+        banner.innerHTML = `
+          <div><strong>! ${t('外部修改冲突（FR-A18 保护）','External Change Conflict')}</strong>：${t('磁盘内容已被外部进程更新，你的未保存编辑与撤销栈已完整保留。','Disk file changed externally; your dirty buffer and undo stack are preserved.')}</div>
+          <div class="banner-actions">
+            <button class="btn-outline" onclick="state.activeFile='pre-push';renderAll()">${t('查看 Diff','View Diff')}</button>
+            <button class="primary-btn" onclick="state.conflictResolved='overwrite';renderAll()">${t('保留本地覆盖磁盘','Keep Mine & Overwrite')}</button>
+            <button class="btn-outline" onclick="state.conflictResolved='reload';renderAll()">${t('放弃本地并重载','Discard & Reload')}</button>
+          </div>
+        `;
+      } else if (state.scene === 'conflict' && state.conflictResolved) {
+        banner.className = 'banner-slot visible safe';
+        banner.innerHTML = `<div>✓ ${state.conflictResolved === 'overwrite' ? t('已写入磁盘并保留撤销栈','Saved local buffer to disk safely') : t('已按磁盘最新内容重载','Reloaded from disk')}</div>`;
+      } else if (state.scene === 'reconnect' && !state.reconnected) {
+        banner.className = 'banner-slot visible danger';
+        banner.innerHTML = `
+          <div><strong>⚡ ${t('SSH 单隧道暂时断开（FR-A5）','SSH Tunnel Disconnected')}</strong>：${t('<10MB 本地副本仍可零延迟打字（待异步对账 3 ops）；远端 PTY 仍在 harnixd 保持存活。','Local replica remains editable (3 pending ops); remote PTY stays alive inside harnixd.')}</div>
+          <button class="btn-outline" onclick="state.reconnected=true;renderAll()">${t('模拟重连恢复','Simulate Reconnect')}</button>
+        `;
+      } else if (state.scene === 'reconnect' && state.reconnected) {
+        banner.className = 'banner-slot visible safe';
+        banner.innerHTML = `<div>✓ ${t('SSH 隧道已恢复，3 个待对账操作已按版本号幂等同步，PTY pts/1 无缝接回。','SSH reconnected, 3 ops reconciled idempotently, PTY pts/1 reattached.')}</div>`;
+      }
+
+      // 主视口渲染
+      const vp = document.getElementById('editorViewport');
+      if (state.activeFile === 'README.md') {
+        const mdHtml = `
+          <div class="md-preview">
+            <h1>Harnix IDE · 跨平台远程开发环境</h1>
+            <p>以 Rust 实现的无头服务端 <code>harnixd</code> 为核心，桌面端走 <code>rune + crop</code>，业务全走系统 <code>ssh</code> 单隧道 + <code>0600</code> UDS 上的 <code>yamux + protobuf</code>。</p>
+            <h2>1. 无头 Server 核心</h2>
+            <p>断线不丢终端 PTY 与任务态；中小文件（&lt;10MB）客户端本地持有副本并做本地 <code>tree-sitter</code> 高亮。</p>
+            <h2>2. 轻量与完整模式（D69）</h2>
+            <p>双击单文件默认进入轻量模式，冷启动 P95 目标 &lt; 500ms；随时可存盘切入完整模式。</p>
+            <h2>3. 安全与沙箱边界</h2>
+            <pre>bwrap --unshare-user --unshare-net --ro-bind ... cargo test</pre>
+          </div>`;
+        const srcHtml = `
+          <div class="code-view mono">
+            <div class="code-line"><span class="ln">1</span><span class="kw"># Harnix IDE · 跨平台远程开发环境</span></div>
+            <div class="code-line"><span class="ln">2</span></div>
+            <div class="code-line current"><span class="ln">3</span>以 Rust 实现的无头服务端 \`harnixd\` 为核心。<span class="caret-bar"></span></div>
+            <div class="code-line"><span class="ln">4</span></div>
+            <div class="code-line"><span class="ln">5</span><span class="kw">## 1. 无头 Server 核心</span></div>
+          </div>`;
+        if (state.mdView === 'preview') vp.innerHTML = mdHtml;
+        else if (state.mdView === 'source') vp.innerHTML = srcHtml;
+        else vp.innerHTML = `<div class="diff-split"><div class="diff-col">${srcHtml}</div><div class="diff-col">${mdHtml}</div></div>`;
+      } else if (state.scene === 'approval' && state.activeFile === 'pre-push') {
+        if (state.diffLayout === 'split') {
+          vp.innerHTML = `
+            <div class="diff-split mono">
+              <div class="diff-col">
+                <div class="diff-col-title">旧磁盘 (.git/hooks/pre-push)</div>
+                <div class="code-line"><span class="ln">1</span>#!/bin/sh</div>
+                <div class="code-line diff-del"><span class="ln">2</span>cargo test --workspace</div>
+              </div>
+              <div class="diff-col">
+                <div class="diff-col-title">Agent 建议补丁 (需确认落地)</div>
+                <div class="code-line"><span class="ln">1</span>#!/bin/sh</div>
+                <div class="code-line diff-add"><span class="ln">2</span>cargo fmt --all -- --check && cargo test --workspace</div>
+                <div class="code-line diff-add"><span class="ln">3</span>cargo clippy --workspace --all-targets -- -D warnings</div>
+              </div>
+            </div>`;
+        } else {
+          vp.innerHTML = `
+            <div class="code-view mono">
+              <div class="code-line"><span class="ln">1</span>  #!/bin/sh</div>
+              <div class="code-line diff-del"><span class="ln">2</span>- cargo test --workspace</div>
+              <div class="code-line diff-add"><span class="ln">2</span>+ cargo fmt --all -- --check && cargo test --workspace</div>
+              <div class="code-line diff-add"><span class="ln">3</span>+ cargo clippy --workspace --all-targets -- -D warnings</div>
+            </div>`;
+        }
+      } else {
+        vp.innerHTML = `
+          <div class="code-view mono">
+            <div class="code-line"><span class="ln">1</span><span class="cm">// 基于 yamux 4KiB 分片 + prost，保证高流量终端下按键零队头阻塞</span></div>
+            <div class="code-line"><span class="ln">2</span><span class="kw">pub fn</span> <span class="fn">yamux_config</span>() -&gt; <span class="ty">yamux::Config</span> {</div>
+            <div class="code-line"><span class="ln">3</span>    <span class="kw">let mut</span> cfg = <span class="ty">Config</span>::default();</div>
+            <div class="code-line"><span class="ln">4</span>    cfg.set_split_send_size(<span class="nm">4096</span>);</div>
+            <div class="code-line"><span class="ln">5</span>    cfg</div>
+            <div class="code-line"><span class="ln">6</span>}</div>
+            <div class="code-line"></div>
+            <div class="code-line"><span class="ln">8</span><span class="kw">pub async fn</span> <span class="fn">apply_local_delta</span>(doc: &amp;<span class="kw">mut</span> <span class="ty">Document</span>, op: <span class="ty">EditOp</span>) -&gt; <span class="ty">u64</span> {</div>
+            <div class="code-line current"><span class="ln">9</span>    doc.insert_utf8(op.offset, <span class="st">"中文输入光标紧跟字尾"</span>)<span class="caret-bar"></span></div>
+            <div class="code-line"><span class="ln">10</span>}</div>
+          </div>`;
+      }
+    }
+
+    function renderBottomDrawer() {
+      const drawer = document.getElementById('bottomDrawer');
+      drawer.classList.toggle('collapsed', !state.bottomOpen || state.scene === 'lite');
+      document.querySelectorAll('.drawer-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.drawer === state.drawerTab);
+      });
+      document.getElementById('tabPty').textContent = t('终端 (PTY)', 'Terminal (PTY)');
+      document.getElementById('tabDiag').textContent = t('诊断 (LSP)', 'Diagnostics (LSP)');
+      document.getElementById('tabAudit').textContent = t('审计流水 (D61)', 'Audit Log (D61)');
+
+      const body = document.getElementById('drawerBody');
+      if (state.drawerTab === 'pty') {
+        body.innerHTML = `
+          <div style="color:var(--signal-remote)">[harnixd] attached session_id=1 (/dev/pts/1, bridge_pid=8606, bash_pid=8607)</div>
+          <div>xdo@gpu-dev-01:~/harnix$ cargo test --workspace --all-features</div>
+          <div style="color:var(--signal-safe)">test result: ok. 6 passed; 0 failed; finished in 0.04s</div>
+          <div>xdo@gpu-dev-01:~/harnix$ <span class="caret-bar"></span></div>
+        `;
+      } else if (state.drawerTab === 'diag') {
+        body.innerHTML = `
+          <div><span style="color:var(--signal-safe)">✓</span> rust-analyzer (按工作区隔离运行): 0 errors, 0 warnings</div>
+          <div style="color:var(--fg-muted)">[FR-C6] 独立实例根目录: /home/xdo.guest/harnix</div>
+        `;
+      } else {
+        body.innerHTML = `
+          <div>#0042  [implementer] proc.exec  cargo test --workspace   sandbox=bwrap  0.04s  sha256:8d1f..a4</div>
+          <div>#0043  [checkpoint]  OS Keychain 链头摘要已签名存档 (D61 尾部截断防篡改)</div>
+        `;
+      }
+    }
+
+    function renderAgent() {
+      const pane = document.getElementById('agentPane');
+      pane.classList.toggle('collapsed', !state.agentOpen || state.scene === 'lite');
+
+      document.getElementById('modeAdvisorBtn').classList.toggle('active', state.agentMode === 'advisor');
+      document.getElementById('modeExecBtn').classList.toggle('active', state.agentMode === 'exec');
+      document.getElementById('modeAdvisorBtn').textContent = t('顾问', 'Advisor');
+      document.getElementById('modeExecBtn').textContent = t('执行', 'Execute');
+      document.getElementById('agentTitle').textContent = t('Agent 协作台', 'Agent Workbench');
+      document.getElementById('roleLabel').textContent = t('角色模板', 'Role');
+      document.getElementById('sendBtn').textContent = t('发送', 'Send');
+
+      const rm = roleModels[state.role];
+      document.getElementById('modelChainBadge').textContent = state.lang === 'zh' ? rm.chain : rm.enChain;
+      document.getElementById('agentInput').placeholder = state.agentMode === 'advisor'
+        ? t(`以顾问模式向 ${state.role} 下指令（产补丁由你确认）...`, `Instruct ${state.role} in Advisor mode...`)
+        : t(`以执行模式向 ${state.role} 下指令（高危仍需审批）...`, `Instruct ${state.role} in Execute mode...`);
+
+      const stream = document.getElementById('agentStream');
+      stream.innerHTML = `
+        <div class="msg-card">
+          <div class="msg-meta"><span>你</span><span>23:05</span></div>
+          <div>检查 pre-push 钩子是否覆盖了 fmt 与 clippy -D warnings。</div>
+        </div>
+        <div class="msg-card">
+          <div class="msg-meta"><span>${state.role} · ${state.agentMode === 'advisor' ? '顾问模式' : '执行模式'}</span><span style="color:var(--signal-safe)">同源 Markdown</span></div>
+          <div>已在沙箱内跑过 <code>cargo test</code>，发现 <code>.git/hooks/pre-push</code> 缺少 <code>fmt</code> 与 <code>clippy</code> 门禁。</div>
+          <div class="tool-card">
+            <div style="display:flex;justify-content:space-between"><strong>proc.exec · cargo_test</strong><span style="color:var(--signal-safe)">bwrap 无网隔离 · 42ms</span></div>
+            <div class="mono" style="color:var(--fg-muted);margin-top:2px">6 passed; 0 failed (未读取 ~/.ssh)</div>
+          </div>
+        </div>
+      `;
+
+      const bar = document.getElementById('approvalBar');
+      if (state.scene === 'approval' && state.approvalState === 'pending') {
+        bar.className = 'approval-bar visible high-risk';
+        bar.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="color:var(--signal-danger)">⚠ 需真人审批（触发器写入）</strong>
+            <span class="mono" style="font-size:10px;color:var(--fg-muted)">HMAC: 9f3a1c</span>
+          </div>
+          <div style="font-size:11px;color:var(--fg-primary)">写入 <code>.git/hooks/pre-push</code> (+2/-1 行)，已校验 <code>isTrusted</code> 真人事件。</div>
+          <div style="display:flex;gap:6px">
+            <button class="btn-danger" onclick="state.approvalState='approved';renderAll()">批准落地</button>
+            <button class="btn-outline" onclick="state.approvalState='rejected';renderAll()">拒绝</button>
+          </div>
+        `;
+      } else if (state.scene === 'approval' && state.approvalState !== 'pending') {
+        bar.className = 'approval-bar visible';
+        bar.innerHTML = `<div>${state.approvalState === 'approved' ? '✓ 已按 HMAC 令牌落地并记入审计链 #0044' : '✕ 已拒绝并记入拒绝类清单（D16）'}</div>`;
+      } else {
+        bar.className = 'approval-bar';
+        bar.innerHTML = '';
+      }
+    }
+
+    function renderStatusbar() {
+      const isLite = state.scene === 'lite';
+      document.getElementById('statusTunnel').textContent = isLite
+        ? t('本地直写（无服务端）', 'Local Direct (No Daemon)')
+        : (state.scene === 'reconnect' && !state.reconnected ? t('SSH 断线重连中', 'SSH Reconnecting') : t('SSH 单隧道 · yamux 3 流', 'SSH Single Tunnel · 3 yamux streams'));
+      document.getElementById('statusBranch').textContent = isLite ? '' : 'main (+2/-0)';
+      document.getElementById('statusMem').textContent = isLite ? 'RSS 62 MiB' : t('本体 111 MiB | RA 210 MiB', 'Core 111 MiB | RA 210 MiB');
+    }
+
+    function sendDemoPrompt() {
+      const box = document.getElementById('agentInput');
+      const txt = box.value.trim();
+      if (!txt) return;
+      document.getElementById('statusToast').textContent = `已发送给 ${state.role}`;
+      box.value = '';
+      setTimeout(() => { document.getElementById('statusToast').textContent = ''; }, 2000);
+    }
+
+    function openPalette() {
+      document.getElementById('paletteBackdrop').classList.add('open');
+      const inp = document.getElementById('paletteInput');
+      inp.value = '';
+      inp.focus();
+      renderPalette();
+    }
+
+    function closePalette() {
+      document.getElementById('paletteBackdrop').classList.remove('open');
+    }
+
+    function renderPalette() {
+      const q = document.getElementById('paletteInput').value.trim().toLowerCase();
+      const filtered = paletteEntries.filter(e => e.title.toLowerCase().includes(q) || e.tag.toLowerCase().includes(q));
+      const list = document.getElementById('paletteList');
+      list.innerHTML = filtered.map((e, i) => `
+        <div class="palette-item ${i===0?'active':''}" onclick="runPalette(${paletteEntries.indexOf(e)})">
+          <span>${e.title}</span>
+          <span class="badge" style="height:18px;font-size:10px">${e.tag}</span>
+        </div>
+      `).join('');
+    }
+
+    function runPalette(idx) {
+      closePalette();
+      paletteEntries[idx].action();
+    }
+
+    function renderAll() {
+      renderTopbar();
+      renderSidebar();
+      renderCenter();
+      renderBottomDrawer();
+      renderAgent();
+      renderStatusbar();
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openPalette();
+      } else if (e.key === 'Escape') {
+        closePalette();
+      }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>
