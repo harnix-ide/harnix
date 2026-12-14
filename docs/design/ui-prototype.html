@@ -3,67 +3,67 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Harnix UI 原型 v2 · Agent 主视角工作台</title>
+  <title>Harnix UI 原型 · 极简可拖拽工作台</title>
   <style>
     :root,
     [data-theme="dark"] {
-      --bg-canvas: #111317;
-      --bg-panel: #16191F;
-      --bg-elevated: #1D212A;
-      --bg-overlay: #222733;
-      --border-subtle: #262B36;
-      --border-strong: #343B4A;
-      --fg-primary: #E6EAF2;
-      --fg-secondary: #9AA4B5;
+      --bg-canvas: #0E1014;
+      --bg-panel: #13161B;
+      --bg-elevated: #191D24;
+      --bg-overlay: #20252F;
+      --border-subtle: #222731;
+      --border-strong: #313847;
+      --fg-primary: #E8ECF4;
+      --fg-secondary: #98A2B3;
       --fg-muted: #667085;
       --accent-primary: #4C9AFF;
-      --accent-soft: rgba(76, 154, 255, 0.14);
+      --accent-soft: rgba(76, 154, 255, 0.12);
       --signal-remote: #2DD4BF;
-      --signal-remote-soft: rgba(45, 212, 191, 0.13);
+      --signal-remote-soft: rgba(45, 212, 191, 0.11);
       --signal-advisor: #F5A524;
-      --signal-advisor-soft: rgba(245, 165, 36, 0.14);
+      --signal-advisor-soft: rgba(245, 165, 36, 0.12);
       --signal-danger: #F25F5C;
-      --signal-danger-soft: rgba(242, 95, 92, 0.14);
+      --signal-danger-soft: rgba(242, 95, 92, 0.12);
       --signal-safe: #3ECF8E;
-      --signal-safe-soft: rgba(62, 207, 142, 0.12);
+      --signal-safe-soft: rgba(62, 207, 142, 0.11);
       --syntax-kw: #7AA2F7;
       --syntax-type: #2DD4BF;
       --syntax-str: #9ECE6A;
       --syntax-fn: #BB9AF7;
       --syntax-num: #F5A524;
       --syntax-cmt: #667085;
-      --shadow-composer: 0 4px 18px rgba(0, 0, 0, 0.28);
-      --shadow-overlay: 0 12px 32px rgba(0, 0, 0, 0.48);
+      --shadow-composer: 0 6px 24px rgba(0, 0, 0, 0.26);
+      --shadow-overlay: 0 16px 40px rgba(0, 0, 0, 0.52);
     }
 
     [data-theme="light"] {
       --bg-canvas: #FFFFFF;
-      --bg-panel: #F6F7F9;
-      --bg-elevated: #ECEFF4;
+      --bg-panel: #F7F8FA;
+      --bg-elevated: #EEF0F4;
       --bg-overlay: #FFFFFF;
-      --border-subtle: #E4E7ED;
-      --border-strong: #CBD2DF;
-      --fg-primary: #181B22;
-      --fg-secondary: #556070;
-      --fg-muted: #8A94A6;
+      --border-subtle: #E6E9EF;
+      --border-strong: #CFD5DF;
+      --fg-primary: #16181D;
+      --fg-secondary: #525B6C;
+      --fg-muted: #8B93A4;
       --accent-primary: #2563EB;
-      --accent-soft: rgba(37, 99, 235, 0.10);
+      --accent-soft: rgba(37, 99, 235, 0.09);
       --signal-remote: #0D9488;
-      --signal-remote-soft: rgba(13, 148, 136, 0.10);
+      --signal-remote-soft: rgba(13, 148, 136, 0.09);
       --signal-advisor: #D97706;
-      --signal-advisor-soft: rgba(217, 119, 6, 0.11);
+      --signal-advisor-soft: rgba(217, 119, 6, 0.10);
       --signal-danger: #DC2626;
-      --signal-danger-soft: rgba(220, 38, 38, 0.10);
+      --signal-danger-soft: rgba(220, 38, 38, 0.09);
       --signal-safe: #16A34A;
-      --signal-safe-soft: rgba(22, 163, 74, 0.10);
+      --signal-safe-soft: rgba(22, 163, 74, 0.09);
       --syntax-kw: #2563EB;
       --syntax-type: #0D9488;
       --syntax-str: #15803D;
       --syntax-fn: #7C3AED;
       --syntax-num: #B45309;
-      --syntax-cmt: #8A94A6;
-      --shadow-composer: 0 4px 16px rgba(15, 23, 42, 0.06);
-      --shadow-overlay: 0 12px 32px rgba(15, 23, 42, 0.14);
+      --syntax-cmt: #8B93A4;
+      --shadow-composer: 0 4px 20px rgba(15, 23, 42, 0.055);
+      --shadow-overlay: 0 14px 36px rgba(15, 23, 42, 0.12);
     }
 
     * { box-sizing: border-box; }
@@ -82,6 +82,10 @@
       -webkit-font-smoothing: antialiased;
     }
 
+    body.is-resizing, body.is-resizing * {
+      user-select: none !important;
+    }
+
     code, pre, .mono {
       font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, "Cascadia Mono", monospace;
     }
@@ -97,23 +101,38 @@
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
     }
-
     button:hover { background: var(--bg-elevated); }
 
-    select {
-      background: transparent;
-      color: var(--fg-primary);
-      border: 1px solid var(--border-subtle);
-      border-radius: 4px;
-      padding: 2px 6px;
-      font-size: 11px;
-      outline: none;
-      cursor: pointer;
+    svg.ico {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.5;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
 
-    select:hover { background: var(--bg-elevated); }
+    select.ghost-select {
+      appearance: none;
+      -webkit-appearance: none;
+      background: transparent;
+      color: inherit;
+      border: none;
+      border-radius: 4px;
+      padding: 2px 14px 2px 2px;
+      font-size: 11.5px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+      background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
+      background-position: calc(100% - 7px) 52%, calc(100% - 3px) 52%;
+      background-size: 4px 4px, 4px 4px;
+      background-repeat: no-repeat;
+    }
 
     .app-root {
       display: flex;
@@ -122,15 +141,15 @@
       height: 100%;
     }
 
-    /* ── 原型预览控制条 ── */
+    /* ── 原型预览控制条（仅用于审阅交互原型） ── */
     .demo-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 4px 10px;
+      padding: 5px 12px;
       background: var(--bg-panel);
-      border-bottom: 1px solid var(--border-strong);
+      border-bottom: 1px solid var(--border-subtle);
       font-size: 11px;
       flex-shrink: 0;
     }
@@ -142,7 +161,7 @@
       border: 1px solid var(--border-subtle);
       background: var(--bg-canvas);
       color: var(--fg-secondary);
-      border-radius: 4px;
+      border-radius: 5px;
       font-size: 11px;
     }
     .demo-pill.active {
@@ -152,20 +171,72 @@
       font-weight: 600;
     }
 
-    /* ── 主三栏骨架 ── */
+    /* ── 分栏拖拽手柄（默认 1px 隐形，悬停/拖拽出现 2px 高亮） ── */
+    .resizer-v {
+      width: 5px;
+      margin: 0 -2px;
+      cursor: col-resize;
+      position: relative;
+      z-index: 15;
+      flex-shrink: 0;
+    }
+    .resizer-v::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 2px;
+      width: 1px;
+      background: var(--border-subtle);
+      transition: background 120ms ease, width 120ms ease, left 120ms ease;
+    }
+    .resizer-v:hover::after,
+    .resizer-v.dragging::after {
+      left: 1px;
+      width: 2px;
+      background: var(--accent-primary);
+    }
+    .resizer-v.hidden { display: none; }
+
+    .resizer-h {
+      height: 5px;
+      margin: -2px 0;
+      cursor: row-resize;
+      position: relative;
+      z-index: 15;
+      flex-shrink: 0;
+    }
+    .resizer-h::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 2px;
+      height: 1px;
+      background: var(--border-subtle);
+      transition: background 120ms ease, height 120ms ease, top 120ms ease;
+    }
+    .resizer-h:hover::after,
+    .resizer-h.dragging::after {
+      top: 1px;
+      height: 2px;
+      background: var(--accent-primary);
+    }
+
+    /* ── 主工作台 ── */
     .workbench {
       flex: 1;
       min-height: 0;
       display: flex;
       background: var(--bg-canvas);
+      overflow: hidden;
     }
 
-    /* 1. 左侧栏：会话导航 + 固定底部设置 */
+    /* 1. 左侧导航 + 会话 + 固定设置 */
     .left-rail {
-      width: 224px;
+      width: 220px;
       flex-shrink: 0;
       background: var(--bg-panel);
-      border-right: 1px solid var(--border-subtle);
       display: flex;
       flex-direction: column;
       min-height: 0;
@@ -173,36 +244,41 @@
     .left-rail.collapsed { display: none; }
 
     .rail-top {
-      height: 38px;
-      padding: 0 10px;
+      height: 40px;
+      padding: 0 10px 0 12px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      border-bottom: 1px solid var(--border-subtle);
       flex-shrink: 0;
     }
 
     .brand {
       display: flex;
       align-items: center;
-      gap: 7px;
-      font-weight: 700;
-      font-size: 12px;
-      letter-spacing: 0.03em;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 12.5px;
+      letter-spacing: 0.02em;
     }
 
-    .brand-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 2px;
+    .brand-mark {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
       background: var(--accent-primary);
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 700;
     }
 
     .rail-nav {
-      padding: 8px 6px 4px;
+      padding: 4px 8px;
       display: flex;
       flex-direction: column;
-      gap: 2px;
+      gap: 1px;
       flex-shrink: 0;
     }
 
@@ -217,20 +293,21 @@
     .nav-btn:hover { background: var(--bg-elevated); color: var(--fg-primary); }
     .nav-btn.active { background: var(--bg-elevated); color: var(--fg-primary); font-weight: 600; }
 
+    .nav-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+
     .rail-section-label {
-      padding: 10px 12px 4px;
-      font-size: 10px;
+      padding: 12px 14px 4px;
+      font-size: 10.5px;
       font-weight: 600;
       color: var(--fg-muted);
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
+      letter-spacing: 0.03em;
     }
 
     .session-list {
       flex: 1;
       min-height: 0;
       overflow: auto;
-      padding: 0 6px 8px;
+      padding: 0 8px 8px;
       display: flex;
       flex-direction: column;
       gap: 2px;
@@ -250,13 +327,6 @@
     .session-item.active {
       background: var(--bg-elevated);
       color: var(--fg-primary);
-      border: 1px solid var(--border-subtle);
-    }
-    .session-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
     }
     .session-title {
       overflow: hidden;
@@ -265,7 +335,7 @@
       font-size: 12px;
     }
     .session-meta {
-      font-size: 10px;
+      font-size: 10.5px;
       color: var(--fg-muted);
       display: flex;
       align-items: center;
@@ -273,30 +343,19 @@
       white-space: nowrap;
       overflow: hidden;
     }
-    .session-meta > span {
-      white-space: nowrap;
-    }
-    .session-meta > span:first-child {
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .session-meta > span:last-child {
-      flex-shrink: 0;
-    }
+    .session-meta > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+    .session-meta > span:last-child { flex-shrink: 0; }
 
     .rail-footer {
-      padding: 6px;
+      padding: 6px 8px 8px;
       border-top: 1px solid var(--border-subtle);
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
       flex-shrink: 0;
     }
 
     .kbd {
       font-size: 10px;
       padding: 0 4px;
-      border-radius: 3px;
+      border-radius: 4px;
       border: 1px solid var(--border-subtle);
       background: var(--bg-canvas);
       color: var(--fg-muted);
@@ -305,7 +364,7 @@
     /* 2. 中央 Agent 主舞台 */
     .agent-stage {
       flex: 1;
-      min-width: 340px;
+      min-width: 300px;
       min-height: 0;
       display: flex;
       flex-direction: column;
@@ -314,8 +373,8 @@
     .agent-stage.hidden { display: none; }
 
     .stage-topbar {
-      height: 38px;
-      padding: 0 14px;
+      height: 40px;
+      padding: 0 16px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -332,57 +391,55 @@
     }
 
     .stage-title {
-      font-weight: 600;
-      font-size: 12px;
+      font-weight: 500;
+      font-size: 12.5px;
       color: var(--fg-primary);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .stage-project { color: var(--fg-muted); font-weight: 400; }
 
     .stage-actions {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
       flex-shrink: 0;
     }
 
-    .budget-pill {
+    .budget-ring-btn {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      font-size: 11px;
-      color: var(--fg-secondary);
+      gap: 6px;
       padding: 2px 7px;
-      border-radius: 4px;
-      background: var(--bg-panel);
-      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      color: var(--fg-secondary);
+      font-size: 11px;
     }
 
     .thread-scroll {
       flex: 1;
       min-height: 0;
       overflow: auto;
-      padding: 18px 20px;
+      padding: 22px 24px 12px;
     }
 
     .thread-inner {
-      max-width: 720px;
+      max-width: 700px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 18px;
     }
 
     .user-bubble {
       align-self: flex-end;
       max-width: 82%;
       background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle);
       border-radius: 10px;
-      padding: 8px 12px;
-      font-size: 13px;
-      line-height: 20px;
+      padding: 9px 13px;
+      font-size: 13.5px;
+      line-height: 22px;
       color: var(--fg-primary);
     }
 
@@ -390,11 +447,10 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
-      font-size: 13px;
-      line-height: 21px;
+      font-size: 13.5px;
+      line-height: 22px;
       color: var(--fg-primary);
     }
-
     .assistant-turn p { margin: 0; }
 
     .inline-code {
@@ -402,10 +458,10 @@
       padding: 1px 5px;
       border-radius: 4px;
       background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle);
       color: var(--fg-primary);
     }
 
+    /* 克制的工具调用摘要行 */
     .tool-summary {
       display: flex;
       align-items: center;
@@ -413,34 +469,24 @@
       gap: 6px;
       font-size: 12px;
       color: var(--fg-muted);
-      padding: 2px 0;
     }
 
-    .tool-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 1px 7px;
+    .tool-link {
+      padding: 1px 6px;
       border-radius: 4px;
-      background: var(--bg-panel);
-      border: 1px solid var(--border-subtle);
       color: var(--fg-secondary);
-      font-size: 11px;
-      cursor: pointer;
+      font-size: 11.5px;
     }
-    .tool-chip:hover {
-      border-color: var(--accent-primary);
-      color: var(--fg-primary);
-    }
+    .tool-link:hover { background: var(--bg-elevated); color: var(--fg-primary); }
 
-    /* 一体化底部控制+会话框 */
+    /* 一体化底部控制 + 会话框 */
     .composer-dock {
-      padding: 8px 20px 14px;
+      padding: 8px 24px 16px;
       flex-shrink: 0;
     }
 
     .composer-shell {
-      max-width: 720px;
+      max-width: 700px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
@@ -455,17 +501,17 @@
       padding: 8px 12px;
       border-radius: 8px;
       background: var(--signal-advisor-soft);
-      border: 1px solid rgba(245, 165, 36, 0.5);
+      border: 1px solid rgba(245, 165, 36, 0.42);
       font-size: 12px;
     }
     .approval-strip.visible { display: flex; }
     .approval-strip.high-risk {
       background: var(--signal-danger-soft);
-      border-color: rgba(242, 95, 92, 0.58);
+      border-color: rgba(242, 95, 92, 0.48);
     }
     .approval-strip.resolved {
       background: var(--signal-safe-soft);
-      border-color: rgba(62, 207, 142, 0.45);
+      border-color: rgba(62, 207, 142, 0.38);
     }
 
     .composer-card {
@@ -476,153 +522,129 @@
       display: flex;
       flex-direction: column;
       overflow: hidden;
+      transition: border-color 140ms ease;
     }
+    .composer-card:focus-within { border-color: var(--accent-primary); }
 
-    .composer-card:focus-within {
-      border-color: var(--accent-primary);
-    }
-
-    /* 会话框顶部：宿主机 + 工作区 + 控制权(FR-A12) */
+    /* 会话框上沿：幽灵控制条 */
     .composer-top-controls {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 8px;
       padding: 6px 10px;
       border-bottom: 1px solid var(--border-subtle);
-      background: var(--bg-elevated);
       flex-wrap: wrap;
     }
 
-    .ctrl-group {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
+    .ctrl-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
     .host-pill {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 1px 6px 1px 7px;
+      padding: 1px 6px;
       border-radius: 5px;
-      border: 1px solid var(--border-subtle);
-      background: var(--bg-canvas);
-      font-size: 11px;
+      font-size: 11.5px;
     }
-    .host-pill select {
-      border: none;
-      padding: 1px 2px;
-      background: transparent;
-      font-weight: 500;
-    }
-    .host-pill select:hover { background: transparent; }
-    .host-pill.connected {
-      border-color: rgba(45, 212, 191, 0.45);
-      background: var(--signal-remote-soft);
-      color: var(--signal-remote);
-    }
-    .host-pill.disconnected {
-      border-color: rgba(242, 95, 92, 0.55);
-      background: var(--signal-danger-soft);
-      color: var(--signal-danger);
-    }
-    .host-pill.local {
-      border-color: var(--border-strong);
-      color: var(--fg-secondary);
-    }
-    .host-state-tag {
-      font-size: 10px;
-      font-weight: 600;
+    .host-pill:hover { background: var(--bg-elevated); }
+    .host-pill.connected { color: var(--signal-remote); }
+    .host-pill.disconnected { color: var(--signal-danger); background: var(--signal-danger-soft); }
+    .host-pill.local { color: var(--fg-secondary); }
+    .host-state-link {
+      font-size: 10.5px;
       padding: 0 4px;
       border-radius: 3px;
-      white-space: nowrap;
+      cursor: pointer;
+      opacity: 0.9;
     }
+    .host-state-link:hover { text-decoration: underline; }
+
+    .ghost-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: var(--fg-secondary);
+    }
+    .ghost-box:hover { background: var(--bg-elevated); color: var(--fg-primary); }
 
     .lease-pill {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 2px 8px;
-      border-radius: 4px;
+      padding: 2px 7px;
+      border-radius: 5px;
       font-size: 11px;
-      font-weight: 600;
-      border: 1px solid var(--border-subtle);
+      font-weight: 500;
       cursor: pointer;
     }
-    .lease-pill.writer {
-      background: var(--accent-soft);
-      border-color: rgba(76, 154, 255, 0.4);
-      color: var(--accent-primary);
-    }
-    .lease-pill.readonly {
-      background: var(--signal-advisor-soft);
-      border-color: rgba(245, 165, 36, 0.45);
-      color: var(--signal-advisor);
-    }
+    .lease-pill.writer { color: var(--accent-primary); background: var(--accent-soft); }
+    .lease-pill.readonly { color: var(--signal-advisor); background: var(--signal-advisor-soft); }
 
     .composer-textarea {
       width: 100%;
       min-height: 54px;
-      padding: 10px 12px 6px;
+      padding: 10px 14px 6px;
       border: none;
       outline: none;
       resize: none;
       background: transparent;
       color: var(--fg-primary);
       font-family: inherit;
-      font-size: 13px;
-      line-height: 20px;
+      font-size: 13.5px;
+      line-height: 21px;
     }
-
-    .composer-textarea:disabled {
-      color: var(--fg-muted);
-      cursor: not-allowed;
-    }
+    .composer-textarea:disabled { color: var(--fg-muted); cursor: not-allowed; }
 
     .composer-bottom-controls {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 6px 10px 8px;
+      padding: 5px 10px 8px;
       flex-wrap: wrap;
     }
 
+    .sandbox-ghost {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      color: var(--signal-safe);
+    }
+    .sandbox-ghost:hover { background: var(--bg-elevated); }
+
     .send-btn {
-      width: 28px;
-      height: 28px;
+      width: 26px;
+      height: 26px;
       padding: 0;
       justify-content: center;
       border-radius: 7px;
       background: var(--accent-primary);
       color: #ffffff;
       border: none;
-      font-weight: 700;
     }
-    .send-btn:disabled {
-      opacity: 0.4;
-      cursor: not-allowed;
-    }
+    .send-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
-    /* 3. 右侧可折叠工作抽屉（文件/目录树/Diff/审批/SSH Tab/设置） */
+    /* 3. 右侧可拖拽工作抽屉 */
     .work-drawer {
-      width: 48%;
-      min-width: 360px;
+      width: 46%;
+      min-width: 320px;
       flex-shrink: 0;
-      border-left: 1px solid var(--border-subtle);
       background: var(--bg-canvas);
       display: flex;
       flex-direction: column;
       min-height: 0;
     }
-    .work-drawer.wide { width: 65%; }
-    .work-drawer.full-lite { width: 100%; border-left: none; }
+    .work-drawer.full-lite { width: 100% !important; min-width: 0; }
     .work-drawer.collapsed { display: none; }
 
     .drawer-header {
-      height: 38px;
+      height: 40px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -645,7 +667,7 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 0 11px;
+      padding: 0 12px;
       height: 100%;
       border-right: 1px solid var(--border-subtle);
       color: var(--fg-secondary);
@@ -657,15 +679,16 @@
     .dtab.active {
       background: var(--bg-canvas);
       color: var(--fg-primary);
-      font-weight: 600;
+      font-weight: 500;
       box-shadow: inset 0 2px 0 var(--accent-primary);
     }
 
     .dtab-close {
-      font-size: 11px;
+      font-size: 12px;
       color: var(--fg-muted);
-      padding: 0 2px;
-      border-radius: 3px;
+      padding: 0 3px;
+      border-radius: 4px;
+      line-height: 14px;
     }
     .dtab-close:hover { background: var(--bg-elevated); color: var(--fg-primary); }
 
@@ -677,19 +700,19 @@
       overflow: hidden;
     }
 
-    /* 快捷入口卡片（图 2 右栏） */
+    /* 快捷入口卡片 */
     .launcher-view {
       flex: 1;
       overflow: auto;
-      padding: 20px 18px;
+      padding: 22px 20px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
     }
 
     .launcher-card {
       width: 100%;
-      padding: 11px 14px;
+      padding: 12px 14px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle);
       background: var(--bg-panel);
@@ -698,62 +721,46 @@
       justify-content: space-between;
       text-align: left;
     }
-    .launcher-card:hover {
-      border-color: var(--border-strong);
-      background: var(--bg-elevated);
-    }
-    .launcher-left { display: flex; align-items: center; gap: 10px; }
+    .launcher-card:hover { border-color: var(--border-strong); background: var(--bg-elevated); }
+    .launcher-left { display: flex; align-items: center; gap: 11px; }
     .launcher-sub { font-size: 11px; color: var(--fg-muted); margin-top: 2px; }
 
-    /* 打开文件 Tab（内嵌可折叠文件树 + Filter files + 编辑器） */
-    .files-split {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-    }
+    /* 打开文件 Tab */
+    .files-split { flex: 1; min-height: 0; display: flex; }
 
     .embedded-tree {
       width: 210px;
+      min-width: 150px;
       flex-shrink: 0;
       background: var(--bg-panel);
-      border-right: 1px solid var(--border-subtle);
       display: flex;
       flex-direction: column;
       min-height: 0;
     }
     .embedded-tree.collapsed { display: none; }
 
-    .tree-filter-wrap {
-      padding: 8px;
-      border-bottom: 1px solid var(--border-subtle);
-      display: flex;
-      gap: 4px;
-    }
+    .tree-filter-wrap { padding: 8px; border-bottom: 1px solid var(--border-subtle); }
 
     .tree-filter-input {
       width: 100%;
       padding: 4px 8px;
       border-radius: 5px;
-      border: 1px solid var(--border-strong);
+      border: 1px solid var(--border-subtle);
       background: var(--bg-canvas);
       color: var(--fg-primary);
-      font-size: 11px;
+      font-size: 11.5px;
       outline: none;
     }
     .tree-filter-input:focus { border-color: var(--accent-primary); }
 
-    .tree-scroll {
-      flex: 1;
-      overflow: auto;
-      padding: 4px 0;
-    }
-
+    .tree-scroll { flex: 1; overflow: auto; padding: 4px 0; }
     .tree-row {
-      height: 24px;
+      height: 25px;
       padding: 0 10px;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
       color: var(--fg-secondary);
       cursor: pointer;
       user-select: none;
@@ -762,16 +769,10 @@
     .tree-row:hover { background: var(--bg-elevated); color: var(--fg-primary); }
     .tree-row.active { background: var(--accent-soft); color: var(--fg-primary); font-weight: 500; }
 
-    .editor-pane {
-      flex: 1;
-      min-width: 0;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-    }
+    .editor-pane { flex: 1; min-width: 200px; min-height: 0; display: flex; flex-direction: column; }
 
     .editor-subbar {
-      height: 30px;
+      height: 32px;
       padding: 0 10px;
       display: flex;
       align-items: center;
@@ -779,7 +780,7 @@
       border-bottom: 1px solid var(--border-subtle);
       background: var(--bg-panel);
       flex-shrink: 0;
-      font-size: 11px;
+      font-size: 11.5px;
     }
 
     .banner-slot {
@@ -794,36 +795,15 @@
     }
     .banner-slot.visible { display: flex; }
     .banner-slot.advisor { background: var(--signal-advisor-soft); border-bottom-color: rgba(245, 165, 36, 0.35); }
-    .banner-slot.danger { background: var(--signal-danger-soft); border-bottom-color: rgba(242, 95, 92, 0.45); }
+    .banner-slot.danger { background: var(--signal-danger-soft); border-bottom-color: rgba(242, 95, 92, 0.42); }
     .banner-slot.safe { background: var(--signal-safe-soft); border-bottom-color: rgba(62, 207, 142, 0.35); }
 
-    .code-scroll {
-      flex: 1;
-      overflow: auto;
-      padding: 8px 0;
-      font-size: 13px;
-      line-height: 22px;
-    }
-
-    .code-line {
-      display: flex;
-      align-items: center;
-      padding: 0 12px;
-      min-height: 22px;
-      white-space: pre;
-    }
+    .code-scroll { flex: 1; overflow: auto; padding: 10px 0; font-size: 13px; line-height: 22px; }
+    .code-line { display: flex; align-items: center; padding: 0 12px; min-height: 22px; white-space: pre; }
     .code-line.current { background: rgba(76, 154, 255, 0.08); }
     .code-line.diff-add { background: var(--signal-safe-soft); box-shadow: inset 3px 0 0 var(--signal-safe); }
     .code-line.diff-del { background: var(--signal-danger-soft); box-shadow: inset 3px 0 0 var(--signal-danger); }
-
-    .ln {
-      width: 40px;
-      flex-shrink: 0;
-      text-align: right;
-      padding-right: 14px;
-      color: var(--fg-muted);
-      user-select: none;
-    }
+    .ln { width: 38px; flex-shrink: 0; text-align: right; padding-right: 14px; color: var(--fg-muted); user-select: none; }
 
     .kw { color: var(--syntax-kw); }
     .ty { color: var(--syntax-type); }
@@ -832,76 +812,34 @@
     .nm { color: var(--syntax-num); }
     .cm { color: var(--syntax-cmt); }
 
-    .caret-bar {
-      display: inline-block;
-      width: 2px;
-      height: 15px;
-      background: var(--accent-primary);
-      vertical-align: middle;
-      margin-left: 1px;
-    }
+    .caret-bar { display: inline-block; width: 2px; height: 15px; background: var(--accent-primary); vertical-align: middle; margin-left: 1px; }
 
-    .diff-split {
-      flex: 1;
-      min-height: 0;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-    }
-    .diff-col {
-      overflow: auto;
-      border-right: 1px solid var(--border-subtle);
-      padding: 0 0 8px;
-      font-size: 12.5px;
-      line-height: 22px;
-    }
+    .diff-split { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; }
+    .diff-col { overflow: auto; border-right: 1px solid var(--border-subtle); padding-bottom: 10px; font-size: 12.5px; line-height: 22px; }
     .diff-col:last-child { border-right: none; }
-    .diff-col-title {
-      padding: 4px 12px;
-      font-size: 11px;
-      color: var(--fg-muted);
-      background: var(--bg-panel);
-      border-bottom: 1px solid var(--border-subtle);
-    }
+    .diff-col-title { padding: 4px 12px; font-size: 11px; color: var(--fg-muted); background: var(--bg-panel); border-bottom: 1px solid var(--border-subtle); }
 
-    .md-preview {
-      max-width: 700px;
-      margin: 0 auto;
-      padding: 20px 26px;
-      line-height: 1.65;
-    }
+    .md-preview { max-width: 680px; margin: 0 auto; padding: 24px 28px; line-height: 1.7; }
     .md-preview h1 { font-size: 19px; margin: 0 0 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border-subtle); }
     .md-preview h2 { font-size: 14px; margin: 18px 0 6px; }
-    .md-preview p { font-size: 13px; color: var(--fg-secondary); }
-    .md-preview pre {
-      background: var(--bg-panel);
-      border: 1px solid var(--border-subtle);
-      border-radius: 6px;
-      padding: 10px 12px;
-      font-size: 12px;
-      overflow-x: auto;
-    }
+    .md-preview p { font-size: 13.5px; color: var(--fg-secondary); }
+    .md-preview pre { background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 6px; padding: 10px 12px; font-size: 12px; overflow-x: auto; }
 
     /* SSH 连接一等 Tab */
-    .ssh-view {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-    }
-
+    .ssh-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
     .ssh-hosts-panel {
+      flex: 1;
+      min-height: 120px;
+      overflow: auto;
       padding: 12px;
-      border-bottom: 1px solid var(--border-subtle);
       background: var(--bg-panel);
       display: flex;
       flex-direction: column;
       gap: 8px;
-      flex-shrink: 0;
     }
-
     .ssh-card {
-      padding: 9px 11px;
-      border-radius: 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
       border: 1px solid var(--border-subtle);
       background: var(--bg-canvas);
       display: flex;
@@ -909,23 +847,19 @@
       justify-content: space-between;
       gap: 10px;
     }
-    .ssh-card.connected {
-      border-color: rgba(45, 212, 191, 0.45);
-    }
-    .ssh-card.disconnected {
-      border-color: rgba(242, 95, 92, 0.5);
-    }
+    .ssh-card.connected { border-color: rgba(45, 212, 191, 0.4); }
+    .ssh-card.disconnected { border-color: rgba(242, 95, 92, 0.48); }
 
     .pty-section {
-      flex: 1;
-      min-height: 0;
+      height: 195px;
+      min-height: 110px;
+      flex-shrink: 0;
       display: flex;
       flex-direction: column;
       background: var(--bg-canvas);
     }
-
     .pty-bar {
-      height: 30px;
+      height: 32px;
       padding: 0 10px;
       display: flex;
       align-items: center;
@@ -934,22 +868,10 @@
       border-bottom: 1px solid var(--border-subtle);
       font-size: 11px;
     }
-
-    .pty-terminal {
-      flex: 1;
-      overflow: auto;
-      padding: 10px 12px;
-      font-size: 12px;
-      line-height: 20px;
-    }
+    .pty-terminal { flex: 1; overflow: auto; padding: 10px 12px; font-size: 12px; line-height: 20px; }
 
     /* SFTP 远程文件树传输 Tab */
-    .sftp-view {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-    }
+    .sftp-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
     .sftp-bar {
       padding: 6px 10px;
       border-bottom: 1px solid var(--border-subtle);
@@ -961,22 +883,14 @@
       flex-wrap: wrap;
       flex-shrink: 0;
     }
-    .sftp-split {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-    }
-    .sftp-pane {
-      flex: 1;
-      min-width: 0;
-      display: flex;
-      flex-direction: column;
-      border-right: 1px solid var(--border-subtle);
-    }
-    .sftp-pane:last-child { border-right: none; }
+    .sftp-split { flex: 1; min-height: 120px; display: flex; }
+    .sftp-pane { min-width: 150px; display: flex; flex-direction: column; min-height: 0; }
+    .sftp-pane.local { width: 46%; flex-shrink: 0; }
+    .sftp-pane.remote { flex: 1; }
     .sftp-pane.collapsed { display: none; }
     .sftp-pane-head {
-      padding: 6px 10px;
+      height: 30px;
+      padding: 0 10px;
       background: var(--bg-panel);
       border-bottom: 1px solid var(--border-subtle);
       display: flex;
@@ -986,13 +900,9 @@
       font-size: 11px;
       flex-shrink: 0;
     }
-    .sftp-list {
-      flex: 1;
-      overflow: auto;
-      padding: 4px 0;
-    }
+    .sftp-list { flex: 1; overflow: auto; padding: 4px 0; }
     .sftp-row {
-      padding: 4px 10px;
+      padding: 5px 10px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1001,55 +911,30 @@
     }
     .sftp-row:hover { background: var(--bg-elevated); }
     .sftp-queue {
-      height: 132px;
+      height: 136px;
+      min-height: 96px;
       flex-shrink: 0;
-      border-top: 1px solid var(--border-subtle);
       background: var(--bg-panel);
       display: flex;
       flex-direction: column;
     }
-    .sftp-queue-list {
-      flex: 1;
-      overflow: auto;
-      padding: 4px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
+    .sftp-queue-list { flex: 1; overflow: auto; padding: 6px 10px; display: flex; flex-direction: column; gap: 6px; }
     .queue-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 4px 8px;
-      border-radius: 5px;
+      padding: 5px 8px;
+      border-radius: 6px;
       background: var(--bg-canvas);
       border: 1px solid var(--border-subtle);
       font-size: 11px;
     }
-    .progress-track {
-      width: 96px;
-      height: 5px;
-      border-radius: 3px;
-      background: var(--bg-elevated);
-      overflow: hidden;
-      flex-shrink: 0;
-    }
-    .progress-fill {
-      height: 100%;
-      background: var(--signal-remote);
-    }
+    .progress-track { width: 92px; height: 4px; border-radius: 2px; background: var(--bg-elevated); overflow: hidden; flex-shrink: 0; }
+    .progress-fill { height: 100%; background: var(--signal-remote); }
 
     /* 设置页 */
-    .settings-view {
-      flex: 1;
-      overflow: auto;
-      padding: 16px 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-
+    .settings-view { flex: 1; overflow: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
     .setting-card {
       padding: 12px 14px;
       border-radius: 8px;
@@ -1059,7 +944,6 @@
       flex-direction: column;
       gap: 8px;
     }
-
     .setting-row {
       display: flex;
       align-items: center;
@@ -1069,7 +953,7 @@
       border-top: 1px solid var(--border-subtle);
     }
 
-    /* 通用小徽标与按钮 */
+    /* 徽标与按钮 */
     .badge {
       display: inline-flex;
       align-items: center;
@@ -1084,15 +968,15 @@
       white-space: nowrap;
     }
     .badge.remote { border-color: rgba(45, 212, 191, 0.35); background: var(--signal-remote-soft); color: var(--signal-remote); }
-    .badge.advisor { border-color: rgba(245, 165, 36, 0.4); background: var(--signal-advisor-soft); color: var(--signal-advisor); }
-    .badge.danger { border-color: rgba(242, 95, 92, 0.45); background: var(--signal-danger-soft); color: var(--signal-danger); }
+    .badge.advisor { border-color: rgba(245, 165, 36, 0.38); background: var(--signal-advisor-soft); color: var(--signal-advisor); }
+    .badge.danger { border-color: rgba(242, 95, 92, 0.42); background: var(--signal-danger-soft); color: var(--signal-danger); }
     .badge.safe { border-color: rgba(62, 207, 142, 0.35); background: var(--signal-safe-soft); color: var(--signal-safe); }
     .badge.accent { border-color: rgba(76, 154, 255, 0.35); background: var(--accent-soft); color: var(--accent-primary); }
 
     .btn-outline { border: 1px solid var(--border-strong); background: var(--bg-canvas); color: var(--fg-primary); font-size: 11px; padding: 3px 9px; }
     .btn-primary { border: 1px solid var(--accent-primary); background: var(--accent-primary); color: #ffffff; font-size: 11px; padding: 3px 9px; font-weight: 600; }
     .btn-danger { border: 1px solid rgba(242, 95, 92, 0.55); background: var(--signal-danger); color: #ffffff; font-size: 11px; padding: 3px 9px; font-weight: 600; }
-    .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; flex-shrink: 0; }
 
     /* 24px 极简底栏 */
     .statusbar {
@@ -1101,15 +985,15 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 10px;
+      padding: 0 12px;
       background: var(--bg-panel);
       border-top: 1px solid var(--border-subtle);
       font-size: 11px;
-      color: var(--fg-secondary);
+      color: var(--fg-muted);
     }
     .status-group { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
 
-    /* ⌘K 命令与会话搜索面板 */
+    /* ⌘K 搜索浮层 */
     .palette-backdrop {
       display: none;
       position: fixed;
@@ -1132,7 +1016,7 @@
     }
     .palette-input {
       width: 100%;
-      padding: 10px 14px;
+      padding: 11px 14px;
       border: none;
       border-bottom: 1px solid var(--border-subtle);
       background: transparent;
@@ -1142,7 +1026,7 @@
     }
     .palette-list { max-height: 270px; overflow: auto; padding: 6px; }
     .palette-item {
-      padding: 6px 10px;
+      padding: 7px 10px;
       border-radius: 6px;
       display: flex;
       align-items: center;
@@ -1154,135 +1038,140 @@
 </head>
 <body>
   <div class="app-root">
-    <!-- 原型预览控制条（仅用于评审场景） -->
+    <!-- 顶部原型场景控制条 -->
     <div class="demo-bar" id="demoBar">
       <div class="demo-group">
-        <span class="demo-tag">原型场景</span>
-        <button class="demo-pill active" data-scene="home" onclick="setScene('home')">1. Agent 主视角（快捷入口）</button>
-        <button class="demo-pill" data-scene="files" onclick="setScene('files')">2. 打开文件 + 折叠文件树</button>
-        <button class="demo-pill" data-scene="approval" onclick="setScene('approval')">3. Diff + 触发器审批</button>
+        <span class="demo-tag">原型预览</span>
+        <button class="demo-pill active" data-scene="home" onclick="setScene('home')">1. Agent 主视角</button>
+        <button class="demo-pill" data-scene="files" onclick="setScene('files')">2. 文件 + 折叠目录树</button>
+        <button class="demo-pill" data-scene="approval" onclick="setScene('approval')">3. Diff + 审批</button>
         <button class="demo-pill" data-scene="ssh" onclick="setScene('ssh')">4. SSH 连接 Tab</button>
         <button class="demo-pill" data-scene="sftp" onclick="setScene('sftp')">5. 文件传输 (SFTP)</button>
-        <button class="demo-pill" data-scene="conflict" onclick="setScene('conflict')">6. 外部修改冲突 (FR-A18)</button>
-        <button class="demo-pill" data-scene="lite" onclick="setScene('lite')">7. 轻量模式 (D69)</button>
+        <button class="demo-pill" data-scene="conflict" onclick="setScene('conflict')">6. 外部冲突</button>
+        <button class="demo-pill" data-scene="lite" onclick="setScene('lite')">7. 轻量模式</button>
       </div>
       <div class="demo-group">
+        <span style="color:var(--fg-muted)">提示: 分割线均可鼠标拖拽调宽调高</span>
         <button class="demo-pill" id="themeBtn" onclick="toggleTheme()">切换亮色</button>
         <button class="demo-pill" id="langBtn" onclick="toggleLang()">EN</button>
-        <button class="demo-pill" onclick="document.getElementById('demoBar').classList.add('hidden')">隐藏控制条</button>
+        <button class="demo-pill" onclick="document.getElementById('demoBar').classList.add('hidden')">隐藏</button>
       </div>
     </div>
 
     <!-- 主工作区 -->
-    <div class="workbench">
-      <!-- 左侧导航 + 会话列表 + 固定左下角设置 -->
+    <div class="workbench" id="workbench">
+      <!-- 1. 左侧栏 -->
       <aside class="left-rail" id="leftRail">
         <div class="rail-top">
           <div class="brand">
-            <span class="brand-dot"></span>
-            <span>HARNIX</span>
+            <span class="brand-mark">H</span>
+            <span>Harnix</span>
           </div>
-          <button onclick="toggleLeftRail()" title="收起左栏">◧</button>
+          <button onclick="toggleLeftRail()" title="收起左栏" id="btnHideLeft"></button>
         </div>
 
         <div class="rail-nav">
-          <button class="nav-btn" onclick="setScene('home')" id="navHome">
-            <span>⌂ 主页 / 工作台</span>
-          </button>
-          <button class="nav-btn" onclick="openPalette()" id="navSearch">
-            <span>⌕ 搜索会话与文件</span>
-            <span class="kbd">⌘K</span>
-          </button>
-          <button class="nav-btn" onclick="createNewSession()" id="navNew">
-            <span>＋ 新建会话</span>
-          </button>
+          <button class="nav-btn" onclick="setScene('home')" id="navHome"></button>
+          <button class="nav-btn" onclick="openPalette()" id="navSearch"></button>
+          <button class="nav-btn" onclick="createNewSession()" id="navNew"></button>
         </div>
 
         <div class="rail-section-label" id="sessionsLabel">工作区会话</div>
         <div class="session-list" id="sessionList"></div>
 
         <div class="rail-footer">
-          <button class="nav-btn" id="navSettings" onclick="openRightTab('settings')">
-            <span>⚙ 设置（模型 / 沙箱 / SSH）</span>
-          </button>
+          <button class="nav-btn" id="navSettings" onclick="openRightTab('settings')"></button>
         </div>
       </aside>
 
-      <!-- 中央 Agent 主视角 -->
+      <!-- 左分割手柄 -->
+      <div class="resizer-v" id="leftResizer" title="拖拽调节左栏宽度（双击复位）" onpointerdown="startResize('left', event)" ondblclick="resetResize('left')"></div>
+
+      <!-- 2. 中央 Agent 主视角 -->
       <main class="agent-stage" id="agentStage">
         <div class="stage-topbar">
           <div class="stage-title-group">
-            <button id="showLeftBtn" style="display:none" onclick="toggleLeftRail()" title="展开左栏">◧</button>
-            <span class="stage-title" id="stageTitle">harnix · 实现 M0 UDS + yamux 握手链路</span>
+            <button id="showLeftBtn" style="display:none" onclick="toggleLeftRail()" title="展开左栏"></button>
+            <span class="stage-title" id="stageTitle"></span>
           </div>
 
           <div class="stage-actions">
-            <span class="budget-pill" title="任务上下文预算">
-              <span class="dot" style="color:var(--accent-primary)"></span>
-              <span class="mono">54k / 128k</span>
+            <span class="budget-ring-btn" title="上下文预算 54k / 128k">
+              <svg width="14" height="14" viewBox="0 0 16 16">
+                <circle cx="8" cy="8" r="6" fill="none" stroke="var(--border-strong)" stroke-width="2" />
+                <circle cx="8" cy="8" r="6" fill="none" stroke="var(--accent-primary)" stroke-width="2" stroke-dasharray="37.7" stroke-dashoffset="21.8" transform="rotate(-90 8 8)" />
+              </svg>
+              <span class="mono">54k</span>
             </span>
-            <button class="btn-outline" id="toggleDrawerBtn" onclick="toggleDrawer()">收起右侧抽屉</button>
+            <button class="btn-outline" id="toggleDrawerBtn" onclick="toggleDrawer()"></button>
           </div>
         </div>
 
-        <!-- Agent 对话流 -->
         <div class="thread-scroll">
           <div class="thread-inner" id="threadInner"></div>
         </div>
 
-        <!-- 置顶审批条 + 一体化控制权会话框 -->
         <div class="composer-dock">
           <div class="composer-shell">
             <div class="approval-strip" id="approvalStrip"></div>
 
             <div class="composer-card">
-              <!-- 控制权收进会话框顶部 -->
+              <!-- 上沿控制条：宿主机+连接态 · 工作区 · 控制权 -->
               <div class="composer-top-controls">
                 <div class="ctrl-group">
-                  <div class="host-pill connected" id="hostPill">
+                  <div class="host-pill connected" id="hostPill" title="宿主机连接与 UDS 0600 隧道状态">
                     <span class="dot"></span>
-                    <select id="hostSelect" onchange="onHostChange()">
-                      <option value="ssh-gpu">ssh:gpu-dev-01 (UDS 0600)</option>
-                      <option value="local">本机 (This Computer)</option>
-                      <option value="ssh-jump">ssh:prod-bastion (ProxyJump)</option>
+                    <select class="ghost-select" id="hostSelect" onchange="onHostChange()">
+                      <option value="ssh-gpu">ssh:gpu-dev-01</option>
+                      <option value="local">本机</option>
+                      <option value="ssh-jump">ssh:prod-bastion</option>
                     </select>
-                    <span class="host-state-tag" id="hostStateTag" onclick="if(state.host!=='local')openRightTab('ssh')" title="点击查看 SSH 隧道详情">已连接</span>
+                    <span class="host-state-link" id="hostStateTag" onclick="if(state.host!=='local')openRightTab('ssh')" title="点击查看 SSH 隧道与 PTY">已连接</span>
                   </div>
-                  <select id="projectSelect" onchange="onProjectChange()">
-                    <option value="harnix">📁 harnix</option>
-                    <option value="infra-sandbox">📁 infra-sandbox</option>
-                  </select>
+
+                  <div class="ghost-box" title="当前工作区">
+                    <span id="projectIcon"></span>
+                    <select class="ghost-select" id="projectSelect" onchange="onProjectChange()">
+                      <option value="harnix">harnix</option>
+                      <option value="infra-sandbox">infra-sandbox</option>
+                    </select>
+                  </div>
                 </div>
 
-                <button class="lease-pill writer" id="leaseBtn" onclick="toggleLease()" title="点击切换可写/只读旁观（FR-A12 单写租约）">
+                <button class="lease-pill writer" id="leaseBtn" onclick="toggleLease()" title="单写多读控制权（FR-A12）">
                   <span class="dot"></span>
                   <span id="leaseBtnText">控制权: 可写</span>
                 </button>
               </div>
 
-              <textarea class="composer-textarea" id="composerInput" placeholder="输入指令，@ 引用文件或符号，/ 触发动作..."></textarea>
+              <textarea class="composer-textarea" id="composerInput"></textarea>
 
               <div class="composer-bottom-controls">
                 <div class="ctrl-group">
-                  <button class="btn-outline" onclick="openRightTab('launcher')" title="打开工作面板">＋</button>
-                  <select id="agentModeSelect" onchange="onModeChange()">
-                    <option value="advisor">顾问模式 (出补丁待审)</option>
-                    <option value="exec">执行模式 (直写·高危审批)</option>
-                  </select>
-                  <select id="roleSelect" onchange="onRoleChange()">
-                    <option value="implementer">implementer · claude-sonnet</option>
-                    <option value="designer">designer · o3-pro (项目覆盖)</option>
-                    <option value="diagnoser">diagnoser · claude-opus</option>
-                    <option value="fixer">fixer · gpt-5.2 (全局默认)</option>
-                    <option value="reviewer">reviewer · o3-mini</option>
-                  </select>
+                  <button onclick="openRightTab('launcher')" title="打开工作面板" id="btnQuickPlus"></button>
+                  <div class="ghost-box" title="顾问只出补丁待审；执行可直接落盘（高危仍需审批）">
+                    <select class="ghost-select" id="agentModeSelect" onchange="onModeChange()">
+                      <option value="advisor">顾问</option>
+                      <option value="exec">执行</option>
+                    </select>
+                  </div>
+                  <div class="ghost-box" title="角色模板与模型覆盖链（D26）">
+                    <select class="ghost-select" id="roleSelect" onchange="onRoleChange()">
+                      <option value="implementer">implementer · claude-sonnet</option>
+                      <option value="designer">designer · o3-pro</option>
+                      <option value="diagnoser">diagnoser · claude-opus</option>
+                      <option value="fixer">fixer · gpt-5.2</option>
+                      <option value="reviewer">reviewer · o3-mini</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div class="ctrl-group">
-                  <button class="badge safe" id="sandboxPill" onclick="openRightTab('settings')" title="点击进设置调整沙箱与出端">
-                    <span id="sandboxPillText">🛡 bwrap · 本地端点</span>
+                  <button class="sandbox-ghost" id="sandboxPill" onclick="openRightTab('settings')" title="点击配置沙箱与数据出端策略（D60 / D65）">
+                    <span id="sandboxIcon"></span>
+                    <span id="sandboxPillText">bwrap · 本地端点</span>
                   </button>
-                  <button class="send-btn" id="sendBtn" onclick="sendPrompt()" title="发送">↑</button>
+                  <button class="send-btn" id="sendBtn" onclick="sendPrompt()" title="发送"></button>
                 </div>
               </div>
             </div>
@@ -1290,25 +1179,28 @@
         </div>
       </main>
 
-      <!-- 右侧可折叠工作抽屉 -->
+      <!-- 右分割手柄 -->
+      <div class="resizer-v" id="rightResizer" title="拖拽调节右侧抽屉宽度（双击复位）" onpointerdown="startResize('right', event)" ondblclick="resetResize('right')"></div>
+
+      <!-- 3. 右侧工作抽屉 -->
       <section class="work-drawer" id="workDrawer">
         <div class="drawer-header">
           <div class="drawer-tabs" id="drawerTabs"></div>
           <div class="ctrl-group">
             <button class="btn-outline" id="litePromoteBtn" style="display:none" onclick="setScene('files')">存盘切入完整工作台</button>
-            <button onclick="openRightTab('launcher')" title="新建工作 Tab">＋</button>
-            <button id="drawerWidthBtn" onclick="toggleDrawerWidth()" title="切换抽屉宽度">⬌</button>
-            <button id="drawerCloseBtn" onclick="toggleDrawer()" title="折叠右侧抽屉">✕</button>
+            <button onclick="openRightTab('launcher')" title="新建 Tab" id="drawerPlusBtn"></button>
+            <button onclick="toggleDrawerWidth()" title="切换宽窄" id="drawerWidthBtn"></button>
+            <button onclick="toggleDrawer()" title="收起抽屉" id="drawerCloseBtn"></button>
           </div>
         </div>
         <div class="drawer-content" id="drawerContent"></div>
       </section>
     </div>
 
-    <!-- 24px 极简状态栏 -->
+    <!-- 24px 极简底栏 -->
     <footer class="statusbar">
       <div class="status-group">
-        <span class="mono" id="statusTunnel">SSH 单隧道 · yamux 3 流 (UDS 0600)</span>
+        <span class="mono" id="statusTunnel">SSH 单隧道 · yamux 3 流</span>
         <span id="statusBranch">main (+2/-0)</span>
         <span id="statusToast" style="color:var(--signal-safe)"></span>
       </div>
@@ -1320,7 +1212,7 @@
     </footer>
   </div>
 
-  <!-- ⌘K 命令与会话搜索面板 -->
+  <!-- ⌘K 搜索浮层 -->
   <div class="palette-backdrop" id="paletteBackdrop" onclick="if(event.target===this)closePalette()">
     <div class="palette-modal">
       <input class="palette-input" id="paletteInput" placeholder="搜索会话、工作区文件或命令..." oninput="renderPalette()" />
@@ -1329,6 +1221,23 @@
   </div>
 
   <script>
+    const ICONS = {
+      panel: '<svg class="ico" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>',
+      home: '<svg class="ico" viewBox="0 0 16 16"><path d="M2.5 7.5 8 2.5l5.5 5v5.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/></svg>',
+      search: '<svg class="ico" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><line x1="10.5" y1="10.5" x2="14" y2="14"/></svg>',
+      plus: '<svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>',
+      settings: '<svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.3"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>',
+      folder: '<svg class="ico" viewBox="0 0 16 16"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>',
+      file: '<svg class="ico" viewBox="0 0 16 16"><path d="M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/><path d="M9.5 2v3.5H13"/></svg>',
+      diff: '<svg class="ico" viewBox="0 0 16 16"><line x1="5" y1="3.5" x2="5" y2="8.5"/><line x1="2.5" y1="6" x2="7.5" y2="6"/><line x1="8.5" y1="11.5" x2="13.5" y2="11.5"/></svg>',
+      terminal: '<svg class="ico" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M4.8 6.5 7 8.3 4.8 10M8.5 10.2h2.7"/></svg>',
+      transfer: '<svg class="ico" viewBox="0 0 16 16"><path d="M5 3v10M5 3 2.8 5.2M5 3l2.2 2.2M11 13V3M11 13l-2.2-2.2M11 13l2.2-2.2"/></svg>',
+      shield: '<svg class="ico" viewBox="0 0 16 16"><path d="M8 2 3 4v3.8c0 3.1 2.1 5.4 5 6.2 2.9-.8 5-3.1 5-6.2V4z"/></svg>',
+      send: '<svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="13" x2="8" y2="3.5"/><path d="M4.2 7.2 8 3.2l3.8 4"/></svg>',
+      width: '<svg class="ico" viewBox="0 0 16 16"><path d="M5 5 2 8l3 3M11 5l3 3-3 3"/><line x1="2.5" y1="8" x2="13.5" y2="8"/></svg>',
+      close: '<svg class="ico" viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>'
+    };
+
     const state = {
       scene: 'home',
       theme: 'dark',
@@ -1336,8 +1245,14 @@
       leftOpen: true,
       drawerOpen: true,
       drawerWide: false,
+      leftWidth: 220,
+      drawerWidthPx: null,
+      treeWidth: 210,
+      ptyHeight: 195,
+      sftpLocalWidthPct: 46,
+      sftpQueueHeight: 136,
       activeDrawerTab: 'launcher',
-      openTabs: ['launcher', 'files', 'ssh'],
+      openTabs: ['launcher', 'files', 'ssh', 'sftp'],
       treeOpen: true,
       treeFilter: '',
       activeFile: 'protocol.rs',
@@ -1361,13 +1276,13 @@
       conflictState: 'dirty',
       activeSession: 0,
       messages: [
-        { who: 'user', text: '按 M-1a Track 3/4 的实测结论，补齐协议版本握手和 `0600` UDS 监听，顺便检查 Git 钩子是否覆盖了 fmt/clippy。' },
+        { who: 'user', text: '按 M-1a Track 3/4 结论补齐 `0600` UDS 握手和版本协商，顺便核对 pre-push 钩子是否覆盖了 fmt/clippy。' },
         {
           who: 'assistant',
-          text: '已验证单隧道复用下的 `yamux` 4 KiB 分片配置，并在沙箱中跑通 `cargo test`；发现 `.git/hooks/pre-push` 缺少 `fmt` 与 `clippy -D warnings` 检查，已生成补丁等待确认。',
+          text: '已验证单隧道 `yamux` 4 KiB 分片并在沙箱通过 `cargo test`。发现 `.git/hooks/pre-push` 缺少 `fmt` 与 `clippy -D warnings` 门禁，已生成补丁等待确认。',
           tools: [
             { label: 'Edited 2 files (protocol.rs, pre-push)', targetTab: 'diff' },
-            { label: 'Ran cargo test (bwrap 无网 · 42ms)', targetTab: 'ssh' },
+            { label: 'Ran cargo test (42ms)', targetTab: 'ssh' },
             { label: 'Read 5 files', targetTab: 'files' }
           ]
         }
@@ -1375,16 +1290,16 @@
     };
 
     const sessions = [
-      { id: 0, project: 'harnix', title: '实现 M0 UDS + yamux 握手链路', host: 'ssh:gpu-dev-01', writable: true },
-      { id: 1, project: 'harnix', title: '核对 Track 1 日语 IME 光标偏移', host: '本机', writable: true },
-      { id: 2, project: 'infra-sandbox', title: '评审 codex-linux-sandbox 挂载清单', host: 'ssh:gpu-dev-01', writable: false }
+      { id: 0, project: 'harnix', title: '实现 M0 UDS + yamux 握手', host: 'gpu-dev-01', writable: true },
+      { id: 1, project: 'harnix', title: '核对 Track 1 日语 IME 定位', host: '本机', writable: true },
+      { id: 2, project: 'infra-sandbox', title: '评审 bwrap 挂载清单', host: 'gpu-dev-01', writable: false }
     ];
 
     const workspaceFiles = [
-      { id: 'lib.rs', path: 'crates/harnix-core/src/lib.rs', git: 'M', desc: 'UTF-16 位置换算' },
+      { id: 'lib.rs', path: 'crates/harnix-core/src/lib.rs', git: 'M', desc: 'UTF-16 换算' },
       { id: 'protocol.rs', path: 'crates/harnix-protocol/src/protocol.rs', git: 'M', desc: 'yamux + prost' },
       { id: 'README.md', path: 'README.md', git: '', desc: '项目总览' },
-      { id: 'pre-push', path: '.git/hooks/pre-push', git: '⚠', desc: '人执行触发器' }
+      { id: 'pre-push', path: '.git/hooks/pre-push', git: '!', desc: '触发器' }
     ];
 
     const localTransferFiles = [
@@ -1394,33 +1309,115 @@
     ];
 
     const remoteTransferFiles = [
-      { name: 'harnix-remote.sock', size: '0 B', mode: 'srw------- 0600' },
-      { name: 'target/release/harnixd', size: '14.6 MiB', mode: '-rwxr-xr-x 0755' },
-      { name: 'logs/audit-20261214.jsonl', size: '412 KiB', mode: '-rw------- 0600' },
-      { name: 'crates/harnix-core/src/lib.rs', size: '14.2 KiB', mode: '-rw-r--r-- 0644' }
+      { name: 'harnix-remote.sock', size: '0 B', mode: '0600' },
+      { name: 'target/release/harnixd', size: '14.6 MiB', mode: '0755' },
+      { name: 'logs/audit-20261214.jsonl', size: '412 KiB', mode: '0600' },
+      { name: 'crates/harnix-core/src/lib.rs', size: '14.2 KiB', mode: '0644' }
     ];
 
     const tabLabels = {
-      launcher: { zh: '＋ 快捷入口', en: '＋ Quick Open' },
-      files: { zh: '打开文件', en: 'Files' },
+      launcher: { zh: '快捷入口', en: 'Quick Open' },
+      files: { zh: '文件', en: 'Files' },
       diff: { zh: 'Diff 与审批', en: 'Diff & Review' },
       ssh: { zh: 'SSH 连接', en: 'SSH & PTY' },
-      sftp: { zh: '文件传输 (SFTP)', en: 'SFTP Transfer' },
-      search: { zh: 'ripgrep 搜索', en: 'Search (rg)' },
+      sftp: { zh: '文件传输 (SFTP)', en: 'SFTP' },
+      search: { zh: '搜索', en: 'Search' },
       settings: { zh: '设置', en: 'Settings' }
     };
 
     const paletteActions = [
-      { title: '打开文件: protocol.rs (yamux + prost)', tag: 'File · 0.99', run: () => { state.activeFile = 'protocol.rs'; openRightTab('files'); } },
-      { title: '打开 Diff 与审批 (.git/hooks/pre-push)', tag: 'Review · ⌃⌘R', run: () => { setScene('approval'); } },
-      { title: '打开 SSH 连接与保活 PTY (pts/1)', tag: 'SSH · ⌃⌥T', run: () => { setScene('ssh'); } },
-      { title: '打开远程文件树传输 (SFTP / harnixd 流)', tag: 'SFTP · ⌃⌥F', run: () => { setScene('sftp'); } },
-      { title: '切换为 轻量模式 (D69 README 预览)', tag: 'Lite Mode', run: () => { setScene('lite'); } },
-      { title: '打开系统设置 (模型 / 沙箱 / 出端)', tag: 'Settings', run: () => { openRightTab('settings'); } },
+      { title: '打开文件: protocol.rs', tag: 'File', run: () => { state.activeFile = 'protocol.rs'; openRightTab('files'); } },
+      { title: 'Diff 与审批: .git/hooks/pre-push', tag: 'Review', run: () => { setScene('approval'); } },
+      { title: 'SSH 连接与保活 PTY (pts/1)', tag: 'SSH', run: () => { setScene('ssh'); } },
+      { title: '远程文件树传输 (SFTP / harnixd 流)', tag: 'SFTP', run: () => { setScene('sftp'); } },
+      { title: '轻量模式 (D69 README 预览)', tag: 'Lite', run: () => { setScene('lite'); } },
+      { title: '系统设置 (模型 / 沙箱 / 出端)', tag: 'Settings', run: () => { openRightTab('settings'); } },
       { title: '切换 暗色 / 亮色主题', tag: 'Theme', run: () => { toggleTheme(); } }
     ];
 
     function t(zh, en) { return state.lang === 'zh' ? zh : en; }
+
+    /* ── 通用鼠标指针拖拽调整布局 ── */
+    function startResize(kind, ev) {
+      ev.preventDefault();
+      const handle = ev.currentTarget;
+      handle.classList.add('dragging');
+      document.body.classList.add('is-resizing');
+
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const wb = document.getElementById('workbench');
+      const wbWidth = wb.clientWidth;
+
+      const leftEl = document.getElementById('leftRail');
+      const drawerEl = document.getElementById('workDrawer');
+      const treeEl = document.getElementById('embeddedTree');
+      const ptyEl = document.getElementById('ptySection');
+      const sftpSplit = document.getElementById('sftpSplit');
+      const sftpLocalEl = document.getElementById('sftpLocalPane');
+      const sftpQueueEl = document.getElementById('sftpQueue');
+
+      const initLeft = leftEl ? leftEl.getBoundingClientRect().width : state.leftWidth;
+      const initDrawer = drawerEl ? drawerEl.getBoundingClientRect().width : Math.round(wbWidth * 0.46);
+      const initTree = treeEl ? treeEl.getBoundingClientRect().width : state.treeWidth;
+      const initPty = ptyEl ? ptyEl.getBoundingClientRect().height : state.ptyHeight;
+      const initSftpPct = state.sftpLocalWidthPct;
+      const initSftpQueue = sftpQueueEl ? sftpQueueEl.getBoundingClientRect().height : state.sftpQueueHeight;
+
+      function onMove(e) {
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (kind === 'left' && leftEl) {
+          const maxLeft = Math.min(340, wbWidth - (state.drawerOpen ? initDrawer : 0) - 300);
+          const next = Math.max(170, Math.min(maxLeft, Math.round(initLeft + dx)));
+          state.leftWidth = next;
+          leftEl.style.width = `${next}px`;
+        } else if (kind === 'right' && drawerEl) {
+          const maxDrawer = Math.min(Math.round(wbWidth * 0.72), wbWidth - (state.leftOpen ? state.leftWidth : 0) - 300);
+          const next = Math.max(320, Math.min(maxDrawer, Math.round(initDrawer - dx)));
+          state.drawerWidthPx = next;
+          state.drawerWide = false;
+          drawerEl.style.width = `${next}px`;
+        } else if (kind === 'tree' && treeEl) {
+          const next = Math.max(150, Math.min(340, Math.round(initTree + dx)));
+          state.treeWidth = next;
+          treeEl.style.width = `${next}px`;
+        } else if (kind === 'pty' && ptyEl) {
+          const next = Math.max(110, Math.min(360, Math.round(initPty - dy)));
+          state.ptyHeight = next;
+          ptyEl.style.height = `${next}px`;
+        } else if (kind === 'sftp-h' && sftpSplit && sftpLocalEl) {
+          const total = sftpSplit.clientWidth || 500;
+          const pct = Math.max(25, Math.min(72, initSftpPct + (dx / total) * 100));
+          state.sftpLocalWidthPct = Math.round(pct * 10) / 10;
+          sftpLocalEl.style.width = `${state.sftpLocalWidthPct}%`;
+        } else if (kind === 'sftp-v' && sftpQueueEl) {
+          const next = Math.max(96, Math.min(320, Math.round(initSftpQueue - dy)));
+          state.sftpQueueHeight = next;
+          sftpQueueEl.style.height = `${next}px`;
+        }
+      }
+
+      function onUp() {
+        handle.classList.remove('dragging');
+        document.body.classList.remove('is-resizing');
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      }
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    }
+
+    function resetResize(kind) {
+      if (kind === 'left') state.leftWidth = 220;
+      else if (kind === 'right') { state.drawerWidthPx = null; state.drawerWide = false; }
+      else if (kind === 'tree') state.treeWidth = 210;
+      else if (kind === 'pty') state.ptyHeight = 195;
+      else if (kind === 'sftp-h') state.sftpLocalWidthPct = 46;
+      else if (kind === 'sftp-v') state.sftpQueueHeight = 136;
+      renderAll();
+    }
 
     function setScene(scene) {
       state.scene = scene;
@@ -1431,40 +1428,34 @@
       if (scene === 'home') {
         state.leftOpen = true;
         state.drawerOpen = true;
-        state.drawerWide = false;
-        state.openTabs = ['launcher', 'files', 'ssh'];
+        state.openTabs = ['launcher', 'files', 'ssh', 'sftp'];
         state.activeDrawerTab = 'launcher';
       } else if (scene === 'files') {
         state.leftOpen = true;
         state.drawerOpen = true;
-        state.drawerWide = false;
-        state.openTabs = ['files', 'ssh'];
+        state.openTabs = ['files', 'ssh', 'sftp'];
         state.activeDrawerTab = 'files';
         state.activeFile = 'protocol.rs';
         state.treeOpen = true;
       } else if (scene === 'approval') {
         state.leftOpen = true;
         state.drawerOpen = true;
-        state.drawerWide = false;
         state.openTabs = ['diff', 'files', 'ssh'];
         state.activeDrawerTab = 'diff';
       } else if (scene === 'ssh') {
         state.leftOpen = true;
         state.drawerOpen = true;
-        state.drawerWide = false;
         state.openTabs = ['ssh', 'sftp', 'files'];
         state.activeDrawerTab = 'ssh';
         state.sshDrawerSubTab = 'pty';
       } else if (scene === 'sftp') {
         state.leftOpen = true;
         state.drawerOpen = true;
-        state.drawerWide = false;
         state.openTabs = ['sftp', 'ssh', 'files'];
         state.activeDrawerTab = 'sftp';
       } else if (scene === 'conflict') {
         state.leftOpen = true;
         state.drawerOpen = true;
-        state.drawerWide = false;
         state.openTabs = ['files', 'diff', 'ssh'];
         state.activeDrawerTab = 'files';
         state.activeFile = 'protocol.rs';
@@ -1490,29 +1481,25 @@
     function closeRightTab(tab, ev) {
       ev.stopPropagation();
       state.openTabs = state.openTabs.filter(x => x !== tab);
-      if (state.openTabs.length === 0) {
-        state.drawerOpen = false;
-      } else if (state.activeDrawerTab === tab) {
-        state.activeDrawerTab = state.openTabs[state.openTabs.length - 1];
-      }
+      if (state.openTabs.length === 0) state.drawerOpen = false;
+      else if (state.activeDrawerTab === tab) state.activeDrawerTab = state.openTabs[state.openTabs.length - 1];
       renderAll();
     }
 
     function toggleLeftRail() { state.leftOpen = !state.leftOpen; renderAll(); }
     function toggleDrawer() { state.drawerOpen = !state.drawerOpen; renderAll(); }
-    function toggleDrawerWidth() { state.drawerWide = !state.drawerWide; renderAll(); }
+    function toggleDrawerWidth() {
+      state.drawerWide = !state.drawerWide;
+      state.drawerWidthPx = null;
+      renderAll();
+    }
     function toggleTheme() {
       state.theme = state.theme === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', state.theme);
       renderAll();
     }
     function toggleLang() { state.lang = state.lang === 'zh' ? 'en' : 'zh'; renderAll(); }
-
-    function toggleLease() {
-      state.leaseWriter = !state.leaseWriter;
-      renderAll();
-    }
-
+    function toggleLease() { state.leaseWriter = !state.leaseWriter; renderAll(); }
     function onHostChange() {
       state.host = document.getElementById('hostSelect').value;
       if (state.host === 'local') state.sshConnected = true;
@@ -1524,7 +1511,7 @@
 
     function createNewSession() {
       const id = sessions.length;
-      sessions.unshift({ id, project: state.project, title: t('新会话 · 待输入任务', 'New Session'), host: state.host === 'local' ? '本机' : 'ssh:gpu-dev-01', writable: true });
+      sessions.unshift({ id, project: state.project, title: t('新会话', 'New Session'), host: state.host === 'local' ? '本机' : 'gpu-dev-01', writable: true });
       state.activeSession = id;
       state.messages = [];
       renderAll();
@@ -1538,39 +1525,11 @@
       state.messages.push({ who: 'user', text: val });
       state.messages.push({
         who: 'assistant',
-        text: `[${state.role} · ${state.agentMode === 'advisor' ? '顾问' : '执行'}] 已收到指令并在 ${state.host === 'local' ? '本机' : '远端沙箱'} 中记录任务上下文。`,
+        text: `[${state.role}] 已收到指令并在 ${state.host === 'local' ? '本机' : '远端沙箱'} 中处理。`,
         tools: [{ label: '查看 Diff 与审批', targetTab: 'diff' }]
       });
       box.value = '';
       renderAll();
-    }
-
-    function renderLeftRail() {
-      const isLite = state.scene === 'lite';
-      document.getElementById('leftRail').classList.toggle('collapsed', isLite || !state.leftOpen);
-      document.getElementById('showLeftBtn').style.display = (!isLite && !state.leftOpen) ? '' : 'none';
-
-      document.getElementById('navHome').firstElementChild.textContent = t('⌂ 主页 / 工作台', '⌂ Home');
-      document.getElementById('navSearch').firstElementChild.textContent = t('⌕ 搜索会话与文件', '⌕ Search sessions');
-      document.getElementById('navNew').firstElementChild.textContent = t('＋ 新建会话', '＋ New session');
-      document.getElementById('navSettings').firstElementChild.textContent = t('⚙ 设置（模型 / 沙箱 / SSH）', '⚙ Settings');
-      document.getElementById('navSettings').classList.toggle('active', state.activeDrawerTab === 'settings' && state.drawerOpen);
-      document.getElementById('sessionsLabel').textContent = t('工作区会话', 'Sessions');
-
-      document.getElementById('sessionList').innerHTML = sessions.map(s => `
-        <button class="session-item ${s.id === state.activeSession ? 'active' : ''}" onclick="state.activeSession=${s.id};state.leaseWriter=${s.writable};renderAll()">
-          <div class="session-row">
-            <span class="session-title">${s.title}</span>
-          </div>
-          <div class="session-meta">
-            <span>${s.project}</span>
-            <span>·</span>
-            <span>${s.host}</span>
-            <span>·</span>
-            <span style="color:${s.writable ? 'var(--accent-primary)' : 'var(--signal-advisor)'}">${s.writable ? t('可写','Writer') : t('旁观','RO')}</span>
-          </div>
-        </button>
-      `).join('');
     }
 
     function enqueueTransfer(dir, name, size) {
@@ -1578,26 +1537,62 @@
       state.sftpQueue.unshift({ id, dir, name, size, pct: 45, status: 'running', sha: '' });
       renderDrawer();
     }
-
     function toggleTransferPause(id) {
       const item = state.sftpQueue.find(x => x.id === id);
       if (!item || item.status === 'done') return;
       item.status = item.status === 'paused' ? 'running' : 'paused';
       renderDrawer();
     }
-
     function finishTransfer(id) {
       const item = state.sftpQueue.find(x => x.id === id);
       if (!item) return;
-      item.pct = 100;
-      item.status = 'done';
-      item.sha = 'sha256:4f1b..c8';
+      item.pct = 100; item.status = 'done'; item.sha = 'sha256:4f1b..c8';
       renderDrawer();
     }
-
     function cancelTransfer(id) {
       state.sftpQueue = state.sftpQueue.filter(x => x.id !== id);
       renderDrawer();
+    }
+
+    function renderStaticIcons() {
+      document.getElementById('btnHideLeft').innerHTML = ICONS.panel;
+      document.getElementById('showLeftBtn').innerHTML = ICONS.panel;
+      document.getElementById('projectIcon').innerHTML = ICONS.folder;
+      document.getElementById('btnQuickPlus').innerHTML = ICONS.plus;
+      document.getElementById('sandboxIcon').innerHTML = ICONS.shield;
+      document.getElementById('sendBtn').innerHTML = ICONS.send;
+      document.getElementById('drawerPlusBtn').innerHTML = ICONS.plus;
+      document.getElementById('drawerWidthBtn').innerHTML = ICONS.width;
+      document.getElementById('drawerCloseBtn').innerHTML = ICONS.close;
+    }
+
+    function renderLeftRail() {
+      const isLite = state.scene === 'lite';
+      const rail = document.getElementById('leftRail');
+      const resizer = document.getElementById('leftResizer');
+      const visible = !isLite && state.leftOpen;
+
+      rail.classList.toggle('collapsed', !visible);
+      resizer.classList.toggle('hidden', !visible);
+      rail.style.width = `${state.leftWidth}px`;
+      document.getElementById('showLeftBtn').style.display = (!isLite && !state.leftOpen) ? '' : 'none';
+
+      document.getElementById('navHome').innerHTML = `<span class="nav-left">${ICONS.home}<span>${t('工作台','Home')}</span></span>`;
+      document.getElementById('navSearch').innerHTML = `<span class="nav-left">${ICONS.search}<span>${t('搜索','Search')}</span></span><span class="kbd">⌘K</span>`;
+      document.getElementById('navNew').innerHTML = `<span class="nav-left">${ICONS.plus}<span>${t('新建会话','New session')}</span></span>`;
+      document.getElementById('navSettings').innerHTML = `<span class="nav-left">${ICONS.settings}<span>${t('设置','Settings')}</span></span>`;
+      document.getElementById('navSettings').classList.toggle('active', state.activeDrawerTab === 'settings' && state.drawerOpen);
+      document.getElementById('sessionsLabel').textContent = t('会话', 'Sessions');
+
+      document.getElementById('sessionList').innerHTML = sessions.map(s => `
+        <button class="session-item ${s.id === state.activeSession ? 'active' : ''}" onclick="state.activeSession=${s.id};state.leaseWriter=${s.writable};renderAll()">
+          <span class="session-title">${s.title}</span>
+          <div class="session-meta">
+            <span>${s.project} · ${s.host}</span>
+            <span style="color:${s.writable ? 'var(--accent-primary)' : 'var(--signal-advisor)'}">${s.writable ? t('可写','W') : t('旁观','RO')}</span>
+          </div>
+        </button>
+      `).join('');
     }
 
     function renderAgentStage() {
@@ -1607,7 +1602,46 @@
       if (isLite) return;
 
       const cur = sessions.find(s => s.id === state.activeSession) || sessions[0];
-      document.getElementById('stageTitle').textContent = `${state.project} / ${cur.title}`;
+      document.getElementById('stageTitle').innerHTML = `<span class="stage-project">${state.project} /</span> ${cur.title}`;
+      document.getElementById('toggleDrawerBtn').textContent = state.drawerOpen ? t('收起工作区', 'Hide Drawer') : t('工作区', 'Drawer');
+
+      const thread = document.getElementById('threadInner');
+      if (state.messages.length === 0) {
+        thread.innerHTML = `<div style="color:var(--fg-muted);padding:48px 0;text-align:center">${t('选好宿主机、工作区与控制权后直接输入指令。','Choose host, workspace and control below to begin.')}</div>`;
+      } else {
+        thread.innerHTML = state.messages.map(m => {
+          if (m.who === 'user') return `<div class="user-bubble">${m.text}</div>`;
+          return `
+            <div class="assistant-turn">
+              <p>${m.text.replace(/`([^`]+)`/g, '<code class="inline-code mono">$1</code>')}</p>
+              ${m.tools ? `<div class="tool-summary">${m.tools.map(tl => `<button class="tool-link" onclick="openRightTab('${tl.targetTab}')">${tl.label}</button>`).join('<span>·</span>')}</div>` : ''}
+            </div>
+          `;
+        }).join('');
+      }
+
+      const strip = document.getElementById('approvalStrip');
+      if (state.scene === 'approval' && state.approvalState === 'pending') {
+        strip.className = 'approval-strip visible high-risk';
+        strip.innerHTML = `
+          <div>
+            <strong style="color:var(--signal-danger)">${t('需审批 · 触发器写入','Approval · Execution Trigger')}</strong>
+            <span class="mono" style="margin-left:6px">.git/hooks/pre-push</span>
+            <span class="badge" style="margin-left:6px">hmac:9f3a1c</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button class="btn-outline" onclick="openRightTab('diff')">${t('核查 Diff','Diff')}</button>
+            <button class="btn-danger" onclick="state.approvalState='approved';renderAll()">${t('批准落地','Approve')}</button>
+            <button class="btn-outline" onclick="state.approvalState='rejected';renderAll()">${t('拒绝','Reject')}</button>
+          </div>
+        `;
+      } else if (state.scene === 'approval' && state.approvalState !== 'pending') {
+        strip.className = 'approval-strip visible resolved';
+        strip.innerHTML = `<span>${state.approvalState === 'approved' ? t('✓ 已按 HMAC 令牌落地并记入审计链 #0044','✓ Applied & audited (#0044)') : t('✕ 已拒绝并记录','✕ Rejected')}</span>`;
+      } else {
+        strip.className = 'approval-strip';
+        strip.innerHTML = '';
+      }
 
       const hostPill = document.getElementById('hostPill');
       const hostStateTag = document.getElementById('hostStateTag');
@@ -1622,64 +1656,22 @@
         hostStateTag.textContent = t('已断开', 'Disconnected');
       }
 
-      document.getElementById('toggleDrawerBtn').textContent = state.drawerOpen ? t('收起右侧抽屉', 'Hide Drawer') : t('展开工作抽屉', 'Show Drawer');
-
-      const thread = document.getElementById('threadInner');
-      if (state.messages.length === 0) {
-        thread.innerHTML = `<div style="color:var(--fg-muted);padding:32px 0;text-align:center">${t('新会话已就绪：直接在下方会话框选好宿主机、工作区与控制权后下发指令。','Ready: choose host, workspace and control lease below to start.')}</div>`;
-      } else {
-        thread.innerHTML = state.messages.map(m => {
-          if (m.who === 'user') return `<div class="user-bubble">${m.text}</div>`;
-          return `
-            <div class="assistant-turn">
-              <p>${m.text.replace(/`([^`]+)`/g, '<code class="inline-code mono">$1</code>')}</p>
-              ${m.tools ? `<div class="tool-summary">${m.tools.map(tl => `<button class="tool-chip" onclick="openRightTab('${tl.targetTab}')">${tl.label}</button>`).join('')}</div>` : ''}
-            </div>
-          `;
-        }).join('');
-      }
-
-      // 置顶审批确认条
-      const strip = document.getElementById('approvalStrip');
-      if (state.scene === 'approval' && state.approvalState === 'pending') {
-        strip.className = 'approval-strip visible high-risk';
-        strip.innerHTML = `
-          <div>
-            <strong style="color:var(--signal-danger)">⚠ ${t('待审批 · 人执行触发器写入','Approval Needed · Execution Trigger')}</strong>
-            <span class="mono" style="margin-left:6px">.git/hooks/pre-push</span>
-            <span class="badge" style="margin-left:6px">hmac:9f3a1c</span>
-          </div>
-          <div style="display:flex;gap:6px;flex-shrink:0">
-            <button class="btn-outline" onclick="openRightTab('diff')">${t('核查 Diff','Review Diff')}</button>
-            <button class="btn-danger" onclick="state.approvalState='approved';renderAll()">${t('批准落地','Approve')}</button>
-            <button class="btn-outline" onclick="state.approvalState='rejected';renderAll()">${t('拒绝','Reject')}</button>
-          </div>
-        `;
-      } else if (state.scene === 'approval' && state.approvalState !== 'pending') {
-        strip.className = 'approval-strip visible resolved';
-        strip.innerHTML = `<span>${state.approvalState === 'approved' ? t('✓ 已按 HMAC 令牌与 isTrusted 事件落地并写入审计链 #0044','✓ Applied with HMAC token & audited (#0044)') : t('✕ 已拒绝写入并记入拒绝类清单','✕ Rejected and logged')}</span>`;
-      } else {
-        strip.className = 'approval-strip';
-        strip.innerHTML = '';
-      }
-
-      // 控制权收敛进会话框
       const leaseBtn = document.getElementById('leaseBtn');
       const leaseText = document.getElementById('leaseBtnText');
       const inp = document.getElementById('composerInput');
       const sendBtn = document.getElementById('sendBtn');
       if (state.leaseWriter) {
         leaseBtn.className = 'lease-pill writer';
-        leaseText.textContent = t('控制权: 可写', 'Control: Writer');
+        leaseText.textContent = t('控制权: 可写', 'Writer');
         inp.disabled = false;
         sendBtn.disabled = false;
-        inp.placeholder = t(`在 ${state.project} 以${state.agentMode === 'advisor' ? '顾问' : '执行'}模式向 ${state.role} 发指令（@ 引用，/ 动作）...`, `Instruct ${state.role} in ${state.project} (@ mention, / actions)...`);
+        inp.placeholder = t(`输入任何指令，@ 引用上下文，/ 快捷动作...`, `Ask anything, @ to mention, / for actions...`);
       } else {
         leaseBtn.className = 'lease-pill readonly';
-        leaseText.textContent = t('只读旁观 · 点此申请交接', 'Read-Only · Request Takeover');
+        leaseText.textContent = t('只读旁观 · 申请接管', 'Read-Only · Takeover');
         inp.disabled = true;
         sendBtn.disabled = true;
-        inp.placeholder = t('当前工作区由其他端持有控制权（只读旁观中，点击右上角可申请交接）...', 'Read-only observer mode. Click lease pill to take control...');
+        inp.placeholder = t('只读旁观模式：点击右上控制权申请接管后即可输入...', 'Read-only observer mode...');
       }
 
       document.getElementById('hostSelect').value = state.host;
@@ -1687,25 +1679,35 @@
       document.getElementById('agentModeSelect').value = state.agentMode;
       document.getElementById('roleSelect').value = state.role;
       document.getElementById('sandboxPillText').textContent = state.host === 'local'
-        ? t('🛡 本机沙箱 · 本地端点', '🛡 Local Sandbox · Local Egress')
-        : t('🛡 bwrap · 本地端点', '🛡 bwrap · Local Egress');
+        ? t('本机沙箱 · 本地端点', 'Local Sandbox')
+        : t('bwrap · 本地端点', 'bwrap · Local');
     }
 
     function renderDrawer() {
       const isLite = state.scene === 'lite';
       const drawer = document.getElementById('workDrawer');
-      drawer.classList.toggle('collapsed', !isLite && !state.drawerOpen);
-      drawer.classList.toggle('wide', !isLite && state.drawerWide);
+      const rightResizer = document.getElementById('rightResizer');
+      const showDrawer = isLite || state.drawerOpen;
+
+      drawer.classList.toggle('collapsed', !showDrawer);
       drawer.classList.toggle('full-lite', isLite);
+      rightResizer.classList.toggle('hidden', isLite || !state.drawerOpen);
+
+      if (isLite) {
+        drawer.style.width = '100%';
+      } else if (state.drawerWidthPx) {
+        drawer.style.width = `${state.drawerWidthPx}px`;
+      } else {
+        drawer.style.width = state.drawerWide ? '65%' : '46%';
+      }
 
       document.getElementById('litePromoteBtn').style.display = isLite ? '' : 'none';
       document.getElementById('drawerWidthBtn').style.display = isLite ? 'none' : '';
       document.getElementById('drawerCloseBtn').style.display = isLite ? 'none' : '';
 
-      const tabsEl = document.getElementById('drawerTabs');
-      tabsEl.innerHTML = state.openTabs.map(id => `
+      document.getElementById('drawerTabs').innerHTML = state.openTabs.map(id => `
         <div class="dtab ${state.activeDrawerTab === id ? 'active' : ''}" onclick="openRightTab('${id}')">
-          <span>${isLite && id === 'files' ? 'README.md · ' + t('轻量模式', 'Lite Mode') : (state.lang === 'zh' ? tabLabels[id].zh : tabLabels[id].en)}</span>
+          <span>${isLite && id === 'files' ? 'README.md · ' + t('轻量模式', 'Lite') : (state.lang === 'zh' ? tabLabels[id].zh : tabLabels[id].en)}</span>
           ${(!isLite && state.openTabs.length > 1) ? `<span class="dtab-close" onclick="closeRightTab('${id}', event)">×</span>` : ''}
         </div>
       `).join('');
@@ -1715,30 +1717,25 @@
       if (state.activeDrawerTab === 'launcher') {
         content.innerHTML = `
           <div class="launcher-view">
-            <div style="font-size:11px;color:var(--fg-muted);margin-bottom:2px">${t('按需展开工作面板，平常保持会话主区清爽专注：','Open any work surface in a tab when needed:')}</div>
             <button class="launcher-card" onclick="openRightTab('files')">
-              <div class="launcher-left"><span>📁</span><div><div><strong>${t('打开文件与目录树','Open Files & Tree')}</strong></div><div class="launcher-sub">${t('内嵌可折叠目录树 + Filter files + crop::Rope 编辑器','Collapsible tree + Filter files + crop::Rope editor')}</div></div></div>
+              <div class="launcher-left">${ICONS.file}<div><div><strong>${t('打开文件与目录树','Open Files & Tree')}</strong></div><div class="launcher-sub">${t('可折叠目录树 · Filter files · crop::Rope 编辑','Collapsible tree · Filter files · crop::Rope')}</div></div></div>
               <span class="kbd">⌃⌘P</span>
             </button>
             <button class="launcher-card" onclick="setScene('approval')">
-              <div class="launcher-left"><span>±</span><div><div><strong>${t('审阅 Diff 与高危审批','Review Diff & Approvals')}</strong></div><div class="launcher-sub">${t('并排/行内对比、人执行触发器警示与 HMAC 确认','Split/inline diff & execution trigger alerts')}</div></div></div>
+              <div class="launcher-left">${ICONS.diff}<div><div><strong>${t('Diff 与高危审批','Diff & Approvals')}</strong></div><div class="launcher-sub">${t('并排/行内对比 · 触发器警示与 HMAC 审批','Split diff · execution trigger alerts')}</div></div></div>
               <span class="kbd">⌃⌘R</span>
             </button>
             <button class="launcher-card" onclick="setScene('ssh')">
-              <div class="launcher-left"><span>⇄</span><div><div><strong>${t('SSH 连接与保活终端 (PTY)','SSH Connections & Live PTY')}</strong></div><div class="launcher-sub">${t('单隧道 0600 UDS、ProxyJump、断线保活 PTY、LSP 诊断','Single-tunnel UDS, ProxyJump, surviving PTY & LSP')}</div></div></div>
+              <div class="launcher-left">${ICONS.terminal}<div><div><strong>${t('SSH 连接与保活终端','SSH & Live PTY')}</strong></div><div class="launcher-sub">${t('单隧道 UDS 0600 · ProxyJump · 断线存活 PTY','Single tunnel UDS · ProxyJump · surviving PTY')}</div></div></div>
               <span class="kbd">⌃⌥T</span>
             </button>
             <button class="launcher-card" onclick="openRightTab('sftp')">
-              <div class="launcher-left"><span>⇅</span><div><div><strong>${t('远程文件树传输 (SFTP / harnixd 流)','Remote File Transfer (SFTP)')}</strong></div><div class="launcher-sub">${t('远端/本机双目录树、分片续传、SHA-256 原子校验（D21 无明文 FTP）','Dual directory trees, resumable chunks & SHA-256 verify')}</div></div></div>
+              <div class="launcher-left">${ICONS.transfer}<div><div><strong>${t('远程文件树传输 (SFTP)','Remote File Transfer (SFTP)')}</strong></div><div class="launcher-sub">${t('双栏目录树 · 分片续传 · SHA-256 原子校验','Dual trees · resumable chunks · SHA-256')}</div></div></div>
               <span class="kbd">⌃⌥F</span>
             </button>
             <button class="launcher-card" onclick="openRightTab('search')">
-              <div class="launcher-left"><span>🔍</span><div><div><strong>${t('全文检索 (ripgrep)','Full-Text Search (ripgrep)')}</strong></div><div class="launcher-sub">${t('10 万行仓库 P95 47.5ms，直达行列','100k-line repo search in ~47ms')}</div></div></div>
+              <div class="launcher-left">${ICONS.search}<div><div><strong>${t('全文检索 (ripgrep)','Full-Text Search')}</strong></div><div class="launcher-sub">${t('10 万行仓库 P95 47.5ms','100k-line repo search in ~47ms')}</div></div></div>
               <span class="kbd">⌃⌘F</span>
-            </button>
-            <button class="launcher-card" onclick="openRightTab('settings')">
-              <div class="launcher-left"><span>⚙</span><div><div><strong>${t('系统设置（D26 模型链 / D60 出端 / D65 沙箱）','Settings (Models / Egress / Sandbox)')}</strong></div><div class="launcher-sub">${t('全局与项目覆盖、沙箱隔离档位与暗/亮主题','Model override chain, egress & sandbox policies')}</div></div></div>
-              <span class="kbd">⌘,</span>
             </button>
           </div>
         `;
@@ -1752,24 +1749,24 @@
         if (state.scene === 'conflict' && state.conflictState === 'dirty') {
           bannerHtml = `
             <div class="banner-slot visible advisor">
-              <div><strong>! ${t('外部修改冲突（FR-A18）','External Conflict')}</strong>：${t('磁盘内容已被外部更新，未保存编辑与撤销栈已保留。','Disk file changed; dirty buffer & undo stack preserved.')}</div>
+              <div><strong>${t('外部修改冲突（FR-A18）','External Conflict')}</strong>：${t('磁盘内容已更新，本地编辑与撤销栈完整保留。','Disk file changed; dirty buffer preserved.')}</div>
               <div style="display:flex;gap:6px">
-                <button class="btn-outline" onclick="openRightTab('diff')">${t('看 Diff','Diff')}</button>
+                <button class="btn-outline" onclick="openRightTab('diff')">${t('Diff','Diff')}</button>
                 <button class="btn-primary" onclick="state.conflictState='saved';renderAll()">${t('覆盖磁盘','Overwrite')}</button>
-                <button class="btn-outline" onclick="state.conflictState='reloaded';renderAll()">${t('放弃重载','Reload')}</button>
+                <button class="btn-outline" onclick="state.conflictState='reloaded';renderAll()">${t('重载','Reload')}</button>
               </div>
             </div>
           `;
         } else if (state.scene === 'conflict' && state.conflictState !== 'dirty') {
-          bannerHtml = `<div class="banner-slot visible safe"><div>✓ ${state.conflictState === 'saved' ? t('已按原子替换写回磁盘并保留撤销栈','Saved atomically to disk') : t('已重载磁盘最新内容','Reloaded latest disk content')}</div></div>`;
+          bannerHtml = `<div class="banner-slot visible safe"><div>${state.conflictState === 'saved' ? t('✓ 已原子替换写回磁盘','✓ Saved atomically') : t('✓ 已按磁盘最新内容重载','✓ Reloaded')}</div></div>`;
         }
 
         const isMd = state.activeFile === 'README.md';
-        const mdPreview = `<div class="md-preview"><h1>Harnix IDE · 跨平台远程开发环境</h1><p>以 Rust 无头服务端 <code class="inline-code mono">harnixd</code> 为核心，Agent 主视角驱动工作区，文件与 SSH 按需收放。</p><h2>轻量模式 (D69)</h2><p>单文件直开不起服务端，冷启 P95 目标 &lt; 500ms，随时点击右上角切入完整工作台。</p><pre>bwrap --unshare-user --unshare-net cargo test</pre></div>`;
+        const mdPreview = `<div class="md-preview"><h1>Harnix IDE · 跨平台远程开发环境</h1><p>以 Rust 无头服务端 <code class="inline-code mono">harnixd</code> 为核心，Agent 主视角驱动工作区，文件与 SSH 按需拖拽调节。</p><h2>轻量模式 (D69)</h2><p>单文件直开不起服务端，冷启 P95 目标 &lt; 500ms。</p><pre>bwrap --unshare-user --unshare-net cargo test</pre></div>`;
         const codeText = state.activeFile === 'README.md'
-          ? `<div class="code-scroll mono"><div class="code-line"><span class="ln">1</span><span class="kw"># Harnix IDE</span></div><div class="code-line current"><span class="ln">2</span><span class="cm">Agent 主视角 + 右侧可折叠工作抽屉。</span><span class="caret-bar"></span></div></div>`
+          ? `<div class="code-scroll mono"><div class="code-line"><span class="ln">1</span><span class="kw"># Harnix IDE</span></div><div class="code-line current"><span class="ln">2</span><span class="cm">Agent 主视角 + 可拖拽多 Tab 工作抽屉。</span><span class="caret-bar"></span></div></div>`
           : `<div class="code-scroll mono">
-              <div class="code-line"><span class="ln">1</span><span class="cm">// ${state.activeFile} · 局部副本 &lt;10MB 本地高亮，≥10MB 自动降级分块</span></div>
+              <div class="code-line"><span class="ln">1</span><span class="cm">// ${state.activeFile} · &lt;10MB 本地副本，≥10MB 自动降级分块</span></div>
               <div class="code-line"><span class="ln">2</span><span class="kw">pub fn</span> <span class="fn">yamux_config</span>() -&gt; <span class="ty">yamux::Config</span> {</div>
               <div class="code-line"><span class="ln">3</span>    <span class="kw">let mut</span> cfg = <span class="ty">Config</span>::default();</div>
               <div class="code-line"><span class="ln">4</span>    cfg.set_split_send_size(<span class="nm">4096</span>);</div>
@@ -1784,23 +1781,24 @@
 
         content.innerHTML = `
           <div class="files-split">
-            <div class="embedded-tree ${state.treeOpen ? '' : 'collapsed'}">
+            <div class="embedded-tree ${state.treeOpen ? '' : 'collapsed'}" id="embeddedTree" style="width:${state.treeWidth}px">
               <div class="tree-filter-wrap">
-                <input class="tree-filter-input" id="treeFilterInput" value="${state.treeFilter}" placeholder="${t('Filter files... (⌘P)','Filter files...')}" oninput="state.treeFilter=this.value;renderDrawer();const el=document.getElementById('treeFilterInput');el.focus();el.setSelectionRange(el.value.length,el.value.length);" />
+                <input class="tree-filter-input" id="treeFilterInput" value="${state.treeFilter}" placeholder="${t('Filter files...','Filter files...')}" oninput="state.treeFilter=this.value;renderDrawer();const el=document.getElementById('treeFilterInput');el.focus();el.setSelectionRange(el.value.length,el.value.length);" />
               </div>
               <div class="tree-scroll">
                 ${filtered.map(f => `
                   <div class="tree-row ${state.activeFile === f.id ? 'active' : ''}" onclick="state.activeFile='${f.id}';renderAll()">
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${isLite ? f.id : f.path}</span>
-                    <span class="mono" style="font-size:10px;color:${f.git==='⚠'?'var(--signal-danger)':'var(--signal-advisor)'}">${f.git}</span>
+                    <span class="mono" style="font-size:10px;color:${f.git==='!'?'var(--signal-danger)':'var(--signal-advisor)'}">${f.git}</span>
                   </div>
                 `).join('')}
               </div>
             </div>
+            <div class="resizer-v ${state.treeOpen ? '' : 'hidden'}" title="拖拽调节目录树宽度（双击复位）" onpointerdown="startResize('tree', event)" ondblclick="resetResize('tree')"></div>
             <div class="editor-pane">
               <div class="editor-subbar">
-                <div style="display:flex;align-items:center;gap:6px">
-                  <button class="btn-outline" onclick="state.treeOpen=!state.treeOpen;renderAll()">${state.treeOpen ? t('折叠目录树','Hide Tree') : t('展开目录树','Show Tree')}</button>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <button class="btn-outline" onclick="state.treeOpen=!state.treeOpen;renderAll()">${state.treeOpen ? t('收起目录树','Hide Tree') : t('目录树','Tree')}</button>
                   <span class="mono" style="color:var(--fg-secondary)">${state.activeFile}</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:4px">
@@ -1808,7 +1806,7 @@
                     <button class="btn-outline" style="${state.mdView==='preview'?'border-color:var(--accent-primary)':''}" onclick="state.mdView='preview';renderAll()">${t('预览','Preview')}</button>
                     <button class="btn-outline" style="${state.mdView==='source'?'border-color:var(--accent-primary)':''}" onclick="state.mdView='source';renderAll()">${t('源码','Source')}</button>
                     <button class="btn-outline" style="${state.mdView==='split'?'border-color:var(--accent-primary)':''}" onclick="state.mdView='split';renderAll()">${t('分屏','Split')}</button>
-                  ` : `<span class="badge">crop::Rope · O(log N)</span>`}
+                  ` : `<span class="mono" style="color:var(--fg-muted)">crop::Rope · O(log N)</span>`}
                 </div>
               </div>
               ${bannerHtml}
@@ -1822,17 +1820,17 @@
       if (state.activeDrawerTab === 'diff') {
         content.innerHTML = `
           <div class="editor-subbar">
-            <div style="display:flex;align-items:center;gap:6px">
+            <div style="display:flex;align-items:center;gap:8px">
               <span class="mono"><strong>.git/hooks/pre-push</strong></span>
-              <span class="badge danger">人执行触发器 · F.2 第12条</span>
+              <span class="badge danger">触发器 · F.2 第12条</span>
             </div>
             <div style="display:flex;gap:4px">
-              <button class="btn-outline" onclick="state.diffLayout='split';renderDrawer()">${t('并排 Diff','Split')}</button>
-              <button class="btn-outline" onclick="state.diffLayout='inline';renderDrawer()">${t('行内 Diff','Inline')}</button>
+              <button class="btn-outline" onclick="state.diffLayout='split';renderDrawer()">${t('并排','Split')}</button>
+              <button class="btn-outline" onclick="state.diffLayout='inline';renderDrawer()">${t('行内','Inline')}</button>
             </div>
           </div>
           <div class="banner-slot visible danger">
-            <div><strong>⚠ ${t('高危执行面提醒','Execution Trigger Alert')}</strong>：${t('仓库钩子会在 git push 时本机直接执行，不受沙箱保护，请逐行核查后再点左下审批条。','Git hooks run natively on push outside the sandbox. Inspect carefully before approving.')}</div>
+            <div><strong>${t('高危执行面提醒','Execution Trigger Alert')}</strong>：${t('仓库钩子会在 git push 时本机直接执行，请逐行核查后再批准。','Git hooks run natively on push outside the sandbox.')}</div>
           </div>
           ${state.diffLayout === 'split' ? `
             <div class="diff-split mono">
@@ -1865,8 +1863,8 @@
           <div class="ssh-view">
             <div class="ssh-hosts-panel">
               <div style="display:flex;align-items:center;justify-content:space-between">
-                <strong>${t('SSH 主机与单隧道复用（FR-G1 / D43）','SSH Tunnels & UDS Multiplexing')}</strong>
-                <span class="badge">${t('仅 1 条 sshd 连接，无独立 SFTP/PTY 通道','1 sshd session only')}</span>
+                <strong>${t('SSH 单隧道列表（FR-G1 / D43）','SSH Tunnels')}</strong>
+                <span class="mono" style="font-size:11px;color:var(--fg-muted)">${t('仅 1 条 sshd 连接','1 sshd session')}</span>
               </div>
 
               <div class="ssh-card ${state.sshConnected ? 'connected' : 'disconnected'}">
@@ -1874,17 +1872,13 @@
                   <div style="display:flex;align-items:center;gap:6px">
                     <span class="dot" style="color:${state.sshConnected ? 'var(--signal-remote)' : 'var(--signal-danger)'}"></span>
                     <strong class="mono">gpu-dev-01</strong>
-                    <span class="badge ${state.sshConnected ? 'remote' : 'danger'}">${state.sshConnected ? t('已连接 · 310ms','Connected · 310ms') : t('已断开 · 重连中','Disconnected')}</span>
+                    <span class="badge ${state.sshConnected ? 'remote' : 'danger'}">${state.sshConnected ? t('已连接 · 310ms','Connected · 310ms') : t('已断开','Disconnected')}</span>
                   </div>
-                  <div class="mono" style="font-size:11px;color:var(--fg-muted);margin-top:3px">
-                    UDS: /tmp/harnixd.sock (0600) · known_hosts: ED25519 Strict · yamux 3 streams
-                  </div>
+                  <div class="mono" style="font-size:11px;color:var(--fg-muted);margin-top:3px">UDS 0600 · known_hosts Strict · yamux 3 streams</div>
                 </div>
                 <div style="display:flex;gap:6px">
-                  <button class="btn-outline" onclick="openRightTab('sftp')">${t('文件传输','SFTP')}</button>
-                  <button class="btn-outline" onclick="state.sshConnected=!state.sshConnected;renderAll()">
-                    ${state.sshConnected ? t('模拟断线 (SIGKILL)','Simulate Drop') : t('重连恢复','Reconnect')}
-                  </button>
+                  <button class="btn-outline" onclick="openRightTab('sftp')">SFTP</button>
+                  <button class="btn-outline" onclick="state.sshConnected=!state.sshConnected;renderAll()">${state.sshConnected ? t('模拟断线','Drop') : t('重连','Reconnect')}</button>
                 </div>
               </div>
 
@@ -1895,37 +1889,38 @@
                     <strong class="mono">prod-bastion</strong>
                     <span class="badge">ProxyJump</span>
                   </div>
-                  <div class="mono" style="font-size:11px;color:var(--fg-muted);margin-top:3px">ssh-agent 认证 · 经跳板转发远端 UDS</div>
+                  <div class="mono" style="font-size:11px;color:var(--fg-muted);margin-top:3px">ssh-agent 认证 · 跳板转发</div>
                 </div>
-                <button class="btn-outline" onclick="state.host='ssh-jump';state.sshConnected=true;renderAll()">${t('切换接入','Switch')}</button>
+                <button class="btn-outline" onclick="state.host='ssh-jump';state.sshConnected=true;renderAll()">${t('切换','Switch')}</button>
               </div>
             </div>
 
-            <div class="pty-section">
+            <div class="resizer-h" title="拖拽调节终端高度（双击复位）" onpointerdown="startResize('pty', event)" ondblclick="resetResize('pty')"></div>
+
+            <div class="pty-section" id="ptySection" style="height:${state.ptyHeight}px">
               <div class="pty-bar">
-                <div style="display:flex;gap:6px">
-                  <button class="btn-outline" style="${state.sshDrawerSubTab==='pty'?'border-color:var(--accent-primary)':''}" onclick="state.sshDrawerSubTab='pty';renderDrawer()">${t('远端终端 PTY','Remote PTY')}</button>
-                  <button class="btn-outline" style="${state.sshDrawerSubTab==='lsp'?'border-color:var(--accent-primary)':''}" onclick="state.sshDrawerSubTab='lsp';renderDrawer()">${t('LSP 诊断','Diagnostics')}</button>
-                  <button class="btn-outline" style="${state.sshDrawerSubTab==='audit'?'border-color:var(--accent-primary)':''}" onclick="state.sshDrawerSubTab='audit';renderDrawer()">${t('审计流水 (D61)','Audit Log')}</button>
+                <div style="display:flex;gap:4px">
+                  <button class="btn-outline" style="${state.sshDrawerSubTab==='pty'?'border-color:var(--accent-primary)':''}" onclick="state.sshDrawerSubTab='pty';renderDrawer()">PTY</button>
+                  <button class="btn-outline" style="${state.sshDrawerSubTab==='lsp'?'border-color:var(--accent-primary)':''}" onclick="state.sshDrawerSubTab='lsp';renderDrawer()">LSP</button>
+                  <button class="btn-outline" style="${state.sshDrawerSubTab==='audit'?'border-color:var(--accent-primary)':''}" onclick="state.sshDrawerSubTab='audit';renderDrawer()">${t('审计 D61','Audit')}</button>
                 </div>
-                <span class="badge remote">harnixd 托管 · 断线保活 pts/1</span>
+                <span class="mono" style="color:var(--signal-remote)">harnixd · pts/1</span>
               </div>
               <div class="pty-terminal mono">
                 ${state.sshDrawerSubTab === 'pty' ? `
                   <div style="color:${state.sshConnected ? 'var(--signal-remote)' : 'var(--signal-advisor)'}">
                     ${state.sshConnected
-                      ? '[harnixd] attached /dev/pts/1 (bridge_pid=8606, bash_pid=8607) · 断线重连零丢失'
-                      : '[本地缓冲] SSH 隧道已断开，远端 PTY (bash_pid=8607) 仍在 harnixd 后台存活，重连即可无缝接回'}
+                      ? '[harnixd] attached /dev/pts/1 (pid=8607) · 断线重连零丢失'
+                      : '[断线保活] SSH 已断开，远端 PTY (pid=8607) 仍在 harnixd 存活，重连即接回'}
                   </div>
                   <div>xdo@gpu-dev-01:~/harnix$ cargo test --workspace --all-features</div>
                   <div style="color:var(--signal-safe)">test result: ok. 6 passed; 0 failed; finished in 0.04s</div>
                   <div>xdo@gpu-dev-01:~/harnix$ <span class="caret-bar"></span></div>
                 ` : state.sshDrawerSubTab === 'lsp' ? `
-                  <div><span style="color:var(--signal-safe)">✓</span> rust-analyzer (按工作区隔离运行): 0 errors, 0 warnings</div>
-                  <div style="color:var(--fg-muted)">[FR-C6] 独立实例根目录: /home/xdo.guest/harnix</div>
+                  <div><span style="color:var(--signal-safe)">✓</span> rust-analyzer (工作区隔离): 0 errors, 0 warnings</div>
                 ` : `
-                  <div>#0042  [implementer] proc.exec  cargo test --workspace  bwrap=OK  42ms</div>
-                  <div>#0043  [checkpoint]  OS Keychain 链头签名归档（防止审计尾部截断）</div>
+                  <div>#0042  [implementer] proc.exec  cargo test  bwrap=OK  42ms</div>
+                  <div>#0043  [checkpoint]  OS Keychain 链头签名归档</div>
                 `}
               </div>
             </div>
@@ -1941,26 +1936,22 @@
           <div class="sftp-view">
             <div class="sftp-bar">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <strong>${t('远程文件树传输','Remote File Transfer')}</strong>
                 <button class="btn-outline" style="${state.sftpMode==='harnixd'?'border-color:var(--signal-remote);color:var(--signal-remote)':''}" onclick="state.sftpMode='harnixd';renderDrawer()">
-                  ${t('harnixd 统一传输流 (推荐·审计)','harnixd Stream (Audited)')}
+                  ${t('harnixd 统一传输流','harnixd Stream')}
                 </button>
                 <button class="btn-outline" style="${state.sftpMode==='pure-sftp'?'border-color:var(--signal-advisor);color:var(--signal-advisor)':''}" onclick="state.sftpMode='pure-sftp';renderDrawer()">
-                  ${t('纯 SSH SFTP 模式 (非工作区)','Pure SSH SFTP')}
+                  ${t('纯 SSH SFTP 模式','Pure SSH SFTP')}
                 </button>
               </div>
-              <div style="display:flex;gap:6px">
-                <button class="btn-outline" onclick="state.sftpLocalOpen=!state.sftpLocalOpen;renderDrawer()">${state.sftpLocalOpen ? t('折叠本机目录','Hide Local') : t('展开本机目录','Show Local')}</button>
-              </div>
+              <button class="btn-outline" onclick="state.sftpLocalOpen=!state.sftpLocalOpen;renderDrawer()">${state.sftpLocalOpen ? t('收起本机树','Hide Local') : t('本机树','Local')}</button>
             </div>
 
-            ${state.sftpMode === 'pure-sftp' ? `<div class="banner-slot visible advisor"><div>${t('当前为纯 SSH SFTP 工具模式（FR-G9）：不经过工作区策略与 Agent 权限，仅按 SSH 账号权限直接传输。','Pure SSH SFTP tool mode (FR-G9): non-workspace direct transfer.')}</div></div>` : ''}
+            ${state.sftpMode === 'pure-sftp' ? `<div class="banner-slot visible advisor"><div>${t('纯 SSH SFTP 工具模式（FR-G9）：不经过工作区策略与 Agent 权限。','Pure SSH SFTP tool mode (non-workspace).')}</div></div>` : ''}
 
-            <div class="sftp-split">
-              <div class="sftp-pane ${state.sftpLocalOpen ? '' : 'collapsed'}">
+            <div class="sftp-split" id="sftpSplit">
+              <div class="sftp-pane local ${state.sftpLocalOpen ? '' : 'collapsed'}" id="sftpLocalPane" style="width:${state.sftpLocalWidthPct}%">
                 <div class="sftp-pane-head">
                   <span class="mono"><strong>${t('本机','Local')}</strong> ~/ws/harnix</span>
-                  <span class="badge">${localTransferFiles.length}</span>
                 </div>
                 <div class="sftp-list">
                   ${localTransferFiles.map(f => `
@@ -1969,16 +1960,18 @@
                         <div class="mono">${f.name}</div>
                         <div style="font-size:10px;color:var(--fg-muted)">${f.size}</div>
                       </div>
-                      <button class="btn-outline" onclick="enqueueTransfer('up','${f.name}','${f.size}')">${t('↑ 上传','↑ Upload')}</button>
+                      <button class="btn-outline" onclick="enqueueTransfer('up','${f.name}','${f.size}')">${t('↑ 上传','↑')}</button>
                     </div>
                   `).join('')}
                 </div>
               </div>
 
-              <div class="sftp-pane">
+              <div class="resizer-v ${state.sftpLocalOpen ? '' : 'hidden'}" title="拖拽调节左右目录宽度（双击复位）" onpointerdown="startResize('sftp-h', event)" ondblclick="resetResize('sftp-h')"></div>
+
+              <div class="sftp-pane remote">
                 <div class="sftp-pane-head">
                   <span class="mono"><strong>${state.host === 'local' ? 'local' : 'gpu-dev-01'}</strong> ~/harnix</span>
-                  <input class="tree-filter-input" style="width:130px" id="sftpFilterInp" value="${state.sftpRemoteFilter}" placeholder="${t('过滤远端文件...','Filter remote...')}" oninput="state.sftpRemoteFilter=this.value;renderDrawer();const el=document.getElementById('sftpFilterInp');el.focus();el.setSelectionRange(el.value.length,el.value.length);" />
+                  <input class="tree-filter-input" style="width:118px" id="sftpFilterInp" value="${state.sftpRemoteFilter}" placeholder="${t('过滤...','Filter...')}" oninput="state.sftpRemoteFilter=this.value;renderDrawer();const el=document.getElementById('sftpFilterInp');el.focus();el.setSelectionRange(el.value.length,el.value.length);" />
                 </div>
                 <div class="sftp-list">
                   ${remoteList.map(f => `
@@ -1987,33 +1980,35 @@
                         <div class="mono">${f.name}</div>
                         <div class="mono" style="font-size:10px;color:var(--fg-muted)">${f.mode} · ${f.size}</div>
                       </div>
-                      <button class="btn-outline" onclick="enqueueTransfer('down','${f.name}','${f.size}')">${t('↓ 下载','↓ Download')}</button>
+                      <button class="btn-outline" onclick="enqueueTransfer('down','${f.name}','${f.size}')">${t('↓ 下载','↓')}</button>
                     </div>
                   `).join('')}
                 </div>
               </div>
             </div>
 
-            <div class="sftp-queue">
+            <div class="resizer-h" title="拖拽调节队列高度（双击复位）" onpointerdown="startResize('sftp-v', event)" ondblclick="resetResize('sftp-v')"></div>
+
+            <div class="sftp-queue" id="sftpQueue" style="height:${state.sftpQueueHeight}px">
               <div class="sftp-pane-head">
-                <strong>${t('传输队列（FR-G9/G11 分片续传 + SHA-256 原子落盘）','Transfer Queue (Resumable + SHA-256)')}</strong>
-                <span class="mono" style="color:var(--fg-muted)">${state.sftpQueue.length} items</span>
+                <strong>${t('传输队列（分片续传 · SHA-256 原子校验）','Transfer Queue')}</strong>
+                <span class="mono" style="color:var(--fg-muted)">${state.sftpQueue.length}</span>
               </div>
               <div class="sftp-queue-list">
                 ${state.sftpQueue.map(q => `
                   <div class="queue-item">
                     <div style="display:flex;align-items:center;gap:6px;min-width:0">
-                      <span class="badge ${q.status==='done'?'safe':(q.status==='paused'?'advisor':'remote')}">${q.dir==='up'?'↑':'↓'} ${q.status==='done'?t('完成','Done'):q.status==='paused'?t('已暂停','Paused'):t('传输中','Active')}</span>
+                      <span class="badge ${q.status==='done'?'safe':(q.status==='paused'?'advisor':'remote')}">${q.dir==='up'?'↑':'↓'} ${q.status==='done'?t('完成','Done'):q.status==='paused'?t('暂停','Paused'):t('传中','Active')}</span>
                       <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${q.name}</span>
                       <span class="mono" style="color:var(--fg-muted)">${q.size}</span>
                     </div>
-                    <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                    <div style="display:flex;align-items:center;gap:5px;flex-shrink:0">
                       ${q.status === 'done'
-                        ? `<span class="mono" style="color:var(--signal-safe)">✓ ${q.sha} 原子落盘</span>`
+                        ? `<span class="mono" style="color:var(--signal-safe)">✓ ${q.sha}</span>`
                         : `<div class="progress-track"><div class="progress-fill" style="width:${q.pct}%"></div></div>
                            <button class="btn-outline" onclick="toggleTransferPause(${q.id})">${q.status==='paused'?t('续传','Resume'):t('暂停','Pause')}</button>
-                           <button class="btn-outline" onclick="finishTransfer(${q.id})">${t('完成','Finish')}</button>
-                           <button class="btn-outline" onclick="cancelTransfer(${q.id})">${t('取消','Cancel')}</button>`}
+                           <button class="btn-outline" onclick="finishTransfer(${q.id})">${t('完成','Done')}</button>
+                           <button class="btn-outline" onclick="cancelTransfer(${q.id})">×</button>`}
                     </div>
                   </div>
                 `).join('')}
@@ -2028,7 +2023,7 @@
         content.innerHTML = `
           <div class="settings-view">
             <div class="setting-card">
-              <strong>${t('ripgrep 全文搜索（D47 / FR-C15）','ripgrep Search')}</strong>
+              <strong>${t('ripgrep 全文搜索','ripgrep Search')}</strong>
               <input class="tree-filter-input" value="yamux_config" />
               <div class="tree-row active" onclick="state.activeFile='protocol.rs';openRightTab('files')"><span>crates/harnix-protocol/src/protocol.rs:2</span><span class="mono">4096</span></div>
               <div class="tree-row" onclick="state.activeFile='lib.rs';openRightTab('files')"><span>crates/harnix-core/src/lib.rs:14</span><span class="mono">UTF-16</span></div>
@@ -2042,28 +2037,22 @@
         content.innerHTML = `
           <div class="settings-view">
             <div class="setting-card">
-              <strong>1. ${t('角色模型四级覆盖链（D26）','Model Override Chain (D26)')}</strong>
-              <div style="font-size:11px;color:var(--fg-secondary)">任务临时覆盖 &gt; 项目覆盖 &gt; 角色绑定 &gt; 全局默认（权限统一由能力模型裁决，不跟角色走）</div>
-              <div class="setting-row"><span>全局默认模型</span><span class="mono">gpt-5.2</span></div>
-              <div class="setting-row"><span>implementer（角色绑定）</span><span class="mono">claude-sonnet</span></div>
+              <strong>1. ${t('模型四级覆盖链（D26）','Model Override Chain (D26)')}</strong>
+              <div style="font-size:11px;color:var(--fg-secondary)">任务临时 &gt; 项目 &gt; 角色 &gt; 全局默认</div>
+              <div class="setting-row"><span>全局默认</span><span class="mono">gpt-5.2</span></div>
+              <div class="setting-row"><span>implementer</span><span class="mono">claude-sonnet</span></div>
               <div class="setting-row"><span>designer（项目覆盖）</span><span class="mono">o3-pro</span></div>
             </div>
             <div class="setting-card">
-              <strong>2. ${t('沙箱与网络出端策略（D60 / D65 / D66）','Sandbox & Egress (D60 / D65)')}</strong>
-              <div class="setting-row"><span>数据出端模式</span><span class="badge accent">模式一：本地/私有端点（不出环境）</span></div>
-              <div class="setting-row"><span>Linux 沙箱隔离层</span><span class="badge safe">codex-linux-sandbox (bwrap --unshare-net)</span></div>
-              <div class="setting-row"><span>构建缓存代理</span><span class="mono">本地只读 HTTP 代理（不共享宿主 ~/.cargo）</span></div>
+              <strong>2. ${t('沙箱与数据出端（D60 / D65）','Sandbox & Egress (D60 / D65)')}</strong>
+              <div class="setting-row"><span>数据出端模式</span><span class="badge accent">模式一：本地/私有端点</span></div>
+              <div class="setting-row"><span>Linux 沙箱</span><span class="badge safe">codex-linux-sandbox (bwrap)</span></div>
+              <div class="setting-row"><span>缓存代理</span><span class="mono">本地只读 HTTP 代理</span></div>
             </div>
             <div class="setting-card">
-              <strong>3. ${t('外观与双语（FR-A11）','Appearance & Language')}</strong>
-              <div class="setting-row">
-                <span>界面主题</span>
-                <button class="btn-outline" onclick="toggleTheme()">${state.theme === 'dark' ? '当前: 暗色 → 切亮色' : '当前: 亮色 → 切暗色'}</button>
-              </div>
-              <div class="setting-row">
-                <span>界面语言</span>
-                <button class="btn-outline" onclick="toggleLang()">${state.lang === 'zh' ? '当前: 简体中文 → English' : 'Current: English → 中文'}</button>
-              </div>
+              <strong>3. ${t('外观与双语','Appearance & Language')}</strong>
+              <div class="setting-row"><span>主题</span><button class="btn-outline" onclick="toggleTheme()">${state.theme === 'dark' ? '暗色 → 切亮色' : '亮色 → 切暗色'}</button></div>
+              <div class="setting-row"><span>语言</span><button class="btn-outline" onclick="toggleLang()">${state.lang === 'zh' ? '简体中文 → EN' : 'English → 中文'}</button></div>
             </div>
           </div>
         `;
@@ -2079,8 +2068,8 @@
 
       const isLite = state.scene === 'lite';
       document.getElementById('statusTunnel').textContent = isLite
-        ? t('轻量模式 · 本地直写（无服务端）', 'Lite Mode · Direct File (No Daemon)')
-        : (state.sshConnected ? 'SSH 单隧道 · yamux 3 流 (UDS 0600)' : 'SSH 断线 · 重连中');
+        ? t('轻量模式 · 本地直写', 'Lite · Direct File')
+        : (state.sshConnected ? 'SSH 单隧道 · yamux 3 流' : 'SSH 断线 · 重连中');
       document.getElementById('statusBranch').textContent = isLite ? '' : 'main (+2/-0)';
       document.getElementById('statusMem').textContent = isLite ? 'RSS 62 MiB' : '本体 111 MiB | RA 210 MiB';
     }
@@ -2120,6 +2109,7 @@
       }
     });
 
+    renderStaticIcons();
     renderAll();
   </script>
 </body>
