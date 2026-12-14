@@ -1,0 +1,189 @@
+//! 英文 + 简体中文双语资源表（FR-A11：界面与语义标注全部走资源表）。
+
+/// 支持的界面语言。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Locale {
+    #[default]
+    ZhCn,
+    EnUs,
+}
+
+impl Locale {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::ZhCn => Self::EnUs,
+            Self::EnUs => Self::ZhCn,
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "中文",
+            Self::EnUs => "EN",
+        }
+    }
+}
+
+/// 界面与命令文案键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextKey {
+    AppTitle,
+    ModeFull,
+    ModeLite,
+    ToggleLeftRail,
+    ToggleDrawer,
+    ToggleTheme,
+    ToggleLocale,
+    OpenCommandPalette,
+    CommandPalettePlaceholder,
+    SaveFile,
+    ToggleMarkdownView,
+    FindToggle,
+    FindNext,
+    ReplaceAll,
+    AddCursorBelow,
+    WordStatsCmd,
+    LeftRailTitle,
+    DrawerTitleOutline,
+    DrawerTitleInfo,
+    NoFileOpen,
+    PreviewLabel,
+    SourceLabel,
+    DirtyBadge,
+    ConflictBannerTitle,
+    ConflictReload,
+    ConflictOverwrite,
+    ConflictCancel,
+    HighlightDegraded,
+    ControlWritable,
+    ControlStandby,
+    EditorViewportLabel,
+    WorkspaceTreeLabel,
+}
+
+impl TextKey {
+    /// 全部文案键清单，供单测核验无遗漏翻译。
+    pub const ALL: &'static [Self] = &[
+        Self::AppTitle,
+        Self::ModeFull,
+        Self::ModeLite,
+        Self::ToggleLeftRail,
+        Self::ToggleDrawer,
+        Self::ToggleTheme,
+        Self::ToggleLocale,
+        Self::OpenCommandPalette,
+        Self::CommandPalettePlaceholder,
+        Self::SaveFile,
+        Self::ToggleMarkdownView,
+        Self::FindToggle,
+        Self::FindNext,
+        Self::ReplaceAll,
+        Self::AddCursorBelow,
+        Self::WordStatsCmd,
+        Self::LeftRailTitle,
+        Self::DrawerTitleOutline,
+        Self::DrawerTitleInfo,
+        Self::NoFileOpen,
+        Self::PreviewLabel,
+        Self::SourceLabel,
+        Self::DirtyBadge,
+        Self::ConflictBannerTitle,
+        Self::ConflictReload,
+        Self::ConflictOverwrite,
+        Self::ConflictCancel,
+        Self::HighlightDegraded,
+        Self::ControlWritable,
+        Self::ControlStandby,
+        Self::EditorViewportLabel,
+        Self::WorkspaceTreeLabel,
+    ];
+}
+
+/// 查询指定语言文案。
+pub const fn t(locale: Locale, key: TextKey) -> &'static str {
+    match (locale, key) {
+        (Locale::ZhCn, TextKey::AppTitle) => "Harnix 编辑器工作台",
+        (Locale::EnUs, TextKey::AppTitle) => "Harnix Editor Workbench",
+        (Locale::ZhCn, TextKey::ModeFull) => "完整模式",
+        (Locale::EnUs, TextKey::ModeFull) => "Full Workspace",
+        (Locale::ZhCn, TextKey::ModeLite) => "轻量模式",
+        (Locale::EnUs, TextKey::ModeLite) => "Lite Single-File",
+        (Locale::ZhCn, TextKey::ToggleLeftRail) => "切换左侧边栏",
+        (Locale::EnUs, TextKey::ToggleLeftRail) => "Toggle Left Sidebar",
+        (Locale::ZhCn, TextKey::ToggleDrawer) => "切换右侧抽屉",
+        (Locale::EnUs, TextKey::ToggleDrawer) => "Toggle Right Drawer",
+        (Locale::ZhCn, TextKey::ToggleTheme) => "切换深浅主题",
+        (Locale::EnUs, TextKey::ToggleTheme) => "Toggle Dark/Light Theme",
+        (Locale::ZhCn, TextKey::ToggleLocale) => "切换中英文界面",
+        (Locale::EnUs, TextKey::ToggleLocale) => "Switch Language (ZH/EN)",
+        (Locale::ZhCn, TextKey::OpenCommandPalette) => "命令面板",
+        (Locale::EnUs, TextKey::OpenCommandPalette) => "Command Palette",
+        (Locale::ZhCn, TextKey::CommandPalettePlaceholder) => "输入命令名称或快捷键过滤…",
+        (Locale::EnUs, TextKey::CommandPalettePlaceholder) => "Filter commands or shortcuts…",
+        (Locale::ZhCn, TextKey::SaveFile) => "保存当前文件",
+        (Locale::EnUs, TextKey::SaveFile) => "Save Current File",
+        (Locale::ZhCn, TextKey::ToggleMarkdownView) => "切换 Markdown 预览/源码",
+        (Locale::EnUs, TextKey::ToggleMarkdownView) => "Toggle Markdown Preview/Source",
+        (Locale::ZhCn, TextKey::FindToggle) => "查找与替换",
+        (Locale::EnUs, TextKey::FindToggle) => "Find & Replace",
+        (Locale::ZhCn, TextKey::FindNext) => "查找下一处",
+        (Locale::EnUs, TextKey::FindNext) => "Find Next",
+        (Locale::ZhCn, TextKey::ReplaceAll) => "全部替换",
+        (Locale::EnUs, TextKey::ReplaceAll) => "Replace All",
+        (Locale::ZhCn, TextKey::AddCursorBelow) => "在下一行添加光标",
+        (Locale::EnUs, TextKey::AddCursorBelow) => "Add Cursor Below",
+        (Locale::ZhCn, TextKey::WordStatsCmd) => "L1 模块：统计当前文档字数与行数",
+        (Locale::EnUs, TextKey::WordStatsCmd) => "L1 Module: Document Word & Line Stats",
+        (Locale::ZhCn, TextKey::LeftRailTitle) => "工作区文件",
+        (Locale::EnUs, TextKey::LeftRailTitle) => "WORKSPACE FILES",
+        (Locale::ZhCn, TextKey::DrawerTitleOutline) => "大纲与模块状态",
+        (Locale::EnUs, TextKey::DrawerTitleOutline) => "Outline & Modules",
+        (Locale::ZhCn, TextKey::DrawerTitleInfo) => "协议与运行信息",
+        (Locale::EnUs, TextKey::DrawerTitleInfo) => "Daemon & Protocol",
+        (Locale::ZhCn, TextKey::NoFileOpen) => {
+            "从左侧工作区选择文件，或按 Cmd/Ctrl+Shift+P 打开命令面板"
+        }
+        (Locale::EnUs, TextKey::NoFileOpen) => {
+            "Select a file from the left tree or press Cmd/Ctrl+Shift+P"
+        }
+        (Locale::ZhCn, TextKey::PreviewLabel) => "预览",
+        (Locale::EnUs, TextKey::PreviewLabel) => "Preview",
+        (Locale::ZhCn, TextKey::SourceLabel) => "源码",
+        (Locale::EnUs, TextKey::SourceLabel) => "Source",
+        (Locale::ZhCn, TextKey::DirtyBadge) => "未保存",
+        (Locale::EnUs, TextKey::DirtyBadge) => "Modified",
+        (Locale::ZhCn, TextKey::ConflictBannerTitle) => {
+            "磁盘文件已被外部程序修改，请选择处理方式："
+        }
+        (Locale::EnUs, TextKey::ConflictBannerTitle) => "File changed on disk externally:",
+        (Locale::ZhCn, TextKey::ConflictReload) => "放弃本地并重载",
+        (Locale::EnUs, TextKey::ConflictReload) => "Discard & Reload",
+        (Locale::ZhCn, TextKey::ConflictOverwrite) => "保留本地并覆盖磁盘",
+        (Locale::EnUs, TextKey::ConflictOverwrite) => "Overwrite Disk",
+        (Locale::ZhCn, TextKey::ConflictCancel) => "取消",
+        (Locale::EnUs, TextKey::ConflictCancel) => "Cancel",
+        (Locale::ZhCn, TextKey::HighlightDegraded) => "高亮: 已降级(超阈值)",
+        (Locale::EnUs, TextKey::HighlightDegraded) => "Syntax: Degraded",
+        (Locale::ZhCn, TextKey::ControlWritable) => "控制权: 可写",
+        (Locale::EnUs, TextKey::ControlWritable) => "Control: Writable",
+        (Locale::ZhCn, TextKey::ControlStandby) => "控制权: 本机独立",
+        (Locale::EnUs, TextKey::ControlStandby) => "Control: Local",
+        (Locale::ZhCn, TextKey::EditorViewportLabel) => "代码编辑视口",
+        (Locale::EnUs, TextKey::EditorViewportLabel) => "Code Editor Viewport",
+        (Locale::ZhCn, TextKey::WorkspaceTreeLabel) => "工作区文件树",
+        (Locale::EnUs, TextKey::WorkspaceTreeLabel) => "Workspace File Tree",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_text_keys_have_non_empty_zh_and_en_strings() {
+        for &key in TextKey::ALL {
+            assert!(!t(Locale::ZhCn, key).is_empty(), "empty zh for {key:?}");
+            assert!(!t(Locale::EnUs, key).is_empty(), "empty en for {key:?}");
+        }
+    }
+}

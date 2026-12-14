@@ -1,0 +1,143 @@
+//! 平台无关的键位映射表（FR-B11）。
+
+use std::collections::HashMap;
+
+/// 修饰键组合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Modifiers {
+    /// 主命令修饰键：macOS 对应 Cmd，Linux/Windows 对应 Ctrl。
+    pub primary: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// 抽象按键值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    Char(char),
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+/// 单个快捷键和弦。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyChord {
+    pub mods: Modifiers,
+    pub key: KeyCode,
+}
+
+impl KeyChord {
+    pub const fn new(primary: bool, shift: bool, alt: bool, key: KeyCode) -> Self {
+        Self {
+            mods: Modifiers {
+                primary,
+                shift,
+                alt,
+            },
+            key,
+        }
+    }
+}
+
+/// 快捷键 -> 命令 ID 映射表。
+#[derive(Debug, Default)]
+pub struct Keymap {
+    bindings: HashMap<KeyChord, &'static str>,
+}
+
+impl Keymap {
+    pub fn default_platform() -> Self {
+        let mut map = HashMap::new();
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('s')),
+            "file.save",
+        );
+        map.insert(
+            KeyChord::new(true, true, false, KeyCode::Char('p')),
+            "workbench.command_palette",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('f')),
+            "editor.find",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('z')),
+            "editor.undo",
+        );
+        map.insert(
+            KeyChord::new(true, true, false, KeyCode::Char('z')),
+            "editor.redo",
+        );
+        map.insert(
+            KeyChord::new(false, false, true, KeyCode::Down),
+            "editor.add_cursor_below",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('m')),
+            "markdown.toggle_view",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('b')),
+            "view.toggle_left_rail",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('j')),
+            "view.toggle_drawer",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('t')),
+            "view.toggle_theme",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('l')),
+            "view.toggle_locale",
+        );
+        Self { bindings: map }
+    }
+
+    pub fn lookup(&self, chord: &KeyChord) -> Option<&'static str> {
+        let normalized = match chord.key {
+            KeyCode::Char(c) => KeyChord {
+                mods: chord.mods,
+                key: KeyCode::Char(c.to_ascii_lowercase()),
+            },
+            other => KeyChord {
+                mods: chord.mods,
+                key: other,
+            },
+        };
+        self.bindings.get(&normalized).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keymap_resolves_case_insensitive_chords() {
+        let km = Keymap::default_platform();
+        assert_eq!(
+            km.lookup(&KeyChord::new(true, true, false, KeyCode::Char('P'))),
+            Some("workbench.command_palette")
+        );
+        assert_eq!(
+            km.lookup(&KeyChord::new(true, false, false, KeyCode::Char('s'))),
+            Some("file.save")
+        );
+        assert_eq!(
+            km.lookup(&KeyChord::new(false, false, true, KeyCode::Down)),
+            Some("editor.add_cursor_below")
+        );
+    }
+}

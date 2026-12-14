@@ -1,9 +1,9 @@
-# ADR 0002：M-1b 沙箱底座、只读缓存代理与外部快照选型（待签批）
+# ADR 0002：M-1b 沙箱底座、只读缓存代理与外部快照选型
 
 | 项 | 值 |
 | --- | --- |
 | 日期 | 2026-12-15 |
-| 状态 | **待签批（M-1b 验证数据已齐备，等待所有者确认；其中原生 Windows 路径未在本机实测，暂按第一档封顶）** |
+| 状态 | **已签批（2026-12-15 所有者确认，M-1b 关闭，按顺序推进 M1；原生 Windows 路径未在本机实测，暂按第一档封顶）** |
 | 依据 | [M-1b-sandbox-report.md](file:///Users/xdo/ws/harnix/docs/spikes/M-1b-sandbox-report.md)、[decisions.md](file:///Users/xdo/ws/harnix/docs/decisions.md)（D65 / D66）、[milestones.md](file:///Users/xdo/ws/harnix/docs/requirements/milestones.md)、[risks.md](file:///Users/xdo/ws/harnix/docs/requirements/risks.md)（R43 / R44 / R46 / R47） |
 
 ---
@@ -32,5 +32,5 @@
 
 ## 3. 签批栏
 
-- [ ] **同意按上述结论定案 M-1b 沙箱与快照选型（M-1b 关闭，允许按顺序先推进 M1 本地编辑器与工作区闭环）**
+- [x] **同意按上述结论定案 M-1b 沙箱与快照选型（M-1b 关闭，允许按顺序先推进 M1 本地编辑器与工作区闭环）**
 - [ ] **补充修改意见**：________________________________________________

@@ -1,4 +1,4 @@
-//! 桌面端启动参数解析（含 D69 轻量/完整模式判定与 M0 验证开关）。
+//! 桌面端启动参数解析（含 D69 轻量/完整模式、多标签直开与 M1 性能探针）。
 
 use std::path::{Path, PathBuf};
 
@@ -9,28 +9,19 @@ pub enum AppMode {
     LiteSingleFile,
 }
 
-impl AppMode {
-    /// 状态栏展示标签。
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::FullWorkspace => "完整模式",
-            Self::LiteSingleFile => "轻量模式",
-        }
-    }
-}
-
 /// 命令行解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub mode: AppMode,
-    pub target: Option<PathBuf>,
+    pub targets: Vec<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub server_bin: Option<PathBuf>,
     pub check_connect: bool,
     pub measure_startup: bool,
+    pub bench_open_100mb: Option<PathBuf>,
 }
 
-/// 按 D69 规则解析命令行参数。
+/// 按 D69 与 FR-A17 规则解析命令行参数。
 pub fn parse_launch_args<I, S>(args: I) -> Result<LaunchOptions, String>
 where
     I: IntoIterator<Item = S>,
@@ -43,7 +34,8 @@ where
     let mut measure_startup = false;
     let mut runtime_dir: Option<PathBuf> = None;
     let mut server_bin: Option<PathBuf> = None;
-    let mut target: Option<PathBuf> = None;
+    let mut bench_open_100mb: Option<PathBuf> = None;
+    let mut targets: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
     while i < raw.len() {
@@ -78,6 +70,13 @@ where
                 server_bin = Some(PathBuf::from(&raw[i + 1]));
                 i += 2;
             }
+            "--bench-open-100mb" => {
+                if i + 1 >= raw.len() {
+                    return Err("缺少 --bench-open-100mb 参数值".to_string());
+                }
+                bench_open_100mb = Some(PathBuf::from(&raw[i + 1]));
+                i += 2;
+            }
             "-h" | "--help" => {
                 return Err("help".to_string());
             }
@@ -85,10 +84,7 @@ where
                 return Err(format!("未知参数: {other}"));
             }
             path_arg => {
-                if target.is_some() {
-                    return Err(format!("暂不支持一次传入多个目标路径: {path_arg}"));
-                }
-                target = Some(PathBuf::from(path_arg));
+                targets.push(PathBuf::from(path_arg));
                 i += 1;
             }
         }
@@ -98,29 +94,29 @@ where
         return Err("--lite 与 --full 不能同时指定".to_string());
     }
 
-    let mode = resolve_mode(force_lite, force_full, target.as_deref())?;
+    let mode = resolve_mode(force_lite, force_full, &targets)?;
     Ok(LaunchOptions {
         mode,
-        target,
+        targets,
         runtime_dir,
         server_bin,
         check_connect,
         measure_startup,
+        bench_open_100mb,
     })
 }
 
 fn resolve_mode(
     force_lite: bool,
     force_full: bool,
-    target: Option<&Path>,
+    targets: &[PathBuf],
 ) -> Result<AppMode, String> {
-    if let Some(path) = target
-        && path.is_dir()
-    {
+    let dir_target = targets.iter().find(|p| p.is_dir());
+    if let Some(dir) = dir_target {
         if force_lite {
             return Err(format!(
                 "轻量模式不支持目录参数，请改用完整模式: {}",
-                path.display()
+                dir.display()
             ));
         }
         return Ok(AppMode::FullWorkspace);
@@ -129,10 +125,24 @@ fn resolve_mode(
     if force_full {
         return Ok(AppMode::FullWorkspace);
     }
-    if force_lite || target.is_some() {
+    if force_lite || !targets.is_empty() {
         return Ok(AppMode::LiteSingleFile);
     }
     Ok(AppMode::FullWorkspace)
+}
+
+/// 从参数列表定位项目根目录（仅完整模式使用）。
+pub fn resolve_workspace_root(targets: &[PathBuf]) -> PathBuf {
+    if let Some(dir) = targets.iter().find(|p| p.is_dir()) {
+        return dir.clone();
+    }
+    if let Some(first) = targets.first()
+        && let Some(parent) = first.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf())
 }
 
 #[cfg(test)]
@@ -143,13 +153,17 @@ mod tests {
     fn no_args_opens_full_workspace() {
         let opts = parse_launch_args(["harnix"]).expect("parse");
         assert_eq!(opts.mode, AppMode::FullWorkspace);
-        assert!(opts.target.is_none());
+        assert!(opts.targets.is_empty());
     }
 
     #[test]
-    fn single_file_defaults_to_lite_and_full_flag_overrides() {
+    fn single_and_multiple_files_default_to_lite_and_full_overrides() {
         let opts = parse_launch_args(["harnix", "README.md"]).expect("parse file");
         assert_eq!(opts.mode, AppMode::LiteSingleFile);
+
+        let multi = parse_launch_args(["harnix", "a.md", "b.rs"]).expect("parse multiple");
+        assert_eq!(multi.mode, AppMode::LiteSingleFile);
+        assert_eq!(multi.targets.len(), 2);
 
         let full = parse_launch_args(["harnix", "--full", "README.md"]).expect("parse full");
         assert_eq!(full.mode, AppMode::FullWorkspace);

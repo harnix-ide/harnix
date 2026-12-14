@@ -11,8 +11,11 @@ name = "harnix"
 path = "src/main.rs"
 
 [dependencies]
+harnix-core = { path = "../harnix-core" }
+harnix-editor = { path = "../harnix-editor" }
 harnix-protocol = { path = "../harnix-protocol" }
 harnix-theme = { path = "../harnix-theme" }
+harnix-workspace = { path = "../harnix-workspace" }
 rune.workspace = true
 tokio.workspace = true
 

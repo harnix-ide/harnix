@@ -98,6 +98,20 @@ pub struct SignalTokens {
     pub safe: Rgba,
 }
 
+/// 代码与 Markdown 语法高亮色彩令牌。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyntaxTokens {
+    pub keyword: Rgba,
+    pub type_name: Rgba,
+    pub function: Rgba,
+    pub string: Rgba,
+    pub comment: Rgba,
+    pub number: Rgba,
+    pub macro_name: Rgba,
+    pub operator: Rgba,
+    pub heading: Rgba,
+}
+
 /// 整套颜色令牌。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorTokens {
@@ -105,6 +119,7 @@ pub struct ColorTokens {
     pub border: BorderTokens,
     pub text: TextTokens,
     pub signal: SignalTokens,
+    pub syntax: SyntaxTokens,
 }
 
 /// 字号与行高尺度（逻辑像素 px）。
@@ -224,6 +239,17 @@ impl ThemeTokens {
                     danger: Rgba::from_rgb_u8(0xF2, 0x5F, 0x5C),
                     safe: Rgba::from_rgb_u8(0x3E, 0xCF, 0x8E),
                 },
+                syntax: SyntaxTokens {
+                    keyword: Rgba::from_rgb_u8(0xC6, 0x78, 0xDD),
+                    type_name: Rgba::from_rgb_u8(0xE5, 0xC0, 0x7B),
+                    function: Rgba::from_rgb_u8(0x61, 0xAF, 0xEF),
+                    string: Rgba::from_rgb_u8(0x98, 0xC3, 0x79),
+                    comment: Rgba::from_rgb_u8(0x66, 0x70, 0x85),
+                    number: Rgba::from_rgb_u8(0xD1, 0x9A, 0x66),
+                    macro_name: Rgba::from_rgb_u8(0x56, 0xB6, 0xC2),
+                    operator: Rgba::from_rgb_u8(0x9A, 0xA4, 0xB5),
+                    heading: Rgba::from_rgb_u8(0x4C, 0x9A, 0xFF),
+                },
             },
             typography: TypographyScale::default(),
             layout: LayoutMetrics::default(),
@@ -256,6 +282,17 @@ impl ThemeTokens {
                     advisor: Rgba::from_rgb_u8(0xD9, 0x77, 0x06),
                     danger: Rgba::from_rgb_u8(0xDC, 0x26, 0x26),
                     safe: Rgba::from_rgb_u8(0x16, 0xA3, 0x4A),
+                },
+                syntax: SyntaxTokens {
+                    keyword: Rgba::from_rgb_u8(0x93, 0x33, 0xEA),
+                    type_name: Rgba::from_rgb_u8(0xB4, 0x53, 0x09),
+                    function: Rgba::from_rgb_u8(0x25, 0x63, 0xEB),
+                    string: Rgba::from_rgb_u8(0x15, 0x80, 0x3D),
+                    comment: Rgba::from_rgb_u8(0x8A, 0x94, 0xA6),
+                    number: Rgba::from_rgb_u8(0xC2, 0x41, 0x0C),
+                    macro_name: Rgba::from_rgb_u8(0x0D, 0x94, 0x88),
+                    operator: Rgba::from_rgb_u8(0x55, 0x60, 0x70),
+                    heading: Rgba::from_rgb_u8(0x25, 0x63, 0xEB),
                 },
             },
             typography: TypographyScale::default(),
@@ -303,6 +340,8 @@ mod tests {
             light.colors.signal.accent_primary,
             Rgba::from_rgb_u8(0x25, 0x63, 0xEB)
         );
+        assert_ne!(dark.colors.syntax.keyword, dark.colors.syntax.string);
+        assert_ne!(light.colors.syntax.keyword, light.colors.syntax.string);
     }
 
     #[test]
