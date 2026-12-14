@@ -22,3 +22,9 @@ Third-party source excerpts (experimental spike code under experiments/)
   (commit `2f3114d433a17e55a5221431f8d2b3cc1d746713`, MIT License):
   used in `experiments/m1a/opencode-reuse/src/`; license text archived in
   `vendor/licenses/opencode-rune-LICENSE.txt`.
+- Sandbox templates & policy patterns from `openai/codex`
+  (commit `179e18d246cca3aa83927f0d91f0a4437204ebb6`, Apache-2.0 License):
+  excerpted `codex-rs/sandboxing/src/seatbelt*.sbpl`, `seatbelt.rs`,
+  `codex-rs/linux-sandbox/src/bwrap.rs`, and `codex-rs/network-proxy/src/domain_matcher.rs`
+  patterns into `experiments/m1b/src/`; license & notice archived in
+  `vendor/licenses/codex-LICENSE.txt` and `vendor/licenses/codex-NOTICE.txt`.
