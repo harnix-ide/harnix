@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "harnix-search-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_properties = "2"
+memchr = "2"
+unicode-segmentation = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -15,3 +15,10 @@ text must be recorded here and in vendor/licenses/ before release.
 Third-party crates used as build dependencies are listed in Cargo.lock
 and carry their own licenses; they are not redistributed as part of
 this source tree.
+
+Third-party source excerpts (experimental spike code under experiments/)
+------------------------------------------------------------------------
+- `opencode-search` from `anomalyco/opencode-rune`
+  (commit `2f3114d433a17e55a5221431f8d2b3cc1d746713`, MIT License):
+  used in `experiments/m1a/opencode-reuse/src/`; license text archived in
+  `vendor/licenses/opencode-rune-LICENSE.txt`.
