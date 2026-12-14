@@ -9,7 +9,9 @@ mod ime_adapter;
 mod layout;
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -17,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use rune::text::{TextHighlight, TextSystem, advance};
 use rune::{
-    App, AppSpec, Color, Cx, El, Env, GrowthSpec, Ime, Key, KeyEvent, Runtime, ScrollSpec,
-    TextEdit, TextStyle, Tx, col, el, memo, rich, row, text, text_input,
+    App, AppSpec, Color, Cx, El, Env, GrowthSpec, Ime, Key, KeyEvent, PresentedOutcome, Runtime,
+    ScrollSpec, TextEdit, TextStyle, Tx, col, el, memo, rich, row, text, text_input,
 };
 
 use doc::{DocPos, Document};
@@ -37,6 +39,7 @@ const CURSOR_LINE_BG: Color = Color { r: 0.16, g: 0.19, b: 0.24, a: 1.0 };
 struct EditorApp {
     file_path: String,
     doc: Document,
+    extra_docs: Vec<Document>,
     layout: ViewportLayoutCache,
     caret_byte: usize,
     preedit: PreeditState,
@@ -44,14 +47,20 @@ struct EditorApp {
     last_ime_status: String,
     last_frame_us: u64,
     scroll_pending_line: Option<usize>,
+    proc_start: Instant,
+    measure_startup: bool,
+    startup_armed: bool,
+    measure_idle_hold_ms: Option<u64>,
+    idle_ready_at: Option<Instant>,
 }
 
 impl EditorApp {
-    fn from_path(path: &Path) -> std::io::Result<Self> {
+    fn from_path(path: &Path, proc_start: Instant) -> std::io::Result<Self> {
         let doc = Document::open_streaming(path)?;
         Ok(Self {
             file_path: path.display().to_string(),
             doc,
+            extra_docs: Vec::new(),
             layout: ViewportLayoutCache::default(),
             caret_byte: 0,
             preedit: PreeditState::default(),
@@ -59,6 +68,11 @@ impl EditorApp {
             last_ime_status: "就绪（点击下方代码区输入）".to_owned(),
             last_frame_us: 0,
             scroll_pending_line: None,
+            proc_start,
+            measure_startup: false,
+            startup_armed: false,
+            measure_idle_hold_ms: None,
+            idle_ready_at: None,
         })
     }
 
@@ -386,12 +400,115 @@ fn build_editor_row(
     })
 }
 
+fn current_rss_kb() -> u64 {
+    let pid = std::process::id().to_string();
+    let Ok(out) = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output() else {
+        return 0;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_files_recursive(&p, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn load_three_dir_corpus(dir1: &Path, file2: &Path, dir3: &Path) -> (Document, Vec<Document>) {
+    let mut main_doc = Document::open_streaming(file2).expect("open primary corpus file");
+    while !main_doc.is_stream_done() {
+        let _ = main_doc.pump_stream();
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut extra_paths = Vec::new();
+    collect_files_recursive(dir1, &mut extra_paths);
+    collect_files_recursive(dir3, &mut extra_paths);
+
+    let mut extra_docs = Vec::with_capacity(extra_paths.len());
+    for p in extra_paths {
+        if let Ok(mut d) = Document::open_streaming(&p) {
+            while !d.is_stream_done() {
+                let _ = d.pump_stream();
+                thread::sleep(Duration::from_millis(1));
+            }
+            extra_docs.push(d);
+        }
+    }
+    (main_doc, extra_docs)
+}
+
+fn summarize_corpus(main_doc: &Document, extra_docs: &[Document]) -> (usize, usize, usize) {
+    let files = 1usize + extra_docs.len();
+    let mut lines = main_doc.line_count();
+    let mut bytes = main_doc.byte_len();
+    for d in extra_docs {
+        lines += d.line_count();
+        bytes += d.byte_len();
+    }
+    (files, lines, bytes)
+}
+
+fn arm_startup_probe(tx: &mut Tx, attempt: u32) {
+    tx.after_presented::<EditorApp>(move |app, outcome, tx| {
+        if matches!(outcome, PresentedOutcome::Presented(_)) || attempt >= 8 {
+            let ms = app.proc_start.elapsed().as_secs_f64() * 1000.0;
+            let rss_kb = current_rss_kb();
+            println!("STARTUP_MS={ms:.2} RSS_KB={rss_kb} ATTEMPT={attempt} OUTCOME={outcome:?}");
+            std::process::exit(0);
+        }
+        arm_startup_probe(tx, attempt + 1);
+    });
+}
+
 fn poll_app(s: &mut EditorApp, _t: f64, tx: &mut Tx) -> bool {
-    let changed = s.doc.pump_stream();
+    let mut changed = s.doc.pump_stream();
     if let Some(target_line) = s.scroll_pending_line.take() {
         tx.scroll_to_y("editor-viewport", target_line as f32 * LINE_HEIGHT);
+        changed = true;
+    }
+
+    if s.measure_startup && !s.startup_armed {
+        s.startup_armed = true;
+        arm_startup_probe(tx, 1);
         return true;
     }
+
+    if let Some(hold_ms) = s.measure_idle_hold_ms {
+        if s.doc.is_stream_done() {
+            if let Some(ready_at) = s.idle_ready_at {
+                if ready_at.elapsed() >= Duration::from_millis(hold_ms) {
+                    let (files, lines, bytes) = summarize_corpus(&s.doc, &s.extra_docs);
+                    let rss_kb = current_rss_kb();
+                    println!(
+                        "IDLE_CLIENT_RSS_KB={rss_kb} FILES={files} LINES={lines} BYTES={bytes}"
+                    );
+                    std::process::exit(0);
+                }
+                tx.wake_after(Duration::from_millis(100));
+            } else {
+                s.idle_ready_at = Some(Instant::now());
+                tx.after_presented::<EditorApp>(|_app, _outcome, _tx| {});
+                tx.wake_after(Duration::from_millis(hold_ms));
+                changed = true;
+            }
+        } else {
+            tx.wake_after(Duration::from_millis(20));
+        }
+    }
+
     changed
 }
 
@@ -708,6 +825,7 @@ fn bench_rune_scroll_100k(path: &Path) {
     let state = EditorApp {
         file_path: path.display().to_string(),
         doc,
+        extra_docs: Vec::new(),
         layout: ViewportLayoutCache::default(),
         caret_byte: 0,
         preedit: PreeditState::default(),
@@ -715,6 +833,11 @@ fn bench_rune_scroll_100k(path: &Path) {
         last_ime_status: "bench".to_owned(),
         last_frame_us: 0,
         scroll_pending_line: None,
+        proc_start: Instant::now(),
+        measure_startup: false,
+        startup_armed: false,
+        measure_idle_hold_ms: None,
+        idle_ready_at: None,
     };
 
     let mut rt = Runtime::with_text(state, view, (1100.0, 760.0), Env::new(true, 2.0), fonts);
@@ -829,30 +952,62 @@ fn run_bench(corpus_dir: &Path) {
     bench_rune_scroll_100k(&p_100k);
 }
 
+fn run_window(state: EditorApp) {
+    let spec = AppSpec {
+        poll: Some(poll_app),
+        on_key: Some(on_key),
+        ..AppSpec::without_init("Harnix M-1a Track 1+2", (1100.0, 760.0), view)
+    };
+    App::new(spec)
+        .with_state(state)
+        .args(Vec::new())
+        .on_ime(on_ime)
+        .run();
+}
+
 fn main() {
+    let proc_start = Instant::now();
     let args: Vec<String> = env::args().collect();
     match args.as_slice() {
         [_, flag, path] if flag == "--bench" => {
             run_bench(&PathBuf::from(path));
         }
         [_, flag, path] if flag == "--open" => {
-            let state = EditorApp::from_path(&PathBuf::from(path))
+            let state = EditorApp::from_path(&PathBuf::from(path), proc_start)
                 .expect("failed to open target file");
-            let spec = AppSpec {
-                poll: Some(poll_app),
-                on_key: Some(on_key),
-                ..AppSpec::without_init("Harnix M-1a Track 1+2", (1100.0, 760.0), view)
-            };
-            App::new(spec)
-                .with_state(state)
-                .args(Vec::new())
-                .on_ime(on_ime)
-                .run();
+            run_window(state);
+        }
+        [_, flag, path] if flag == "--measure-startup" => {
+            let mut state = EditorApp::from_path(&PathBuf::from(path), proc_start)
+                .expect("failed to open target file");
+            state.measure_startup = true;
+            run_window(state);
+        }
+        [_, flag, d1, f2, d3] if flag == "--measure-idle-rss" => {
+            let mut state = EditorApp::from_path(&PathBuf::from(f2), proc_start)
+                .expect("failed to open primary file");
+            let (main_doc, extra_docs) =
+                load_three_dir_corpus(&PathBuf::from(d1), &PathBuf::from(f2), &PathBuf::from(d3));
+            state.doc = main_doc;
+            state.extra_docs = extra_docs;
+            state.measure_idle_hold_ms = Some(3000);
+            run_window(state);
+        }
+        [_, flag, d1, f2, d3] if flag == "--measure-daemon-rss" => {
+            let (main_doc, extra_docs) =
+                load_three_dir_corpus(&PathBuf::from(d1), &PathBuf::from(f2), &PathBuf::from(d3));
+            thread::sleep(Duration::from_secs(3));
+            let (files, lines, bytes) = summarize_corpus(&main_doc, &extra_docs);
+            let rss_kb = current_rss_kb();
+            println!("IDLE_DAEMON_RSS_KB={rss_kb} FILES={files} LINES={lines} BYTES={bytes}");
         }
         _ => {
             eprintln!("用法:");
             eprintln!("  harnix-track12-spike --bench <corpus_dir>");
             eprintln!("  harnix-track12-spike --open <file>");
+            eprintln!("  harnix-track12-spike --measure-startup <file>");
+            eprintln!("  harnix-track12-spike --measure-idle-rss <dir1> <file2> <dir3>");
+            eprintln!("  harnix-track12-spike --measure-daemon-rss <dir1> <file2> <dir3>");
             std::process::exit(2);
         }
     }

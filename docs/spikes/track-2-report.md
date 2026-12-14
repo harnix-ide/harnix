@@ -55,8 +55,8 @@
 
 ## 待真机桌面窗口补齐项（不冒充通过）
 
-- **NFR-P1 冷启动**：须通过桌面窗口实测 ≥10 次带 GPU 着色器缓存命中的首个可交互帧耗时；
-- **Track 1（第 1 轨）CJK IME 真机交互与录屏**：需在桌面运行以下指令由人工实测拼音 / 日文 / 韩文输入法及原生 `text_input` 差分归因并留存录屏：
+- **NFR-P1 冷启动（已补测，见 [nfr-p1-p3-report.md](file:///Users/xdo/ws/harnix/docs/spikes/nfr-p1-p3-report.md)）**：已跑 10 次真实 macOS Metal 窗口冷启至 `Presented` 回调，空工作区 `median = 527.93 ms`、`P95 = 593.62 ms`（远小于 `< 1.5s`）；NFR-P3（3 目录 / 200,556 行）双端原型合计中位 `111.15 MiB`（`< 600 MB`）；
+- **Track 1（第 1 轨）待补齐项**：英文和简体中文拼音已桌面实测通过并修好光标偏移，仍需补测日语 / 韩语任一第二输入法、Windows 11 微软拼音及留存桌面录屏：
   ```sh
   experiments/m1a/track12/target/release/harnix-track12-spike --open experiments/m1a/corpus/lines-100k.txt
   ```

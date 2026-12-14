@@ -261,11 +261,7 @@ impl Document {
     /// 取指定行（不含换行符）在指定字符列窗口 `[col_start, col_start + max_cols)` 内的切片，
     /// 直接走 `crop` B-tree 区间切片，确保 5MB 单行绝不整行拷贝。
     pub fn line_window_chars(&self, line_idx: usize, col_start: usize, max_cols: usize) -> (String, usize) {
-        let total = self.line_count();
-        if line_idx >= total {
-            return (String::new(), 0);
-        }
-        if self.has_trailing_newline() && line_idx == total - 1 {
+        if line_idx >= self.rope.line_len() {
             return (String::new(), 0);
         }
         let line = self.rope.line(line_idx);
@@ -296,11 +292,7 @@ impl Document {
 
     /// 返回行首字节偏移（O(log N) B-tree 摘要计算）。
     pub fn line_start_byte(&self, line_idx: usize) -> usize {
-        let total = self.line_count();
-        if line_idx >= total {
-            return self.rope.byte_len();
-        }
-        if self.has_trailing_newline() && line_idx == total - 1 {
+        if line_idx >= self.rope.line_len() {
             return self.rope.byte_len();
         }
         self.rope.byte_of_line(line_idx)
