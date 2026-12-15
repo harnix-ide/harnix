@@ -7835,8 +7835,11 @@ fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/harnix-icon.png");
+
 /// 启动桌面窗口主循环。
 pub fn run_window(state: DesktopState) {
+    let _ = rune::set_app_icon(APP_ICON_PNG);
     let exit_code = Rc::clone(&state.startup_exit_code);
     let spec = AppSpec {
         poll: Some(poll_desktop),
@@ -7857,6 +7860,27 @@ pub fn run_window(state: DesktopState) {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn app_icon_png_is_valid_and_accepted_by_rune() {
+        assert!(APP_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(APP_ICON_PNG.len() > 24);
+        assert_eq!(&APP_ICON_PNG[12..16], b"IHDR");
+        let width = u32::from_be_bytes([
+            APP_ICON_PNG[16],
+            APP_ICON_PNG[17],
+            APP_ICON_PNG[18],
+            APP_ICON_PNG[19],
+        ]);
+        let height = u32::from_be_bytes([
+            APP_ICON_PNG[20],
+            APP_ICON_PNG[21],
+            APP_ICON_PNG[22],
+            APP_ICON_PNG[23],
+        ]);
+        assert_eq!((width, height), (512, 512));
+        assert!(rune::set_app_icon(APP_ICON_PNG).is_ok());
+    }
 
     #[test]
     fn headless_runtime_renders_editor_palette_markdown_and_ime() {
