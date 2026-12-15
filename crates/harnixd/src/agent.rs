@@ -15,7 +15,7 @@ use harnix_protocol::{
     AgentPendingGrant, AgentPendingPatch, AgentProvenanceReq, AgentProvenanceResp,
     AgentProvenanceSummary, AgentRoleInfo, AgentRollbackReq, AgentRollbackResp, AgentRunReq,
     AgentRunResp, AgentShadowSnapshot, AgentStatusReq, AgentStatusResp, AgentStreamEvent,
-    MuxStream, default_runtime_dir, read_frame, write_frame,
+    MuxStream, read_frame, write_frame,
 };
 use harnix_workspace::{AgentConfig, load_resolved_config};
 use tokio::sync::Mutex;
@@ -43,9 +43,7 @@ impl AgentManager {
         }
         let canon = root.canonicalize().unwrap_or(root);
 
-        let user_dir = default_runtime_dir()
-            .ok()
-            .and_then(|d| d.parent().map(Path::to_path_buf));
+        let user_dir = self.runtime_dir.parent().map(Path::to_path_buf);
         let resolved = load_resolved_config(user_dir.as_deref(), &canon);
         let runtime_cfg = map_agent_config(&resolved.effective.agent);
 
@@ -424,6 +422,258 @@ impl AgentManager {
                 ok: false,
                 snapshot_id: req.snapshot_id.clone(),
                 message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_session_list(
+        &self,
+        req: &harnix_protocol::AgentSessionListReq,
+    ) -> Result<harnix_protocol::AgentSessionListResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let sessions = rt
+            .list_sessions()
+            .map_err(|e| format!("读取会话列表失败: {e}"))?;
+        Ok(harnix_protocol::AgentSessionListResp {
+            sessions: sessions
+                .into_iter()
+                .map(|s| harnix_protocol::AgentSessionSummaryProto {
+                    session_id: s.session_id,
+                    title: s.title,
+                    mode: s.mode.as_str().to_string(),
+                    role: s.role,
+                    provider: s.provider,
+                    model: s.model,
+                    status: s.status,
+                    message_count: s.message_count as u32,
+                    updated_ms: s.updated_ms,
+                })
+                .collect(),
+        })
+    }
+
+    pub async fn handle_session_get(
+        &self,
+        req: &harnix_protocol::AgentSessionGetReq,
+    ) -> Result<harnix_protocol::AgentSessionGetResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt.load_session(&req.session_id) {
+            Ok(session) => Ok(harnix_protocol::AgentSessionGetResp {
+                ok: true,
+                session_json: serde_json::to_string(&session).unwrap_or_default(),
+                message: "已加载会话".to_string(),
+            }),
+            Err(err) => Ok(harnix_protocol::AgentSessionGetResp {
+                ok: false,
+                session_json: String::new(),
+                message: format!("加载会话失败: {err}"),
+            }),
+        }
+    }
+
+    pub async fn handle_session_turn(
+        &self,
+        req: &harnix_protocol::AgentSessionTurnReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentSessionTurnResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let user_dir = self.runtime_dir.parent().map(std::path::Path::to_path_buf);
+        let cred_path = user_dir.as_ref().map(|d| d.join("credentials.json"));
+
+        let active_provider = if req.provider_override.trim().is_empty() {
+            rt.config.lock().await.default_provider.clone()
+        } else {
+            req.provider_override.trim().to_string()
+        };
+        let resolved_key = harnix_agent::resolve_api_key(
+            &active_provider,
+            &req.api_key_override,
+            cred_path.as_deref(),
+        );
+        let api_key_override = (!resolved_key.api_key.is_empty()).then_some(resolved_key.api_key);
+
+        let mode = harnix_agent::ExecutionMode::parse_str(&req.mode)
+            .unwrap_or(harnix_agent::ExecutionMode::Advisor);
+        let egress_mode_override = if req.egress_mode_override.trim().is_empty() {
+            None
+        } else {
+            Some(
+                DataEgressMode::parse_str(&req.egress_mode_override)
+                    .ok_or_else(|| format!("未知数据出境模式: {}", req.egress_mode_override))?,
+            )
+        };
+
+        let turn_req = harnix_agent::SessionTurnRequest {
+            workspace_root: std::path::PathBuf::from(&req.workspace_root),
+            session_id: (!req.session_id.trim().is_empty()).then(|| req.session_id.clone()),
+            prompt: req.prompt.clone(),
+            mode,
+            role: if req.role.trim().is_empty() {
+                "implementer".to_string()
+            } else {
+                req.role.clone()
+            },
+            active_file: (!req.active_file.trim().is_empty())
+                .then(|| std::path::PathBuf::from(&req.active_file)),
+            provider_override: (!req.provider_override.trim().is_empty())
+                .then(|| req.provider_override.clone()),
+            model_override: (!req.model_override.trim().is_empty())
+                .then(|| req.model_override.clone()),
+            base_url_override: (!req.base_url_override.trim().is_empty())
+                .then(|| req.base_url_override.clone()),
+            api_key_override,
+            egress_mode_override,
+            extra_instruction_files: Vec::new(),
+            dirty_files: req.dirty_files.clone(),
+            max_steps: (req.max_steps > 0).then_some(req.max_steps),
+            implementer_model: None,
+            enable_package_proxy: req.enable_package_proxy,
+            proxy_offline_only: req.proxy_offline_only,
+        };
+
+        match rt.start_session_turn(turn_req).await {
+            Ok((session_id, task_id)) => {
+                events.record(
+                    "agent_session_turn",
+                    &req.workspace_root,
+                    format!("提交对话轮次 session={session_id} task={task_id}"),
+                );
+                Ok(harnix_protocol::AgentSessionTurnResp {
+                    ok: true,
+                    session_id,
+                    task_id,
+                    status: "running".to_string(),
+                    message: "任务已在后台启动".to_string(),
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentSessionTurnResp {
+                ok: false,
+                session_id: req.session_id.clone(),
+                task_id: String::new(),
+                status: "error".to_string(),
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_provider_config(
+        &self,
+        req: &harnix_protocol::AgentProviderConfigReq,
+    ) -> Result<harnix_protocol::AgentProviderConfigResp, String> {
+        let user_dir = self.runtime_dir.parent().map(std::path::Path::to_path_buf);
+        let cred_path = user_dir.as_ref().map(|d| d.join("credentials.json"));
+        let ws_path = if req.workspace_root.trim().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            std::path::PathBuf::from(&req.workspace_root)
+        };
+
+        let resolved = harnix_workspace::load_resolved_config(user_dir.as_deref(), &ws_path);
+        let mut agent_cfg = resolved.effective.agent;
+
+        if req.save {
+            let udir = user_dir
+                .as_ref()
+                .ok_or_else(|| "无法定位用户配置目录".to_string())?;
+            if !req.default_provider.trim().is_empty() {
+                agent_cfg.default_provider = req.default_provider.trim().to_string();
+            }
+            if !req.default_model.trim().is_empty() {
+                agent_cfg.default_model = req.default_model.trim().to_string();
+            }
+            agent_cfg.base_url =
+                (!req.base_url.trim().is_empty()).then(|| req.base_url.trim().to_string());
+            if !req.egress_mode.trim().is_empty() {
+                let parsed = DataEgressMode::parse_str(&req.egress_mode)
+                    .ok_or_else(|| format!("未知数据出境模式: {}", req.egress_mode))?;
+                agent_cfg.egress_mode = parsed.as_str().to_string();
+            }
+            harnix_workspace::save_user_agent_config(udir, &agent_cfg)
+                .map_err(|e| format!("保存用户级 Agent 配置失败: {e}"))?;
+            if !req.api_key.trim().is_empty()
+                && let Some(cpath) = cred_path.as_deref()
+            {
+                harnix_agent::save_provider_credential(
+                    cpath,
+                    &agent_cfg.default_provider,
+                    req.api_key.trim(),
+                )
+                .map_err(|e| format!("保存 API Key 失败: {e}"))?;
+            }
+
+            // 刷新已打开的工作区运行时配置，使后续轮次立刻生效。
+            let open_rts: Vec<(std::path::PathBuf, Arc<AgentRuntime>)> = self
+                .workspaces
+                .lock()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            for (open_ws, rt) in open_rts {
+                let refreshed =
+                    harnix_workspace::load_resolved_config(user_dir.as_deref(), &open_ws);
+                rt.update_config(map_agent_config(&refreshed.effective.agent))
+                    .await;
+            }
+            let updated = harnix_workspace::load_resolved_config(user_dir.as_deref(), &ws_path);
+            agent_cfg = updated.effective.agent;
+        }
+
+        let presets = harnix_agent::preset_providers()
+            .iter()
+            .map(|p| {
+                let (has_cred, cred_src) =
+                    harnix_agent::credential_status(p.id, cred_path.as_deref());
+                harnix_protocol::AgentProviderPresetProto {
+                    id: p.id.to_string(),
+                    display_name: p.display_name.to_string(),
+                    default_base_url: p.default_base_url.to_string(),
+                    default_model: p.default_model.to_string(),
+                    suggested_models: p
+                        .suggested_models
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                    api_key_env: p.api_key_env.to_string(),
+                    is_local: p.is_local,
+                    has_credential: has_cred,
+                    credential_source: cred_src,
+                }
+            })
+            .collect();
+
+        Ok(harnix_protocol::AgentProviderConfigResp {
+            ok: true,
+            default_provider: agent_cfg.default_provider,
+            default_model: agent_cfg.default_model,
+            base_url: agent_cfg.base_url.unwrap_or_default(),
+            egress_mode: agent_cfg.egress_mode,
+            presets,
+            message: if req.save {
+                "已保存默认模型与凭据配置".to_string()
+            } else {
+                "已加载当前模型配置".to_string()
+            },
+        })
+    }
+
+    pub async fn handle_session_delete(
+        &self,
+        req: &harnix_protocol::AgentSessionDeleteReq,
+    ) -> Result<harnix_protocol::AgentSessionDeleteResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt.delete_session(&req.session_id) {
+            Ok(deleted) => Ok(harnix_protocol::AgentSessionDeleteResp {
+                ok: deleted,
+                message: if deleted {
+                    format!("已删除会话 {}", req.session_id)
+                } else {
+                    format!("未找到会话 {}", req.session_id)
+                },
+            }),
+            Err(err) => Ok(harnix_protocol::AgentSessionDeleteResp {
+                ok: false,
+                message: format!("删除会话失败: {err}"),
             }),
         }
     }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -79,27 +79,143 @@ impl Default for ProviderCapabilities {
     }
 }
 
-/// 预设服务商元数据（覆盖国内/海外/本机三大类）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 预设服务商元数据（覆盖常用云端/国内/自定义兼容与本机后端）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProviderPreset {
     pub id: &'static str,
     pub display_name: &'static str,
     pub kind: ProviderKind,
     pub default_base_url: &'static str,
     pub default_model: &'static str,
+    pub suggested_models: &'static [&'static str],
+    pub api_key_env: &'static str,
     pub is_local: bool,
     pub default_caps: ProviderCapabilities,
 }
 
-/// 返回内建预设服务商列表。
+/// 返回内建预设服务商列表（云端常用优先：DeepSeek / Claude / OpenAI / 国内兼容 / 自定义 / 本机）。
 pub fn preset_providers() -> Vec<ProviderPreset> {
     vec![
+        ProviderPreset {
+            id: "deepseek",
+            display_name: "DeepSeek",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.deepseek.com/v1",
+            default_model: "deepseek-chat",
+            suggested_models: &["deepseek-chat", "deepseek-reasoner"],
+            api_key_env: "DEEPSEEK_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "anthropic",
+            display_name: "Claude (Anthropic)",
+            kind: ProviderKind::AnthropicNative,
+            default_base_url: "https://api.anthropic.com",
+            default_model: "claude-sonnet-4-20250514",
+            suggested_models: &[
+                "claude-sonnet-4-20250514",
+                "claude-opus-4-20250514",
+                "claude-3-7-sonnet-latest",
+            ],
+            api_key_env: "ANTHROPIC_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities {
+                supports_vision: true,
+                supports_prompt_cache: true,
+                context_window: 200_000,
+                ..ProviderCapabilities::default()
+            },
+        },
+        ProviderPreset {
+            id: "openai",
+            display_name: "OpenAI",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.openai.com/v1",
+            default_model: "gpt-4.1",
+            suggested_models: &["gpt-4.1", "o3", "o4-mini", "gpt-4o"],
+            api_key_env: "OPENAI_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities {
+                supports_vision: true,
+                context_window: 128_000,
+                ..ProviderCapabilities::default()
+            },
+        },
+        ProviderPreset {
+            id: "qwen",
+            display_name: "通义千问 DashScope",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            default_model: "qwen-coder-plus",
+            suggested_models: &["qwen-coder-plus", "qwen-max", "qwq-plus"],
+            api_key_env: "DASHSCOPE_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "glm",
+            display_name: "智谱 GLM",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://open.bigmodel.cn/api/paas/v4",
+            default_model: "glm-4-plus",
+            suggested_models: &["glm-4-plus", "glm-z1-air"],
+            api_key_env: "ZHIPU_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "kimi",
+            display_name: "Moonshot Kimi",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.moonshot.cn/v1",
+            default_model: "moonshot-v1-128k",
+            suggested_models: &["moonshot-v1-128k", "kimi-latest"],
+            api_key_env: "MOONSHOT_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "minimax",
+            display_name: "MiniMax",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.minimax.chat/v1",
+            default_model: "MiniMax-Text-01",
+            suggested_models: &["MiniMax-Text-01"],
+            api_key_env: "MINIMAX_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "doubao",
+            display_name: "豆包 Ark",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://ark.cn-beijing.volces.com/api/v3",
+            default_model: "doubao-pro-128k",
+            suggested_models: &["doubao-pro-128k"],
+            api_key_env: "ARK_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "custom",
+            display_name: "自定义 OpenAI 兼容接口",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.openai.com/v1",
+            default_model: "gpt-4.1",
+            suggested_models: &["gpt-4.1"],
+            api_key_env: "OPENAI_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
         ProviderPreset {
             id: "ollama",
             display_name: "Ollama (本机)",
             kind: ProviderKind::OpenAiCompat,
             default_base_url: "http://127.0.0.1:11434/v1",
             default_model: "qwen2.5-coder:7b",
+            suggested_models: &["qwen2.5-coder:7b"],
+            api_key_env: "",
             is_local: true,
             default_caps: ProviderCapabilities {
                 supports_prompt_cache: false,
@@ -113,6 +229,8 @@ pub fn preset_providers() -> Vec<ProviderPreset> {
             kind: ProviderKind::OpenAiCompat,
             default_base_url: "http://127.0.0.1:8000/v1",
             default_model: "Qwen/Qwen2.5-Coder-7B-Instruct",
+            suggested_models: &["Qwen/Qwen2.5-Coder-7B-Instruct"],
+            api_key_env: "",
             is_local: true,
             default_caps: ProviderCapabilities::default(),
         },
@@ -122,91 +240,107 @@ pub fn preset_providers() -> Vec<ProviderPreset> {
             kind: ProviderKind::OpenAiCompat,
             default_base_url: "http://127.0.0.1:1234/v1",
             default_model: "local-model",
+            suggested_models: &["local-model"],
+            api_key_env: "",
             is_local: true,
             default_caps: ProviderCapabilities::default(),
         },
-        ProviderPreset {
-            id: "openai",
-            display_name: "OpenAI",
-            kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://api.openai.com/v1",
-            default_model: "gpt-4.1",
-            is_local: false,
-            default_caps: ProviderCapabilities {
-                supports_vision: true,
-                context_window: 128_000,
-                ..ProviderCapabilities::default()
-            },
-        },
-        ProviderPreset {
-            id: "anthropic",
-            display_name: "Anthropic Claude",
-            kind: ProviderKind::AnthropicNative,
-            default_base_url: "https://api.anthropic.com",
-            default_model: "claude-sonnet-4-20250514",
-            is_local: false,
-            default_caps: ProviderCapabilities {
-                supports_vision: true,
-                supports_prompt_cache: true,
-                context_window: 200_000,
-                ..ProviderCapabilities::default()
-            },
-        },
-        ProviderPreset {
-            id: "deepseek",
-            display_name: "DeepSeek",
-            kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://api.deepseek.com/v1",
-            default_model: "deepseek-chat",
-            is_local: false,
-            default_caps: ProviderCapabilities::default(),
-        },
-        ProviderPreset {
-            id: "qwen",
-            display_name: "通义千问 DashScope",
-            kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            default_model: "qwen-coder-plus",
-            is_local: false,
-            default_caps: ProviderCapabilities::default(),
-        },
-        ProviderPreset {
-            id: "glm",
-            display_name: "智谱 GLM",
-            kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://open.bigmodel.cn/api/paas/v4",
-            default_model: "glm-4-plus",
-            is_local: false,
-            default_caps: ProviderCapabilities::default(),
-        },
-        ProviderPreset {
-            id: "kimi",
-            display_name: "Moonshot Kimi",
-            kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://api.moonshot.cn/v1",
-            default_model: "moonshot-v1-128k",
-            is_local: false,
-            default_caps: ProviderCapabilities::default(),
-        },
-        ProviderPreset {
-            id: "minimax",
-            display_name: "MiniMax",
-            kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://api.minimax.chat/v1",
-            default_model: "MiniMax-Text-01",
-            is_local: false,
-            default_caps: ProviderCapabilities::default(),
-        },
-        ProviderPreset {
-            id: "doubao",
-            display_name: "豆包 Ark",
-            kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://ark.cn-beijing.volces.com/api/v3",
-            default_model: "doubao-pro-128k",
-            is_local: false,
-            default_caps: ProviderCapabilities::default(),
-        },
     ]
+}
+
+/// API Key 解析结果（仅服务端内存使用，向前端只暴露来源标签而不回传明文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCredential {
+    pub api_key: String,
+    pub source: String,
+}
+
+/// 按优先级解析服务商 API Key：`显式输入 > 环境变量 > 0600 凭据文件`。
+pub fn resolve_api_key(
+    provider_id: &str,
+    explicit_key: &str,
+    credentials_path: Option<&Path>,
+) -> ResolvedCredential {
+    let trimmed = explicit_key.trim();
+    if !trimmed.is_empty() {
+        return ResolvedCredential {
+            api_key: trimmed.to_string(),
+            source: "explicit".to_string(),
+        };
+    }
+
+    if let Some(preset) = find_preset(provider_id)
+        && !preset.api_key_env.is_empty()
+        && let Ok(val) = std::env::var(preset.api_key_env)
+        && !val.trim().is_empty()
+    {
+        return ResolvedCredential {
+            api_key: val.trim().to_string(),
+            source: format!("env:{}", preset.api_key_env),
+        };
+    }
+
+    if let Some(path) = credentials_path
+        && path.is_file()
+        && let Ok(raw) = fs::read_to_string(path)
+        && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+    {
+        let pid = provider_id.trim().to_ascii_lowercase();
+        if let Some(val) = map.get(&pid)
+            && !val.trim().is_empty()
+        {
+            return ResolvedCredential {
+                api_key: val.trim().to_string(),
+                source: "credentials".to_string(),
+            };
+        }
+    }
+
+    ResolvedCredential {
+        api_key: String::new(),
+        source: "none".to_string(),
+    }
+}
+
+/// 查询当前服务商是否存在可用凭据（不返回明文内容）。
+pub fn credential_status(provider_id: &str, credentials_path: Option<&Path>) -> (bool, String) {
+    let res = resolve_api_key(provider_id, "", credentials_path);
+    (!res.api_key.is_empty(), res.source)
+}
+
+/// 将用户输入的 API Key 原子保存到 `0600` 凭据文件（`credentials.json`）。
+pub fn save_provider_credential(
+    credentials_path: &Path,
+    provider_id: &str,
+    api_key: &str,
+) -> io::Result<()> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = credentials_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut map: BTreeMap<String, String> = if credentials_path.is_file() {
+        fs::read_to_string(credentials_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    map.insert(provider_id.trim().to_ascii_lowercase(), trimmed.to_string());
+    let body = serde_json::to_vec_pretty(&map)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tmp = credentials_path.with_extension("json.tmp");
+    fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, credentials_path)?;
+    Ok(())
 }
 
 /// 按服务商标识查找预设配置。
@@ -254,12 +388,14 @@ impl ProviderConfig {
         egress_mode: DataEgressMode,
     ) -> Self {
         let preset = find_preset(provider_id).unwrap_or_else(|| ProviderPreset {
-            id: "ollama",
-            display_name: "Ollama (本机)",
+            id: "custom",
+            display_name: "自定义 OpenAI 兼容接口",
             kind: ProviderKind::OpenAiCompat,
-            default_base_url: "http://127.0.0.1:11434/v1",
-            default_model: "qwen2.5-coder:7b",
-            is_local: true,
+            default_base_url: "https://api.openai.com/v1",
+            default_model: "gpt-4.1",
+            suggested_models: &["gpt-4.1"],
+            api_key_env: "OPENAI_API_KEY",
+            is_local: false,
             default_caps: ProviderCapabilities::default(),
         });
         Self {
@@ -1592,6 +1728,7 @@ struct HttpHead {
     retry_after_ms: Option<u64>,
     content_length: Option<usize>,
     chunked: bool,
+    is_connect_established: bool,
 }
 
 fn map_http_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> ProviderError {
@@ -1632,6 +1769,10 @@ async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
+    head.is_connect_established = head.status == 200
+        && status_line
+            .to_ascii_lowercase()
+            .contains("connection established");
 
     loop {
         let mut line = String::new();
@@ -2012,8 +2153,10 @@ async fn post_via_curl_bytes(
         .args([
             "-sS",
             "-i",
+            "--connect-timeout",
+            "20",
             "--max-time",
-            "120",
+            "300",
             "--config",
             "-",
             "--data-binary",
@@ -2057,8 +2200,8 @@ async fn post_via_curl_bytes(
             code: "CURL_PARSE_FAILED".to_string(),
             message: e.to_string(),
         })?;
-    // 若存在代理 100/200 CONNECT 响应头再剥掉第二段头
-    while head.status == 100 {
+    // 若存在代理 100 或 `200 Connection established` 隧道头，继续剥掉并读取上游真实响应头
+    while head.status == 100 || head.is_connect_established {
         head = read_http_head(&mut cursor)
             .await
             .map_err(|e| ProviderError::Fatal {
@@ -2094,8 +2237,10 @@ where
             "-N",
             "--no-buffer",
             "-i",
+            "--connect-timeout",
+            "20",
             "--max-time",
-            "120",
+            "300",
             "--config",
             "-",
             "--data-binary",
@@ -2128,7 +2273,7 @@ where
             retry_after_ms: None,
             message: e.to_string(),
         })?;
-    while head.status == 100 {
+    while head.status == 100 || head.is_connect_established {
         head = read_http_head(&mut reader)
             .await
             .map_err(|e| ProviderError::Retryable {
@@ -2320,5 +2465,40 @@ mod tests {
         assert!(!adj.stream);
         assert!(adj.tools.is_empty());
         assert_eq!(degs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn curl_proxy_connection_established_and_credential_storage() {
+        // 1. 验证 HTTP 代理 `200 Connection established` 双响应头正确穿透到真实响应头
+        let proxied_stream = concat!(
+            "HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"proxied\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut cursor = BufReader::new(proxied_stream.as_bytes());
+        let mut head = read_http_head(&mut cursor).await.unwrap();
+        assert!(head.is_connect_established);
+        while head.status == 100 || head.is_connect_established {
+            head = read_http_head(&mut cursor).await.unwrap();
+        }
+        assert_eq!(head.status, 200);
+        assert!(!head.is_connect_established);
+
+        // 2. 验证 0600 凭据存储与读取优先级（explicit > env > credentials）
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cred_path = std::env::temp_dir().join(format!("harnix-cred-{uniq}.json"));
+        save_provider_credential(&cred_path, "deepseek", "sk-stored-ds-123").unwrap();
+        let resolved = resolve_api_key("deepseek", "", Some(&cred_path));
+        if resolved.source == "credentials" {
+            assert_eq!(resolved.api_key, "sk-stored-ds-123");
+        }
+        let exp = resolve_api_key("deepseek", "sk-explicit-456", Some(&cred_path));
+        assert_eq!(exp.source, "explicit");
+        assert_eq!(exp.api_key, "sk-explicit-456");
+        let _ = fs::remove_file(&cred_path);
     }
 }

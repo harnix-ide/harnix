@@ -1301,12 +1301,186 @@ pub struct AgentStreamEvent {
 
 /// 控制流统一信封：`id` 对应请求/响应匹配编号。
 #[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionSummaryProto {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    #[prost(string, tag = "2")]
+    pub title: String,
+    #[prost(string, tag = "3")]
+    pub mode: String,
+    #[prost(string, tag = "4")]
+    pub role: String,
+    #[prost(string, tag = "5")]
+    pub provider: String,
+    #[prost(string, tag = "6")]
+    pub model: String,
+    #[prost(string, tag = "7")]
+    pub status: String,
+    #[prost(uint32, tag = "8")]
+    pub message_count: u32,
+    #[prost(uint64, tag = "9")]
+    pub updated_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionListReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionListResp {
+    #[prost(message, repeated, tag = "1")]
+    pub sessions: Vec<AgentSessionSummaryProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionGetReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionGetResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub session_json: String,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionTurnReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+    #[prost(string, tag = "3")]
+    pub prompt: String,
+    #[prost(string, tag = "4")]
+    pub mode: String,
+    #[prost(string, tag = "5")]
+    pub role: String,
+    #[prost(string, tag = "6")]
+    pub active_file: String,
+    #[prost(string, tag = "7")]
+    pub provider_override: String,
+    #[prost(string, tag = "8")]
+    pub model_override: String,
+    #[prost(string, tag = "9")]
+    pub base_url_override: String,
+    #[prost(string, tag = "10")]
+    pub api_key_override: String,
+    #[prost(string, tag = "11")]
+    pub egress_mode_override: String,
+    #[prost(string, repeated, tag = "12")]
+    pub dirty_files: Vec<String>,
+    #[prost(uint32, tag = "13")]
+    pub max_steps: u32,
+    #[prost(bool, tag = "14")]
+    pub enable_package_proxy: bool,
+    #[prost(bool, tag = "15")]
+    pub proxy_offline_only: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionTurnResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+    #[prost(string, tag = "3")]
+    pub task_id: String,
+    #[prost(string, tag = "4")]
+    pub status: String,
+    #[prost(string, tag = "5")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentProviderPresetProto {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub display_name: String,
+    #[prost(string, tag = "3")]
+    pub default_base_url: String,
+    #[prost(string, tag = "4")]
+    pub default_model: String,
+    #[prost(string, repeated, tag = "5")]
+    pub suggested_models: Vec<String>,
+    #[prost(string, tag = "6")]
+    pub api_key_env: String,
+    #[prost(bool, tag = "7")]
+    pub is_local: bool,
+    #[prost(bool, tag = "8")]
+    pub has_credential: bool,
+    #[prost(string, tag = "9")]
+    pub credential_source: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentProviderConfigReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(bool, tag = "2")]
+    pub save: bool,
+    #[prost(string, tag = "3")]
+    pub default_provider: String,
+    #[prost(string, tag = "4")]
+    pub default_model: String,
+    #[prost(string, tag = "5")]
+    pub base_url: String,
+    #[prost(string, tag = "6")]
+    pub egress_mode: String,
+    #[prost(string, tag = "7")]
+    pub api_key: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentProviderConfigResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub default_provider: String,
+    #[prost(string, tag = "3")]
+    pub default_model: String,
+    #[prost(string, tag = "4")]
+    pub base_url: String,
+    #[prost(string, tag = "5")]
+    pub egress_mode: String,
+    #[prost(message, repeated, tag = "6")]
+    pub presets: Vec<AgentProviderPresetProto>,
+    #[prost(string, tag = "7")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionDeleteReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionDeleteResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct ControlEnvelope {
     #[prost(uint64, tag = "1")]
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -1316,13 +1490,16 @@ pub mod control_envelope {
         AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
         AgentCancelReq, AgentCancelResp, AgentGrantDecisionReq, AgentGrantDecisionResp,
         AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp,
-        AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp, AgentStatusReq,
-        AgentStatusResp, CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq,
-        EventPollResp, FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
-        GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp,
-        LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp,
-        PingReq, PongResp, PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq,
-        PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
+        AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp,
+        AgentRunReq, AgentRunResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
+        AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
+        AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, CancelReq,
+        ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp, FsListReq,
+        FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp,
+        GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq, LspDocSyncResp,
+        LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp, PortForwardReq,
+        PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, SearchReq, SearchResp,
+        ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -1435,6 +1612,26 @@ pub mod control_envelope {
         AgentRollbackReq(AgentRollbackReq),
         #[prost(message, tag = "67")]
         AgentRollbackResp(AgentRollbackResp),
+        #[prost(message, tag = "68")]
+        AgentSessionListReq(AgentSessionListReq),
+        #[prost(message, tag = "69")]
+        AgentSessionListResp(AgentSessionListResp),
+        #[prost(message, tag = "70")]
+        AgentSessionGetReq(AgentSessionGetReq),
+        #[prost(message, tag = "71")]
+        AgentSessionGetResp(AgentSessionGetResp),
+        #[prost(message, tag = "72")]
+        AgentSessionTurnReq(AgentSessionTurnReq),
+        #[prost(message, tag = "73")]
+        AgentSessionTurnResp(AgentSessionTurnResp),
+        #[prost(message, tag = "74")]
+        AgentProviderConfigReq(AgentProviderConfigReq),
+        #[prost(message, tag = "75")]
+        AgentProviderConfigResp(AgentProviderConfigResp),
+        #[prost(message, tag = "76")]
+        AgentSessionDeleteReq(AgentSessionDeleteReq),
+        #[prost(message, tag = "77")]
+        AgentSessionDeleteResp(AgentSessionDeleteResp),
     }
 }
 

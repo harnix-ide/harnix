@@ -571,6 +571,36 @@ async fn dispatch_control_payload(
                 Err(msg) => error_payload("AGENT_ROLLBACK_FAILED", msg),
             }
         }
+        Some(control_envelope::Payload::AgentSessionListReq(req)) => {
+            match st.agent.handle_session_list(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentSessionListResp(resp),
+                Err(msg) => error_payload("AGENT_SESSION_LIST_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentSessionGetReq(req)) => {
+            match st.agent.handle_session_get(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentSessionGetResp(resp),
+                Err(msg) => error_payload("AGENT_SESSION_GET_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentSessionTurnReq(req)) => {
+            match st.agent.handle_session_turn(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentSessionTurnResp(resp),
+                Err(msg) => error_payload("AGENT_SESSION_TURN_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentProviderConfigReq(req)) => {
+            match st.agent.handle_provider_config(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentProviderConfigResp(resp),
+                Err(msg) => error_payload("AGENT_PROVIDER_CONFIG_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentSessionDeleteReq(req)) => {
+            match st.agent.handle_session_delete(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentSessionDeleteResp(resp),
+                Err(msg) => error_payload("AGENT_SESSION_DELETE_FAILED", msg),
+            }
+        }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
     };
     DispatchReply::Send(Box::new(reply))

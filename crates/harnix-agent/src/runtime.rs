@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 
 use crate::audit::{AuditVerificationReport, TamperEvidentAuditLog};
 use crate::crypto::{load_or_create_key, sha256_hex};
@@ -30,6 +30,90 @@ use crate::sandbox::{
     DegradePolicy, PackageCacheProxy, SandboxBackend, SandboxPolicy, ShadowSnapshot,
     ShadowSnapshotManager, default_sandbox_backend, run_with_degrade_gate,
 };
+
+/// Agent 工作模式：`advisor`（只出待审补丁）与 `execute`（普通源码拍快照直改，触发器/脏缓冲降级待审）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Advisor,
+    Execute,
+}
+
+impl ExecutionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Advisor => "advisor",
+            Self::Execute => "execute",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "advisor" => Some(Self::Advisor),
+            "execute" | "exec" => Some(Self::Execute),
+            _ => None,
+        }
+    }
+}
+
+/// 异步多轮会话的一轮请求（不阻塞控制通道）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionTurnRequest {
+    pub workspace_root: PathBuf,
+    pub session_id: Option<String>,
+    pub prompt: String,
+    pub mode: ExecutionMode,
+    pub role: String,
+    pub active_file: Option<PathBuf>,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    pub base_url_override: Option<String>,
+    pub api_key_override: Option<String>,
+    pub egress_mode_override: Option<DataEgressMode>,
+    pub extra_instruction_files: Vec<String>,
+    pub dirty_files: Vec<String>,
+    pub max_steps: Option<u32>,
+    pub implementer_model: Option<String>,
+    pub enable_package_proxy: bool,
+    pub proxy_offline_only: bool,
+}
+
+/// 持久化多轮会话状态（`<state_dir>/sessions/<session_id>.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub session_id: String,
+    pub title: String,
+    pub workspace_root: String,
+    pub mode: ExecutionMode,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub tool_records: Vec<ToolExecutionRecord>,
+    pub patch_ids: Vec<String>,
+    pub snapshot_ids: Vec<String>,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub status: String,
+    pub error: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+/// 左侧栏会话列表摘要条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub mode: ExecutionMode,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub message_count: usize,
+    pub updated_ms: u64,
+}
 
 /// 启动单次 Agent 任务的请求参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +267,8 @@ pub struct AgentStatusSnapshot {
     pub audit_ok: bool,
 }
 
+type CancelSignal = (Arc<AtomicBool>, Arc<Notify>);
+
 /// 工作区级 Agent 运行时容器。
 pub struct AgentRuntime {
     workspace_root: PathBuf,
@@ -190,6 +276,7 @@ pub struct AgentRuntime {
     state_dir: PathBuf,
     scratch_dir: PathBuf,
     provenance_dir: PathBuf,
+    sessions_dir: PathBuf,
     pub config: Mutex<AgentRuntimeConfig>,
     audit: Mutex<TamperEvidentAuditLog>,
     token_mgr: Mutex<ApprovalTokenManager>,
@@ -197,7 +284,7 @@ pub struct AgentRuntime {
     snapshots: ShadowSnapshotManager,
     pending_patches: Mutex<Vec<PendingPatch>>,
     pending_grants: Mutex<Vec<PendingGrantRequest>>,
-    cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    cancel_flags: Mutex<HashMap<String, CancelSignal>>,
     active_task_id: Mutex<Option<String>>,
     proxy: Mutex<Option<Arc<PackageCacheProxy>>>,
     events_tx: broadcast::Sender<AgentEvent>,
@@ -219,6 +306,8 @@ impl AgentRuntime {
         fs::create_dir_all(&scratch_dir)?;
         let provenance_dir = state_dir.join("provenance");
         fs::create_dir_all(&provenance_dir)?;
+        let sessions_dir = state_dir.join("sessions");
+        fs::create_dir_all(&sessions_dir)?;
 
         let audit_key_path = state_dir.join("keys").join("audit.key");
         let approval_key_path = state_dir.join("keys").join("approval.key");
@@ -240,6 +329,7 @@ impl AgentRuntime {
             state_dir,
             scratch_dir,
             provenance_dir,
+            sessions_dir,
             config: Mutex::new(config),
             audit: Mutex::new(audit),
             token_mgr: Mutex::new(ApprovalTokenManager::new(approval_secret)),
@@ -396,11 +486,74 @@ impl AgentRuntime {
         fs::rename(&tmp, &path)
     }
 
-    /// 取消正在执行的任务。
+    pub fn save_session(&self, session: &AgentSession) -> io::Result<()> {
+        let safe_id = session.session_id.replace(['/', '\\', '.'], "_");
+        let path = self.sessions_dir.join(format!("{safe_id}.json"));
+        let bytes = serde_json::to_vec_pretty(session)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)
+    }
+
+    pub fn load_session(&self, session_id: &str) -> io::Result<AgentSession> {
+        let safe_id = session_id.replace(['/', '\\', '.'], "_");
+        let path = self.sessions_dir.join(format!("{safe_id}.json"));
+        let bytes = fs::read(path)?;
+        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    pub fn list_sessions(&self) -> io::Result<Vec<AgentSessionSummary>> {
+        let mut out = Vec::new();
+        if !self.sessions_dir.is_dir() {
+            return Ok(out);
+        }
+        for entry in fs::read_dir(&self.sessions_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "json")
+                && path.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                && let Ok(sess) = serde_json::from_slice::<AgentSession>(&bytes)
+            {
+                let msg_count = sess
+                    .messages
+                    .iter()
+                    .filter(|m| m.role != ChatRole::System)
+                    .count();
+                out.push(AgentSessionSummary {
+                    session_id: sess.session_id,
+                    title: sess.title,
+                    mode: sess.mode,
+                    role: sess.role,
+                    provider: sess.provider,
+                    model: sess.model,
+                    status: sess.status,
+                    message_count: msg_count,
+                    updated_ms: sess.updated_ms,
+                });
+            }
+        }
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+        Ok(out)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> io::Result<bool> {
+        let safe_id = session_id.replace(['/', '\\', '.'], "_");
+        let path = self.sessions_dir.join(format!("{safe_id}.json"));
+        if path.is_file() {
+            fs::remove_file(path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 取消正在执行的任务（同步触发阻塞或模型等待中的协程立刻退出）。
     pub async fn cancel_task(&self, task_id: &str) -> bool {
-        let flags = self.cancel_flags.lock().await;
-        if let Some(flag) = flags.get(task_id) {
+        let entry = self.cancel_flags.lock().await.get(task_id).cloned();
+        if let Some((flag, notify)) = entry {
             flag.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
             let _ = self.audit.lock().await.append(
                 "task_cancelled",
                 task_id,
@@ -413,6 +566,185 @@ impl AgentRuntime {
         false
     }
 
+    /// 异步启动多轮会话的一轮任务：立即落盘用户消息、派发后台执行并返回 `(session_id, task_id)`。
+    pub async fn start_session_turn(
+        self: &Arc<Self>,
+        req: SessionTurnRequest,
+    ) -> Result<(String, String), String> {
+        let cfg = self.config.lock().await.clone();
+        let now = now_unix_ms();
+        let task_id = format!("task-{now}");
+
+        let (mut session, is_new) = match req.session_id.as_deref().map(str::trim) {
+            Some(sid) if !sid.is_empty() => match self.load_session(sid) {
+                Ok(s) => (s, false),
+                Err(_) => (
+                    AgentSession {
+                        session_id: sid.to_string(),
+                        title: derive_session_title(&req.prompt),
+                        workspace_root: self.workspace_root.display().to_string(),
+                        mode: req.mode,
+                        role: req.role.clone(),
+                        provider: String::new(),
+                        model: String::new(),
+                        messages: Vec::new(),
+                        tool_records: Vec::new(),
+                        patch_ids: Vec::new(),
+                        snapshot_ids: Vec::new(),
+                        total_input_tokens: 0,
+                        total_output_tokens: 0,
+                        status: "running".to_string(),
+                        error: None,
+                        created_ms: now,
+                        updated_ms: now,
+                    },
+                    true,
+                ),
+            },
+            _ => (
+                AgentSession {
+                    session_id: format!("sess-{now}"),
+                    title: derive_session_title(&req.prompt),
+                    workspace_root: self.workspace_root.display().to_string(),
+                    mode: req.mode,
+                    role: req.role.clone(),
+                    provider: String::new(),
+                    model: String::new(),
+                    messages: Vec::new(),
+                    tool_records: Vec::new(),
+                    patch_ids: Vec::new(),
+                    snapshot_ids: Vec::new(),
+                    total_input_tokens: 0,
+                    total_output_tokens: 0,
+                    status: "running".to_string(),
+                    error: None,
+                    created_ms: now,
+                    updated_ms: now,
+                },
+                true,
+            ),
+        };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        self.cancel_flags.lock().await.insert(
+            task_id.clone(),
+            (Arc::clone(&cancel_flag), Arc::clone(&cancel_notify)),
+        );
+        *self.active_task_id.lock().await = Some(task_id.clone());
+
+        let (sanitized_prompt, _) = sanitize_instruction_text(&req.prompt, 64 * 1024);
+        let prepared = self.prepare_turn_context(
+            &cfg,
+            &req.role,
+            req.active_file.as_deref(),
+            req.provider_override.as_deref(),
+            req.model_override.as_deref(),
+            req.base_url_override.as_deref(),
+            req.api_key_override.as_deref(),
+            req.egress_mode_override,
+            &req.extra_instruction_files,
+            req.implementer_model.as_deref(),
+        );
+
+        session.mode = req.mode;
+        session.role = prepared.role_profile.name.clone();
+        session.provider = prepared.model_binding.provider.clone();
+        session.model = prepared.model_binding.model.clone();
+        session.status = "running".to_string();
+        session.error = None;
+        session.updated_ms = now;
+
+        if is_new || session.messages.is_empty() {
+            session.messages.push(ChatMessage::text(
+                ChatRole::System,
+                prepared.system_prompt.clone(),
+            ));
+        } else if let Some(first) = session.messages.first_mut()
+            && first.role == ChatRole::System
+        {
+            *first = ChatMessage::text(ChatRole::System, prepared.system_prompt.clone());
+        }
+        session
+            .messages
+            .push(ChatMessage::text(ChatRole::User, sanitized_prompt.clone()));
+        let _ = self.save_session(&session);
+
+        let session_id = session.session_id.clone();
+        let ret_session_id = session_id.clone();
+        let ret_task_id = task_id.clone();
+        let rt = Arc::clone(self);
+        let dirty_files = req.dirty_files;
+        let max_steps = req.max_steps.unwrap_or(cfg.task_max_steps).max(1);
+        let enable_proxy = req.enable_package_proxy;
+        let proxy_offline = req.proxy_offline_only;
+        let mode = req.mode;
+
+        tokio::spawn(async move {
+            let mut prov = TaskProvenance {
+                task_id: task_id.clone(),
+                workspace_root: rt.workspace_root.display().to_string(),
+                role: prepared.role_profile.name.clone(),
+                prompt: sanitized_prompt,
+                model_binding: prepared.model_binding.clone(),
+                egress_mode: prepared.egress_mode,
+                loaded_instructions: prepared.loaded_instruction_paths.clone(),
+                degradations: Vec::new(),
+                messages: session.messages.clone(),
+                tool_records: Vec::new(),
+                patch_ids: Vec::new(),
+                snapshot_ids: Vec::new(),
+                assistant_summary: String::new(),
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                status: "running".to_string(),
+                error: None,
+                created_ms: now,
+                finished_ms: None,
+            };
+
+            let res = rt
+                .run_turn_core(
+                    &task_id,
+                    Some(&session_id),
+                    mode,
+                    &cfg,
+                    &prepared,
+                    &dirty_files,
+                    max_steps,
+                    enable_proxy,
+                    proxy_offline,
+                    cancel_flag,
+                    cancel_notify,
+                    &mut prov,
+                    Some(&mut session),
+                )
+                .await;
+
+            match res {
+                Ok(_) => {
+                    session.status = prov.status.clone();
+                    session.messages = prov.messages.clone();
+                    session.updated_ms = now_unix_ms();
+                    let _ = rt.save_session(&session);
+                }
+                Err(err) => {
+                    session.status = if err.contains("取消") {
+                        "cancelled".to_string()
+                    } else {
+                        "failed".to_string()
+                    };
+                    session.error = Some(err);
+                    session.messages = prov.messages;
+                    session.updated_ms = now_unix_ms();
+                    let _ = rt.save_session(&session);
+                }
+            }
+        });
+
+        Ok((ret_session_id, ret_task_id))
+    }
+
     /// 运行完整单 Agent 顾问模式任务（FR-F6/F7/F27/F28）。
     pub async fn run_advisor_task(&self, req: AgentRunRequest) -> Result<TaskProvenance, String> {
         let cfg = self.config.lock().await.clone();
@@ -420,17 +752,90 @@ impl AgentRuntime {
         let task_id = format!("task-{created_ms}");
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.cancel_flags
-            .lock()
-            .await
-            .insert(task_id.clone(), Arc::clone(&cancel_flag));
+        let cancel_notify = Arc::new(Notify::new());
+        self.cancel_flags.lock().await.insert(
+            task_id.clone(),
+            (Arc::clone(&cancel_flag), Arc::clone(&cancel_notify)),
+        );
         *self.active_task_id.lock().await = Some(task_id.clone());
 
+        let prepared = self.prepare_turn_context(
+            &cfg,
+            &req.role,
+            req.active_file.as_deref(),
+            req.provider_override.as_deref(),
+            req.model_override.as_deref(),
+            req.base_url_override.as_deref(),
+            req.api_key_override.as_deref(),
+            req.egress_mode_override,
+            &req.extra_instruction_files,
+            req.implementer_model.as_deref(),
+        );
+        let (sanitized_prompt, _) = sanitize_instruction_text(&req.prompt, 64 * 1024);
+        let messages = vec![
+            ChatMessage::text(ChatRole::System, prepared.system_prompt.clone()),
+            ChatMessage::text(ChatRole::User, sanitized_prompt.clone()),
+        ];
+        let mut prov = TaskProvenance {
+            task_id: task_id.clone(),
+            workspace_root: self.workspace_root.display().to_string(),
+            role: prepared.role_profile.name.clone(),
+            prompt: sanitized_prompt,
+            model_binding: prepared.model_binding.clone(),
+            egress_mode: prepared.egress_mode,
+            loaded_instructions: prepared.loaded_instruction_paths.clone(),
+            degradations: Vec::new(),
+            messages,
+            tool_records: Vec::new(),
+            patch_ids: Vec::new(),
+            snapshot_ids: Vec::new(),
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            status: "running".to_string(),
+            error: None,
+            created_ms,
+            finished_ms: None,
+        };
+        let max_steps = req.max_steps.unwrap_or(cfg.task_max_steps).max(1);
+        self.run_turn_core(
+            &task_id,
+            None,
+            ExecutionMode::Advisor,
+            &cfg,
+            &prepared,
+            &[],
+            max_steps,
+            req.enable_package_proxy,
+            req.proxy_offline_only,
+            cancel_flag,
+            cancel_notify,
+            &mut prov,
+            None,
+        )
+        .await?;
+        Ok(prov)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_turn_context(
+        &self,
+        cfg: &AgentRuntimeConfig,
+        req_role: &str,
+        active_file: Option<&Path>,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+        base_url_override: Option<&str>,
+        api_key_override: Option<&str>,
+        egress_mode_override: Option<DataEgressMode>,
+        extra_instruction_files: &[String],
+        implementer_model: Option<&str>,
+    ) -> PreparedTurnContext {
         let roles = load_roles(&self.workspace_canon);
-        let role_name = if req.role.trim().is_empty() {
+        let role_name = if req_role.trim().is_empty() {
             cfg.default_role.clone()
         } else {
-            req.role.trim().to_ascii_lowercase()
+            req_role.trim().to_ascii_lowercase()
         };
         let role_profile = roles
             .into_iter()
@@ -444,21 +849,20 @@ impl AgentRuntime {
             role_profile.default_model.as_deref(),
             &cfg.role_bindings,
             cfg.project_model_override.as_deref(),
-            req.provider_override.as_deref(),
-            req.model_override.as_deref(),
+            provider_override,
+            model_override,
             Vec::new(),
-            req.implementer_model.as_deref(),
+            implementer_model,
         );
 
-        let egress_mode = req.egress_mode_override.unwrap_or(cfg.egress_mode);
-        let api_key = req
-            .api_key_override
-            .clone()
+        let egress_mode = egress_mode_override.unwrap_or(cfg.egress_mode);
+        let api_key = api_key_override
+            .map(ToOwned::to_owned)
             .unwrap_or_else(|| cfg.api_key.clone());
         let mut provider_cfg = ProviderConfig::from_preset_or_default(
             &model_binding.provider,
             Some(&model_binding.model),
-            req.base_url_override.as_deref().or(cfg.base_url.as_deref()),
+            base_url_override.or(cfg.base_url.as_deref()),
             api_key,
             egress_mode,
         );
@@ -469,23 +873,19 @@ impl AgentRuntime {
         }
 
         let mut extra_files = cfg.extra_instruction_files.clone();
-        for f in &req.extra_instruction_files {
+        for f in extra_instruction_files {
             if !extra_files.contains(f) {
                 extra_files.push(f.clone());
             }
         }
-        let instructions: InstructionBundle = load_project_instructions(
-            &self.workspace_canon,
-            req.active_file.as_deref(),
-            &extra_files,
-        );
+        let instructions: InstructionBundle =
+            load_project_instructions(&self.workspace_canon, active_file, &extra_files);
         let loaded_instruction_paths: Vec<String> = instructions
             .files
             .iter()
             .map(|f| f.rel_path.clone())
             .collect();
 
-        let (sanitized_prompt, _) = sanitize_instruction_text(&req.prompt, 64 * 1024);
         let system_prompt = if instructions.combined_context.is_empty() {
             role_profile.system_prompt.clone()
         } else {
@@ -495,62 +895,69 @@ impl AgentRuntime {
             )
         };
 
-        let mut messages = vec![
-            ChatMessage::text(ChatRole::System, system_prompt),
-            ChatMessage::text(ChatRole::User, sanitized_prompt.clone()),
-        ];
-
-        let mut prov = TaskProvenance {
-            task_id: task_id.clone(),
-            workspace_root: self.workspace_root.display().to_string(),
-            role: role_profile.name.clone(),
-            prompt: sanitized_prompt,
-            model_binding: model_binding.clone(),
+        PreparedTurnContext {
+            role_profile,
+            model_binding,
             egress_mode,
-            loaded_instructions: loaded_instruction_paths.clone(),
-            degradations: Vec::new(),
-            messages: messages.clone(),
-            tool_records: Vec::new(),
-            patch_ids: Vec::new(),
-            snapshot_ids: Vec::new(),
-            assistant_summary: String::new(),
-            total_input_tokens: 0,
-            total_output_tokens: 0,
-            status: "running".to_string(),
-            error: None,
-            created_ms,
-            finished_ms: None,
-        };
-        let _ = self.save_provenance(&prov);
+            provider_cfg,
+            loaded_instruction_paths,
+            system_prompt,
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn_core(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        mode: ExecutionMode,
+        cfg: &AgentRuntimeConfig,
+        prepared: &PreparedTurnContext,
+        dirty_files: &[String],
+        max_steps: u32,
+        enable_package_proxy: bool,
+        proxy_offline_only: bool,
+        cancel_flag: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
+        prov: &mut TaskProvenance,
+        mut session_opt: Option<&mut AgentSession>,
+    ) -> Result<(), String> {
+        let _ = self.save_provenance(prov);
         self.emit_event(
-            &task_id,
+            task_id,
             "task_started",
             &format!(
-                "任务启动 [{} · {}/{}]",
-                role_profile.name, model_binding.provider, model_binding.model
+                "任务启动 [{} · {} · {}/{}]",
+                mode.as_str(),
+                prepared.role_profile.name,
+                prepared.model_binding.provider,
+                prepared.model_binding.model
             ),
             &json!({
-                "role": role_profile.name,
-                "binding": model_binding,
-                "instructions": loaded_instruction_paths,
+                "session_id": session_id.unwrap_or(""),
+                "mode": mode.as_str(),
+                "role": prepared.role_profile.name,
+                "binding": prepared.model_binding,
+                "instructions": prepared.loaded_instruction_paths,
             }),
         );
         let _ = self.audit.lock().await.append(
             "task_started",
-            &task_id,
+            task_id,
             json!({
-                "role": role_profile.name,
-                "provider": provider_cfg.id,
-                "model": provider_cfg.model,
-                "egress_mode": egress_mode.as_str(),
-                "api_key": provider_cfg.api_key,
-                "instructions": loaded_instruction_paths,
+                "session_id": session_id.unwrap_or(""),
+                "mode": mode.as_str(),
+                "role": prepared.role_profile.name,
+                "provider": prepared.provider_cfg.id,
+                "model": prepared.provider_cfg.model,
+                "egress_mode": prepared.egress_mode.as_str(),
+                "api_key": prepared.provider_cfg.api_key,
+                "instructions": prepared.loaded_instruction_paths,
             }),
         );
 
-        let proxy_port = if req.enable_package_proxy {
-            self.ensure_proxy(req.proxy_offline_only)
+        let proxy_port = if enable_package_proxy {
+            self.ensure_proxy(proxy_offline_only)
                 .await
                 .ok()
                 .map(|p| p.tcp_port())
@@ -558,32 +965,31 @@ impl AgentRuntime {
             None
         };
 
-        let max_steps = req.max_steps.unwrap_or(cfg.task_max_steps).max(1);
-        let tools = advisor_tool_specs();
-        let mut resilient = ResilientProvider::new(provider_cfg.clone());
+        let tools = agent_tool_specs(mode);
+        let mut resilient = ResilientProvider::new(prepared.provider_cfg.clone());
         let context_char_budget =
-            (provider_cfg.capabilities.context_window as usize).saturating_mul(3);
+            (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
 
         for _step in 0..max_steps {
             if cancel_flag.load(Ordering::SeqCst) {
                 prov.status = "cancelled".to_string();
                 prov.finished_ms = Some(now_unix_ms());
-                let _ = self.save_provenance(&prov);
-                self.cancel_flags.lock().await.remove(&task_id);
+                let _ = self.save_provenance(prov);
+                self.cancel_flags.lock().await.remove(task_id);
                 return Err("任务已被用户取消".to_string());
             }
 
-            if trim_messages_if_needed(&mut messages, context_char_budget) {
+            if trim_messages_if_needed(&mut prov.messages, context_char_budget) {
                 let _ = self.audit.lock().await.append(
                     "context_trimmed",
-                    &task_id,
-                    json!({ "remaining_messages": messages.len() }),
+                    task_id,
+                    json!({ "remaining_messages": prov.messages.len() }),
                 );
             }
 
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<StreamDelta>();
             let chat_req = ChatRequest {
-                messages: messages.clone(),
+                messages: prov.messages.clone(),
                 tools: tools.clone(),
                 max_tokens: 4096,
                 temperature: Some(0.1),
@@ -591,7 +997,8 @@ impl AgentRuntime {
             };
 
             let events_tx = self.events_tx.clone();
-            let tid_for_stream = task_id.clone();
+            let tid_for_stream = task_id.to_string();
+            let sid_for_stream = session_id.unwrap_or("").to_string();
             let forwarder = tokio::spawn(async move {
                 while let Some(delta) = delta_rx.recv().await {
                     match delta {
@@ -600,7 +1007,7 @@ impl AgentRuntime {
                                 task_id: tid_for_stream.clone(),
                                 kind: "text_delta".to_string(),
                                 delta: t,
-                                detail_json: String::new(),
+                                detail_json: json!({ "session_id": sid_for_stream }).to_string(),
                                 timestamp_ms: now_unix_ms(),
                             });
                         }
@@ -609,7 +1016,7 @@ impl AgentRuntime {
                                 task_id: tid_for_stream.clone(),
                                 kind: "reasoning_delta".to_string(),
                                 delta: r,
-                                detail_json: String::new(),
+                                detail_json: json!({ "session_id": sid_for_stream }).to_string(),
                                 timestamp_ms: now_unix_ms(),
                             });
                         }
@@ -627,26 +1034,43 @@ impl AgentRuntime {
                 }
             });
 
-            let resp_res = resilient.complete(&chat_req, Some(delta_tx)).await;
+            let complete_res = tokio::select! {
+                _ = cancel_notify.notified() => {
+                    Err("任务已被用户取消".to_string())
+                }
+                res = resilient.complete(&chat_req, Some(delta_tx)) => {
+                    res.map_err(|e| e.to_string())
+                }
+            };
             let _ = forwarder.await;
 
-            let resp = match resp_res {
+            let resp = match complete_res {
                 Ok(r) => r,
-                Err(err) => {
-                    let msg = err.to_string();
-                    prov.status = "failed".to_string();
+                Err(msg) => {
+                    let is_cancel = cancel_flag.load(Ordering::SeqCst) || msg.contains("取消");
+                    prov.status = if is_cancel {
+                        "cancelled".to_string()
+                    } else {
+                        "failed".to_string()
+                    };
                     prov.error = Some(msg.clone());
                     prov.finished_ms = Some(now_unix_ms());
-                    prov.messages = messages;
-                    let _ = self.save_provenance(&prov);
-                    let _ = self.audit.lock().await.append(
-                        "task_failed",
-                        &task_id,
-                        json!({ "error": msg }),
-                    );
-                    let _ = self.audit.lock().await.flush_checkpoint();
-                    self.emit_event(&task_id, "task_failed", &msg, &json!({}));
-                    self.cancel_flags.lock().await.remove(&task_id);
+                    let _ = self.save_provenance(prov);
+                    if !is_cancel {
+                        let _ = self.audit.lock().await.append(
+                            "task_failed",
+                            task_id,
+                            json!({ "error": msg }),
+                        );
+                        let _ = self.audit.lock().await.flush_checkpoint();
+                        self.emit_event(
+                            task_id,
+                            "task_failed",
+                            &msg,
+                            &json!({ "session_id": session_id.unwrap_or("") }),
+                        );
+                    }
+                    self.cancel_flags.lock().await.remove(task_id);
                     return Err(msg);
                 }
             };
@@ -663,10 +1087,22 @@ impl AgentRuntime {
                 }
             }
 
-            messages.push(ChatMessage {
+            prov.messages.push(ChatMessage {
                 role: ChatRole::Assistant,
                 content: resp.content.clone(),
             });
+
+            if let Some(sess) = session_opt.as_deref_mut() {
+                sess.total_input_tokens = sess
+                    .total_input_tokens
+                    .saturating_add(resp.usage.input_tokens);
+                sess.total_output_tokens = sess
+                    .total_output_tokens
+                    .saturating_add(resp.usage.output_tokens);
+                sess.messages = prov.messages.clone();
+                sess.updated_ms = now_unix_ms();
+                let _ = self.save_session(sess);
+            }
 
             let calls: Vec<(String, String, Value)> = resp
                 .tool_calls()
@@ -678,35 +1114,74 @@ impl AgentRuntime {
                 prov.assistant_summary = resp.text_concat();
                 prov.status = "completed".to_string();
                 prov.finished_ms = Some(now_unix_ms());
-                prov.messages = messages;
-                let _ = self.save_provenance(&prov);
+                let _ = self.save_provenance(prov);
                 let _ = self.audit.lock().await.append(
                     "task_completed",
-                    &task_id,
+                    task_id,
                     json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "mode": mode.as_str(),
                         "input_tokens": prov.total_input_tokens,
                         "output_tokens": prov.total_output_tokens,
                         "patch_count": prov.patch_ids.len(),
+                        "snapshot_count": prov.snapshot_ids.len(),
                     }),
                 );
                 let _ = self.audit.lock().await.flush_checkpoint();
                 self.emit_event(
-                    &task_id,
+                    task_id,
                     "task_completed",
                     &prov.assistant_summary,
-                    &json!({ "patch_ids": prov.patch_ids }),
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "patch_ids": prov.patch_ids,
+                        "snapshot_ids": prov.snapshot_ids,
+                        "role": prepared.role_profile.name,
+                        "provider": prepared.model_binding.provider,
+                        "model": prepared.model_binding.model,
+                        "input_tokens": prov.total_input_tokens,
+                        "output_tokens": prov.total_output_tokens,
+                        "mode": mode.as_str(),
+                    }),
                 );
-                self.cancel_flags.lock().await.remove(&task_id);
-                return Ok(prov);
+                self.cancel_flags.lock().await.remove(task_id);
+                return Ok(());
             }
 
             let mut tool_results = Vec::new();
             for (call_id, tool_name, arguments) in calls {
                 let rec = self
-                    .execute_advisor_tool(
-                        &task_id, &call_id, &tool_name, &arguments, &cfg, proxy_port, &mut prov,
+                    .execute_agent_tool(
+                        task_id,
+                        session_id,
+                        mode,
+                        &call_id,
+                        &tool_name,
+                        &arguments,
+                        cfg,
+                        dirty_files,
+                        proxy_port,
+                        prov,
                     )
                     .await;
+                self.emit_event(
+                    task_id,
+                    "tool_result",
+                    &format!(
+                        "{} -> {}",
+                        rec.tool_name,
+                        if rec.is_error { "失败" } else { "完成" }
+                    ),
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "record": rec,
+                    }),
+                );
+                if let Some(sess) = session_opt.as_deref_mut() {
+                    sess.tool_records.push(rec.clone());
+                    sess.patch_ids = prov.patch_ids.clone();
+                    sess.snapshot_ids = prov.snapshot_ids.clone();
+                }
                 tool_results.push(ContentBlock::ToolResult {
                     tool_call_id: rec.call_id.clone(),
                     content: rec.output.clone(),
@@ -714,37 +1189,83 @@ impl AgentRuntime {
                 });
                 prov.tool_records.push(rec);
             }
-            messages.push(ChatMessage {
+            prov.messages.push(ChatMessage {
                 role: ChatRole::Tool,
                 content: tool_results,
             });
-            prov.messages = messages.clone();
-            let _ = self.save_provenance(&prov);
+            let _ = self.save_provenance(prov);
+            if let Some(sess) = session_opt.as_deref_mut() {
+                sess.messages = prov.messages.clone();
+                sess.updated_ms = now_unix_ms();
+                let _ = self.save_session(sess);
+            }
         }
 
         prov.status = "max_steps_reached".to_string();
-        prov.assistant_summary = "已达到单任务最大步数上限，任务已停留在当前待审阶段。".to_string();
+        prov.assistant_summary = "已达到单任务最大步数上限，任务已停留在当前状态。".to_string();
         prov.finished_ms = Some(now_unix_ms());
-        let _ = self.save_provenance(&prov);
+        let _ = self.save_provenance(prov);
         let _ = self.audit.lock().await.flush_checkpoint();
-        self.cancel_flags.lock().await.remove(&task_id);
-        Ok(prov)
+        self.emit_event(
+            task_id,
+            "task_completed",
+            &prov.assistant_summary,
+            &json!({ "session_id": session_id.unwrap_or("") }),
+        );
+        self.cancel_flags.lock().await.remove(task_id);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn execute_advisor_tool(
+    async fn execute_agent_tool(
         &self,
         task_id: &str,
+        session_id: Option<&str>,
+        mode: ExecutionMode,
         call_id: &str,
         tool_name: &str,
         args: &Value,
         cfg: &AgentRuntimeConfig,
+        dirty_files: &[String],
         proxy_port: Option<u16>,
         prov: &mut TaskProvenance,
     ) -> ToolExecutionRecord {
-        self.emit_event(task_id, "tool_call", &format!("调用工具 {tool_name}"), args);
+        self.emit_event(
+            task_id,
+            "tool_call",
+            &format!("调用工具 {tool_name}"),
+            &json!({ "session_id": session_id.unwrap_or(""), "tool": tool_name, "args": args }),
+        );
 
         let rec = match tool_name {
+            "fs_list" => {
+                let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3)
+                    .clamp(1, 8) as usize;
+                match self.tool_fs_list(rel, max_depth) {
+                    Ok(tree) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: tree,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
             "fs_read" => {
                 let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
                 match self.tool_fs_read(rel) {
@@ -806,6 +1327,60 @@ impl AgentRuntime {
                 self.tool_proc_exec(task_id, call_id, program, &cmd_args, cfg, proxy_port)
                     .await
             }
+            "fs_edit" => {
+                let rel_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let old_text = args.get("old_text").and_then(Value::as_str).unwrap_or("");
+                let new_text = args.get("new_text").and_then(Value::as_str).unwrap_or("");
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("局部精确编辑");
+                match self.compute_exact_edit_content(rel_path, old_text, new_text) {
+                    Ok(updated_content) => {
+                        match self
+                            .apply_or_propose_write(
+                                task_id,
+                                session_id,
+                                mode,
+                                rel_path,
+                                &updated_content,
+                                summary,
+                                dirty_files,
+                                prov,
+                            )
+                            .await
+                        {
+                            Ok(msg) => ToolExecutionRecord {
+                                call_id: call_id.to_string(),
+                                tool_name: tool_name.to_string(),
+                                arguments: args.clone(),
+                                output: msg,
+                                is_error: false,
+                                sandbox_backend: None,
+                                exit_code: None,
+                            },
+                            Err(err) => ToolExecutionRecord {
+                                call_id: call_id.to_string(),
+                                tool_name: tool_name.to_string(),
+                                arguments: args.clone(),
+                                output: err,
+                                is_error: true,
+                                sandbox_backend: None,
+                                exit_code: None,
+                            },
+                        }
+                    }
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
             "fs_propose_patch" => {
                 let rel_path = args.get("path").and_then(Value::as_str).unwrap_or("");
                 let new_content = args
@@ -815,23 +1390,29 @@ impl AgentRuntime {
                 let summary = args
                     .get("summary")
                     .and_then(Value::as_str)
-                    .unwrap_or("顾问模式代码修改建议");
+                    .unwrap_or("代码修改");
                 match self
-                    .tool_propose_patch(task_id, rel_path, new_content, summary)
+                    .apply_or_propose_write(
+                        task_id,
+                        session_id,
+                        mode,
+                        rel_path,
+                        new_content,
+                        summary,
+                        dirty_files,
+                        prov,
+                    )
                     .await
                 {
-                    Ok(patch) => {
-                        prov.patch_ids.push(patch.patch_id.clone());
-                        ToolExecutionRecord {
-                            call_id: call_id.to_string(),
-                            tool_name: tool_name.to_string(),
-                            arguments: args.clone(),
-                            output: serde_json::to_string_pretty(&patch).unwrap_or_default(),
-                            is_error: false,
-                            sandbox_backend: None,
-                            exit_code: None,
-                        }
-                    }
+                    Ok(msg) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: msg,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
                     Err(err) => ToolExecutionRecord {
                         call_id: call_id.to_string(),
                         tool_name: tool_name.to_string(),
@@ -866,6 +1447,153 @@ impl AgentRuntime {
             }),
         );
         rec
+    }
+
+    fn tool_fs_list(&self, rel_path: &str, max_depth: usize) -> Result<String, String> {
+        let trimmed = rel_path.trim();
+        let rel = if trimmed.is_empty() { "." } else { trimmed };
+        let start = ensure_inside_workspace(&self.workspace_canon, Path::new(rel))
+            .ok_or_else(|| format!("权限拒绝：目录 `{rel}` 越出工作区或不存在"))?;
+        if !start.is_dir() {
+            return Err(format!("`{rel}` 不是目录"));
+        }
+        let mut items = Vec::new();
+        collect_dir_tree(&self.workspace_canon, &start, 0, max_depth, &mut items);
+        if items.is_empty() {
+            Ok("(空目录)".to_string())
+        } else {
+            Ok(items.join("\n"))
+        }
+    }
+
+    fn compute_exact_edit_content(
+        &self,
+        rel_path: &str,
+        old_text: &str,
+        new_text: &str,
+    ) -> Result<String, String> {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            return Err(format!("非法相对路径: `{rel}`"));
+        }
+        if old_text.is_empty() {
+            return Err(
+                "fs_edit 的 old_text 不能为空（创建新文件请用 fs_propose_patch）".to_string(),
+            );
+        }
+        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&rel))
+            .ok_or_else(|| format!("文件不存在或越界: `{rel}`"))?;
+        let current = fs::read_to_string(&target).map_err(|e| format!("读取失败: {e}"))?;
+        let match_count = current.match_indices(old_text).count();
+        if match_count == 0 {
+            return Err(format!(
+                "未在 `{rel}` 中找到精确匹配的 old_text，请先 fs_read 确认最新内容"
+            ));
+        }
+        if match_count > 1 {
+            return Err(format!(
+                "old_text 在 `{rel}` 中出现 {match_count} 次，请补充更多上下文确保唯一匹配"
+            ));
+        }
+        Ok(current.replacen(old_text, new_text, 1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_or_propose_write(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        mode: ExecutionMode,
+        rel_path: &str,
+        new_content: &str,
+        summary: &str,
+        dirty_files: &[String],
+        prov: &mut TaskProvenance,
+    ) -> Result<String, String> {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            return Err(format!("非法相对路径: `{rel}`"));
+        }
+        let trigger = detect_human_exec_trigger(&rel);
+        let is_dirty = dirty_files.iter().any(|d| {
+            let dn = d.replace('\\', "/");
+            dn == rel || dn.ends_with(&format!("/{rel}"))
+        });
+
+        // 顾问模式一律入待审队列；执行模式下若命中人类执行触发器或脏缓冲区，强制降级入待审队列（D16/FR-F7/FR-F9）。
+        if mode == ExecutionMode::Advisor || trigger.is_some() || is_dirty {
+            let patch = self
+                .tool_propose_patch(task_id, &rel, new_content, summary)
+                .await?;
+            prov.patch_ids.push(patch.patch_id.clone());
+            let mut note = serde_json::to_string_pretty(&patch).unwrap_or_default();
+            if mode == ExecutionMode::Execute {
+                let reason = if let Some(warn) = trigger {
+                    format!("命中人类执行触发器（{warn}）")
+                } else {
+                    "文件存在未保存的编辑器脏修改（FR-F7）".to_string()
+                };
+                note = format!("执行模式安全降级：因{reason}，已改为生成待审补丁队列。\n{note}");
+            }
+            return Ok(note);
+        }
+
+        let target = self.workspace_canon.join(&rel);
+        if let Some(parent) = target.parent()
+            && parent.exists()
+        {
+            let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+            if !canon_parent.starts_with(&self.workspace_canon) {
+                return Err(format!("安全拦截：目标路径 `{rel}` 试图指向工作区外部"));
+            }
+        }
+        let old_content = if target.is_file() {
+            fs::read_to_string(&target).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let unified_diff = build_simple_unified_diff(&rel, &old_content, new_content);
+
+        let snap = self
+            .snapshots
+            .capture(&format!("auto-exec-{task_id}"))
+            .map_err(|e| format!("写前创建外部影子快照失败: {e}"))?;
+
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+        }
+        let tmp = target.with_extension("harnix.exec.tmp");
+        fs::write(&tmp, new_content.as_bytes()).map_err(|e| format!("写临时文件失败: {e}"))?;
+        fs::rename(&tmp, &target).map_err(|e| format!("原子落盘失败: {e}"))?;
+
+        prov.snapshot_ids.push(snap.id.clone());
+        let _ = self.audit.lock().await.append(
+            "file_edited",
+            task_id,
+            json!({
+                "session_id": session_id.unwrap_or(""),
+                "rel_path": rel,
+                "snapshot_id": snap.id,
+                "summary": summary,
+            }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        self.emit_event(
+            task_id,
+            "file_edited",
+            &format!("已直接写入 {rel} (回滚快照 {})", snap.id),
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "rel_path": rel,
+                "snapshot_id": snap.id,
+                "unified_diff": unified_diff,
+            }),
+        );
+
+        Ok(format!(
+            "已写入 `{rel}`（已保存写前外部快照 {} 供随时回滚）\n{unified_diff}",
+            snap.id
+        ))
     }
 
     fn tool_fs_read(&self, rel_path: &str) -> Result<String, String> {
@@ -1452,8 +2180,49 @@ fn canonical_patch_payload(
     format!("patch|{task_id}|{patch_id}|{rel_path}|{base_sha256}|{new_sha256}").into_bytes()
 }
 
-fn advisor_tool_specs() -> Vec<ToolSpec> {
+struct PreparedTurnContext {
+    role_profile: RoleProfile,
+    model_binding: ModelBinding,
+    egress_mode: DataEgressMode,
+    provider_cfg: ProviderConfig,
+    loaded_instruction_paths: Vec<String>,
+    system_prompt: String,
+}
+
+fn derive_session_title(prompt: &str) -> String {
+    let first_line = prompt.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return "新会话".to_string();
+    }
+    let mut out = String::new();
+    for ch in first_line.chars().take(36) {
+        out.push(ch);
+    }
+    if first_line.chars().count() > 36 {
+        out.push('…');
+    }
+    out
+}
+
+fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
+    let write_desc = match mode {
+        ExecutionMode::Advisor => "顾问模式：生成待审代码修改 Diff 队列，等待人工点击确认后再落盘",
+        ExecutionMode::Execute => {
+            "执行模式：对普通源码自动拍写前外部快照并落盘（触发器文件与脏缓冲区仍自动进待审队列）"
+        }
+    };
     vec![
+        ToolSpec {
+            name: "fs_list".to_string(),
+            description: "列出工作区内指定相对目录的文件与子目录结构".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "相对工作区目录，默认 ." },
+                    "max_depth": { "type": "integer", "description": "递归深度，1..8，默认 3" }
+                }
+            }),
+        },
         ToolSpec {
             name: "fs_read".to_string(),
             description: "只读读取工作区内指定文件的内容".to_string(),
@@ -1477,6 +2246,20 @@ fn advisor_tool_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "fs_edit".to_string(),
+            description: format!("局部精确替换文件中的唯一片段（{write_desc}）"),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "目标文件相对路径" },
+                    "old_text": { "type": "string", "description": "原文中需精确匹配的唯一片段" },
+                    "new_text": { "type": "string", "description": "替换后的新片段" },
+                    "summary": { "type": "string", "description": "本次修改说明" }
+                },
+                "required": ["path", "old_text", "new_text"]
+            }),
+        },
+        ToolSpec {
             name: "proc_exec".to_string(),
             description: "在 OS 沙箱隔离环境下运行验证/构建/诊断命令".to_string(),
             input_schema: json!({
@@ -1490,8 +2273,7 @@ fn advisor_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "fs_propose_patch".to_string(),
-            description: "顾问模式：生成待审代码补丁与 Diff 队列（绝不跳过审批直接改写工作区文件）"
-                .to_string(),
+            description: format!("整文件写入或创建新文件（{write_desc}）"),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1503,6 +2285,40 @@ fn advisor_tool_specs() -> Vec<ToolSpec> {
             }),
         },
     ]
+}
+
+fn collect_dir_tree(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth >= max_depth || out.len() >= 250 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name == ".git" || name == "target" || name == "node_modules" {
+            continue;
+        }
+        let rel = path.strip_prefix(root).unwrap_or(&path).display();
+        let indent = "  ".repeat(depth);
+        if path.is_dir() {
+            out.push(format!("{indent}{rel}/"));
+            collect_dir_tree(root, &path, depth + 1, max_depth, out);
+        } else {
+            out.push(format!("{indent}{rel}"));
+        }
+        if out.len() >= 250 {
+            return;
+        }
+    }
 }
 
 fn collect_search_hits(root: &Path, dir: &Path, query: &str, out: &mut Vec<String>) {
@@ -1625,4 +2441,144 @@ fn total_chars_slice_check(blocks: &[ContentBlock]) -> usize {
             _ => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "harnix-agent-rt-{name}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn execute_mode_fs_list_fs_edit_and_trigger_downgrade() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        rt.block_on(async {
+            let root = temp_test_dir("exec");
+            let ws = root.join("ws");
+            let state = root.join("state");
+            fs::create_dir_all(ws.join(".cargo")).expect("mkdir");
+            fs::write(ws.join("src_demo.rs"), "fn alpha() -> i32 {\n    1\n}\n").expect("write");
+
+            let runtime = AgentRuntime::open(
+                ws.clone(),
+                state.clone(),
+                state.join("checkpoint.json"),
+                AgentRuntimeConfig::default(),
+            )
+            .expect("open runtime");
+
+            let listing = runtime.tool_fs_list("", 2).expect("fs_list");
+            assert!(listing.contains("src_demo.rs"));
+
+            let mut prov = TaskProvenance {
+                task_id: "task-test-exec".to_string(),
+                workspace_root: ws.display().to_string(),
+                role: "implementer".to_string(),
+                prompt: "测试".to_string(),
+                model_binding: ModelBinding {
+                    provider: "deepseek".to_string(),
+                    model: "deepseek-chat".to_string(),
+                    source_layer: "test".to_string(),
+                    fallbacks: Vec::new(),
+                    warnings: Vec::new(),
+                },
+                egress_mode: DataEgressMode::CloudDirect,
+                loaded_instructions: Vec::new(),
+                degradations: Vec::new(),
+                messages: Vec::new(),
+                tool_records: Vec::new(),
+                patch_ids: Vec::new(),
+                snapshot_ids: Vec::new(),
+                assistant_summary: String::new(),
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                status: "running".to_string(),
+                error: None,
+                created_ms: now_unix_ms(),
+                finished_ms: None,
+            };
+
+            // Execute 模式正常精确编辑：应创建快照并直接落盘。
+            let new_src = runtime
+                .compute_exact_edit_content("src_demo.rs", "    1\n", "    42\n")
+                .expect("exact edit");
+            let out = runtime
+                .apply_or_propose_write(
+                    "task-test-exec",
+                    Some("sess-1"),
+                    ExecutionMode::Execute,
+                    "src_demo.rs",
+                    &new_src,
+                    "改成 42",
+                    &[],
+                    &mut prov,
+                )
+                .await
+                .expect("apply write");
+            assert!(out.contains("已写入 `src_demo.rs`"));
+            assert_eq!(
+                fs::read_to_string(ws.join("src_demo.rs")).expect("read"),
+                "fn alpha() -> i32 {\n    42\n}\n"
+            );
+            assert!(runtime.pending_patches.lock().await.is_empty());
+
+            // 命中人类执行触发器（.cargo/config.toml）：即使 Execute 模式也必须退回待审队列。
+            let downgrade = runtime
+                .apply_or_propose_write(
+                    "task-test-exec",
+                    Some("sess-1"),
+                    ExecutionMode::Execute,
+                    ".cargo/config.toml",
+                    "[build]\njobs = 4\n",
+                    "写入 cargo 配置",
+                    &[],
+                    &mut prov,
+                )
+                .await
+                .expect("downgrade");
+            assert!(downgrade.contains("执行模式安全降级"));
+            assert!(!ws.join(".cargo/config.toml").exists());
+            assert_eq!(runtime.pending_patches.lock().await.len(), 1);
+
+            // 会话持久化 / 列表 / 读取 / 删除。
+            let session = AgentSession {
+                session_id: "sess-1".to_string(),
+                title: "测试会话".to_string(),
+                workspace_root: ws.display().to_string(),
+                mode: ExecutionMode::Execute,
+                role: "implementer".to_string(),
+                provider: "deepseek".to_string(),
+                model: "deepseek-chat".to_string(),
+                messages: vec![ChatMessage::text(ChatRole::User, "修改返回值")],
+                tool_records: Vec::new(),
+                patch_ids: Vec::new(),
+                snapshot_ids: prov.snapshot_ids.clone(),
+                total_input_tokens: 10,
+                total_output_tokens: 20,
+                status: "completed".to_string(),
+                error: None,
+                created_ms: 100,
+                updated_ms: 200,
+            };
+            runtime.save_session(&session).expect("save session");
+            assert_eq!(runtime.list_sessions().expect("list").len(), 1);
+            let loaded = runtime.load_session("sess-1").expect("load");
+            assert_eq!(loaded.title, "测试会话");
+            assert!(runtime.delete_session("sess-1").expect("delete"));
+            assert!(runtime.list_sessions().expect("list empty").is_empty());
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
 }

@@ -19,13 +19,15 @@ pub use permissions::{
 pub use provider::{
     AnthropicNativeAdapter, ChatMessage, ChatRequest, ChatResponse, ChatRole, ContentBlock,
     DataEgressMode, DegradationNotice, OpenAiCompatAdapter, ProviderCapabilities, ProviderConfig,
-    ProviderError, ProviderKind, ProviderPreset, ResilientProvider, StreamDelta, ToolSpec, Usage,
-    check_egress_allowed, find_preset, preset_providers,
+    ProviderError, ProviderKind, ProviderPreset, ResilientProvider, ResolvedCredential,
+    StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status, find_preset,
+    preset_providers, resolve_api_key, save_provider_credential,
 };
 pub use roles::{ModelBinding, RoleProfile, load_roles, preset_roles, resolve_model_binding};
 pub use runtime::{
-    AgentEvent, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, AgentStatusSnapshot,
-    PendingGrantRequest, PendingPatch, TaskProvenance, ToolExecutionRecord,
+    AgentEvent, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, AgentSession,
+    AgentSessionSummary, AgentStatusSnapshot, ExecutionMode, PendingGrantRequest, PendingPatch,
+    SessionTurnRequest, TaskProvenance, ToolExecutionRecord,
 };
 pub use sandbox::{
     ALLOWED_PACKAGE_DOMAINS, CommandOutput, DegradePolicy, PackageCacheProxy, SandboxBackend,

@@ -11,7 +11,7 @@ pub use commands::{CommandRegistry, CommandSpec};
 pub use config::{
     AgentConfig, ConfigDiagnostic, ConfigLayer, EditorConfig, HarnixConfig, LspConfig,
     RemoteConfig, ResolvedConfig, SearchConfig, TerminalConfig, ThemeConfig, WorkspaceTrustConfig,
-    load_resolved_config, save_workspace_trust,
+    load_resolved_config, save_user_agent_config, save_workspace_trust,
 };
 pub use i18n::{Locale, TextKey, t};
 pub use keymap::{KeyChord, KeyCode, Keymap, Modifiers};

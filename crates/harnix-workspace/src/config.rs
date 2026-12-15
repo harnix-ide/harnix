@@ -583,6 +583,30 @@ pub fn save_workspace_trust(
     Ok(path)
 }
 
+/// 将用户级 `[agent]` 配置段原子写入 `user_dir/config.toml`，保留其余配置段。
+pub fn save_user_agent_config(user_dir: &Path, agent_cfg: &AgentConfig) -> io::Result<PathBuf> {
+    fs::create_dir_all(user_dir)?;
+    let path = user_dir.join("config.toml");
+
+    let mut root_table = if path.is_file() {
+        let existing = fs::read_to_string(&path)?;
+        toml::from_str::<toml::Table>(&existing).unwrap_or_default()
+    } else {
+        toml::Table::new()
+    };
+
+    let agent_val =
+        toml::Value::try_from(agent_cfg).map_err(|err| io::Error::other(err.to_string()))?;
+    root_table.insert("agent".to_string(), agent_val);
+
+    let rendered =
+        toml::to_string_pretty(&root_table).map_err(|err| io::Error::other(err.to_string()))?;
+    let tmp = user_dir.join("config.toml.tmp");
+    fs::write(&tmp, rendered)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
 fn parse_layer_value(path: &Path, raw: &str) -> Result<Value, String> {
     let is_json = path
         .extension()
@@ -758,6 +782,21 @@ mod tests {
         assert_eq!(after.effective.remote.connect_timeout_secs, 10);
         assert_eq!(after.effective.remote.heartbeat_interval_secs, 5);
         assert!(after.effective.remote.auto_reconnect);
+
+        let user_dir = root.join("user_save");
+        let saved_agent = AgentConfig {
+            default_provider: "deepseek".to_string(),
+            default_model: "deepseek-chat".to_string(),
+            egress_mode: "cloud_direct".to_string(),
+            base_url: Some("https://api.deepseek.com/v1".to_string()),
+            ..AgentConfig::default()
+        };
+        let cfg_path = save_user_agent_config(&user_dir, &saved_agent).expect("save user agent");
+        assert!(cfg_path.is_file());
+        let reloaded = load_resolved_config(Some(&user_dir), &ws_dir);
+        assert_eq!(reloaded.effective.agent.default_provider, "deepseek");
+        assert_eq!(reloaded.effective.agent.default_model, "deepseek-chat");
+        assert_eq!(reloaded.effective.agent.egress_mode, "cloud_direct");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -13,16 +13,18 @@ use harnix_protocol::{
     AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
     AgentCancelReq, AgentCancelResp, AgentEventsSubReq, AgentGrantDecisionReq,
     AgentGrantDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq,
-    AgentProvenanceResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
-    AgentStatusReq, AgentStatusResp, AgentStreamEvent, ConfigInspectReq, ConfigInspectResp,
-    ControlEnvelope, EndpointKind, EventPollReq, EventPollResp, FsEntry, FsListReq, FsReadReq,
-    FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp,
-    GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp,
-    LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream, PingReq,
-    PortForwardReq, PortForwardResp, PtyFrame, PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq,
-    PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp,
-    ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir, pty_frame,
-    read_frame, read_runtime_info, write_frame,
+    AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq,
+    AgentRollbackResp, AgentRunReq, AgentRunResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
+    AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
+    AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, AgentStreamEvent,
+    ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind, EventPollReq,
+    EventPollResp, FsEntry, FsListReq, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
+    GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, HelloResp,
+    LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq,
+    LspQueryResp, MuxClient, MuxStream, PingReq, PortForwardReq, PortForwardResp, PtyFrame,
+    PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME,
+    RuntimeInfo, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp, StreamKind,
+    control_envelope, ensure_secure_dir, pty_frame, read_frame, read_runtime_info, write_frame,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinHandle;
@@ -157,6 +159,11 @@ pub enum ClientEvent {
     AgentAuditExported(AgentAuditExportResp),
     AgentProvenance(AgentProvenanceResp),
     AgentRolledBack(AgentRollbackResp),
+    AgentSessionList(AgentSessionListResp),
+    AgentSessionLoaded(AgentSessionGetResp),
+    AgentSessionTurnStarted(AgentSessionTurnResp),
+    AgentProviderConfig(AgentProviderConfigResp),
+    AgentSessionDeleted(AgentSessionDeleteResp),
     BackendError(String),
 }
 
@@ -204,6 +211,11 @@ enum ClientCommand {
     AgentAuditExport(AgentAuditExportReq),
     AgentProvenance(AgentProvenanceReq),
     AgentRollback(AgentRollbackReq),
+    AgentSessionList(AgentSessionListReq),
+    AgentSessionGet(AgentSessionGetReq),
+    AgentSessionTurn(AgentSessionTurnReq),
+    AgentProviderConfig(AgentProviderConfigReq),
+    AgentSessionDelete(AgentSessionDeleteReq),
     SftpList {
         target: RemoteTarget,
         remote_dir: String,
@@ -484,6 +496,40 @@ impl DaemonClientHandle {
 
     pub fn request_agent_rollback(&self, req: AgentRollbackReq) {
         let _ = self.cmd_tx.send(ClientCommand::AgentRollback(req));
+    }
+
+    pub fn request_agent_session_list(&self, workspace_root: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentSessionList(AgentSessionListReq {
+                workspace_root,
+            }));
+    }
+
+    pub fn request_agent_session_get(&self, workspace_root: String, session_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentSessionGet(AgentSessionGetReq {
+                workspace_root,
+                session_id,
+            }));
+    }
+
+    pub fn request_agent_session_turn(&self, req: AgentSessionTurnReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentSessionTurn(req));
+    }
+
+    pub fn request_agent_provider_config(&self, req: AgentProviderConfigReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentProviderConfig(req));
+    }
+
+    pub fn request_agent_session_delete(&self, workspace_root: String, session_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentSessionDelete(AgentSessionDeleteReq {
+                workspace_root,
+                session_id,
+            }));
     }
 
     pub fn request_sftp_list(&self, target: RemoteTarget, remote_dir: String) {
@@ -1573,6 +1619,91 @@ async fn dispatch_connected_command(
                     let _ = ev_tx.send(ClientEvent::AgentRolledBack(r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentRollback", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSessionList(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSessionListReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSessionListResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionList(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionList", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSessionGet(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSessionGetReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSessionGetResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionLoaded(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionGet", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSessionTurn(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSessionTurnReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSessionTurnResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionTurnStarted(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionTurn", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentProviderConfig(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentProviderConfigReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentProviderConfigResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentProviderConfig(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentProviderConfig", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSessionDelete(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSessionDeleteReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSessionDeleteResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionDeleted(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionDelete", other),
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }

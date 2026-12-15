@@ -14,11 +14,12 @@ use harnix_editor::{
 };
 use harnix_protocol::{
     AgentAuditExportReq, AgentAuditVerifyResp, AgentCancelReq, AgentGrantDecisionReq,
-    AgentPatchDecisionReq, AgentProvenanceReq, AgentProvenanceSummary, AgentRollbackReq,
-    AgentRunReq, AgentStatusResp, ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq,
-    FsReadReq, FsWriteReq, GitActionReq, GitCommitSummary, GitDiffResp, GitStatusResp,
-    LspDiagnostic, LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PortForwardReq,
-    PortForwardSpec, PtyOpenReq, PtySessionInfo, SearchMatch, SearchReq, SessionEvent,
+    AgentPatchDecisionReq, AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq,
+    AgentProviderPresetProto, AgentRollbackReq, AgentSessionSummaryProto, AgentSessionTurnReq,
+    AgentStatusResp, ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq,
+    FsWriteReq, GitActionReq, GitCommitSummary, GitDiffResp, GitStatusResp, LspDiagnostic,
+    LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PortForwardReq, PortForwardSpec,
+    PtyOpenReq, PtySessionInfo, SearchMatch, SearchReq, SessionEvent,
 };
 use harnix_theme::{Rgba, ThemeKind, ThemeTokens};
 use harnix_workspace::{
@@ -154,6 +155,14 @@ pub enum CenterMode {
     Editor,
 }
 
+/// Agent 时间线内可折叠工具调用摘要卡。
+#[derive(Debug, Clone)]
+pub struct AgentToolCard {
+    pub title: String,
+    pub detail: String,
+    pub expanded: bool,
+}
+
 /// Agent 会话时间线单条消息卡片。
 #[derive(Debug, Clone)]
 pub struct AgentTimelineEntry {
@@ -161,6 +170,15 @@ pub struct AgentTimelineEntry {
     pub body: String,
     pub reasoning: String,
     pub meta: String,
+    pub tool_cards: Vec<AgentToolCard>,
+}
+
+/// 左侧边栏视图切换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeftRailTab {
+    #[default]
+    Sessions,
+    Files,
 }
 
 /// 右侧工作抽屉的功能标签页（M2 完整工作台扩展 + M4a 审批与审计）。
@@ -210,6 +228,7 @@ pub struct DesktopState {
     pub mode: AppMode,
     pub workspace_root: PathBuf,
     pub left_rail_open: bool,
+    pub left_rail_tab: LeftRailTab,
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
     pub left_rail_width: f32,
@@ -280,13 +299,20 @@ pub struct DesktopState {
     pub agent_role: String,
     pub agent_provider: String,
     pub agent_model: String,
+    pub agent_exec_mode: String,
     pub agent_egress_mode: String,
+    pub agent_config_open: bool,
+    pub agent_presets: Vec<AgentProviderPresetProto>,
+    pub agent_sessions: Vec<AgentSessionSummaryProto>,
+    pub agent_active_session_id: String,
     pub agent_prompt_input: TextEdit,
+    pub agent_model_input: TextEdit,
     pub agent_base_url_input: TextEdit,
     pub agent_api_key_input: TextEdit,
     pub agent_running: bool,
     pub agent_active_task_id: String,
     pub agent_timeline: Vec<AgentTimelineEntry>,
+    pub agent_pending_tool_cards: Vec<AgentToolCard>,
     pub agent_streaming_text: String,
     pub agent_streaming_reasoning: String,
     pub agent_status: Option<AgentStatusResp>,
@@ -339,6 +365,7 @@ impl DesktopState {
             mode,
             workspace_root,
             left_rail_open,
+            left_rail_tab: LeftRailTab::Sessions,
             drawer_open,
             drawer_tab: DrawerTab::Overview,
             left_rail_width: theme.layout.left_rail_default,
@@ -411,20 +438,28 @@ impl DesktopState {
                 CenterMode::Editor
             },
             agent_role: "implementer".to_string(),
-            agent_provider: "ollama".to_string(),
-            agent_model: "qwen2.5-coder:7b".to_string(),
-            agent_egress_mode: "local_only".to_string(),
+            agent_provider: "deepseek".to_string(),
+            agent_model: "deepseek-chat".to_string(),
+            agent_exec_mode: "advisor".to_string(),
+            agent_egress_mode: "cloud_direct".to_string(),
+            agent_config_open: false,
+            agent_presets: Vec::new(),
+            agent_sessions: Vec::new(),
+            agent_active_session_id: String::new(),
             agent_prompt_input: TextEdit::new(""),
-            agent_base_url_input: TextEdit::new("http://127.0.0.1:11434/v1"),
+            agent_model_input: TextEdit::new("deepseek-chat"),
+            agent_base_url_input: TextEdit::new("https://api.deepseek.com"),
             agent_api_key_input: TextEdit::new(""),
             agent_running: false,
             agent_active_task_id: String::new(),
             agent_timeline: vec![AgentTimelineEntry {
                 role_tag: "advisor".to_string(),
-                body: "当前处于单 Agent 顾问模式：所有测试与构建命令均在 OS 沙箱内隔离运行，代码变更只进待审 Diff 队列，需人工点击确认后才生成外部快照并落地。".to_string(),
+                body: "已就绪：左侧可管理历史会话，下方可切换 DeepSeek / Claude / OpenAI / 自定义兼容模型，或随时在「顾问 / 执行」模式间切换。".to_string(),
                 reasoning: String::new(),
-                meta: "D60 local_only · 只读包缓存代理就绪".to_string(),
+                meta: "M4b-1 日用版 · 影子快照与高危补丁保护开启".to_string(),
+                tool_cards: Vec::new(),
             }],
+            agent_pending_tool_cards: Vec::new(),
             agent_streaming_text: String::new(),
             agent_streaming_reasoning: String::new(),
             agent_status: None,
@@ -463,6 +498,7 @@ impl DesktopState {
             || self.pf_bind_input.focused
             || self.pf_target_input.focused
             || self.agent_prompt_input.focused
+            || self.agent_model_input.focused
             || self.agent_base_url_input.focused
             || self.agent_api_key_input.focused
     }
@@ -483,6 +519,7 @@ impl DesktopState {
         self.pf_bind_input.focused = false;
         self.pf_target_input.focused = false;
         self.agent_prompt_input.focused = false;
+        self.agent_model_input.focused = false;
         self.agent_base_url_input.focused = false;
         self.agent_api_key_input.focused = false;
         if let Some(tx) = tx {
@@ -780,12 +817,7 @@ impl DesktopState {
             }
             "agent.new_task" => {
                 if self.mode == AppMode::FullWorkspace {
-                    self.center_mode = CenterMode::Agent;
-                    self.agent_timeline.clear();
-                    self.agent_streaming_text.clear();
-                    self.agent_streaming_reasoning.clear();
-                    self.agent_prompt_input = TextEdit::new("");
-                    self.status_notice = "已新建 Agent 顾问会话".to_string();
+                    self.start_new_session();
                 }
             }
             "agent.review_drawer" => {
@@ -1240,10 +1272,137 @@ impl DesktopState {
             client.request_agent_status(root.clone());
             client.request_agent_audit_verify(root.clone());
             client.request_agent_provenance(AgentProvenanceReq {
-                workspace_root: root,
+                workspace_root: root.clone(),
                 task_id: String::new(),
             });
+            client.request_agent_session_list(root);
         }
+    }
+
+    fn start_new_session(&mut self) {
+        self.center_mode = CenterMode::Agent;
+        self.agent_active_session_id.clear();
+        self.agent_active_task_id.clear();
+        self.agent_timeline.clear();
+        self.agent_streaming_text.clear();
+        self.agent_streaming_reasoning.clear();
+        self.agent_pending_tool_cards.clear();
+        self.agent_last_warnings.clear();
+        self.agent_prompt_input = TextEdit::new("");
+        self.agent_running = false;
+        self.status_notice = "已开启新会话".to_string();
+    }
+
+    fn toggle_exec_mode(&mut self) {
+        self.agent_exec_mode = if self.agent_exec_mode == "execute" {
+            "advisor".to_string()
+        } else {
+            "execute".to_string()
+        };
+        self.status_notice = if self.agent_exec_mode == "execute" {
+            "已切换为执行模式：普通源码写前自动拍照并直写，高危配置与脏文件仍入待审".to_string()
+        } else {
+            "已切换为顾问模式：所有写入均进待审补丁队列".to_string()
+        };
+    }
+
+    fn select_cloud_preset(&mut self, id: &str) {
+        self.agent_provider = id.to_string();
+        if let Some(p) = self.agent_presets.iter().find(|p| p.id == id).cloned() {
+            self.agent_model = p.default_model.clone();
+            self.agent_model_input = TextEdit::new(&p.default_model);
+            self.agent_base_url_input = TextEdit::new(&p.default_base_url);
+            self.agent_egress_mode = if p.is_local {
+                "local_only".to_string()
+            } else {
+                "cloud_direct".to_string()
+            };
+        } else {
+            let (model, url, is_local) = match id {
+                "deepseek" => ("deepseek-chat", "https://api.deepseek.com", false),
+                "anthropic" => ("claude-sonnet-4-5", "https://api.anthropic.com", false),
+                "openai" => ("gpt-4o", "https://api.openai.com", false),
+                "qwen" => (
+                    "qwen-plus",
+                    "https://dashscope.aliyuncs.com/compatible-mode",
+                    false,
+                ),
+                "glm" => ("glm-4-plus", "https://open.bigmodel.cn/api/paas", false),
+                "kimi" => ("moonshot-v1-auto", "https://api.moonshot.cn", false),
+                "custom" => ("", "", false),
+                _ => ("qwen2.5-coder:7b", "http://127.0.0.1:11434/v1", true),
+            };
+            if !model.is_empty() {
+                self.agent_model = model.to_string();
+                self.agent_model_input = TextEdit::new(model);
+            }
+            if !url.is_empty() {
+                self.agent_base_url_input = TextEdit::new(url);
+            }
+            self.agent_egress_mode = if is_local {
+                "local_only".to_string()
+            } else {
+                "cloud_direct".to_string()
+            };
+        }
+    }
+
+    fn trigger_agent_provider_config(&mut self, save: bool) {
+        if save {
+            let m = self.agent_model_input.text.trim().to_string();
+            if !m.is_empty() {
+                self.agent_model = m;
+            }
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_provider_config(AgentProviderConfigReq {
+                workspace_root: self.workspace_root_str(),
+                save,
+                default_provider: self.agent_provider.clone(),
+                default_model: self.agent_model_input.text.trim().to_string(),
+                base_url: self.agent_base_url_input.text.trim().to_string(),
+                egress_mode: self.agent_egress_mode.clone(),
+                api_key: if save {
+                    self.agent_api_key_input.text.trim().to_string()
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
+
+    fn select_session(&mut self, session_id: String) {
+        self.center_mode = CenterMode::Agent;
+        if let Some(client) = &self.client {
+            client.request_agent_session_get(self.workspace_root_str(), session_id);
+        }
+    }
+
+    fn delete_session(&mut self, session_id: String) {
+        if self.agent_active_session_id == session_id {
+            self.start_new_session();
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_session_delete(self.workspace_root_str(), session_id);
+        }
+    }
+
+    fn toggle_tool_card(&mut self, entry_idx: usize, card_idx: usize) {
+        if let Some(entry) = self.agent_timeline.get_mut(entry_idx)
+            && let Some(card) = entry.tool_cards.get_mut(card_idx)
+        {
+            card.expanded = !card.expanded;
+        }
+    }
+
+    fn trigger_agent_cancel(&mut self) {
+        if let Some(client) = &self.client {
+            client.request_agent_cancel(AgentCancelReq {
+                workspace_root: self.workspace_root_str(),
+                task_id: self.agent_active_task_id.clone(),
+            });
+        }
+        self.status_notice = "正在中止当前任务…".to_string();
     }
 
     fn trigger_agent_run(&mut self) {
@@ -1252,18 +1411,24 @@ impl DesktopState {
             self.status_notice = "请先输入给 Agent 的指令".to_string();
             return;
         }
+        let edited_model = self.agent_model_input.text.trim().to_string();
+        if !edited_model.is_empty() {
+            self.agent_model = edited_model;
+        }
         self.agent_prompt_input = TextEdit::new("");
         self.agent_timeline.push(AgentTimelineEntry {
             role_tag: "user".to_string(),
             body: prompt.clone(),
             reasoning: String::new(),
             meta: format!(
-                "{} · {}/{} · {}",
-                self.agent_role, self.agent_provider, self.agent_model, self.agent_egress_mode
+                "{} · {} · {}/{}",
+                self.agent_exec_mode, self.agent_role, self.agent_provider, self.agent_model
             ),
+            tool_cards: Vec::new(),
         });
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
+        self.agent_pending_tool_cards.clear();
         self.agent_running = true;
 
         let active_file = self
@@ -1271,17 +1436,20 @@ impl DesktopState {
             .map(|t| t.path.to_string_lossy().into_owned())
             .unwrap_or_default();
         if let Some(client) = &self.client {
-            client.request_agent_run(AgentRunReq {
+            client.request_agent_session_turn(AgentSessionTurnReq {
                 workspace_root: self.workspace_root_str(),
+                session_id: self.agent_active_session_id.clone(),
                 prompt,
+                mode: self.agent_exec_mode.clone(),
                 role: self.agent_role.clone(),
                 active_file,
                 provider_override: self.agent_provider.clone(),
                 model_override: self.agent_model.clone(),
                 base_url_override: self.agent_base_url_input.text.trim().to_string(),
                 api_key_override: self.agent_api_key_input.text.trim().to_string(),
-                egress_mode: self.agent_egress_mode.clone(),
-                implementer_model: String::new(),
+                egress_mode_override: self.agent_egress_mode.clone(),
+                dirty_files: self.dirty_tab_paths(),
+                max_steps: 0,
                 enable_package_proxy: true,
                 proxy_offline_only: true,
             });
@@ -1543,8 +1711,67 @@ impl DesktopState {
                     "tool_call" => {
                         self.status_notice = ev.delta;
                     }
+                    "tool_result" => {
+                        let summary = ev.delta.clone();
+                        let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("output").and_then(|o| o.as_str()).map(str::to_string)
+                            })
+                            .unwrap_or(ev.detail_json);
+                        self.agent_pending_tool_cards.push(AgentToolCard {
+                            title: summary,
+                            detail,
+                            expanded: false,
+                        });
+                    }
+                    "file_edited" => {
+                        let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("unified_diff")
+                                    .and_then(|d| d.as_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or(ev.detail_json);
+                        self.agent_pending_tool_cards.push(AgentToolCard {
+                            title: ev.delta,
+                            detail,
+                            expanded: false,
+                        });
+                        self.trigger_git_status();
+                    }
                     "task_completed" | "task_failed" | "task_cancelled" => {
+                        let was_running = self.agent_running;
                         self.agent_running = false;
+                        if was_running
+                            || !self.agent_streaming_text.is_empty()
+                            || !self.agent_streaming_reasoning.is_empty()
+                            || !self.agent_pending_tool_cards.is_empty()
+                        {
+                            let reasoning = std::mem::take(&mut self.agent_streaming_reasoning);
+                            let stream_txt = std::mem::take(&mut self.agent_streaming_text);
+                            let tool_cards = std::mem::take(&mut self.agent_pending_tool_cards);
+                            let body = if !stream_txt.is_empty() {
+                                stream_txt
+                            } else if ev.kind == "task_failed" {
+                                format!("执行中止：{}", ev.delta)
+                            } else if ev.kind == "task_cancelled" {
+                                "任务已由用户中止。".to_string()
+                            } else {
+                                ev.delta
+                            };
+                            self.agent_timeline.push(AgentTimelineEntry {
+                                role_tag: self.agent_role.clone(),
+                                body,
+                                reasoning,
+                                meta: format!(
+                                    "{} · {}/{}",
+                                    self.agent_exec_mode, self.agent_provider, self.agent_model
+                                ),
+                                tool_cards,
+                            });
+                        }
                         self.trigger_agent_refresh();
                     }
                     _ => {}
@@ -1555,6 +1782,7 @@ impl DesktopState {
                 self.agent_last_warnings = resp.binding_warnings.clone();
                 let reasoning = std::mem::take(&mut self.agent_streaming_reasoning);
                 let stream_txt = std::mem::take(&mut self.agent_streaming_text);
+                let tool_cards = std::mem::take(&mut self.agent_pending_tool_cards);
                 let body = if resp.ok {
                     if resp.assistant_summary.is_empty() {
                         stream_txt
@@ -1577,7 +1805,142 @@ impl DesktopState {
                         resp.output_tokens,
                         resp.loaded_instructions.len()
                     ),
+                    tool_cards,
                 });
+                self.trigger_agent_refresh();
+            }
+            ClientEvent::AgentSessionList(resp) => {
+                self.agent_sessions = resp.sessions;
+            }
+            ClientEvent::AgentSessionLoaded(resp) => {
+                if !resp.ok {
+                    self.status_notice = resp.message;
+                    return;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp.session_json) {
+                    self.agent_active_session_id =
+                        val["session_id"].as_str().unwrap_or_default().to_string();
+                    if let Some(m) = val["mode"].as_str() {
+                        self.agent_exec_mode = m.to_string();
+                    }
+                    if let Some(p) = val["provider"].as_str() {
+                        self.agent_provider = p.to_string();
+                    }
+                    if let Some(model) = val["model"].as_str() {
+                        self.agent_model = model.to_string();
+                        self.agent_model_input = TextEdit::new(model);
+                    }
+                    let mut rebuilt = Vec::new();
+                    let mut pending_cards: Vec<AgentToolCard> = Vec::new();
+                    if let Some(msgs) = val["messages"].as_array() {
+                        for m in msgs {
+                            let role = m["role"].as_str().unwrap_or("");
+                            if role == "system" {
+                                continue;
+                            }
+                            let mut text_parts = Vec::new();
+                            let mut reason_parts = Vec::new();
+                            if let Some(blocks) = m["content"].as_array() {
+                                for b in blocks {
+                                    match b["type"].as_str().unwrap_or("") {
+                                        "text" => {
+                                            if let Some(t) = b["text"].as_str()
+                                                && !t.is_empty()
+                                            {
+                                                text_parts.push(t.to_string());
+                                            }
+                                        }
+                                        "reasoning" => {
+                                            if let Some(t) = b["text"].as_str()
+                                                && !t.is_empty()
+                                            {
+                                                reason_parts.push(t.to_string());
+                                            }
+                                        }
+                                        "tool_result" => {
+                                            let content = b["content"].as_str().unwrap_or_default();
+                                            let err_tag =
+                                                if b["is_error"].as_bool().unwrap_or(false) {
+                                                    " [err]"
+                                                } else {
+                                                    ""
+                                                };
+                                            pending_cards.push(AgentToolCard {
+                                                title: format!("工具输出{err_tag}"),
+                                                detail: content.to_string(),
+                                                expanded: false,
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if role == "user" && !text_parts.is_empty() {
+                                rebuilt.push(AgentTimelineEntry {
+                                    role_tag: "user".to_string(),
+                                    body: text_parts.join("\n"),
+                                    reasoning: String::new(),
+                                    meta: format!("{}/{}", self.agent_provider, self.agent_model),
+                                    tool_cards: Vec::new(),
+                                });
+                            } else if role == "assistant"
+                                && (!text_parts.is_empty()
+                                    || !reason_parts.is_empty()
+                                    || !pending_cards.is_empty())
+                            {
+                                let cards = std::mem::take(&mut pending_cards);
+                                rebuilt.push(AgentTimelineEntry {
+                                    role_tag: self.agent_role.clone(),
+                                    body: text_parts.join("\n"),
+                                    reasoning: reason_parts.join("\n"),
+                                    meta: format!(
+                                        "{} · {}/{}",
+                                        self.agent_exec_mode, self.agent_provider, self.agent_model
+                                    ),
+                                    tool_cards: cards,
+                                });
+                            }
+                        }
+                    }
+                    self.agent_timeline = rebuilt;
+                    self.agent_streaming_text.clear();
+                    self.agent_streaming_reasoning.clear();
+                    self.agent_pending_tool_cards.clear();
+                    self.status_notice = format!("已恢复会话 {}", self.agent_active_session_id);
+                }
+            }
+            ClientEvent::AgentSessionTurnStarted(resp) => {
+                if resp.ok {
+                    self.agent_active_session_id = resp.session_id;
+                    self.agent_active_task_id = resp.task_id;
+                    self.agent_running = true;
+                } else {
+                    self.agent_running = false;
+                    self.status_notice = format!("启动失败：{}", resp.message);
+                }
+            }
+            ClientEvent::AgentProviderConfig(resp) => {
+                if !resp.default_provider.is_empty() {
+                    self.agent_provider = resp.default_provider;
+                }
+                if !resp.default_model.is_empty() {
+                    self.agent_model = resp.default_model.clone();
+                    self.agent_model_input = TextEdit::new(&resp.default_model);
+                }
+                if !resp.base_url.is_empty() {
+                    self.agent_base_url_input = TextEdit::new(&resp.base_url);
+                }
+                if !resp.egress_mode.is_empty() {
+                    self.agent_egress_mode = resp.egress_mode;
+                }
+                self.agent_presets = resp.presets;
+                self.agent_api_key_input = TextEdit::new("");
+                if !resp.message.is_empty() {
+                    self.status_notice = resp.message;
+                }
+            }
+            ClientEvent::AgentSessionDeleted(resp) => {
+                self.status_notice = resp.message;
                 self.trigger_agent_refresh();
             }
             ClientEvent::AgentCancelled(resp) => {
@@ -1912,69 +2275,233 @@ fn build_topbar(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_title:
 }
 
 fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm: TextStyle) -> El {
-    let mut tree_col = col()
-        .key("workspace-tree-list")
-        .label(t(s.locale, TextKey::WorkspaceTreeLabel))
+    let tab_bar = row()
+        .key("left-rail-tabs")
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .gap(2.0);
+        .gap(4.0)
+        .child(
+            el().key("left-tab-sessions")
+                .grow(1.0)
+                .px(8.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(if s.left_rail_tab == LeftRailTab::Sessions {
+                    p.elevated
+                } else {
+                    p.canvas
+                })
+                .border(
+                    1.0,
+                    if s.left_rail_tab == LeftRailTab::Sessions {
+                        p.accent
+                    } else {
+                        p.border_subtle
+                    },
+                )
+                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                    s.left_rail_tab = LeftRailTab::Sessions;
+                })
+                .child(text("会话").font(style_xs).color(
+                    if s.left_rail_tab == LeftRailTab::Sessions {
+                        p.fg_primary
+                    } else {
+                        p.fg_muted
+                    },
+                )),
+        )
+        .child(
+            el().key("left-tab-files")
+                .grow(1.0)
+                .px(8.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(if s.left_rail_tab == LeftRailTab::Files {
+                    p.elevated
+                } else {
+                    p.canvas
+                })
+                .border(
+                    1.0,
+                    if s.left_rail_tab == LeftRailTab::Files {
+                        p.accent
+                    } else {
+                        p.border_subtle
+                    },
+                )
+                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                    s.left_rail_tab = LeftRailTab::Files;
+                })
+                .child(text("文件").font(style_xs).color(
+                    if s.left_rail_tab == LeftRailTab::Files {
+                        p.fg_primary
+                    } else {
+                        p.fg_muted
+                    },
+                )),
+        );
 
-    if let Some(tree) = &s.workspace_tree {
-        for (idx, row_item) in tree.visible_rows().iter().take(200).enumerate() {
-            let indent = (row_item.depth as f32) * 12.0 + 6.0;
-            let prefix = if row_item.is_dir {
-                if row_item.expanded { "▾ " } else { "▸ " }
-            } else {
-                "  "
-            };
-            let path = row_item.path.clone();
-            let is_dir = row_item.is_dir;
-            let is_active = s
-                .active_tab_ref()
-                .is_some_and(|tab| tab.path == row_item.path);
-            let label = format!("{prefix}{}", row_item.name);
-
-            tree_col = tree_col.child(
-                el().key(format!("tree-row-{idx}"))
-                    .label(row_item.name.clone())
+    let body = if s.left_rail_tab == LeftRailTab::Sessions {
+        let mut sess_col = col()
+            .key("agent-sessions-list")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .gap(4.0)
+            .child(
+                el().key("left-new-session-btn")
                     .w_full()
-                    .px(indent)
-                    .py(3.0)
+                    .px(8.0)
+                    .py(5.0)
                     .radius(p.tokens.layout.radius_sm)
-                    .fill(if is_active { p.elevated } else { p.panel })
-                    .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    .fill(p.accent.alpha(0.16))
+                    .border(1.0, p.accent)
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                         s.blur_text_inputs(Some(tx));
-                        if is_dir {
-                            if let Some(tree) = &mut s.workspace_tree {
-                                let _ = tree.toggle_dir(&path);
-                            }
-                        } else {
-                            s.open_file(&path);
-                        }
+                        s.start_new_session();
                     })
-                    .child(
-                        text(label)
-                            .font(style_sm)
-                            .color(if is_active {
-                                p.fg_primary
+                    .child(text("+ 新建会话").font(style_sm).color(p.accent)),
+            );
+
+        if s.agent_sessions.is_empty() {
+            sess_col = sess_col.child(
+                text("暂无历史会话，在右侧发送指令即可开始。")
+                    .font(style_xs)
+                    .color(p.fg_muted),
+            );
+        } else {
+            for (idx, sess) in s.agent_sessions.iter().take(100).enumerate() {
+                let is_active = s.agent_active_session_id == sess.session_id;
+                let sid_open = sess.session_id.clone();
+                let sid_del = sess.session_id.clone();
+                let title = if sess.title.is_empty() {
+                    sess.session_id.clone()
+                } else {
+                    sess.title.clone()
+                };
+                sess_col = sess_col.child(
+                    row()
+                        .key(format!("sess-row-{idx}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if is_active { p.elevated } else { p.canvas })
+                        .border(1.0, if is_active { p.accent } else { p.border_subtle })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                    s.blur_text_inputs(Some(tx));
+                                    s.select_session(sid_open.clone());
+                                })
+                                .child(
+                                    text(title)
+                                        .font(style_sm)
+                                        .color(if is_active {
+                                            p.fg_primary
+                                        } else {
+                                            p.fg_secondary
+                                        })
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(format!(
+                                        "{}/{} · {}",
+                                        sess.provider, sess.model, sess.status
+                                    ))
+                                    .font(style_xs)
+                                    .color(p.fg_muted)
+                                    .truncate(),
+                                ),
+                        )
+                        .child(
+                            el().key(format!("sess-del-{idx}"))
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.panel)
+                                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                    s.delete_session(sid_del.clone());
+                                })
+                                .child(text("×").font(style_xs).color(p.fg_muted)),
+                        ),
+                );
+            }
+        }
+        sess_col
+    } else {
+        let mut tree_col = col()
+            .key("workspace-tree-list")
+            .label(t(s.locale, TextKey::WorkspaceTreeLabel))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .gap(2.0);
+
+        if let Some(tree) = &s.workspace_tree {
+            for (idx, row_item) in tree.visible_rows().iter().take(200).enumerate() {
+                let indent = (row_item.depth as f32) * 12.0 + 6.0;
+                let prefix = if row_item.is_dir {
+                    if row_item.expanded { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                };
+                let path = row_item.path.clone();
+                let is_dir = row_item.is_dir;
+                let is_active = s
+                    .active_tab_ref()
+                    .is_some_and(|tab| tab.path == row_item.path);
+                let label = format!("{prefix}{}", row_item.name);
+
+                tree_col = tree_col.child(
+                    el().key(format!("tree-row-{idx}"))
+                        .label(row_item.name.clone())
+                        .w_full()
+                        .px(indent)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if is_active { p.elevated } else { p.panel })
+                        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            if is_dir {
+                                if let Some(tree) = &mut s.workspace_tree {
+                                    let _ = tree.toggle_dir(&path);
+                                }
                             } else {
-                                p.fg_secondary
-                            })
-                            .truncate(),
-                    ),
+                                s.open_file(&path);
+                            }
+                        })
+                        .child(
+                            text(label)
+                                .font(style_sm)
+                                .color(if is_active {
+                                    p.fg_primary
+                                } else {
+                                    p.fg_secondary
+                                })
+                                .truncate(),
+                        ),
+                );
+            }
+        } else {
+            tree_col = tree_col.child(
+                text(t(s.locale, TextKey::ModeLite))
+                    .font(style_xs)
+                    .color(p.fg_muted),
             );
         }
-    } else {
-        tree_col = tree_col.child(
-            text(t(s.locale, TextKey::ModeLite))
-                .font(style_xs)
-                .color(p.fg_muted),
-        );
-    }
+        tree_col
+    };
 
     col()
         .key("left-rail")
@@ -1985,12 +2512,8 @@ fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm:
         .gap(8.0)
         .fill(p.panel)
         .border(1.0, p.border_subtle)
-        .child(
-            text(t(s.locale, TextKey::LeftRailTitle))
-                .font(style_xs)
-                .color(p.fg_muted),
-        )
-        .child(tree_col)
+        .child(tab_bar)
+        .child(body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2004,7 +2527,15 @@ fn build_center_stage(
     code_style: TextStyle,
 ) -> El {
     if s.mode == AppMode::FullWorkspace && s.center_mode == CenterMode::Agent {
-        build_center_agent(s, p, style_xs, style_sm, style_sm_med, style_base)
+        build_center_agent(
+            s,
+            p,
+            style_xs,
+            style_sm,
+            style_sm_med,
+            style_base,
+            code_style,
+        )
     } else {
         build_center_editor(
             s,
@@ -2018,6 +2549,127 @@ fn build_center_stage(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_agent_markdown(
+    key_prefix: &str,
+    body: &str,
+    p: &Palette,
+    style_xs: TextStyle,
+    style_sm: TextStyle,
+    style_sm_med: TextStyle,
+    style_base: TextStyle,
+    code_style: TextStyle,
+) -> El {
+    let md = parse_markdown(body);
+    let mut box_col = col().w_full().gap(6.0);
+    for (b_idx, block) in md.blocks.iter().take(120).enumerate() {
+        let block_el = match block {
+            MarkdownBlock::Heading {
+                level, text: title, ..
+            } => {
+                let sz = match level {
+                    1 => 18.0,
+                    2 => 16.0,
+                    _ => 14.0,
+                };
+                text(title.clone())
+                    .key(format!("{key_prefix}-h-{b_idx}"))
+                    .font(ui_text(sz, 600.0, sz + 5.0))
+                    .color(p.fg_primary)
+            }
+            MarkdownBlock::CodeBlock { lang, code } => col()
+                .key(format!("{key_prefix}-c-{b_idx}"))
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .child(
+                    text(if lang.is_empty() {
+                        "code".to_string()
+                    } else {
+                        lang.clone()
+                    })
+                    .font(style_xs)
+                    .color(p.fg_muted),
+                )
+                .child(text(code.clone()).font(code_style).color(p.fg_primary)),
+            MarkdownBlock::TaskItem { checked, text: it } => {
+                text(format!("{} {it}", if *checked { "[x]" } else { "[ ]" }))
+                    .key(format!("{key_prefix}-t-{b_idx}"))
+                    .font(style_base)
+                    .color(if *checked { p.safe } else { p.fg_primary })
+            }
+            MarkdownBlock::BulletItem(it) => text(format!("• {it}"))
+                .key(format!("{key_prefix}-li-{b_idx}"))
+                .font(style_base)
+                .color(p.fg_primary),
+            MarkdownBlock::Quote(q) => el()
+                .key(format!("{key_prefix}-q-{b_idx}"))
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .child(text(q.clone()).font(style_sm).color(p.fg_secondary)),
+            MarkdownBlock::HorizontalRule => el()
+                .key(format!("{key_prefix}-hr-{b_idx}"))
+                .w_full()
+                .h(1.0)
+                .fill(p.border_strong),
+            MarkdownBlock::Table { headers, rows } => {
+                let mut tbl = col()
+                    .key(format!("{key_prefix}-tbl-{b_idx}"))
+                    .w_full()
+                    .border(1.0, p.border_subtle)
+                    .fill(p.canvas);
+                let mut hr = row().w_full().px(6.0).py(4.0).gap(8.0).fill(p.elevated);
+                for h in headers {
+                    hr = hr.child(
+                        text(h.clone())
+                            .font(style_sm_med)
+                            .color(p.fg_primary)
+                            .grow(1.0),
+                    );
+                }
+                tbl = tbl.child(hr);
+                for cells in rows.iter().take(20) {
+                    let mut rr = row().w_full().px(6.0).py(3.0).gap(8.0);
+                    for c in cells {
+                        rr = rr.child(
+                            text(c.clone())
+                                .font(style_sm)
+                                .color(p.fg_secondary)
+                                .grow(1.0),
+                        );
+                    }
+                    tbl = tbl.child(rr);
+                }
+                tbl
+            }
+            MarkdownBlock::ImageBlocked { alt, url } => {
+                text(format!("[已拦截外网图片: {alt} ({url})]"))
+                    .key(format!("{key_prefix}-ib-{b_idx}"))
+                    .font(style_xs)
+                    .color(p.advisor)
+            }
+            MarkdownBlock::LocalImage { alt, path } => text(format!("[本地图片: {alt} -> {path}]"))
+                .key(format!("{key_prefix}-il-{b_idx}"))
+                .font(style_xs)
+                .color(p.accent),
+            MarkdownBlock::Paragraph(txt) => text(txt.clone())
+                .key(format!("{key_prefix}-p-{b_idx}"))
+                .font(style_base)
+                .color(p.fg_primary),
+        };
+        box_col = box_col.child(block_el);
+    }
+    box_col
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_center_agent(
     s: &DesktopState,
     p: &Palette,
@@ -2025,6 +2677,7 @@ fn build_center_agent(
     style_sm: TextStyle,
     style_sm_med: TextStyle,
     style_base: TextStyle,
+    code_style: TextStyle,
 ) -> El {
     let pending_count = s.agent_status.as_ref().map_or(0, |st| {
         st.pending_patches
@@ -2188,7 +2841,47 @@ fn build_center_agent(
                     ),
             );
         }
-        card = card.child(text(item.body.clone()).font(style_base).color(p.fg_primary));
+        if !item.tool_cards.is_empty() {
+            for (c_idx, tc) in item.tool_cards.iter().enumerate() {
+                let prefix = if tc.expanded { "▾" } else { "▸" };
+                let mut tbox = col()
+                    .key(format!("agent-tool-{idx}-{c_idx}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.canvas)
+                    .border(1.0, p.border_subtle)
+                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                        s.toggle_tool_card(idx, c_idx);
+                    })
+                    .child(
+                        text(format!("{prefix} {}", tc.title))
+                            .font(style_xs)
+                            .color(p.accent),
+                    );
+                if tc.expanded && !tc.detail.is_empty() {
+                    let preview: String = tc.detail.chars().take(1200).collect();
+                    tbox = tbox.child(text(preview).font(code_style).color(p.fg_secondary));
+                }
+                card = card.child(tbox);
+            }
+        }
+        if is_user {
+            card = card.child(text(item.body.clone()).font(style_base).color(p.fg_primary));
+        } else {
+            card = card.child(render_agent_markdown(
+                &format!("ag-md-{idx}"),
+                &item.body,
+                p,
+                style_xs,
+                style_sm,
+                style_sm_med,
+                style_base,
+                code_style,
+            ));
+        }
         timeline = timeline.child(card);
     }
 
@@ -2242,178 +2935,331 @@ fn build_center_agent(
         );
     }
 
+    let is_execute = s.agent_exec_mode == "execute";
+    let cloud_pills: &[(&str, &str)] = &[
+        ("deepseek", "DeepSeek"),
+        ("anthropic", "Claude"),
+        ("openai", "OpenAI"),
+        ("qwen", "Qwen"),
+        ("glm", "GLM"),
+        ("kimi", "Kimi"),
+        ("custom", "自定义"),
+    ];
+    let mut preset_row = row()
+        .key("agent-cloud-presets")
+        .w_full()
+        .gap(6.0)
+        .center_y();
+    for &(pid, pname) in cloud_pills {
+        let active = s.agent_provider == pid;
+        let has_cred = s
+            .agent_presets
+            .iter()
+            .find(|pr| pr.id == pid)
+            .is_some_and(|pr| pr.has_credential);
+        let pill_text = if has_cred {
+            format!("● {pname}")
+        } else {
+            pname.to_string()
+        };
+        preset_row = preset_row.child(
+            el().key(format!("agent-preset-{pid}"))
+                .px(8.0)
+                .py(3.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(if active {
+                    p.accent.alpha(0.18)
+                } else {
+                    p.canvas
+                })
+                .border(1.0, if active { p.accent } else { p.border_subtle })
+                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                    s.select_cloud_preset(pid);
+                })
+                .child(text(pill_text).font(style_xs).color(if active {
+                    p.accent
+                } else if has_cred {
+                    p.safe
+                } else {
+                    p.fg_secondary
+                })),
+        );
+    }
+
+    let active_cred_hint = s
+        .agent_presets
+        .iter()
+        .find(|pr| pr.id == s.agent_provider)
+        .map_or_else(
+            || "未保存密钥（可填下方后保存默认）".to_string(),
+            |pr| {
+                if pr.has_credential {
+                    format!("密钥已就绪 ({})", pr.credential_source)
+                } else if pr.api_key_env.is_empty() {
+                    "未配置密钥".to_string()
+                } else {
+                    format!("未配置（或设环境变量 {}）", pr.api_key_env)
+                }
+            },
+        );
+
+    let mut composer_box =
+        col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(p.tokens.layout.radius_md)
+            .fill(p.panel)
+            .border(1.0, p.border_strong)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                el().key("agent-mode-toggle-btn")
+                                    .px(8.0)
+                                    .py(3.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .fill(if is_execute {
+                                        p.accent.alpha(0.18)
+                                    } else {
+                                        p.advisor.alpha(0.18)
+                                    })
+                                    .border(1.0, if is_execute { p.accent } else { p.advisor })
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.toggle_exec_mode();
+                                    })
+                                    .child(
+                                        text(if is_execute {
+                                            "执行模式 · 快照直写"
+                                        } else {
+                                            "顾问模式 · 补丁待审"
+                                        })
+                                        .font(style_xs)
+                                        .color(if is_execute { p.accent } else { p.advisor }),
+                                    ),
+                            )
+                            .child(
+                                el().key("agent-role-cycle-btn")
+                                    .px(8.0)
+                                    .py(3.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .fill(p.elevated)
+                                    .border(1.0, p.border_subtle)
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.cycle_agent_role();
+                                    })
+                                    .child(
+                                        text(format!("角色: {}", s.agent_role))
+                                            .font(style_xs)
+                                            .color(p.fg_primary),
+                                    ),
+                            )
+                            .child(
+                                el().key("agent-egress-cycle-btn")
+                                    .px(8.0)
+                                    .py(3.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .fill(if s.agent_egress_mode == "local_only" {
+                                        p.safe.alpha(0.18)
+                                    } else {
+                                        p.advisor.alpha(0.18)
+                                    })
+                                    .border(
+                                        1.0,
+                                        if s.agent_egress_mode == "local_only" {
+                                            p.safe
+                                        } else {
+                                            p.advisor
+                                        },
+                                    )
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.cycle_agent_egress();
+                                    })
+                                    .child(
+                                        text(format!("出境: {}", s.agent_egress_mode))
+                                            .font(style_xs)
+                                            .color(p.fg_primary),
+                                    ),
+                            )
+                            .child(
+                                text(format!("{} / {}", s.agent_provider, s.agent_model))
+                                    .font(style_xs)
+                                    .color(p.fg_muted),
+                            ),
+                    )
+                    .child(
+                        el().key("agent-config-toggle-btn")
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(if s.agent_config_open {
+                                p.elevated
+                            } else {
+                                p.canvas
+                            })
+                            .border(1.0, p.border_subtle)
+                            .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                s.agent_config_open = !s.agent_config_open;
+                            })
+                            .child(
+                                text(if s.agent_config_open {
+                                    "收起配置/密钥"
+                                } else {
+                                    "配置/密钥"
+                                })
+                                .font(style_xs)
+                                .color(p.fg_secondary),
+                            ),
+                    ),
+            )
+            .child(preset_row);
+
+    if s.agent_config_open {
+        composer_box = composer_box
+            .child(
+                row()
+                    .key("agent-config-panel-row1")
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().key("agent-model-box")
+                            .w(180.0)
+                            .h(26.0)
+                            .px(8.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.canvas)
+                            .border(1.0, p.border_subtle)
+                            .center_y()
+                            .child(
+                                text_input(&s.agent_model_input, style_xs)
+                                    .key("agent-model-input")
+                                    .label("模型名")
+                                    .color(p.fg_primary)
+                                    .on_edit(|s: &mut DesktopState| &mut s.agent_model_input),
+                            ),
+                    )
+                    .child(
+                        el().key("agent-base-url-box")
+                            .grow(1.0)
+                            .h(26.0)
+                            .px(8.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.canvas)
+                            .border(1.0, p.border_subtle)
+                            .center_y()
+                            .child(
+                                text_input(&s.agent_base_url_input, style_xs)
+                                    .key("agent-base-url-input")
+                                    .label("端点 Base URL")
+                                    .color(p.fg_secondary)
+                                    .on_edit(|s: &mut DesktopState| &mut s.agent_base_url_input),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .key("agent-config-panel-row2")
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().key("agent-api-key-box")
+                            .grow(1.0)
+                            .h(26.0)
+                            .px(8.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.canvas)
+                            .border(1.0, p.border_subtle)
+                            .center_y()
+                            .child(
+                                text_input(&s.agent_api_key_input, style_xs)
+                                    .key("agent-api-key-input")
+                                    .label("输入 API Key（保存写入 0600 凭据库）")
+                                    .color(p.fg_secondary)
+                                    .on_edit(|s: &mut DesktopState| &mut s.agent_api_key_input),
+                            ),
+                    )
+                    .child(text(active_cred_hint).font(style_xs).color(p.fg_muted))
+                    .child(
+                        el().key("agent-save-default-btn")
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.safe)
+                            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                                s.blur_text_inputs(Some(tx));
+                                s.trigger_agent_provider_config(true);
+                            })
+                            .child(text("保存为默认").font(style_xs).color(p.canvas)),
+                    ),
+            );
+    }
+
+    composer_box = composer_box.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                el().key("agent-prompt-box")
+                    .grow(1.0)
+                    .h(34.0)
+                    .px(10.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.canvas)
+                    .border(1.0, p.border_strong)
+                    .center_y()
+                    .child(
+                        text_input(&s.agent_prompt_input, style_sm)
+                            .key("agent-prompt-input")
+                            .label(if is_execute {
+                                "以执行模式发送指令，Enter 执行…"
+                            } else {
+                                "以顾问模式发送指令，Enter 执行…"
+                            })
+                            .color(p.fg_primary)
+                            .on_edit(|s: &mut DesktopState| &mut s.agent_prompt_input),
+                    ),
+            )
+            .child(if s.agent_running {
+                el().key("agent-cancel-btn")
+                    .px(14.0)
+                    .py(7.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.danger)
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.trigger_agent_cancel();
+                    })
+                    .child(text("停止").font(style_xs).color(p.canvas))
+            } else {
+                el().key("agent-send-btn")
+                    .px(14.0)
+                    .py(7.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.accent)
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.blur_text_inputs(Some(tx));
+                        s.trigger_agent_run();
+                    })
+                    .child(text("发送").font(style_xs).color(p.canvas))
+            }),
+    );
+
     let composer = col()
         .key("agent-composer-box")
         .w_full()
         .px(24.0)
         .py(12.0)
-        .child(
-            col()
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .radius(p.tokens.layout.radius_md)
-                .fill(p.panel)
-                .border(1.0, p.border_strong)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .justify_between()
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(
-                                    el().key("agent-role-cycle-btn")
-                                        .px(8.0)
-                                        .py(3.0)
-                                        .radius(p.tokens.layout.radius_sm)
-                                        .fill(p.elevated)
-                                        .border(1.0, p.border_subtle)
-                                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                            s.cycle_agent_role();
-                                        })
-                                        .child(
-                                            text(format!("角色: {}", s.agent_role))
-                                                .font(style_xs)
-                                                .color(p.fg_primary),
-                                        ),
-                                )
-                                .child(
-                                    el().key("agent-egress-cycle-btn")
-                                        .px(8.0)
-                                        .py(3.0)
-                                        .radius(p.tokens.layout.radius_sm)
-                                        .fill(if s.agent_egress_mode == "local_only" {
-                                            p.safe.alpha(0.18)
-                                        } else {
-                                            p.advisor.alpha(0.18)
-                                        })
-                                        .border(
-                                            1.0,
-                                            if s.agent_egress_mode == "local_only" {
-                                                p.safe
-                                            } else {
-                                                p.advisor
-                                            },
-                                        )
-                                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                            s.cycle_agent_egress();
-                                        })
-                                        .child(
-                                            text(format!("出境: {}", s.agent_egress_mode))
-                                                .font(style_xs)
-                                                .color(p.fg_primary),
-                                        ),
-                                )
-                                .child(
-                                    text(format!("{} / {}", s.agent_provider, s.agent_model))
-                                        .font(style_xs)
-                                        .color(p.fg_muted),
-                                ),
-                        )
-                        .child(
-                            text("顾问模式 · 出补丁待审")
-                                .font(style_xs)
-                                .color(p.advisor),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            el().key("agent-base-url-box")
-                                .grow(1.0)
-                                .h(26.0)
-                                .px(8.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_subtle)
-                                .center_y()
-                                .child(
-                                    text_input(&s.agent_base_url_input, style_xs)
-                                        .key("agent-base-url-input")
-                                        .label("端点 Base URL")
-                                        .color(p.fg_secondary)
-                                        .on_edit(|s: &mut DesktopState| {
-                                            &mut s.agent_base_url_input
-                                        }),
-                                ),
-                        )
-                        .child(
-                            el().key("agent-api-key-box")
-                                .w(180.0)
-                                .h(26.0)
-                                .px(8.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_subtle)
-                                .center_y()
-                                .child(
-                                    text_input(&s.agent_api_key_input, style_xs)
-                                        .key("agent-api-key-input")
-                                        .label("可选 API Key (仅放请求头不落日志)")
-                                        .color(p.fg_secondary)
-                                        .on_edit(|s: &mut DesktopState| &mut s.agent_api_key_input),
-                                ),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            el().key("agent-prompt-box")
-                                .grow(1.0)
-                                .h(34.0)
-                                .px(10.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_strong)
-                                .center_y()
-                                .child(
-                                    text_input(&s.agent_prompt_input, style_sm)
-                                        .key("agent-prompt-input")
-                                        .label("以顾问模式发送指令，Enter 执行…")
-                                        .color(p.fg_primary)
-                                        .on_edit(|s: &mut DesktopState| &mut s.agent_prompt_input),
-                                ),
-                        )
-                        .child(if s.agent_running {
-                            el().key("agent-cancel-btn")
-                                .px(12.0)
-                                .py(7.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.danger)
-                                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                    if let Some(client) = &s.client {
-                                        client.request_agent_cancel(AgentCancelReq {
-                                            workspace_root: s.workspace_root_str(),
-                                            task_id: s.agent_active_task_id.clone(),
-                                        });
-                                    }
-                                })
-                                .child(text("取消").font(style_xs).color(p.canvas))
-                        } else {
-                            el().key("agent-send-btn")
-                                .px(14.0)
-                                .py(7.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.accent)
-                                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                                    s.blur_text_inputs(Some(tx));
-                                    s.trigger_agent_run();
-                                })
-                                .child(text("发送").font(style_xs).color(p.canvas))
-                        }),
-                ),
-        );
+        .child(composer_box);
 
     col()
         .key("center-stage")
@@ -5739,6 +6585,7 @@ fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
         if let Some(client) = &s.client {
             client.request_agent_subscribe(s.workspace_root_str());
         }
+        s.trigger_agent_provider_config(false);
         s.trigger_agent_refresh();
     }
 
@@ -5977,6 +6824,32 @@ mod tests {
         });
         rt.state.execute_command("agent.review_drawer", None);
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
+        rt.frame(1.0 / 60.0);
+
+        // 测试 M4b-1 左侧会话/文件切换、执行模式、云端服务商预设、配置面板、Markdown 回复与折叠工具卡
+        assert_eq!(rt.state.left_rail_tab, LeftRailTab::Sessions);
+        rt.state.left_rail_tab = LeftRailTab::Files;
+        rt.frame(1.0 / 60.0);
+        rt.state.left_rail_tab = LeftRailTab::Sessions;
+        rt.state.toggle_exec_mode();
+        assert_eq!(rt.state.agent_exec_mode, "execute");
+        rt.state.select_cloud_preset("anthropic");
+        assert_eq!(rt.state.agent_provider, "anthropic");
+        assert_eq!(rt.state.agent_egress_mode, "cloud_direct");
+        rt.state.agent_config_open = true;
+        rt.state.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "implementer".to_string(),
+            body: "## 标题\n\n```rust\nfn demo() {}\n```\n".to_string(),
+            reasoning: "已读取目标文件".to_string(),
+            meta: "execute · anthropic/claude".to_string(),
+            tool_cards: vec![AgentToolCard {
+                title: "fs_edit src/lib.rs".to_string(),
+                detail: "--- a/src/lib.rs\n+++ b/src/lib.rs".to_string(),
+                expanded: true,
+            }],
+        });
+        rt.state
+            .toggle_tool_card(rt.state.agent_timeline.len() - 1, 0);
         rt.frame(1.0 / 60.0);
     }
 }
