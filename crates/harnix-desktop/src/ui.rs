@@ -147,12 +147,66 @@ pub struct ConflictPrompt {
 }
 
 /// 桌面窗口整体状态。
-/// 主视口工作模式：M4a 起完整工作台支持在 Agent 顾问与代码编辑器间切换。
+/// 主视口工作模式：M4a 起完整工作台中央区域为主 Agent 舞台，单文件轻量模式直接展示编辑器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CenterMode {
     #[default]
     Agent,
     Editor,
+}
+
+/// 独立设置页面导航分类（三组：通用 / 服务与安全 / 系统）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Preferences,
+    Appearance,
+    Shortcuts,
+    Providers,
+    Models,
+    Security,
+    Server,
+    About,
+}
+
+impl SettingsSection {
+    #[cfg(test)]
+    const ALL: &'static [Self] = &[
+        Self::Preferences,
+        Self::Appearance,
+        Self::Shortcuts,
+        Self::Providers,
+        Self::Models,
+        Self::Security,
+        Self::Server,
+        Self::About,
+    ];
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Preferences => "偏好设置",
+            Self::Appearance => "外观",
+            Self::Shortcuts => "快捷键",
+            Self::Providers => "服务商与密钥",
+            Self::Models => "模型与出境",
+            Self::Security => "工作区与安全",
+            Self::Server => "服务端与远程",
+            Self::About => "关于 Harnix",
+        }
+    }
+
+    const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Preferences => "自定义默认工作流、语言与工作台行为",
+            Self::Appearance => "切换深色 / 浅色主题与面板尺寸预设",
+            Self::Shortcuts => "查看核心键盘快捷键与命令面板动作",
+            Self::Providers => "配置云端服务商端点与 0600 本地加密凭据",
+            Self::Models => "配置默认模型、推荐模型与 D60 数据出境策略",
+            Self::Security => "管理 Agent 写盘策略、D65 工作区信任与防篡改审计链",
+            Self::Server => "检查 harnixd 连接延时并管理 SSH 单隧道",
+            Self::About => "版本、有线协议与安全架构说明",
+        }
+    }
 }
 
 /// Agent 时间线内可折叠工具调用摘要卡。
@@ -173,50 +227,45 @@ pub struct AgentTimelineEntry {
     pub tool_cards: Vec<AgentToolCard>,
 }
 
-/// 左侧边栏视图切换。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LeftRailTab {
-    #[default]
-    Sessions,
-    Files,
-}
-
-/// 右侧工作抽屉的功能标签页（M2 完整工作台扩展 + M4a 审批与审计）。
+/// 右侧工作抽屉的功能标签页（按 UI 原型组织，保留全部 M2/M3/M4a 能力）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DrawerTab {
     #[default]
-    Overview,
+    Launcher,
+    Files,
     Review,
+    Remote,
+    Transfer,
     Search,
     Git,
     Terminal,
     Lsp,
-    Remote,
-    Transfer,
 }
 
 impl DrawerTab {
     const ALL: &'static [Self] = &[
-        Self::Overview,
+        Self::Launcher,
+        Self::Files,
         Self::Review,
+        Self::Remote,
+        Self::Transfer,
         Self::Search,
         Self::Git,
         Self::Terminal,
         Self::Lsp,
-        Self::Remote,
-        Self::Transfer,
     ];
 
     const fn label(self) -> &'static str {
         match self {
-            Self::Overview => "概览",
-            Self::Review => "审批",
+            Self::Launcher => "快捷入口",
+            Self::Files => "文件",
+            Self::Review => "Diff 与审批",
+            Self::Remote => "SSH 连接",
+            Self::Transfer => "SFTP 传输",
             Self::Search => "搜索",
             Self::Git => "Git",
             Self::Terminal => "终端",
             Self::Lsp => "LSP",
-            Self::Remote => "SSH",
-            Self::Transfer => "传输",
         }
     }
 }
@@ -228,9 +277,11 @@ pub struct DesktopState {
     pub mode: AppMode,
     pub workspace_root: PathBuf,
     pub left_rail_open: bool,
-    pub left_rail_tab: LeftRailTab,
     pub drawer_open: bool,
+    pub drawer_wide: bool,
     pub drawer_tab: DrawerTab,
+    pub embedded_tree_open: bool,
+    pub tree_filter_input: TextEdit,
     pub left_rail_width: f32,
     pub drawer_width: f32,
     pub workspace_tree: Option<WorkspaceTree>,
@@ -296,12 +347,14 @@ pub struct DesktopState {
     pub port_forwards: Vec<PortForwardSpec>,
     pub polled_events: Vec<SessionEvent>,
     pub center_mode: CenterMode,
+    pub settings_open: bool,
+    pub settings_section: SettingsSection,
+    pub settings_search_input: TextEdit,
     pub agent_role: String,
     pub agent_provider: String,
     pub agent_model: String,
     pub agent_exec_mode: String,
     pub agent_egress_mode: String,
-    pub agent_config_open: bool,
     pub agent_presets: Vec<AgentProviderPresetProto>,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
     pub agent_active_session_id: String,
@@ -365,9 +418,15 @@ impl DesktopState {
             mode,
             workspace_root,
             left_rail_open,
-            left_rail_tab: LeftRailTab::Sessions,
             drawer_open,
-            drawer_tab: DrawerTab::Overview,
+            drawer_wide: false,
+            drawer_tab: if mode == AppMode::FullWorkspace {
+                DrawerTab::Launcher
+            } else {
+                DrawerTab::Files
+            },
+            embedded_tree_open: true,
+            tree_filter_input: TextEdit::new(""),
             left_rail_width: theme.layout.left_rail_default,
             drawer_width: theme.layout.drawer_default,
             workspace_tree,
@@ -437,12 +496,14 @@ impl DesktopState {
             } else {
                 CenterMode::Editor
             },
+            settings_open: false,
+            settings_section: SettingsSection::Preferences,
+            settings_search_input: TextEdit::new(""),
             agent_role: "implementer".to_string(),
             agent_provider: "deepseek".to_string(),
             agent_model: "deepseek-chat".to_string(),
             agent_exec_mode: "advisor".to_string(),
             agent_egress_mode: "cloud_direct".to_string(),
-            agent_config_open: false,
             agent_presets: Vec::new(),
             agent_sessions: Vec::new(),
             agent_active_session_id: String::new(),
@@ -501,6 +562,8 @@ impl DesktopState {
             || self.agent_model_input.focused
             || self.agent_base_url_input.focused
             || self.agent_api_key_input.focused
+            || self.tree_filter_input.focused
+            || self.settings_search_input.focused
     }
 
     fn blur_text_inputs(&mut self, tx: Option<&mut Tx>) {
@@ -522,6 +585,8 @@ impl DesktopState {
         self.agent_model_input.focused = false;
         self.agent_base_url_input.focused = false;
         self.agent_api_key_input.focused = false;
+        self.tree_filter_input.focused = false;
+        self.settings_search_input.focused = false;
         if let Some(tx) = tx {
             tx.blur();
         }
@@ -559,7 +624,13 @@ impl DesktopState {
         let tab = TabDoc::from_loaded(path, doc);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
-        self.center_mode = CenterMode::Editor;
+        if self.mode == AppMode::FullWorkspace {
+            self.center_mode = CenterMode::Agent;
+            self.drawer_open = true;
+            self.drawer_tab = DrawerTab::Files;
+        } else {
+            self.center_mode = CenterMode::Editor;
+        }
         self.status_notice.clear();
         self.sync_active_tab_to_lsp("open");
     }
@@ -778,7 +849,7 @@ impl DesktopState {
             }
             "config.inspect" => {
                 self.drawer_open = true;
-                self.drawer_tab = DrawerTab::Overview;
+                self.drawer_tab = DrawerTab::Launcher;
                 self.trigger_config_inspect(None);
             }
             "remote.connect" => {
@@ -806,14 +877,13 @@ impl DesktopState {
             }
             "agent.toggle_view" => {
                 if self.mode == AppMode::FullWorkspace {
-                    self.center_mode = match self.center_mode {
-                        CenterMode::Agent => CenterMode::Editor,
-                        CenterMode::Editor => CenterMode::Agent,
-                    };
-                    if self.center_mode == CenterMode::Agent {
-                        self.trigger_agent_refresh();
-                    }
+                    self.settings_open = false;
+                    self.center_mode = CenterMode::Agent;
+                    self.trigger_agent_refresh();
                 }
+            }
+            "workbench.settings" => {
+                self.open_settings(SettingsSection::Preferences);
             }
             "agent.new_task" => {
                 if self.mode == AppMode::FullWorkspace {
@@ -1371,7 +1441,25 @@ impl DesktopState {
         }
     }
 
+    fn open_settings(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        self.settings_open = true;
+        self.trigger_agent_provider_config(false);
+        self.trigger_config_inspect(None);
+    }
+
+    fn toggle_drawer_width(&mut self) {
+        self.drawer_wide = !self.drawer_wide;
+        let layout = ThemeTokens::for_kind(self.theme_kind).layout;
+        self.drawer_width = if self.drawer_wide {
+            760.0_f32.clamp(layout.drawer_min, layout.drawer_max)
+        } else {
+            layout.drawer_default
+        };
+    }
+
     fn select_session(&mut self, session_id: String) {
+        self.settings_open = false;
         self.center_mode = CenterMode::Agent;
         if let Some(client) = &self.client {
             client.request_agent_session_get(self.workspace_root_str(), session_id);
@@ -1463,15 +1551,6 @@ impl DesktopState {
             .position(|&r| r == self.agent_role)
             .map_or(0, |i| (i + 1) % ROLES.len());
         self.agent_role = ROLES[idx].to_string();
-    }
-
-    fn cycle_agent_egress(&mut self) {
-        const MODES: &[&str] = &["local_only", "client_proxy", "cloud_direct"];
-        let idx = MODES
-            .iter()
-            .position(|&m| m == self.agent_egress_mode)
-            .map_or(0, |i| (i + 1) % MODES.len());
-        self.agent_egress_mode = MODES[idx].to_string();
     }
 
     fn trigger_port_forward_add(&mut self) {
@@ -2061,87 +2140,142 @@ pub fn view_desktop(s: &DesktopState, _: &mut Cx<DesktopState>) -> El {
         400.0,
         tokens.typography.body_line_height,
     );
-    let style_title = ui_text(tokens.typography.ui_title, 600.0, 20.0);
     let code_style = ui_text(
         tokens.typography.code_size,
         400.0,
         tokens.typography.code_line_height,
     );
 
-    let topbar = build_topbar(s, &p, style_xs, style_title);
-
-    let mut body = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
-    if s.left_rail_open {
-        body = body
-            .child(build_left_rail(s, &p, style_xs, style_sm))
-            .child(
-                el().key("left-splitter")
-                    .label("调整左侧栏宽度")
-                    .w(4.0)
-                    .h_full()
-                    .fill(p.border_subtle)
-                    .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
-                        let layout = ThemeTokens::for_kind(s.theme_kind).layout;
-                        match drag.phase {
-                            Phase::Down => drag.data = s.left_rail_width,
-                            Phase::Move => {
-                                s.left_rail_width = (drag.data + drag.dx)
-                                    .clamp(layout.left_rail_min, layout.left_rail_max);
-                            }
-                            Phase::Up => {}
-                        }
-                    })
-                    .on_double_press(|s: &mut DesktopState| {
-                        s.left_rail_width =
-                            ThemeTokens::for_kind(s.theme_kind).layout.left_rail_default;
-                    }),
-            );
-    }
-    body = body.child(build_center_stage(
-        s,
-        &p,
-        style_xs,
-        style_sm,
-        style_sm_med,
-        style_base,
-        code_style,
-    ));
-    if s.drawer_open {
-        body = body
-            .child(
-                el().key("right-splitter")
-                    .label("调整右侧抽屉宽度")
-                    .w(4.0)
-                    .h_full()
-                    .fill(p.border_subtle)
-                    .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
-                        let layout = ThemeTokens::for_kind(s.theme_kind).layout;
-                        match drag.phase {
-                            Phase::Down => drag.data = s.drawer_width,
-                            Phase::Move => {
-                                s.drawer_width = (drag.data - drag.dx)
-                                    .clamp(layout.drawer_min, layout.drawer_max);
-                            }
-                            Phase::Up => {}
-                        }
-                    })
-                    .on_double_press(|s: &mut DesktopState| {
-                        s.drawer_width = ThemeTokens::for_kind(s.theme_kind).layout.drawer_default;
-                    }),
-            )
-            .child(build_right_drawer(s, &p, style_xs, style_sm_med));
-    }
-
-    let statusbar = build_statusbar(s, &p, style_xs);
-
     let mut root = col()
         .key("harnix-shell-root")
         .w_full()
         .h_full()
-        .fill(p.canvas)
-        .child(topbar)
-        .child(body)
-        .child(statusbar);
+        .fill(p.canvas);
+
+    if s.settings_open {
+        root = root.child(build_settings_page(s, &p, style_xs, style_sm, style_sm_med));
+    } else {
+        let mut body = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
+        if s.mode == AppMode::FullWorkspace {
+            if s.left_rail_open {
+                body = body
+                    .child(build_left_rail(s, &p, style_xs, style_sm))
+                    .child(
+                        el().key("left-splitter")
+                            .label("调整左侧栏宽度")
+                            .w(4.0)
+                            .h_full()
+                            .fill(p.border_subtle)
+                            .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+                                let layout = ThemeTokens::for_kind(s.theme_kind).layout;
+                                match drag.phase {
+                                    Phase::Down => drag.data = s.left_rail_width,
+                                    Phase::Move => {
+                                        s.left_rail_width = (drag.data + drag.dx)
+                                            .clamp(layout.left_rail_min, layout.left_rail_max);
+                                    }
+                                    Phase::Up => {}
+                                }
+                            })
+                            .on_double_press(|s: &mut DesktopState| {
+                                s.left_rail_width =
+                                    ThemeTokens::for_kind(s.theme_kind).layout.left_rail_default;
+                            }),
+                    );
+            }
+            body = body.child(build_center_agent(
+                s,
+                &p,
+                style_xs,
+                style_sm,
+                style_sm_med,
+                style_base,
+                code_style,
+            ));
+            if s.drawer_open {
+                body = body
+                    .child(
+                        el().key("right-splitter")
+                            .label("调整右侧抽屉宽度")
+                            .w(4.0)
+                            .h_full()
+                            .fill(p.border_subtle)
+                            .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+                                let layout = ThemeTokens::for_kind(s.theme_kind).layout;
+                                match drag.phase {
+                                    Phase::Down => drag.data = s.drawer_width,
+                                    Phase::Move => {
+                                        s.drawer_width = (drag.data - drag.dx)
+                                            .clamp(layout.drawer_min, layout.drawer_max);
+                                    }
+                                    Phase::Up => {}
+                                }
+                            })
+                            .on_double_press(|s: &mut DesktopState| {
+                                s.drawer_wide = false;
+                                s.drawer_width =
+                                    ThemeTokens::for_kind(s.theme_kind).layout.drawer_default;
+                            }),
+                    )
+                    .child(build_right_drawer(
+                        s,
+                        &p,
+                        style_xs,
+                        style_sm,
+                        style_sm_med,
+                        style_base,
+                        code_style,
+                    ));
+            }
+        } else {
+            // 轻量单文件模式：隐藏左栏与中央 Agent，编辑器主视口直出。
+            body = body.child(build_center_editor(
+                s,
+                &p,
+                style_xs,
+                style_sm,
+                style_sm_med,
+                style_base,
+                code_style,
+            ));
+            if s.drawer_open {
+                body = body
+                    .child(
+                        el().key("right-splitter")
+                            .label("调整右侧抽屉宽度")
+                            .w(4.0)
+                            .h_full()
+                            .fill(p.border_subtle)
+                            .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+                                let layout = ThemeTokens::for_kind(s.theme_kind).layout;
+                                match drag.phase {
+                                    Phase::Down => drag.data = s.drawer_width,
+                                    Phase::Move => {
+                                        s.drawer_width = (drag.data - drag.dx)
+                                            .clamp(layout.drawer_min, layout.drawer_max);
+                                    }
+                                    Phase::Up => {}
+                                }
+                            })
+                            .on_double_press(|s: &mut DesktopState| {
+                                s.drawer_width =
+                                    ThemeTokens::for_kind(s.theme_kind).layout.drawer_default;
+                            }),
+                    )
+                    .child(build_right_drawer(
+                        s,
+                        &p,
+                        style_xs,
+                        style_sm,
+                        style_sm_med,
+                        style_base,
+                        code_style,
+                    ));
+            }
+        }
+        let statusbar = build_statusbar(s, &p, style_xs);
+        root = root.child(body).child(statusbar);
+    }
 
     if s.command_palette_open {
         root = root.child(build_command_palette(s, &p, style_xs, style_sm));
@@ -2150,403 +2284,1292 @@ pub fn view_desktop(s: &DesktopState, _: &mut Cx<DesktopState>) -> El {
     root
 }
 
-fn build_topbar(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_title: TextStyle) -> El {
-    let loc = s.locale;
-    let mode_tag = match s.mode {
-        AppMode::FullWorkspace => t(loc, TextKey::ModeFull),
-        AppMode::LiteSingleFile => t(loc, TextKey::ModeLite),
-    };
-
-    row()
-        .key("topbar")
+fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm: TextStyle) -> El {
+    let rail_top = row()
+        .key("rail-top")
         .w_full()
         .h(p.tokens.layout.topbar_height)
         .px(12.0)
-        .gap(8.0)
-        .center_y()
         .justify_between()
-        .fill(p.panel)
-        .border(1.0, p.border_subtle)
+        .center_y()
         .child(
             row()
-                .key("topbar-left")
                 .gap(8.0)
                 .center_y()
                 .child(
-                    el().key("toggle-left-btn")
-                        .label(t(loc, TextKey::ToggleLeftRail))
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.execute_command("view.toggle_left_rail", Some(tx));
-                        })
-                        .child(
-                            text(if s.left_rail_open { "◧" } else { "▢" })
-                                .font(style_xs)
-                                .color(p.fg_secondary),
-                        ),
+                    el().key("brand-mark")
+                        .w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .fill(p.accent)
+                        .center()
+                        .child(text("H").font(style_xs).color(p.canvas)),
                 )
-                .child(
-                    text(format!("{} · {mode_tag}", t(loc, TextKey::AppTitle)))
-                        .font(style_title)
-                        .color(p.fg_primary),
-                ),
+                .child(text("Harnix").font(style_sm).color(p.fg_primary)),
         )
         .child(
-            row()
-                .key("topbar-right")
-                .gap(6.0)
-                .center_y()
-                .child(
-                    el().key("cmd-palette-btn")
-                        .label(t(loc, TextKey::OpenCommandPalette))
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.execute_command("workbench.command_palette", Some(tx));
-                        })
-                        .child(
-                            text(t(loc, TextKey::OpenCommandPalette))
-                                .font(style_xs)
-                                .color(p.fg_secondary),
-                        ),
-                )
-                .child(
-                    el().key("locale-toggle-btn")
-                        .label(t(loc, TextKey::ToggleLocale))
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.execute_command("view.toggle_locale", Some(tx));
-                        })
-                        .child(text(loc.short_label()).font(style_xs).color(p.fg_secondary)),
-                )
-                .child(
-                    el().key("theme-toggle-btn")
-                        .label(t(loc, TextKey::ToggleTheme))
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_pill)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.execute_command("view.toggle_theme", Some(tx));
-                        })
-                        .child(
-                            text(s.theme_kind.label())
-                                .font(style_xs)
-                                .color(p.fg_secondary),
-                        ),
-                )
-                .child(
-                    el().key("drawer-toggle-btn")
-                        .label(t(loc, TextKey::ToggleDrawer))
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if s.drawer_open {
-                            p.accent.alpha(0.18)
-                        } else {
-                            p.elevated
-                        })
-                        .border(
-                            1.0,
-                            if s.drawer_open {
-                                p.accent
-                            } else {
-                                p.border_subtle
-                            },
-                        )
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.execute_command("view.toggle_drawer", Some(tx));
-                        })
-                        .child(text("◨").font(style_xs).color(p.fg_primary)),
-                ),
-        )
-}
-
-fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm: TextStyle) -> El {
-    let tab_bar = row()
-        .key("left-rail-tabs")
-        .w_full()
-        .gap(4.0)
-        .child(
-            el().key("left-tab-sessions")
-                .grow(1.0)
-                .px(8.0)
-                .py(4.0)
+            el().key("toggle-left-btn")
+                .label(t(s.locale, TextKey::ToggleLeftRail))
+                .px(6.0)
+                .py(3.0)
                 .radius(p.tokens.layout.radius_sm)
-                .fill(if s.left_rail_tab == LeftRailTab::Sessions {
-                    p.elevated
-                } else {
-                    p.canvas
+                .fill(p.panel)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.execute_command("view.toggle_left_rail", Some(tx));
                 })
-                .border(
-                    1.0,
-                    if s.left_rail_tab == LeftRailTab::Sessions {
-                        p.accent
-                    } else {
-                        p.border_subtle
-                    },
-                )
-                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                    s.left_rail_tab = LeftRailTab::Sessions;
-                })
-                .child(text("会话").font(style_xs).color(
-                    if s.left_rail_tab == LeftRailTab::Sessions {
-                        p.fg_primary
-                    } else {
-                        p.fg_muted
-                    },
-                )),
-        )
-        .child(
-            el().key("left-tab-files")
-                .grow(1.0)
-                .px(8.0)
-                .py(4.0)
-                .radius(p.tokens.layout.radius_sm)
-                .fill(if s.left_rail_tab == LeftRailTab::Files {
-                    p.elevated
-                } else {
-                    p.canvas
-                })
-                .border(
-                    1.0,
-                    if s.left_rail_tab == LeftRailTab::Files {
-                        p.accent
-                    } else {
-                        p.border_subtle
-                    },
-                )
-                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                    s.left_rail_tab = LeftRailTab::Files;
-                })
-                .child(text("文件").font(style_xs).color(
-                    if s.left_rail_tab == LeftRailTab::Files {
-                        p.fg_primary
-                    } else {
-                        p.fg_muted
-                    },
-                )),
+                .child(text("◧").font(style_xs).color(p.fg_secondary)),
         );
 
-    let body = if s.left_rail_tab == LeftRailTab::Sessions {
-        let mut sess_col = col()
-            .key("agent-sessions-list")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .gap(4.0)
-            .child(
-                el().key("left-new-session-btn")
+    let rail_nav = col()
+        .key("rail-nav")
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(2.0)
+        .child(
+            el().key("rail-nav-home")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(if !s.settings_open && s.drawer_tab == DrawerTab::Launcher {
+                    p.elevated
+                } else {
+                    p.panel
+                })
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.settings_open = false;
+                    s.drawer_open = true;
+                    s.drawer_tab = DrawerTab::Launcher;
+                })
+                .child(text("⌂ 工作台").font(style_sm).color(p.fg_primary)),
+        )
+        .child(
+            el().key("rail-nav-search")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.panel)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.execute_command("workbench.command_palette", Some(tx));
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(text("⌕ 搜索").font(style_sm).color(p.fg_secondary))
+                        .child(
+                            el().px(6.0)
+                                .py(2.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .child(text("⌘K").font(style_xs).color(p.fg_muted)),
+                        ),
+                ),
+        )
+        .child(
+            el().key("left-new-session-btn")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.panel)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.start_new_session();
+                })
+                .child(text("+ 新建会话").font(style_sm).color(p.fg_secondary)),
+        );
+
+    let mut sess_col = col()
+        .key("agent-sessions-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(8.0)
+        .py(4.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .gap(2.0);
+
+    if s.agent_sessions.is_empty() {
+        sess_col = sess_col.child(
+            el().px(8.0).py(6.0).child(
+                text("暂无历史会话，在右侧发送指令开始")
+                    .font(style_xs)
+                    .color(p.fg_muted),
+            ),
+        );
+    } else {
+        for (idx, sess) in s.agent_sessions.iter().take(100).enumerate() {
+            let is_active = s.agent_active_session_id == sess.session_id;
+            let sid_open = sess.session_id.clone();
+            let sid_del = sess.session_id.clone();
+            let title = if sess.title.is_empty() {
+                sess.session_id.clone()
+            } else {
+                sess.title.clone()
+            };
+            sess_col = sess_col.child(
+                row()
+                    .key(format!("sess-row-{idx}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(if is_active { p.elevated } else { p.panel })
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                s.blur_text_inputs(Some(tx));
+                                s.select_session(sid_open.clone());
+                            })
+                            .child(
+                                text(title)
+                                    .font(style_sm)
+                                    .color(if is_active {
+                                        p.fg_primary
+                                    } else {
+                                        p.fg_secondary
+                                    })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{}/{} · {}",
+                                    sess.provider, sess.model, sess.status
+                                ))
+                                .font(style_xs)
+                                .color(p.fg_muted)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("sess-del-{idx}"))
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                s.delete_session(sid_del.clone());
+                            })
+                            .child(text("×").font(style_xs).color(p.fg_muted)),
+                    ),
+            );
+        }
+    }
+
+    let rail_footer = col()
+        .key("rail-footer")
+        .w_full()
+        .child(el().w_full().h(1.0).fill(p.border_subtle))
+        .child(
+            el().px(8.0).py(8.0).child(
+                el().key("left-rail-settings-btn")
+                    .label("设置")
                     .w_full()
                     .px(8.0)
                     .py(5.0)
                     .radius(p.tokens.layout.radius_sm)
-                    .fill(p.accent.alpha(0.16))
-                    .border(1.0, p.accent)
+                    .fill(if s.settings_open { p.elevated } else { p.panel })
                     .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                         s.blur_text_inputs(Some(tx));
-                        s.start_new_session();
+                        s.open_settings(SettingsSection::Preferences);
                     })
-                    .child(text("+ 新建会话").font(style_sm).color(p.accent)),
-            );
-
-        if s.agent_sessions.is_empty() {
-            sess_col = sess_col.child(
-                text("暂无历史会话，在右侧发送指令即可开始。")
-                    .font(style_xs)
-                    .color(p.fg_muted),
-            );
-        } else {
-            for (idx, sess) in s.agent_sessions.iter().take(100).enumerate() {
-                let is_active = s.agent_active_session_id == sess.session_id;
-                let sid_open = sess.session_id.clone();
-                let sid_del = sess.session_id.clone();
-                let title = if sess.title.is_empty() {
-                    sess.session_id.clone()
-                } else {
-                    sess.title.clone()
-                };
-                sess_col = sess_col.child(
-                    row()
-                        .key(format!("sess-row-{idx}"))
-                        .w_full()
-                        .px(8.0)
-                        .py(6.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if is_active { p.elevated } else { p.canvas })
-                        .border(1.0, if is_active { p.accent } else { p.border_subtle })
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                                    s.blur_text_inputs(Some(tx));
-                                    s.select_session(sid_open.clone());
-                                })
-                                .child(
-                                    text(title)
-                                        .font(style_sm)
-                                        .color(if is_active {
-                                            p.fg_primary
-                                        } else {
-                                            p.fg_secondary
-                                        })
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(format!(
-                                        "{}/{} · {}",
-                                        sess.provider, sess.model, sess.status
-                                    ))
-                                    .font(style_xs)
-                                    .color(p.fg_muted)
-                                    .truncate(),
-                                ),
-                        )
-                        .child(
-                            el().key(format!("sess-del-{idx}"))
-                                .px(5.0)
-                                .py(2.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.panel)
-                                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                                    s.delete_session(sid_del.clone());
-                                })
-                                .child(text("×").font(style_xs).color(p.fg_muted)),
-                        ),
-                );
-            }
-        }
-        sess_col
-    } else {
-        let mut tree_col = col()
-            .key("workspace-tree-list")
-            .label(t(s.locale, TextKey::WorkspaceTreeLabel))
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .gap(2.0);
-
-        if let Some(tree) = &s.workspace_tree {
-            for (idx, row_item) in tree.visible_rows().iter().take(200).enumerate() {
-                let indent = (row_item.depth as f32) * 12.0 + 6.0;
-                let prefix = if row_item.is_dir {
-                    if row_item.expanded { "▾ " } else { "▸ " }
-                } else {
-                    "  "
-                };
-                let path = row_item.path.clone();
-                let is_dir = row_item.is_dir;
-                let is_active = s
-                    .active_tab_ref()
-                    .is_some_and(|tab| tab.path == row_item.path);
-                let label = format!("{prefix}{}", row_item.name);
-
-                tree_col = tree_col.child(
-                    el().key(format!("tree-row-{idx}"))
-                        .label(row_item.name.clone())
-                        .w_full()
-                        .px(indent)
-                        .py(3.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if is_active { p.elevated } else { p.panel })
-                        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                            s.blur_text_inputs(Some(tx));
-                            if is_dir {
-                                if let Some(tree) = &mut s.workspace_tree {
-                                    let _ = tree.toggle_dir(&path);
-                                }
-                            } else {
-                                s.open_file(&path);
-                            }
-                        })
-                        .child(
-                            text(label)
-                                .font(style_sm)
-                                .color(if is_active {
-                                    p.fg_primary
-                                } else {
-                                    p.fg_secondary
-                                })
-                                .truncate(),
-                        ),
-                );
-            }
-        } else {
-            tree_col = tree_col.child(
-                text(t(s.locale, TextKey::ModeLite))
-                    .font(style_xs)
-                    .color(p.fg_muted),
-            );
-        }
-        tree_col
-    };
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(text("⚙ 设置").font(style_sm).color(p.fg_secondary))
+                            .child(text("⌘,").font(style_xs).color(p.fg_muted)),
+                    ),
+            ),
+        );
 
     col()
         .key("left-rail")
         .w(s.left_rail_width)
         .h_full()
-        .px(10.0)
-        .py(10.0)
-        .gap(8.0)
         .fill(p.panel)
-        .border(1.0, p.border_subtle)
-        .child(tab_bar)
-        .child(body)
+        .child(rail_top)
+        .child(rail_nav)
+        .child(
+            el().px(14.0)
+                .py(4.0)
+                .child(text("会话").font(style_xs).color(p.fg_muted)),
+        )
+        .child(sess_col)
+        .child(rail_footer)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_center_stage(
+fn setting_row(
+    key: &str,
+    title: &str,
+    desc: &str,
+    control: El,
+    divider: bool,
+    p: &Palette,
+    style_xs: TextStyle,
+    style_sm_med: TextStyle,
+) -> El {
+    let mut wrap = col().key(key).w_full();
+    if divider {
+        wrap = wrap.child(el().w_full().h(1.0).fill(p.border_subtle));
+    }
+    wrap.child(
+        row()
+            .w_full()
+            .py(14.0)
+            .gap(16.0)
+            .justify_between()
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text(title.to_string())
+                            .font(style_sm_med)
+                            .color(p.fg_primary),
+                    )
+                    .child(text(desc.to_string()).font(style_xs).color(p.fg_secondary)),
+            )
+            .child(control),
+    )
+}
+
+fn setting_toggle(
+    key: &str,
+    on: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut DesktopState, &mut Tx) + 'static,
+) -> El {
+    let pill = el()
+        .key(key)
+        .w(36.0)
+        .h(20.0)
+        .px(2.0)
+        .py(2.0)
+        .radius(p.tokens.layout.radius_pill)
+        .fill(if on { p.accent } else { p.elevated })
+        .border(1.0, if on { p.accent } else { p.border_strong })
+        .on_press(on_press);
+    let knob = el()
+        .w(14.0)
+        .h(14.0)
+        .radius(p.tokens.layout.radius_pill)
+        .fill(if on { p.canvas } else { p.fg_secondary });
+    pill.child(if on {
+        row().w_full().center_y().child(el().grow(1.0)).child(knob)
+    } else {
+        row().w_full().center_y().child(knob)
+    })
+}
+
+fn setting_dropdown_pill(
+    key: &str,
+    label: String,
+    p: &Palette,
+    style_sm: TextStyle,
+    on_press: impl Fn(&mut DesktopState, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .px(10.0)
+        .py(5.0)
+        .radius(p.tokens.layout.radius_sm)
+        .fill(p.canvas)
+        .border(1.0, p.border_subtle)
+        .on_press(on_press)
+        .child(
+            text(format!("{label} ▾"))
+                .font(style_sm)
+                .color(p.fg_primary),
+        )
+}
+
+fn build_settings_page(
     s: &DesktopState,
     p: &Palette,
     style_xs: TextStyle,
     style_sm: TextStyle,
     style_sm_med: TextStyle,
-    style_base: TextStyle,
-    code_style: TextStyle,
 ) -> El {
-    if s.mode == AppMode::FullWorkspace && s.center_mode == CenterMode::Agent {
-        build_center_agent(
-            s,
-            p,
-            style_xs,
-            style_sm,
-            style_sm_med,
-            style_base,
-            code_style,
+    let q = s.settings_search_input.text.trim().to_ascii_lowercase();
+    let groups: &[(&str, &[SettingsSection])] = &[
+        (
+            "通用",
+            &[
+                SettingsSection::Preferences,
+                SettingsSection::Appearance,
+                SettingsSection::Shortcuts,
+            ],
+        ),
+        (
+            "服务与安全",
+            &[
+                SettingsSection::Providers,
+                SettingsSection::Models,
+                SettingsSection::Security,
+                SettingsSection::Server,
+            ],
+        ),
+        ("系统", &[SettingsSection::About]),
+    ];
+
+    let mut sidebar = col()
+        .key("settings-sidebar")
+        .w(220.0)
+        .h_full()
+        .px(12.0)
+        .py(14.0)
+        .gap(10.0)
+        .fill(p.panel)
+        .child(
+            el().key("settings-back-btn")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .radius(p.tokens.layout.radius_sm)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.settings_open = false;
+                })
+                .child(text("← 返回应用").font(style_sm_med).color(p.fg_primary)),
         )
-    } else {
-        build_center_editor(
-            s,
-            p,
-            style_xs,
-            style_sm,
-            style_sm_med,
-            style_base,
-            code_style,
-        )
+        .child(
+            el().key("settings-search-box")
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .center_y()
+                .child(
+                    text_input(&s.settings_search_input, style_sm)
+                        .key("settings-search-input")
+                        .label("🔍 搜索设置…")
+                        .color(p.fg_primary)
+                        .on_edit(|s: &mut DesktopState| &mut s.settings_search_input),
+                ),
+        );
+
+    let mut nav_scroll = col()
+        .key("settings-nav-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for (g_idx, &(_g_name, items)) in groups.iter().enumerate() {
+        let mut group_col = col().w_full().gap(2.0);
+        let mut any_shown = false;
+        for &sec in items {
+            let title = sec.title();
+            let sub = sec.subtitle();
+            if !q.is_empty()
+                && !title.to_ascii_lowercase().contains(&q)
+                && !sub.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            any_shown = true;
+            let active = s.settings_section == sec;
+            group_col = group_col.child(
+                el().key(format!("settings-nav-{}", sec.title()))
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(if active { p.elevated } else { p.panel })
+                    .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.blur_text_inputs(Some(tx));
+                        s.settings_section = sec;
+                    })
+                    .child(text(title).font(style_sm).color(if active {
+                        p.fg_primary
+                    } else {
+                        p.fg_secondary
+                    })),
+            );
+        }
+        if any_shown {
+            if g_idx > 0 {
+                nav_scroll = nav_scroll.child(el().w_full().h(1.0).fill(p.border_subtle));
+            }
+            nav_scroll = nav_scroll.child(group_col);
+        }
     }
+    sidebar = sidebar.child(nav_scroll);
+
+    let right_header = row()
+        .key("settings-page-header")
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text(s.settings_section.title())
+                        .font(ui_text(20.0, 600.0, 26.0))
+                        .color(p.fg_primary),
+                )
+                .child(
+                    text(s.settings_section.subtitle())
+                        .font(style_sm)
+                        .color(p.fg_secondary),
+                ),
+        )
+        .child(
+            el().key("settings-open-palette-link")
+                .px(8.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_sm)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.execute_command("workbench.command_palette", Some(tx));
+                })
+                .child(text("命令面板 ⌘K ↗").font(style_xs).color(p.fg_secondary)),
+        );
+
+    let mut content = col()
+        .key("settings-content-scroll")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .px(44.0)
+        .py(28.0)
+        .gap(18.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(right_header);
+
+    match s.settings_section {
+        SettingsSection::Preferences => {
+            let is_execute = s.agent_exec_mode == "execute";
+            let lang_label = match s.locale {
+                Locale::ZhCn => "简体中文",
+                Locale::EnUs => "English",
+            };
+            let card = col()
+                .key("settings-pref-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "pref-lang",
+                    "界面语言",
+                    "切换桌面端显示语言（简体中文 / English）",
+                    setting_dropdown_pill(
+                        "settings-locale-pill",
+                        lang_label.to_string(),
+                        p,
+                        style_sm,
+                        |s: &mut DesktopState, tx: &mut Tx| {
+                            s.execute_command("view.toggle_locale", Some(tx));
+                        },
+                    ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "pref-exec-mode",
+                    "默认 Agent 模式",
+                    "顾问模式所有写盘进待审队列；执行模式普通源码写前自动拍照并直写",
+                    setting_dropdown_pill(
+                        "settings-exec-mode-pill",
+                        if is_execute {
+                            "执行模式"
+                        } else {
+                            "顾问模式"
+                        }
+                        .to_string(),
+                        p,
+                        style_sm,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.toggle_exec_mode();
+                        },
+                    ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "pref-role",
+                    "默认 Agent 角色",
+                    "选择发起新对话时的默认系统角色模板",
+                    setting_dropdown_pill(
+                        "settings-role-pill",
+                        s.agent_role.clone(),
+                        p,
+                        style_sm,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.cycle_agent_role();
+                        },
+                    ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "pref-git-signoff",
+                    "Git 提交默认附带 DCO 签名 (-s)",
+                    "按仓库贡献规范在提交消息末尾自动加入 Signed-off-by",
+                    setting_toggle(
+                        "settings-signoff-toggle",
+                        s.git_signoff,
+                        p,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.git_signoff = !s.git_signoff;
+                        },
+                    ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "pref-drawer-open",
+                    "展开右侧工作区抽屉",
+                    "控制返回工作台时是否展开右侧文件、Diff、SSH 与传输面板",
+                    setting_toggle(
+                        "settings-drawer-toggle",
+                        s.drawer_open,
+                        p,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.drawer_open = !s.drawer_open;
+                        },
+                    ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(text("通用").font(style_sm_med).color(p.fg_primary))
+                .child(card);
+        }
+        SettingsSection::Appearance => {
+            let dark_active = s.theme_kind == ThemeKind::Dark;
+            let theme_cards = row()
+                .gap(10.0)
+                .child(
+                    el().key("settings-theme-dark")
+                        .w(128.0)
+                        .px(10.0)
+                        .py(10.0)
+                        .radius(p.tokens.layout.radius_md)
+                        .fill(p.canvas)
+                        .border(
+                            1.5,
+                            if dark_active {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            },
+                        )
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.theme_kind = ThemeKind::Dark;
+                        })
+                        .child(
+                            col()
+                                .gap(6.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .child(
+                                            el().w(72.0)
+                                                .h(28.0)
+                                                .radius(4.0)
+                                                .fill(Color::srgba_u8(0x13, 0x16, 0x1B, 0xFF)),
+                                        )
+                                        .child(
+                                            text(if dark_active { "●" } else { "○" })
+                                                .font(style_xs)
+                                                .color(if dark_active {
+                                                    p.accent
+                                                } else {
+                                                    p.fg_muted
+                                                }),
+                                        ),
+                                )
+                                .child(text("深色 Dark").font(style_xs).color(p.fg_primary)),
+                        ),
+                )
+                .child(
+                    el().key("settings-theme-light")
+                        .w(128.0)
+                        .px(10.0)
+                        .py(10.0)
+                        .radius(p.tokens.layout.radius_md)
+                        .fill(p.canvas)
+                        .border(
+                            1.5,
+                            if !dark_active {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            },
+                        )
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.theme_kind = ThemeKind::Light;
+                        })
+                        .child(
+                            col()
+                                .gap(6.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .child(
+                                            el().w(72.0)
+                                                .h(28.0)
+                                                .radius(4.0)
+                                                .fill(Color::srgba_u8(0xEE, 0xF0, 0xF4, 0xFF)),
+                                        )
+                                        .child(
+                                            text(if !dark_active { "●" } else { "○" })
+                                                .font(style_xs)
+                                                .color(if !dark_active {
+                                                    p.accent
+                                                } else {
+                                                    p.fg_muted
+                                                }),
+                                        ),
+                                )
+                                .child(text("浅色 Light").font(style_xs).color(p.fg_primary)),
+                        ),
+                );
+
+            let card = col()
+                .key("settings-appearance-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "app-theme-row",
+                    "界面外观主题",
+                    "切换高对比深色或清爽浅色工作台配色",
+                    theme_cards,
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "app-layout-reset",
+                    "重置分栏宽度",
+                    "将左侧会话栏（220px）与右侧工作抽屉（520px）恢复到默认比例",
+                    el().key("settings-reset-layout-btn")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_strong)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            let layout = ThemeTokens::for_kind(s.theme_kind).layout;
+                            s.left_rail_width = layout.left_rail_default;
+                            s.drawer_wide = false;
+                            s.drawer_width = layout.drawer_default;
+                            s.status_notice = "已恢复默认左右面板宽度".to_string();
+                        })
+                        .child(text("恢复默认").font(style_xs).color(p.fg_primary)),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(text("外观与布局").font(style_sm_med).color(p.fg_primary))
+                .child(card);
+        }
+        SettingsSection::Shortcuts => {
+            let shortcuts: &[(&str, &str, &str)] = &[
+                ("命令面板", "搜索全部工作台操作与快捷跳转", "⌘K"),
+                (
+                    "保存当前文件",
+                    "原子落盘当前编辑器中的修改并校验外部变更",
+                    "⌘S",
+                ),
+                ("查找与替换", "在当前文件或工作区中查找匹配内容", "⌘F"),
+                ("多光标向下扩展", "在下一行同列位置追加编辑光标", "⌥↓"),
+                ("关闭当前标签", "关闭右侧文件抽屉中的当前编辑标签", "⌘W"),
+            ];
+            let mut card = col()
+                .key("settings-shortcuts-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle);
+            for (idx, &(title, desc, kbd)) in shortcuts.iter().enumerate() {
+                card = card.child(setting_row(
+                    &format!("sc-row-{idx}"),
+                    title,
+                    desc,
+                    el().px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .child(text(kbd).font(style_xs).color(p.fg_primary)),
+                    idx > 0,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+            }
+            content = content
+                .child(text("键盘映射").font(style_sm_med).color(p.fg_primary))
+                .child(card);
+        }
+        SettingsSection::Providers => {
+            let cloud_pills: &[(&str, &str, &str)] = &[
+                ("deepseek", "DeepSeek", "api.deepseek.com"),
+                ("anthropic", "Anthropic (Claude)", "api.anthropic.com"),
+                ("openai", "OpenAI", "api.openai.com"),
+                ("qwen", "通义千问 (Qwen)", "dashscope.aliyuncs.com"),
+                ("glm", "智谱 (GLM)", "open.bigmodel.cn"),
+                ("kimi", "月之暗面 (Kimi)", "api.moonshot.cn"),
+                ("custom", "自定义 OpenAI 兼容", "任意兼容 /v1 端点"),
+            ];
+            let mut provider_card = col()
+                .key("settings-providers-list-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle);
+
+            for (idx, &(pid, pname, domain)) in cloud_pills.iter().enumerate() {
+                let active = s.agent_provider == pid;
+                let has_cred = s
+                    .agent_presets
+                    .iter()
+                    .find(|pr| pr.id == pid)
+                    .is_some_and(|pr| pr.has_credential);
+                let status_txt = if active && has_cred {
+                    "当前使用 · 已就绪"
+                } else if active {
+                    "当前选中"
+                } else if has_cred {
+                    "已配置密钥"
+                } else {
+                    "选择"
+                };
+                provider_card = provider_card.child(setting_row(
+                    &format!("provider-row-{pid}"),
+                    pname,
+                    domain,
+                    el().key(format!("settings-preset-{pid}"))
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if active {
+                            p.accent.alpha(0.16)
+                        } else {
+                            p.canvas
+                        })
+                        .border(1.0, if active { p.accent } else { p.border_subtle })
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.select_cloud_preset(pid);
+                        })
+                        .child(text(status_txt).font(style_xs).color(if active {
+                            p.accent
+                        } else if has_cred {
+                            p.safe
+                        } else {
+                            p.fg_secondary
+                        })),
+                    idx > 0,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+            }
+
+            let active_cred_hint = s
+                .agent_presets
+                .iter()
+                .find(|pr| pr.id == s.agent_provider)
+                .map_or_else(
+                    || "填写 Key 后点击保存，写入 0600 凭据库".to_string(),
+                    |pr| {
+                        if pr.has_credential {
+                            format!("密钥已就绪（来源: {}）", pr.credential_source)
+                        } else if pr.api_key_env.is_empty() {
+                            "未配置密钥".to_string()
+                        } else {
+                            format!("未配置（可填入保存或设环境变量 {}）", pr.api_key_env)
+                        }
+                    },
+                );
+
+            let cred_card = col()
+                .key("settings-cred-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "prov-base-url",
+                    "端点 Base URL",
+                    "自定义兼容接口或代理网关地址",
+                    el().key("settings-base-url-box")
+                        .w(320.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.agent_base_url_input, style_sm)
+                                .key("agent-base-url-input")
+                                .label("https://api.deepseek.com")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.agent_base_url_input),
+                        ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "prov-api-key",
+                    "API Key 凭据",
+                    &active_cred_hint,
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            el().key("settings-api-key-box")
+                                .w(220.0)
+                                .h(30.0)
+                                .px(10.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .center_y()
+                                .child(
+                                    text_input(&s.agent_api_key_input, style_sm)
+                                        .key("agent-api-key-input")
+                                        .label("留空保留现有密钥")
+                                        .color(p.fg_primary)
+                                        .on_edit(|s: &mut DesktopState| &mut s.agent_api_key_input),
+                                ),
+                        )
+                        .child(
+                            el().key("settings-save-default-btn")
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.safe)
+                                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                                    s.blur_text_inputs(Some(tx));
+                                    s.trigger_agent_provider_config(true);
+                                })
+                                .child(text("保存为默认").font(style_xs).color(p.canvas)),
+                        ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(
+                    text("云端与兼容服务商")
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
+                .child(provider_card)
+                .child(
+                    text("当前端点与密钥")
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
+                .child(cred_card);
+        }
+        SettingsSection::Models => {
+            let active_preset = s
+                .agent_presets
+                .iter()
+                .find(|pr| pr.id == s.agent_provider)
+                .cloned();
+            let mut sugg_row = row().gap(6.0).center_y();
+            if let Some(pr) = active_preset {
+                for (m_idx, m_name) in pr.suggested_models.iter().take(4).enumerate() {
+                    let selected = s.agent_model_input.text.trim() == m_name;
+                    let m_clone = m_name.clone();
+                    sugg_row = sugg_row.child(
+                        el().key(format!("settings-sugg-model-{m_idx}"))
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(if selected { p.elevated } else { p.canvas })
+                            .border(1.0, if selected { p.accent } else { p.border_subtle })
+                            .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                s.agent_model = m_clone.clone();
+                                s.agent_model_input = TextEdit::new(&m_clone);
+                            })
+                            .child(text(m_name.clone()).font(style_xs).color(if selected {
+                                p.accent
+                            } else {
+                                p.fg_secondary
+                            })),
+                    );
+                }
+            } else {
+                sugg_row =
+                    sugg_row.child(text("请直接输入模型 ID").font(style_xs).color(p.fg_muted));
+            }
+
+            let egress_choices: &[(&str, &str)] = &[
+                ("cloud_direct", "cloud_direct"),
+                ("client_proxy", "client_proxy"),
+                ("local_only", "local_only"),
+            ];
+            let mut egress_row = row().gap(6.0).center_y();
+            for &(em_id, em_label) in egress_choices {
+                let active = s.agent_egress_mode == em_id;
+                egress_row = egress_row.child(
+                    el().key(format!("settings-egress-{em_id}"))
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if active {
+                            if em_id == "local_only" {
+                                p.safe.alpha(0.18)
+                            } else {
+                                p.advisor.alpha(0.18)
+                            }
+                        } else {
+                            p.canvas
+                        })
+                        .border(
+                            1.0,
+                            if active {
+                                if em_id == "local_only" {
+                                    p.safe
+                                } else {
+                                    p.advisor
+                                }
+                            } else {
+                                p.border_subtle
+                            },
+                        )
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.agent_egress_mode = em_id.to_string();
+                        })
+                        .child(text(em_label).font(style_xs).color(if active {
+                            p.fg_primary
+                        } else {
+                            p.fg_muted
+                        })),
+                );
+            }
+
+            let card = col()
+                .key("settings-models-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "mod-name",
+                    "当前模型 ID",
+                    &format!("所属服务商: {}", s.agent_provider),
+                    el().key("settings-model-box")
+                        .w(240.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.agent_model_input, style_sm)
+                                .key("agent-model-input")
+                                .label("deepseek-chat")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.agent_model_input),
+                        ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mod-sugg",
+                    "常用推荐模型",
+                    "点击下方胶囊快速切换当前服务商的推荐模型",
+                    sugg_row,
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mod-egress",
+                    "D60 数据出境策略",
+                    "控制是否允许代码上下文直连云端、走客户端代理或严格仅本机",
+                    egress_row,
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mod-save",
+                    "保存为全局默认配置",
+                    "写入用户目录 config.toml 并立刻热更新已打开的工作区运行时",
+                    el().key("settings-save-default-btn")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.safe)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_agent_provider_config(true);
+                        })
+                        .child(text("保存为默认").font(style_xs).color(p.canvas)),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(
+                    text("模型与网络策略")
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
+                .child(card);
+        }
+        SettingsSection::Security => {
+            let (trusted, bs, pm, src_summary) = if let Some(cfg) = &s.config_inspect {
+                (
+                    cfg.trusted,
+                    cfg.allow_build_scripts,
+                    cfg.allow_proc_macros,
+                    if cfg.sources.is_empty() {
+                        "内置默认 (未加载外部覆盖)".to_string()
+                    } else {
+                        cfg.sources.join(" | ")
+                    },
+                )
+            } else {
+                (false, false, false, "待同步三级配置…".to_string())
+            };
+
+            let card = col()
+                .key("settings-security-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "sec-trust",
+                    "D65 信任当前工作区",
+                    &format!("当前 buildScripts={bs}, procMacro={pm} · 来源: {src_summary}"),
+                    setting_toggle(
+                        "settings-toggle-trust-btn",
+                        trusted,
+                        p,
+                        move |s: &mut DesktopState, _tx: &mut Tx| {
+                            let next = !trusted;
+                            s.trigger_config_inspect(Some((next, next, next)));
+                        },
+                    ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "sec-audit",
+                    "校验防篡改加密审计链",
+                    "验证本地加密日志链条与外部检查点完整性（D67）",
+                    el().key("settings-audit-verify-btn")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_strong)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.settings_open = false;
+                            s.execute_command("agent.audit_verify", None);
+                        })
+                        .child(text("立即校验").font(style_xs).color(p.fg_primary)),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(
+                    text("工作区信任与审计")
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
+                .child(card);
+        }
+        SettingsSection::Server => {
+            let pid_str = s
+                .snapshot
+                .server_pid
+                .map_or_else(|| "-".to_string(), |pid| pid.to_string());
+            let rtt_str = s
+                .snapshot
+                .last_ping_rtt_ms
+                .map_or_else(|| "-".to_string(), |ms| format!("{ms:.2} ms"));
+            let card = col()
+                .key("settings-server-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "srv-ping",
+                    "harnixd 无头服务端状态",
+                    &format!(
+                        "{} · PID {pid_str} · RTT {rtt_str}",
+                        s.snapshot.status_label
+                    ),
+                    el().key("settings-ping-btn")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            if let Some(client) = &s.client {
+                                s.pending_ping = true;
+                                client.request_ping();
+                                tx.wake_after(Duration::from_millis(20));
+                            }
+                        })
+                        .child(text("Ping 探测").font(style_xs).color(p.canvas)),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "srv-ssh",
+                    "SSH 单隧道与远程节点",
+                    "前往右侧 SSH 连接工作区管理远端宿主机、端口转发与保活终端",
+                    el().key("settings-goto-ssh-btn")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_strong)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.settings_open = false;
+                            s.drawer_open = true;
+                            s.drawer_tab = DrawerTab::Remote;
+                            s.trigger_port_forward_list();
+                        })
+                        .child(text("打开 SSH 工作区").font(style_xs).color(p.fg_primary)),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(text("连接与隧道").font(style_sm_med).color(p.fg_primary))
+                .child(card);
+        }
+        SettingsSection::About => {
+            let card = col()
+                .key("settings-about-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "abt-ver",
+                    "Harnix 跨平台 IDE",
+                    "无头服务端 (harnixd) + 原生 Rust/rune 瘦桌面端",
+                    text(format!("Proto v{}", s.snapshot.protocol_version))
+                        .font(style_xs)
+                        .color(p.fg_muted),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "abt-sec",
+                    "安全与隔离架构",
+                    "核心 crate unsafe_code = forbid · OS 沙箱 · 外部 GIT_DIR 影子快照 · 防篡改审计",
+                    text("M4b-1").font(style_xs).color(p.safe),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(text("关于项目").font(style_sm_med).color(p.fg_primary))
+                .child(card);
+        }
+    }
+
+    row()
+        .key("settings-page-root")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(p.canvas)
+        .child(sidebar)
+        .child(el().w(1.0).h_full().fill(p.border_subtle))
+        .child(content)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2689,200 +3712,196 @@ fn build_center_agent(
                 .filter(|x| x.status == "pending")
                 .count()
     });
+    let first_pending = s.agent_status.as_ref().and_then(|st| {
+        st.pending_patches
+            .iter()
+            .find(|x| x.status == "pending")
+            .cloned()
+    });
 
-    let header = row()
-        .key("agent-center-header")
-        .w_full()
-        .h(34.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .fill(p.panel)
-        .border(1.0, p.border_subtle)
+    let ws_name = s
+        .workspace_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("workspace");
+    let session_title = s
+        .agent_sessions
+        .iter()
+        .find(|sess| sess.session_id == s.agent_active_session_id)
+        .map(|sess| sess.title.as_str())
+        .filter(|t| !t.is_empty())
+        .unwrap_or("新会话");
+
+    let mut top_left = row().gap(8.0).center_y();
+    if !s.left_rail_open {
+        top_left = top_left.child(
+            el().key("stage-show-left-btn")
+                .px(6.0)
+                .py(3.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.execute_command("view.toggle_left_rail", Some(tx));
+                })
+                .child(text("◧").font(style_xs).color(p.fg_secondary)),
+        );
+    }
+    top_left = top_left
         .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().key("center-mode-agent-btn")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.accent.alpha(0.18))
-                        .border(1.0, p.accent)
-                        .child(text("Agent 顾问").font(style_xs).color(p.accent)),
-                )
-                .child(
-                    el().key("center-mode-editor-btn")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.blur_text_inputs(Some(tx));
-                            s.center_mode = CenterMode::Editor;
-                        })
-                        .child(
-                            text(format!("编辑器 ({})", s.tabs.len()))
-                                .font(style_xs)
-                                .color(p.fg_secondary),
-                        ),
-                )
-                .child(
-                    text(format!("{} · {}", s.workspace_root_str(), s.agent_role))
-                        .font(style_xs)
-                        .color(p.fg_muted)
-                        .truncate(),
-                ),
+            text(format!("{ws_name} /"))
+                .font(style_sm)
+                .color(p.fg_muted),
         )
         .child(
-            row()
-                .gap(6.0)
-                .center_y()
+            text(session_title.to_string())
+                .font(style_sm_med)
+                .color(p.fg_primary)
+                .truncate(),
+        );
+
+    let mut top_right = row().gap(8.0).center_y();
+    if pending_count > 0 {
+        top_right = top_right.child(
+            el().key("agent-open-review-btn")
+                .px(8.0)
+                .py(3.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.advisor.alpha(0.18))
+                .border(1.0, p.advisor)
+                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                    s.execute_command("agent.review_drawer", None);
+                })
                 .child(
-                    el().key("agent-open-review-btn")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if pending_count > 0 {
-                            p.advisor.alpha(0.22)
-                        } else {
-                            p.elevated
-                        })
-                        .border(
-                            1.0,
-                            if pending_count > 0 {
-                                p.advisor
-                            } else {
-                                p.border_subtle
-                            },
-                        )
-                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                            s.execute_command("agent.review_drawer", None);
-                        })
-                        .child(
-                            text(format!("待审队列 ({pending_count})"))
-                                .font(style_xs)
-                                .color(if pending_count > 0 {
-                                    p.advisor
-                                } else {
-                                    p.fg_secondary
-                                }),
-                        ),
-                )
-                .child(
-                    el().key("agent-new-task-btn")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.execute_command("agent.new_task", Some(tx));
-                        })
-                        .child(text("新建任务").font(style_xs).color(p.fg_secondary)),
+                    text(format!("待审 ({pending_count})"))
+                        .font(style_xs)
+                        .color(p.advisor),
                 ),
         );
+    }
+    top_right = top_right.child(
+        el().key("drawer-toggle-btn")
+            .px(9.0)
+            .py(4.0)
+            .radius(p.tokens.layout.radius_sm)
+            .fill(p.canvas)
+            .border(1.0, p.border_strong)
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.execute_command("view.toggle_drawer", Some(tx));
+            })
+            .child(
+                text(if s.drawer_open {
+                    "收起工作区"
+                } else {
+                    "工作区"
+                })
+                .font(style_xs)
+                .color(p.fg_primary),
+            ),
+    );
+
+    let header = col()
+        .key("agent-center-header")
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .h(p.tokens.layout.topbar_height)
+                .px(16.0)
+                .gap(10.0)
+                .center_y()
+                .justify_between()
+                .child(top_left)
+                .child(top_right),
+        )
+        .child(el().w_full().h(1.0).fill(p.border_subtle));
 
     let mut timeline = col()
         .key("agent-timeline-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(24.0)
-        .py(16.0)
-        .gap(12.0)
+        .px(32.0)
+        .py(20.0)
+        .gap(16.0)
         .scroll(ScrollSpec { stick_bottom: true });
 
     for (idx, item) in s.agent_timeline.iter().enumerate() {
         let is_user = item.role_tag == "user";
-        let mut card = col()
-            .key(format!("agent-msg-{idx}"))
-            .w_full()
-            .px(14.0)
-            .py(10.0)
-            .gap(6.0)
-            .radius(p.tokens.layout.radius_md)
-            .fill(if is_user { p.elevated } else { p.panel })
-            .border(
-                1.0,
-                if is_user {
-                    p.border_strong
-                } else {
-                    p.border_subtle
-                },
-            )
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .child(
-                        text(item.role_tag.clone())
-                            .font(style_sm_med)
-                            .color(if is_user { p.accent } else { p.safe }),
-                    )
-                    .child(text(item.meta.clone()).font(style_xs).color(p.fg_muted)),
-            );
+        if is_user {
+            let bubble = row()
+                .key(format!("agent-msg-{idx}"))
+                .w_full()
+                .child(el().grow(1.0))
+                .child(
+                    col()
+                        .px(13.0)
+                        .py(9.0)
+                        .radius(p.tokens.layout.radius_md)
+                        .fill(p.elevated)
+                        .child(text(item.body.clone()).font(style_base).color(p.fg_primary)),
+                );
+            timeline = timeline.child(bubble);
+            continue;
+        }
 
+        let mut turn = col().key(format!("agent-msg-{idx}")).w_full().gap(8.0);
         if !item.reasoning.is_empty() {
-            card = card.child(
-                col()
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.canvas)
-                    .child(
-                        text(format!("思考摘要：{}", item.reasoning))
-                            .font(style_xs)
-                            .color(p.fg_muted),
-                    ),
+            turn = turn.child(
+                text(format!("思考摘要：{}", item.reasoning))
+                    .font(style_xs)
+                    .color(p.fg_muted),
             );
         }
+        turn = turn.child(render_agent_markdown(
+            &format!("ag-md-{idx}"),
+            &item.body,
+            p,
+            style_xs,
+            style_sm,
+            style_sm_med,
+            style_base,
+            code_style,
+        ));
         if !item.tool_cards.is_empty() {
+            let mut summary_row = row().w_full().gap(6.0).center_y();
             for (c_idx, tc) in item.tool_cards.iter().enumerate() {
                 let prefix = if tc.expanded { "▾" } else { "▸" };
-                let mut tbox = col()
-                    .key(format!("agent-tool-{idx}-{c_idx}"))
-                    .w_full()
-                    .px(10.0)
-                    .py(5.0)
-                    .gap(4.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.canvas)
-                    .border(1.0, p.border_subtle)
-                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                        s.toggle_tool_card(idx, c_idx);
-                    })
-                    .child(
-                        text(format!("{prefix} {}", tc.title))
-                            .font(style_xs)
-                            .color(p.accent),
-                    );
+                summary_row = summary_row.child(
+                    el().key(format!("agent-tool-{idx}-{c_idx}"))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if tc.expanded { p.elevated } else { p.canvas })
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.toggle_tool_card(idx, c_idx);
+                        })
+                        .child(
+                            text(format!("{prefix} {}", tc.title))
+                                .font(style_xs)
+                                .color(p.fg_secondary),
+                        ),
+                );
+            }
+            turn = turn.child(summary_row);
+            for (c_idx, tc) in item.tool_cards.iter().enumerate() {
                 if tc.expanded && !tc.detail.is_empty() {
                     let preview: String = tc.detail.chars().take(1200).collect();
-                    tbox = tbox.child(text(preview).font(code_style).color(p.fg_secondary));
+                    turn = turn.child(
+                        el().key(format!("agent-tool-detail-{idx}-{c_idx}"))
+                            .w_full()
+                            .px(10.0)
+                            .py(6.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.panel)
+                            .border(1.0, p.border_subtle)
+                            .child(text(preview).font(code_style).color(p.fg_secondary)),
+                    );
                 }
-                card = card.child(tbox);
             }
         }
-        if is_user {
-            card = card.child(text(item.body.clone()).font(style_base).color(p.fg_primary));
-        } else {
-            card = card.child(render_agent_markdown(
-                &format!("ag-md-{idx}"),
-                &item.body,
-                p,
-                style_xs,
-                style_sm,
-                style_sm_med,
-                style_base,
-                code_style,
-            ));
-        }
-        timeline = timeline.child(card);
+        timeline = timeline.child(turn);
     }
 
     if !s.agent_last_warnings.is_empty() {
@@ -2908,15 +3927,10 @@ fn build_center_agent(
             col()
                 .key("agent-streaming-card")
                 .w_full()
-                .px(14.0)
-                .py(10.0)
                 .gap(6.0)
-                .radius(p.tokens.layout.radius_md)
-                .fill(p.panel)
-                .border(1.0, p.accent)
                 .child(
                     text(if s.agent_running {
-                        "正在沙箱与模型间执行中…"
+                        "正在执行中…"
                     } else {
                         "流式输出"
                     })
@@ -2936,330 +3950,284 @@ fn build_center_agent(
     }
 
     let is_execute = s.agent_exec_mode == "execute";
-    let cloud_pills: &[(&str, &str)] = &[
-        ("deepseek", "DeepSeek"),
-        ("anthropic", "Claude"),
-        ("openai", "OpenAI"),
-        ("qwen", "Qwen"),
-        ("glm", "GLM"),
-        ("kimi", "Kimi"),
-        ("custom", "自定义"),
-    ];
-    let mut preset_row = row()
-        .key("agent-cloud-presets")
-        .w_full()
-        .gap(6.0)
-        .center_y();
-    for &(pid, pname) in cloud_pills {
-        let active = s.agent_provider == pid;
-        let has_cred = s
-            .agent_presets
-            .iter()
-            .find(|pr| pr.id == pid)
-            .is_some_and(|pr| pr.has_credential);
-        let pill_text = if has_cred {
-            format!("● {pname}")
+    let is_remote = s.snapshot.is_remote;
+    let host_label = if is_remote {
+        let h = if s.snapshot.remote_host.is_empty() {
+            "remote"
         } else {
-            pname.to_string()
+            s.snapshot.remote_host.as_str()
         };
-        preset_row = preset_row.child(
-            el().key(format!("agent-preset-{pid}"))
-                .px(8.0)
-                .py(3.0)
-                .radius(p.tokens.layout.radius_sm)
-                .fill(if active {
-                    p.accent.alpha(0.18)
-                } else {
-                    p.canvas
-                })
-                .border(1.0, if active { p.accent } else { p.border_subtle })
-                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                    s.select_cloud_preset(pid);
-                })
-                .child(text(pill_text).font(style_xs).color(if active {
-                    p.accent
-                } else if has_cred {
-                    p.safe
-                } else {
-                    p.fg_secondary
-                })),
+        let state_txt = if s.snapshot.connected {
+            "已连接"
+        } else {
+            "已断开"
+        };
+        format!("ssh:{h} · {state_txt}")
+    } else {
+        "本机".to_string()
+    };
+    let host_color = if is_remote {
+        if s.snapshot.connected {
+            c(p.tokens.colors.signal.remote)
+        } else {
+            p.danger
+        }
+    } else {
+        p.fg_secondary
+    };
+    let lease_writable = s.mode == AppMode::LiteSingleFile || s.snapshot.connected;
+
+    let mut composer_dock = col()
+        .key("agent-composer-box")
+        .w_full()
+        .px(32.0)
+        .py(14.0)
+        .gap(8.0);
+    if let Some(patch) = first_pending {
+        let high_risk = !patch.human_exec_trigger_warning.is_empty();
+        let strip_color = if high_risk { p.danger } else { p.advisor };
+        composer_dock = composer_dock.child(
+            row()
+                .key("agent-approval-strip")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(strip_color.alpha(0.12))
+                .border(1.0, strip_color.alpha(0.45))
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        if high_risk {
+                            "需审批 · 触发器写入"
+                        } else {
+                            "待审补丁"
+                        },
+                        patch.rel_path
+                    ))
+                    .font(style_xs)
+                    .color(strip_color)
+                    .truncate(),
+                )
+                .child(
+                    el().key("strip-review-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_strong)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.execute_command("agent.review_drawer", None);
+                        })
+                        .child(text("核查 Diff").font(style_xs).color(p.fg_primary)),
+                ),
         );
     }
 
-    let active_cred_hint = s
-        .agent_presets
-        .iter()
-        .find(|pr| pr.id == s.agent_provider)
-        .map_or_else(
-            || "未保存密钥（可填下方后保存默认）".to_string(),
-            |pr| {
-                if pr.has_credential {
-                    format!("密钥已就绪 ({})", pr.credential_source)
-                } else if pr.api_key_env.is_empty() {
-                    "未配置密钥".to_string()
-                } else {
-                    format!("未配置（或设环境变量 {}）", pr.api_key_env)
-                }
-            },
-        );
-
-    let mut composer_box =
+    let composer_card =
         col()
             .w_full()
-            .px(12.0)
-            .py(10.0)
-            .gap(8.0)
             .radius(p.tokens.layout.radius_md)
             .fill(p.panel)
             .border(1.0, p.border_strong)
             .child(
                 row()
+                    .key("composer-top-controls")
                     .w_full()
-                    .gap(6.0)
-                    .center_y()
+                    .px(12.0)
+                    .py(7.0)
                     .justify_between()
+                    .center_y()
                     .child(
                         row()
-                            .gap(6.0)
+                            .gap(10.0)
                             .center_y()
                             .child(
-                                el().key("agent-mode-toggle-btn")
-                                    .px(8.0)
-                                    .py(3.0)
+                                el().key("composer-host-pill")
+                                    .px(6.0)
+                                    .py(2.0)
                                     .radius(p.tokens.layout.radius_sm)
-                                    .fill(if is_execute {
-                                        p.accent.alpha(0.18)
-                                    } else {
-                                        p.advisor.alpha(0.18)
-                                    })
-                                    .border(1.0, if is_execute { p.accent } else { p.advisor })
                                     .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                        s.toggle_exec_mode();
-                                    })
-                                    .child(
-                                        text(if is_execute {
-                                            "执行模式 · 快照直写"
+                                        if s.snapshot.is_remote {
+                                            s.drawer_open = true;
+                                            s.drawer_tab = DrawerTab::Remote;
                                         } else {
-                                            "顾问模式 · 补丁待审"
-                                        })
-                                        .font(style_xs)
-                                        .color(if is_execute { p.accent } else { p.advisor }),
-                                    ),
-                            )
-                            .child(
-                                el().key("agent-role-cycle-btn")
-                                    .px(8.0)
-                                    .py(3.0)
-                                    .radius(p.tokens.layout.radius_sm)
-                                    .fill(p.elevated)
-                                    .border(1.0, p.border_subtle)
-                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                        s.cycle_agent_role();
+                                            s.open_settings(SettingsSection::Server);
+                                        }
                                     })
                                     .child(
-                                        text(format!("角色: {}", s.agent_role))
-                                            .font(style_xs)
-                                            .color(p.fg_primary),
+                                        row()
+                                            .gap(5.0)
+                                            .center_y()
+                                            .child(
+                                                el().w(6.0)
+                                                    .h(6.0)
+                                                    .radius(p.tokens.layout.radius_pill)
+                                                    .fill(host_color),
+                                            )
+                                            .child(
+                                                text(host_label).font(style_xs).color(host_color),
+                                            ),
                                     ),
                             )
                             .child(
-                                el().key("agent-egress-cycle-btn")
-                                    .px(8.0)
-                                    .py(3.0)
-                                    .radius(p.tokens.layout.radius_sm)
-                                    .fill(if s.agent_egress_mode == "local_only" {
-                                        p.safe.alpha(0.18)
-                                    } else {
-                                        p.advisor.alpha(0.18)
-                                    })
-                                    .border(
-                                        1.0,
-                                        if s.agent_egress_mode == "local_only" {
-                                            p.safe
-                                        } else {
-                                            p.advisor
-                                        },
-                                    )
-                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                        s.cycle_agent_egress();
-                                    })
-                                    .child(
-                                        text(format!("出境: {}", s.agent_egress_mode))
-                                            .font(style_xs)
-                                            .color(p.fg_primary),
-                                    ),
-                            )
-                            .child(
-                                text(format!("{} / {}", s.agent_provider, s.agent_model))
+                                text(format!("📁 {ws_name}"))
                                     .font(style_xs)
-                                    .color(p.fg_muted),
+                                    .color(p.fg_secondary),
                             ),
                     )
                     .child(
-                        el().key("agent-config-toggle-btn")
-                            .px(8.0)
-                            .py(3.0)
+                        el().key("composer-lease-pill")
+                            .px(7.0)
+                            .py(2.0)
                             .radius(p.tokens.layout.radius_sm)
-                            .fill(if s.agent_config_open {
-                                p.elevated
+                            .fill(if lease_writable {
+                                p.accent.alpha(0.12)
                             } else {
-                                p.canvas
-                            })
-                            .border(1.0, p.border_subtle)
-                            .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                s.agent_config_open = !s.agent_config_open;
+                                p.advisor.alpha(0.12)
                             })
                             .child(
-                                text(if s.agent_config_open {
-                                    "收起配置/密钥"
+                                text(if lease_writable {
+                                    "● 控制权: 可写"
                                 } else {
-                                    "配置/密钥"
+                                    "● 只读旁观"
                                 })
                                 .font(style_xs)
-                                .color(p.fg_secondary),
+                                .color(if lease_writable {
+                                    p.accent
+                                } else {
+                                    p.advisor
+                                }),
                             ),
                     ),
             )
-            .child(preset_row);
-
-    if s.agent_config_open {
-        composer_box = composer_box
-            .child(
-                row()
-                    .key("agent-config-panel-row1")
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        el().key("agent-model-box")
-                            .w(180.0)
-                            .h(26.0)
-                            .px(8.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.canvas)
-                            .border(1.0, p.border_subtle)
-                            .center_y()
-                            .child(
-                                text_input(&s.agent_model_input, style_xs)
-                                    .key("agent-model-input")
-                                    .label("模型名")
-                                    .color(p.fg_primary)
-                                    .on_edit(|s: &mut DesktopState| &mut s.agent_model_input),
-                            ),
-                    )
-                    .child(
-                        el().key("agent-base-url-box")
-                            .grow(1.0)
-                            .h(26.0)
-                            .px(8.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.canvas)
-                            .border(1.0, p.border_subtle)
-                            .center_y()
-                            .child(
-                                text_input(&s.agent_base_url_input, style_xs)
-                                    .key("agent-base-url-input")
-                                    .label("端点 Base URL")
-                                    .color(p.fg_secondary)
-                                    .on_edit(|s: &mut DesktopState| &mut s.agent_base_url_input),
-                            ),
-                    ),
-            )
-            .child(
-                row()
-                    .key("agent-config-panel-row2")
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        el().key("agent-api-key-box")
-                            .grow(1.0)
-                            .h(26.0)
-                            .px(8.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.canvas)
-                            .border(1.0, p.border_subtle)
-                            .center_y()
-                            .child(
-                                text_input(&s.agent_api_key_input, style_xs)
-                                    .key("agent-api-key-input")
-                                    .label("输入 API Key（保存写入 0600 凭据库）")
-                                    .color(p.fg_secondary)
-                                    .on_edit(|s: &mut DesktopState| &mut s.agent_api_key_input),
-                            ),
-                    )
-                    .child(text(active_cred_hint).font(style_xs).color(p.fg_muted))
-                    .child(
-                        el().key("agent-save-default-btn")
-                            .px(10.0)
-                            .py(5.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.safe)
-                            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                                s.blur_text_inputs(Some(tx));
-                                s.trigger_agent_provider_config(true);
-                            })
-                            .child(text("保存为默认").font(style_xs).color(p.canvas)),
-                    ),
-            );
-    }
-
-    composer_box = composer_box.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
+            .child(el().w_full().h(1.0).fill(p.border_subtle))
             .child(
                 el().key("agent-prompt-box")
-                    .grow(1.0)
-                    .h(34.0)
-                    .px(10.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.canvas)
-                    .border(1.0, p.border_strong)
-                    .center_y()
+                    .w_full()
+                    .min_h(52.0)
+                    .px(14.0)
+                    .py(10.0)
                     .child(
-                        text_input(&s.agent_prompt_input, style_sm)
+                        text_input(&s.agent_prompt_input, style_base)
                             .key("agent-prompt-input")
                             .label(if is_execute {
-                                "以执行模式发送指令，Enter 执行…"
+                                "以执行模式输入指令，Enter 发送…"
                             } else {
-                                "以顾问模式发送指令，Enter 执行…"
+                                "输入任何指令，Enter 发送…"
                             })
                             .color(p.fg_primary)
                             .on_edit(|s: &mut DesktopState| &mut s.agent_prompt_input),
                     ),
             )
-            .child(if s.agent_running {
-                el().key("agent-cancel-btn")
-                    .px(14.0)
-                    .py(7.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.danger)
-                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                        s.trigger_agent_cancel();
-                    })
-                    .child(text("停止").font(style_xs).color(p.canvas))
-            } else {
-                el().key("agent-send-btn")
-                    .px(14.0)
-                    .py(7.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.accent)
-                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                        s.blur_text_inputs(Some(tx));
-                        s.trigger_agent_run();
-                    })
-                    .child(text("发送").font(style_xs).color(p.canvas))
-            }),
-    );
+            .child(
+                row()
+                    .key("composer-bottom-controls")
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                el().key("composer-quick-plus")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.drawer_open = true;
+                                        s.drawer_tab = DrawerTab::Launcher;
+                                    })
+                                    .child(text("+").font(style_sm).color(p.fg_secondary)),
+                            )
+                            .child(
+                                el().key("agent-mode-toggle-btn")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.toggle_exec_mode();
+                                    })
+                                    .child(
+                                        text(if is_execute {
+                                            "执行 ▾"
+                                        } else {
+                                            "顾问 ▾"
+                                        })
+                                        .font(style_xs)
+                                        .color(if is_execute { p.accent } else { p.fg_secondary }),
+                                    ),
+                            )
+                            .child(
+                                el().key("agent-role-cycle-btn")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.cycle_agent_role();
+                                    })
+                                    .child(
+                                        text(format!("{} · {} ▾", s.agent_role, s.agent_model))
+                                            .font(style_xs)
+                                            .color(p.fg_secondary),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                el().key("agent-open-model-settings-btn")
+                                    .px(7.0)
+                                    .py(3.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                                        s.blur_text_inputs(Some(tx));
+                                        s.open_settings(SettingsSection::Providers);
+                                    })
+                                    .child(
+                                        text(format!(
+                                            "🛡 {} · {}",
+                                            s.agent_provider, s.agent_egress_mode
+                                        ))
+                                        .font(style_xs)
+                                        .color(p.safe),
+                                    ),
+                            )
+                            .child(if s.agent_running {
+                                el().key("agent-cancel-btn")
+                                    .w(28.0)
+                                    .h(28.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .fill(p.danger)
+                                    .center()
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.trigger_agent_cancel();
+                                    })
+                                    .child(text("■").font(style_xs).color(p.canvas))
+                            } else {
+                                el().key("agent-send-btn")
+                                    .w(28.0)
+                                    .h(28.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .fill(p.accent)
+                                    .center()
+                                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                                        s.blur_text_inputs(Some(tx));
+                                        s.trigger_agent_run();
+                                    })
+                                    .child(text("↑").font(style_sm).color(p.canvas))
+                            }),
+                    ),
+            );
 
-    let composer = col()
-        .key("agent-composer-box")
-        .w_full()
-        .px(24.0)
-        .py(12.0)
-        .child(composer_box);
+    composer_dock = composer_dock.child(composer_card);
 
     col()
         .key("center-stage")
@@ -3269,7 +4237,7 @@ fn build_center_agent(
         .fill(p.canvas)
         .child(header)
         .child(timeline)
-        .child(composer)
+        .child(composer_dock)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3294,17 +4262,21 @@ fn build_center_editor(
 
     if s.mode == AppMode::FullWorkspace {
         tab_strip = tab_strip.child(
-            el().key("back-to-agent-btn")
+            el().key("toggle-embedded-tree-btn")
                 .px(8.0)
                 .py(3.0)
                 .radius(p.tokens.layout.radius_sm)
-                .fill(p.elevated)
-                .border(1.0, p.accent.alpha(0.6))
+                .fill(if s.embedded_tree_open {
+                    p.elevated
+                } else {
+                    p.panel
+                })
+                .border(1.0, p.border_subtle)
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
-                    s.execute_command("agent.toggle_view", None);
+                    s.embedded_tree_open = !s.embedded_tree_open;
                 })
-                .child(text("Agent 顾问").font(style_xs).color(p.accent)),
+                .child(text("📁 目录树").font(style_xs).color(p.fg_secondary)),
         );
     }
 
@@ -3345,7 +4317,9 @@ fn build_center_editor(
                 .child(
                     el().key(format!("tab-close-{idx}"))
                         .label("关闭标签")
-                        .px(3.0)
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(p.tokens.layout.radius_sm)
                         .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
                             s.close_tab(idx);
                         })
@@ -4064,39 +5038,46 @@ fn build_editor_row(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_right_drawer(
     s: &DesktopState,
     p: &Palette,
     style_xs: TextStyle,
+    style_sm: TextStyle,
     style_sm_med: TextStyle,
+    style_base: TextStyle,
+    code_style: TextStyle,
 ) -> El {
     let mut drawer = col()
         .key("right-drawer")
         .w(s.drawer_width)
         .h_full()
-        .px(12.0)
-        .py(12.0)
-        .gap(10.0)
-        .fill(p.panel)
-        .border(1.0, p.border_subtle);
+        .fill(p.canvas);
 
     if s.mode == AppMode::FullWorkspace {
-        let mut tab_strip = row().key("drawer-tab-strip").w_full().gap(4.0).center_y();
+        let mut tab_strip = row()
+            .key("drawer-tab-strip")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .center_y()
+            .gap(4.0);
         for &tab_kind in DrawerTab::ALL {
             let active = s.drawer_tab == tab_kind;
             tab_strip = tab_strip.child(
                 el().key(format!("drawer-tab-{}", tab_kind.label()))
                     .label(tab_kind.label())
-                    .px(8.0)
+                    .px(10.0)
                     .py(4.0)
                     .radius(p.tokens.layout.radius_sm)
-                    .fill(if active { p.elevated } else { p.panel })
+                    .fill(if active { p.canvas } else { p.panel })
                     .border(1.0, if active { p.accent } else { p.border_subtle })
                     .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                         s.blur_text_inputs(Some(tx));
                         s.drawer_tab = tab_kind;
                         match tab_kind {
-                            DrawerTab::Overview => s.trigger_config_inspect(None),
+                            DrawerTab::Launcher => s.trigger_config_inspect(None),
+                            DrawerTab::Files => {}
                             DrawerTab::Review => s.trigger_agent_refresh(),
                             DrawerTab::Git => s.trigger_git_status(),
                             DrawerTab::Terminal => {
@@ -4124,32 +5105,136 @@ fn build_right_drawer(
                     })),
             );
         }
-        drawer = drawer.child(tab_strip);
 
-        match s.drawer_tab {
-            DrawerTab::Overview => {
-                drawer.child(build_drawer_overview(s, p, style_xs, style_sm_med))
-            }
-            DrawerTab::Review => drawer.child(build_drawer_review(s, p, style_xs, style_sm_med)),
-            DrawerTab::Search => drawer.child(build_drawer_search(s, p, style_xs, style_sm_med)),
-            DrawerTab::Git => drawer.child(build_drawer_git(s, p, style_xs, style_sm_med)),
-            DrawerTab::Terminal => {
-                drawer.child(build_drawer_terminal(s, p, style_xs, style_sm_med))
-            }
-            DrawerTab::Lsp => drawer.child(build_drawer_lsp(s, p, style_xs, style_sm_med)),
-            DrawerTab::Remote => drawer.child(build_drawer_remote(s, p, style_xs, style_sm_med)),
-            DrawerTab::Transfer => {
-                drawer.child(build_drawer_transfer(s, p, style_xs, style_sm_med))
-            }
-        }
+        let header = col()
+            .key("drawer-header")
+            .w_full()
+            .fill(p.panel)
+            .child(
+                row()
+                    .w_full()
+                    .h(p.tokens.layout.topbar_height)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .justify_between()
+                    .child(tab_strip)
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                el().key("drawer-plus-btn")
+                                    .px(6.0)
+                                    .py(3.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.drawer_tab = DrawerTab::Launcher;
+                                    })
+                                    .child(text("+").font(style_sm).color(p.fg_secondary)),
+                            )
+                            .child(
+                                el().key("drawer-width-btn")
+                                    .px(6.0)
+                                    .py(3.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                        s.toggle_drawer_width();
+                                    })
+                                    .child(text("↔").font(style_xs).color(p.fg_secondary)),
+                            )
+                            .child(
+                                el().key("drawer-close-btn")
+                                    .px(6.0)
+                                    .py(3.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                                        s.blur_text_inputs(Some(tx));
+                                        s.drawer_open = false;
+                                    })
+                                    .child(text("×").font(style_sm).color(p.fg_secondary)),
+                            ),
+                    ),
+            )
+            .child(el().w_full().h(1.0).fill(p.border_subtle));
+
+        drawer = drawer.child(header);
+
+        let inner = match s.drawer_tab {
+            DrawerTab::Launcher => build_drawer_launcher(s, p, style_xs, style_sm_med),
+            DrawerTab::Files => build_drawer_files(
+                s,
+                p,
+                style_xs,
+                style_sm,
+                style_sm_med,
+                style_base,
+                code_style,
+            ),
+            DrawerTab::Review => el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(12.0)
+                .child(build_drawer_review(s, p, style_xs, style_sm_med)),
+            DrawerTab::Search => el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(12.0)
+                .child(build_drawer_search(s, p, style_xs, style_sm_med)),
+            DrawerTab::Git => el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(12.0)
+                .child(build_drawer_git(s, p, style_xs, style_sm_med)),
+            DrawerTab::Terminal => el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(12.0)
+                .child(build_drawer_terminal(s, p, style_xs, style_sm_med)),
+            DrawerTab::Lsp => el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(12.0)
+                .child(build_drawer_lsp(s, p, style_xs, style_sm_med)),
+            DrawerTab::Remote => el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(12.0)
+                .child(build_drawer_remote(s, p, style_xs, style_sm_med)),
+            DrawerTab::Transfer => el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .py(12.0)
+                .child(build_drawer_transfer(s, p, style_xs, style_sm_med)),
+        };
+        drawer.child(inner)
     } else {
-        drawer = drawer.child(
-            text(t(s.locale, TextKey::DrawerTitleOutline))
-                .font(style_sm_med)
-                .color(p.fg_primary),
-        );
-        drawer = append_outline_and_module_cards(drawer, s, p, style_xs);
-        drawer
+        drawer = drawer
+            .px(12.0)
+            .py(12.0)
+            .gap(10.0)
+            .fill(p.panel)
+            .border(1.0, p.border_subtle)
+            .child(
+                text(t(s.locale, TextKey::DrawerTitleOutline))
+                    .font(style_sm_med)
+                    .color(p.fg_primary),
+            );
+        append_outline_and_module_cards(drawer, s, p, style_xs)
     }
 }
 
@@ -4209,145 +5294,288 @@ fn append_outline_and_module_cards(
     drawer
 }
 
-fn build_drawer_overview(
-    s: &DesktopState,
+fn build_drawer_launcher(
+    _s: &DesktopState,
     p: &Palette,
     style_xs: TextStyle,
     style_sm_med: TextStyle,
 ) -> El {
+    let cards: &[(DrawerTab, &str, &str, &str, &str)] = &[
+        (
+            DrawerTab::Files,
+            "launcher-files",
+            "打开文件与目录树",
+            "可折叠目录树 · Filter files · crop::Rope 编辑",
+            "⌃⌘P",
+        ),
+        (
+            DrawerTab::Review,
+            "launcher-review",
+            "Diff 与高危审批",
+            "补丁队列 · 触发器警示与 HMAC 审批",
+            "⌃⌘R",
+        ),
+        (
+            DrawerTab::Remote,
+            "launcher-ssh",
+            "SSH 连接与保活终端",
+            "单隧道 UDS 0600 · ProxyJump · 断线保活 PTY",
+            "⌃⌥T",
+        ),
+        (
+            DrawerTab::Transfer,
+            "launcher-sftp",
+            "远程文件树传输 (SFTP)",
+            "双栏目录树 · 分片续传 · SHA-256 原子校验",
+            "⌃⌥F",
+        ),
+        (
+            DrawerTab::Search,
+            "launcher-search",
+            "全文检索 (ripgrep)",
+            "工作区高速全文搜索与跳转",
+            "⌃⌘F",
+        ),
+    ];
+
     let mut panel = col()
-        .key("drawer-overview")
+        .key("drawer-launcher")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .px(20.0)
+        .py(22.0)
         .gap(8.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .child(
-            text(t(s.locale, TextKey::DrawerTitleInfo))
-                .font(style_sm_med)
-                .color(p.fg_primary),
-        )
-        .child(
-            col()
-                .key("server-info-card")
+        });
+
+    for &(tab, key, title, sub, kbd) in cards {
+        panel = panel.child(
+            el().key(key)
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(4.0)
-                .radius(p.tokens.layout.radius_sm)
-                .fill(p.elevated)
+                .px(14.0)
+                .py(12.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
                 .border(1.0, p.border_subtle)
-                .child(
-                    text(format!(
-                        "{} · PID {}",
-                        s.snapshot.status_label,
-                        s.snapshot
-                            .server_pid
-                            .map_or_else(|| "-".to_string(), |pid| pid.to_string())
-                    ))
-                    .font(style_xs)
-                    .color(p.fg_secondary),
-                )
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.drawer_tab = tab;
+                    if tab == DrawerTab::Review {
+                        s.trigger_agent_refresh();
+                    } else if tab == DrawerTab::Remote {
+                        s.trigger_port_forward_list();
+                    } else if tab == DrawerTab::Transfer {
+                        s.trigger_remote_fs_list(s.remote_cur_dir.clone());
+                    }
+                })
                 .child(
                     row()
-                        .key("server-rtt-row")
                         .w_full()
                         .justify_between()
                         .center_y()
                         .child(
-                            text(format!(
-                                "RTT {}",
-                                s.snapshot
-                                    .last_ping_rtt_ms
-                                    .map_or_else(|| "-".to_string(), |ms| format!("{ms:.2}ms"))
-                            ))
-                            .font(style_xs)
-                            .color(p.fg_muted),
+                            col()
+                                .gap(2.0)
+                                .child(text(title).font(style_sm_med).color(p.fg_primary))
+                                .child(text(sub).font(style_xs).color(p.fg_muted)),
                         )
                         .child(
-                            el().key("ping-probe-btn")
-                                .label("Ping")
-                                .px(8.0)
-                                .py(3.0)
+                            el().px(6.0)
+                                .py(2.0)
                                 .radius(p.tokens.layout.radius_sm)
-                                .fill(p.accent)
-                                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                                    if let Some(client) = &s.client {
-                                        s.pending_ping = true;
-                                        client.request_ping();
-                                        tx.wake_after(Duration::from_millis(20));
-                                    }
-                                })
-                                .child(text("Ping").font(style_xs).color(p.canvas)),
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .child(text(kbd).font(style_xs).color(p.fg_muted)),
                         ),
                 ),
         );
+    }
 
-    let (trusted, bs, pm, src_summary) = if let Some(cfg) = &s.config_inspect {
-        (
-            cfg.trusted,
-            cfg.allow_build_scripts,
-            cfg.allow_proc_macros,
-            if cfg.sources.is_empty() {
-                "内置默认 (未加载外部覆盖)".to_string()
-            } else {
-                cfg.sources.join(" | ")
-            },
-        )
-    } else {
-        (false, false, false, "待同步三级配置…".to_string())
-    };
-    panel = panel.child(
-        col()
-            .key("config-trust-card")
+    panel.child(
+        row()
             .w_full()
-            .px(10.0)
-            .py(8.0)
-            .gap(6.0)
-            .radius(p.tokens.layout.radius_sm)
-            .fill(p.elevated)
-            .border(1.0, if trusted { p.safe } else { p.advisor })
+            .gap(8.0)
+            .py(4.0)
             .child(
-                text(format!(
-                    "三级配置 · 工作区信任: {} (buildScripts={}, procMacro={})",
-                    if trusted {
-                        "已信任"
-                    } else {
-                        "未信任(安全默认)"
-                    },
-                    bs,
-                    pm
-                ))
-                .font(style_xs)
-                .color(p.fg_primary),
-            )
-            .child(text(src_summary).font(style_xs).color(p.fg_muted))
-            .child(
-                el().key("toggle-trust-btn")
-                    .label("切换工作区信任")
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.canvas)
-                    .border(1.0, p.border_strong)
-                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                        let next = !trusted;
-                        s.trigger_config_inspect(Some((next, next, next)));
+                el().key("launcher-git")
+                    .grow(1.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(p.tokens.layout.radius_md)
+                    .fill(p.panel)
+                    .border(1.0, p.border_subtle)
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.drawer_tab = DrawerTab::Git;
+                        s.trigger_git_status();
                     })
-                    .child(
-                        text(if trusted {
-                            "撤销工作区信任"
-                        } else {
-                            "信任此工作区 (开放宏/构建脚本)"
-                        })
-                        .font(style_xs)
-                        .color(p.fg_primary),
-                    ),
+                    .child(text("Git 状态与提交").font(style_xs).color(p.fg_secondary)),
+            )
+            .child(
+                el().key("launcher-lsp")
+                    .grow(1.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(p.tokens.layout.radius_md)
+                    .fill(p.panel)
+                    .border(1.0, p.border_subtle)
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.drawer_tab = DrawerTab::Lsp;
+                        s.trigger_lsp_query("diagnostics", String::new());
+                    })
+                    .child(text("LSP 诊断与符号").font(style_xs).color(p.fg_secondary)),
+            )
+            .child(
+                el().key("launcher-terminal")
+                    .grow(1.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(p.tokens.layout.radius_md)
+                    .fill(p.panel)
+                    .border(1.0, p.border_subtle)
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.drawer_tab = DrawerTab::Terminal;
+                        if !s.pty_attached {
+                            s.trigger_pty_open_or_reattach(s.pty_session_id.unwrap_or(0));
+                        }
+                    })
+                    .child(text("持久化终端").font(style_xs).color(p.fg_secondary)),
             ),
-    );
-    append_outline_and_module_cards(panel, s, p, style_xs)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_drawer_files(
+    s: &DesktopState,
+    p: &Palette,
+    style_xs: TextStyle,
+    style_sm: TextStyle,
+    style_sm_med: TextStyle,
+    style_base: TextStyle,
+    code_style: TextStyle,
+) -> El {
+    let mut split = row()
+        .key("drawer-files-split")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+
+    if s.embedded_tree_open {
+        let filter_q = s.tree_filter_input.text.trim().to_ascii_lowercase();
+        let mut tree_list = col()
+            .key("embedded-tree-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(6.0)
+            .py(4.0)
+            .gap(2.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+
+        if let Some(tree) = &s.workspace_tree {
+            for (idx, row_item) in tree.visible_rows().iter().take(250).enumerate() {
+                if !filter_q.is_empty()
+                    && !row_item.is_dir
+                    && !row_item.name.to_ascii_lowercase().contains(&filter_q)
+                {
+                    continue;
+                }
+                let indent = (row_item.depth as f32) * 10.0 + 8.0;
+                let prefix = if row_item.is_dir {
+                    if row_item.expanded { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                };
+                let path = row_item.path.clone();
+                let is_dir = row_item.is_dir;
+                let is_active = s
+                    .active_tab_ref()
+                    .is_some_and(|tab| tab.path == row_item.path);
+                tree_list = tree_list.child(
+                    el().key(format!("tree-row-{idx}"))
+                        .label(row_item.name.clone())
+                        .w_full()
+                        .px(indent)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if is_active {
+                            p.accent.alpha(0.14)
+                        } else {
+                            p.panel
+                        })
+                        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            if is_dir {
+                                if let Some(tree) = &mut s.workspace_tree {
+                                    let _ = tree.toggle_dir(&path);
+                                }
+                            } else {
+                                s.open_file(&path);
+                            }
+                        })
+                        .child(
+                            text(format!("{prefix}{}", row_item.name))
+                                .font(style_sm)
+                                .color(if is_active {
+                                    p.fg_primary
+                                } else {
+                                    p.fg_secondary
+                                })
+                                .truncate(),
+                        ),
+                );
+            }
+        }
+
+        let tree_pane = col()
+            .key("embedded-tree")
+            .w(196.0)
+            .h_full()
+            .fill(p.panel)
+            .child(
+                el().px(8.0).py(8.0).child(
+                    el().w_full()
+                        .h(26.0)
+                        .px(8.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.tree_filter_input, style_xs)
+                                .key("tree-filter-input")
+                                .label("Filter files...")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.tree_filter_input),
+                        ),
+                ),
+            )
+            .child(el().w_full().h(1.0).fill(p.border_subtle))
+            .child(tree_list);
+
+        split = split
+            .child(tree_pane)
+            .child(el().w(1.0).h_full().fill(p.border_subtle));
+    }
+
+    split.child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(build_center_editor(
+                s,
+                p,
+                style_xs,
+                style_sm,
+                style_sm_med,
+                style_base,
+                code_style,
+            )),
+    )
 }
 
 fn build_drawer_review(
@@ -6826,17 +8054,40 @@ mod tests {
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
         rt.frame(1.0 / 60.0);
 
-        // 测试 M4b-1 左侧会话/文件切换、执行模式、云端服务商预设、配置面板、Markdown 回复与折叠工具卡
-        assert_eq!(rt.state.left_rail_tab, LeftRailTab::Sessions);
-        rt.state.left_rail_tab = LeftRailTab::Files;
+        // 测试严格对齐 ui-prototype.html 的工作台抽屉（快捷入口 / 文件+目录树）及全窗双栏设置页全分类渲染
+        rt.state.drawer_tab = DrawerTab::Launcher;
         rt.frame(1.0 / 60.0);
-        rt.state.left_rail_tab = LeftRailTab::Sessions;
+        rt.state.drawer_tab = DrawerTab::Files;
+        assert!(rt.state.embedded_tree_open);
+        rt.frame(1.0 / 60.0);
+        rt.state.embedded_tree_open = false;
+        rt.frame(1.0 / 60.0);
+        rt.state.toggle_drawer_width();
+        rt.frame(1.0 / 60.0);
+
         rt.state.toggle_exec_mode();
         assert_eq!(rt.state.agent_exec_mode, "execute");
         rt.state.select_cloud_preset("anthropic");
         assert_eq!(rt.state.agent_provider, "anthropic");
         assert_eq!(rt.state.agent_egress_mode, "cloud_direct");
-        rt.state.agent_config_open = true;
+
+        rt.state.open_settings(SettingsSection::Preferences);
+        assert!(rt.state.settings_open);
+        for &sec in SettingsSection::ALL {
+            rt.state.settings_section = sec;
+            rt.frame(1.0 / 60.0);
+        }
+        rt.state.execute_command("agent.toggle_view", None);
+        assert!(!rt.state.settings_open);
+        assert_eq!(rt.state.center_mode, CenterMode::Agent);
+
+        rt.state.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "user".to_string(),
+            body: "检查当前改动".to_string(),
+            reasoning: String::new(),
+            meta: String::new(),
+            tool_cards: Vec::new(),
+        });
         rt.state.agent_timeline.push(AgentTimelineEntry {
             role_tag: "implementer".to_string(),
             body: "## 标题\n\n```rust\nfn demo() {}\n```\n".to_string(),
