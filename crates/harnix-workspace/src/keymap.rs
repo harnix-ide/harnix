@@ -27,6 +27,7 @@ pub enum KeyCode {
     End,
     PageUp,
     PageDown,
+    F12,
 }
 
 /// 单个快捷键和弦。
@@ -101,6 +102,34 @@ impl Keymap {
         map.insert(
             KeyChord::new(true, false, false, KeyCode::Char('l')),
             "view.toggle_locale",
+        );
+        map.insert(
+            KeyChord::new(true, true, false, KeyCode::Char('f')),
+            "search.global",
+        );
+        map.insert(
+            KeyChord::new(true, true, false, KeyCode::Char('o')),
+            "search.workspace_symbol",
+        );
+        map.insert(
+            KeyChord::new(false, false, false, KeyCode::F12),
+            "lsp.goto_definition",
+        );
+        map.insert(
+            KeyChord::new(false, true, false, KeyCode::F12),
+            "lsp.references",
+        );
+        map.insert(
+            KeyChord::new(true, true, false, KeyCode::Char('g')),
+            "git.panel",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('`')),
+            "terminal.toggle",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char(',')),
+            "config.inspect",
         );
         Self { bindings: map }
     }

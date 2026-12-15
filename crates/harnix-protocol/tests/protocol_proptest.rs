@@ -1,9 +1,10 @@
 //! 协议编解码单元测试、端到端双工测试与 `proptest` 不变量测试（FR-A15）。
 
 use harnix_protocol::{
-    CancelReq, ControlEnvelope, EndpointKind, ErrorResp, HelloReq, HelloResp, MAX_FRAME_BYTES,
-    MuxClient, PingReq, PongResp, RuntimeInfo, ServerInfoReq, ServerInfoResp, StreamHeader,
-    StreamKind, constant_time_eq, control_envelope, decode_frame, encode_frame, negotiate_version,
+    CancelReq, ConfigInspectReq, ControlEnvelope, EndpointKind, ErrorResp, GitDiffReq, HelloReq,
+    HelloResp, LspQueryReq, MAX_FRAME_BYTES, MuxClient, PingReq, PongResp, PtyFrame, PtyOpenReq,
+    PtyResize, RuntimeInfo, SearchReq, ServerInfoReq, ServerInfoResp, StreamHeader, StreamKind,
+    constant_time_eq, control_envelope, decode_frame, encode_frame, negotiate_version, pty_frame,
     read_frame, read_runtime_info, serve_connection, write_frame, write_runtime_info_atomic,
 };
 use proptest::prelude::*;
@@ -275,4 +276,81 @@ async fn mux_duplex_hello_and_ping_round_trip() {
         .await
         .expect("join server")
         .expect("server clean");
+}
+
+#[test]
+fn m2_protocol_messages_round_trip() {
+    let envelopes = vec![
+        ControlEnvelope {
+            id: 100,
+            payload: Some(control_envelope::Payload::SearchReq(SearchReq {
+                workspace_root: "/ws".into(),
+                query: "fn main".into(),
+                regex: false,
+                case_sensitive: true,
+                respect_gitignore: true,
+                file_glob: "*.rs".into(),
+                max_results: 200,
+            })),
+        },
+        ControlEnvelope {
+            id: 101,
+            payload: Some(control_envelope::Payload::GitDiffReq(GitDiffReq {
+                workspace_root: "/ws".into(),
+                path: "src/lib.rs".into(),
+                staged: false,
+            })),
+        },
+        ControlEnvelope {
+            id: 102,
+            payload: Some(control_envelope::Payload::LspQueryReq(LspQueryReq {
+                workspace_root: "/ws".into(),
+                language: "rust".into(),
+                kind: "definition".into(),
+                file_path: "src/main.rs".into(),
+                line: 10,
+                col_utf16: 4,
+                query: String::new(),
+            })),
+        },
+        ControlEnvelope {
+            id: 103,
+            payload: Some(control_envelope::Payload::ConfigInspectReq(
+                ConfigInspectReq {
+                    workspace_root: "/ws".into(),
+                    set_trust: true,
+                    trusted: true,
+                    allow_build_scripts: false,
+                    allow_proc_macros: false,
+                },
+            )),
+        },
+    ];
+    for env in envelopes {
+        let mut buf = Vec::new();
+        encode_frame(&env, &mut buf).expect("encode envelope");
+        let decoded: ControlEnvelope = decode_frame(&buf).expect("decode envelope");
+        assert_eq!(decoded, env);
+    }
+
+    let open = PtyOpenReq {
+        session_id: 0,
+        workspace_root: "/ws".into(),
+        cols: 120,
+        rows: 36,
+        shell: String::new(),
+    };
+    let mut buf = Vec::new();
+    encode_frame(&open, &mut buf).expect("encode PtyOpenReq");
+    assert_eq!(decode_frame::<PtyOpenReq>(&buf).expect("decode"), open);
+
+    let frame = PtyFrame {
+        payload: Some(pty_frame::Payload::Resize(PtyResize {
+            cols: 100,
+            rows: 30,
+        })),
+    };
+    buf.clear();
+    encode_frame(&frame, &mut buf).expect("encode PtyFrame");
+    assert_eq!(decode_frame::<PtyFrame>(&buf).expect("decode"), frame);
 }

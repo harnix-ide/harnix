@@ -7,9 +7,15 @@ pub mod runtime_info;
 
 pub use framing::{MAX_FRAME_BYTES, decode_frame, encode_frame, read_frame, write_frame};
 pub use messages::{
-    CancelReq, ControlEnvelope, ErrorResp, HelloReq, HelloResp, PROTOCOL_VERSION_MAX,
-    PROTOCOL_VERSION_MIN, PingReq, PongResp, ServerInfoReq, ServerInfoResp, StreamHeader,
-    StreamKind, constant_time_eq, control_envelope, negotiate_version,
+    CancelReq, ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope,
+    ErrorResp, GitActionReq, GitActionResp, GitCommitSummary, GitDiffHunk, GitDiffLine, GitDiffReq,
+    GitDiffResp, GitFileDiff, GitStatusEntry, GitStatusReq, GitStatusResp, HelloReq, HelloResp,
+    LspDiagnostic, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspLocation,
+    LspQueryReq, LspQueryResp, LspSymbol, LspTextEdit, PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN,
+    PingReq, PongResp, PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq,
+    PtyOpenResp, PtyResize, PtySessionInfo, SearchMatch, SearchReq, SearchResp, ServerInfoReq,
+    ServerInfoResp, StreamHeader, StreamKind, constant_time_eq, control_envelope,
+    negotiate_version, pty_frame,
 };
 pub use mux::{MuxClient, MuxStream, serve_connection, yamux_config};
 pub use runtime_info::{

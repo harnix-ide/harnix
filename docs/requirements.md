@@ -2,7 +2,7 @@
 
 Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无头服务端加几个瘦客户端。原来的单文件（v0.32）已经按模块拆开，本页只做目录和对照，正文不在这里。
 
-当前状态：工作区已有 7 个正式 crate（`harnix-core`、`harnix-theme`、`harnix-protocol`、`harnix-editor`、`harnix-workspace`、`harnixd`、`harnix-desktop`），已完成 M-1a（已签批 ADR 0001）、M0 最小联调闭环、M-1b 沙箱预研（已签批 ADR 0002），以及 M1 编辑器内核、轻量单文件与完整工作台在 macOS 上的核心验收（Windows/Linux 与日韩输入法真机矩阵待跨平台补测），下一步按序推进 M2；远程仓库已建在 https://github.com/harnix-ide/harnix（2026-12-13 创建并推送，待办完成情况见 `docs/design/security-and-ops.md` 的 6.2 节）。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。当前总规格基线为 **v0.37**（已完成独立架构审核后的纠偏与简化）。
+当前状态：工作区已有 7 个正式 crate（`harnix-core`、`harnix-theme`、`harnix-protocol`、`harnix-editor`、`harnix-workspace`、`harnixd`、`harnix-desktop`），已完成 M-1a（已签批 ADR 0001）、M0 最小联调闭环、M-1b 沙箱预研（已签批 ADR 0002）、M1 核心验收（Windows/Linux 与日韩输入法真机矩阵待跨平台补测）以及 M2 开发基础能力（工作区隔离 LSP 与 D65 门控、Git、持久化 PTY、ripgrep 全文检索、GFM 渲染与三级配置体系），下一步按序推进 M2.5 内部自用与 M3 远程化；远程仓库已建在 https://github.com/harnix-ide/harnix（2026-12-13 创建并推送，待办完成情况见 `docs/design/security-and-ops.md` 的 6.2 节）。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。当前总规格基线为 **v0.37**（已完成独立架构审核后的纠偏与简化）。
 
 ## 文档地图
 

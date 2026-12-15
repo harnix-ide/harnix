@@ -1,0 +1,973 @@
+//! M2 端到端集成测试：校验 ripgrep (NFR-P11)、Git 全流程与冲突 Diff、PTY 保活与 OSC 52 过滤、LSP 隔离/D65/崩溃重启及真实 rust-analyzer (NFR-P6)。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use harnix_protocol::{
+    ConfigInspectReq, ControlEnvelope, EndpointKind, GitActionReq, GitDiffReq, GitStatusReq,
+    LspDocSyncReq, LspEnsureReq, LspQueryReq, MuxClient, MuxStream, PtyFrame, PtyKillReq,
+    PtyListReq, PtyOpenReq, PtyOpenResp, RuntimeInfo, SearchReq, StreamKind, TOKEN_FILENAME,
+    control_envelope, pty_frame, read_frame, write_frame,
+};
+use harnixd::{DaemonConfig, run_daemon_until};
+
+fn unique_test_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() % 1_000_000_000)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    base.join(format!("hx-m2-{label}-{}-{nanos}", std::process::id()))
+}
+
+struct DirCleanup(PathBuf);
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn spawn_test_daemon(
+    runtime_dir: &Path,
+) -> (
+    MuxClient,
+    MuxStream,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let rt_clone = runtime_dir.to_path_buf();
+    let server = tokio::spawn(async move {
+        run_daemon_until(
+            DaemonConfig {
+                runtime_dir: rt_clone,
+                exit_with_clients: false,
+            },
+            Some(ready_tx),
+            Some(shutdown_rx),
+        )
+        .await
+    });
+
+    let info: RuntimeInfo = ready_rx.await.expect("daemon ready");
+    let token = fs::read_to_string(runtime_dir.join(TOKEN_FILENAME))
+        .expect("token file")
+        .trim()
+        .to_string();
+
+    let mux = match info.endpoint_kind {
+        EndpointKind::UnixSocket => {
+            #[cfg(unix)]
+            {
+                let stream = tokio::net::UnixStream::connect(&info.endpoint)
+                    .await
+                    .expect("connect uds");
+                MuxClient::connect(stream)
+            }
+            #[cfg(not(unix))]
+            panic!("unix socket unsupported");
+        }
+        EndpointKind::TcpLoopback => {
+            let stream = tokio::net::TcpStream::connect(&info.endpoint)
+                .await
+                .expect("connect tcp");
+            MuxClient::connect(stream)
+        }
+    };
+
+    let (ctrl, hello) = mux
+        .open_control_and_hello("m2-test-client", "0.1.0", &token)
+        .await
+        .expect("hello succeeds");
+    assert!(hello.accepted);
+    (mux, ctrl, shutdown_tx, server)
+}
+
+async fn rpc(
+    ctrl: &mut MuxStream,
+    id: &mut u64,
+    payload: control_envelope::Payload,
+) -> control_envelope::Payload {
+    *id += 1;
+    let mut wbuf = Vec::new();
+    let mut rbuf = Vec::new();
+    write_frame(
+        ctrl,
+        &ControlEnvelope {
+            id: *id,
+            payload: Some(payload),
+        },
+        &mut wbuf,
+    )
+    .await
+    .expect("write rpc");
+    let resp: ControlEnvelope = read_frame(ctrl, &mut rbuf)
+        .await
+        .expect("read rpc")
+        .expect("rpc envelope");
+    resp.payload.expect("payload")
+}
+
+fn percentile_ms(samples: &mut [f64], pct: f64) -> f64 {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let idx = (((samples.len() as f64) * pct).ceil() as usize)
+        .saturating_sub(1)
+        .min(samples.len().saturating_sub(1));
+    samples[idx]
+}
+
+#[tokio::test]
+async fn ripgrep_search_and_nfr_p11_100k_lines() {
+    let rt_dir = unique_test_dir("rg-rt");
+    let ws_dir = unique_test_dir("rg-ws");
+    let _c1 = DirCleanup(rt_dir.clone());
+    let _c2 = DirCleanup(ws_dir.clone());
+    fs::create_dir_all(&ws_dir).expect("ws dir");
+
+    // 创建包含 .gitignore 与多字节 UTF-16 列测试文件
+    fs::write(ws_dir.join(".gitignore"), "ignored_dir/\n").expect("gitignore");
+    fs::create_dir_all(ws_dir.join("ignored_dir")).expect("ignored dir");
+    fs::write(
+        ws_dir.join("ignored_dir/secret.rs"),
+        "fn target_needle() {}\n",
+    )
+    .expect("ignored file");
+    fs::write(
+        ws_dir.join("utf16.rs"),
+        "fn demo() {\n    // 你好 target_needle\n}\n",
+    )
+    .expect("utf16 file");
+
+    // 构造 10 个文件共 10 万行（每文件 1 万行）以实测 NFR-P11
+    for f in 0..10 {
+        let mut content = String::with_capacity(320_000);
+        for ln in 0..10_000 {
+            if f == 7 && ln == 4321 {
+                content.push_str("let needle_hit_100k = 42;\n");
+            } else {
+                content.push_str("let filler_symbol_line = 12345;\n");
+            }
+        }
+        fs::write(ws_dir.join(format!("chunk_{f}.rs")), content).expect("write 100k chunk");
+    }
+
+    let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
+    let mut id = 0u64;
+
+    // 1. 验证 .gitignore 生效 + UTF-16 列号准确
+    let resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::SearchReq(SearchReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            query: "target_needle".into(),
+            regex: false,
+            case_sensitive: true,
+            respect_gitignore: true,
+            file_glob: "*.rs".into(),
+            max_results: 50,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::SearchResp(r) => r,
+        other => panic!("unexpected search reply: {other:?}"),
+    };
+    assert_eq!(resp.matches.len(), 1);
+    assert_eq!(resp.matches[0].file, "utf16.rs");
+    assert_eq!(resp.matches[0].line, 1);
+    // "    // 你好 " 为 10 个 UTF-16 码元
+    assert_eq!(resp.matches[0].col_utf16, 10);
+
+    // 2. 连测 10 次 10 万行全文检索，验收 NFR-P11 (P95 < 1000ms)
+    let mut samples = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        let r = match rpc(
+            &mut ctrl,
+            &mut id,
+            control_envelope::Payload::SearchReq(SearchReq {
+                workspace_root: ws_dir.to_string_lossy().into_owned(),
+                query: "needle_hit_[0-9]+k".into(),
+                regex: true,
+                case_sensitive: true,
+                respect_gitignore: true,
+                file_glob: String::new(),
+                max_results: 50,
+            }),
+        )
+        .await
+        {
+            control_envelope::Payload::SearchResp(r) => r,
+            other => panic!("unexpected 100k search reply: {other:?}"),
+        };
+        assert_eq!(r.matches.len(), 1);
+        assert_eq!(r.matches[0].file, "chunk_7.rs");
+        assert_eq!(r.matches[0].line, 4321);
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let p50 = percentile_ms(&mut samples.clone(), 0.50);
+    let p95 = percentile_ms(&mut samples, 0.95);
+    println!("NFR_P11_RIPGREP_100K p50_ms={p50:.2} p95_ms={p95:.2}");
+    assert!(p95 < 1000.0, "NFR-P11 P95 exceeded 1000ms: {p95:.2}ms");
+
+    drop(ctrl);
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn git_full_cycle_and_conflict_diff_engine() {
+    let rt_dir = unique_test_dir("git-rt");
+    let ws_dir = unique_test_dir("git-ws");
+    let _c1 = DirCleanup(rt_dir.clone());
+    let _c2 = DirCleanup(ws_dir.clone());
+    fs::create_dir_all(&ws_dir).expect("ws");
+
+    assert!(
+        Command::new("git")
+            .arg("init")
+            .current_dir(&ws_dir)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.name", "Harnix Test"])
+            .current_dir(&ws_dir)
+            .status()
+            .expect("git cfg")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.email", "test@harnix.local"])
+            .current_dir(&ws_dir)
+            .status()
+            .expect("git email")
+            .success()
+    );
+
+    fs::write(ws_dir.join("main.rs"), "fn main() {}\n").expect("write");
+
+    let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
+    let mut id = 0u64;
+
+    // status -> untracked
+    let st = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::GitStatusReq(GitStatusReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::GitStatusResp(r) => r,
+        other => panic!("unexpected status: {other:?}"),
+    };
+    assert!(st.is_repo);
+    assert!(st.entries.iter().any(|e| e.path == "main.rs"));
+
+    // stage + commit
+    let stage_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::GitActionReq(GitActionReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            action: "stage".into(),
+            paths: vec!["main.rs".into()],
+            arg: String::new(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::GitActionResp(r) => r,
+        other => panic!("stage reply: {other:?}"),
+    };
+    assert!(stage_resp.ok, "{}", stage_resp.message);
+
+    let commit_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::GitActionReq(GitActionReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            action: "commit".into(),
+            paths: Vec::new(),
+            arg: "initial commit".into(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::GitActionResp(r) => r,
+        other => panic!("commit reply: {other:?}"),
+    };
+    assert!(commit_resp.ok, "{}", commit_resp.message);
+
+    // 写入含冲突标记的修改，验证结构化 Diff 引擎与冲突检测 (FR-D3)
+    fs::write(
+        ws_dir.join("main.rs"),
+        "<<<<<<< HEAD\nfn main() { println!(\"a\"); }\n=======\nfn main() { println!(\"b\"); }\n>>>>>>> feat\n",
+    )
+    .expect("conflict write");
+
+    let diff_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::GitDiffReq(GitDiffReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            path: "main.rs".into(),
+            staged: false,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::GitDiffResp(r) => r,
+        other => panic!("diff reply: {other:?}"),
+    };
+    assert_eq!(diff_resp.files.len(), 1);
+    assert!(diff_resp.files[0].has_conflicts);
+    assert!(
+        diff_resp.files[0].hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == "conflict")
+    );
+
+    // stash push / pop + log + branch_create
+    let stash_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::GitActionReq(GitActionReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            action: "stash_push".into(),
+            paths: Vec::new(),
+            arg: "wip".into(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::GitActionResp(r) => r,
+        other => panic!("stash: {other:?}"),
+    };
+    assert!(stash_resp.ok, "{}", stash_resp.message);
+
+    let log_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::GitActionReq(GitActionReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            action: "log".into(),
+            paths: Vec::new(),
+            arg: String::new(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::GitActionResp(r) => r,
+        other => panic!("log: {other:?}"),
+    };
+    assert_eq!(log_resp.commits.len(), 1);
+    assert_eq!(log_resp.commits[0].summary, "initial commit");
+
+    drop(ctrl);
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn pty_persists_across_detach_and_filters_osc52() {
+    let rt_dir = unique_test_dir("pty-rt");
+    let ws_dir = unique_test_dir("pty-ws");
+    let _c1 = DirCleanup(rt_dir.clone());
+    let _c2 = DirCleanup(ws_dir.clone());
+    fs::create_dir_all(&ws_dir).expect("ws");
+
+    let (mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
+    let mut id = 0u64;
+
+    // 默认 allow_osc52 = false
+    let mut pty_stream = mux
+        .open_stream(StreamKind::Pty, 0)
+        .await
+        .expect("pty stream");
+    let mut wbuf = Vec::new();
+    let mut rbuf = Vec::new();
+    write_frame(
+        &mut pty_stream,
+        &PtyOpenReq {
+            session_id: 0,
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            shell: "/bin/sh".into(),
+        },
+        &mut wbuf,
+    )
+    .await
+    .expect("pty open req");
+    let open_resp: PtyOpenResp = read_frame(&mut pty_stream, &mut rbuf)
+        .await
+        .expect("read open")
+        .expect("open resp");
+    assert!(open_resp.accepted);
+    assert!(!open_resp.allow_osc52);
+    let sid = open_resp.session_id;
+
+    // 发送包含 OSC 52 剪切板外带转义的命令（拆字拼接避免 PTY 行回显干扰检测）
+    let cmd = "printf 'SAFE_ONE%b%s%bSAFE_TWO\\n' '\\033]52;c;' \"c2VjcmV0\"'_exfil' '\\007'\n";
+    write_frame(
+        &mut pty_stream,
+        &PtyFrame {
+            payload: Some(pty_frame::Payload::Input(cmd.as_bytes().to_vec())),
+        },
+        &mut wbuf,
+    )
+    .await
+    .expect("send input");
+
+    let mut collected = String::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !collected.contains("SAFE_ONESAFE_TWO") {
+        if let Ok(Ok(Some(frame))) = tokio::time::timeout(
+            Duration::from_millis(300),
+            read_frame::<_, PtyFrame>(&mut pty_stream, &mut rbuf),
+        )
+        .await
+            && let Some(pty_frame::Payload::Output(bytes)) = frame.payload
+        {
+            collected.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(collected.contains("SAFE_ONESAFE_TWO"), "got: {collected}");
+    assert!(
+        !collected.contains("c2VjcmV0_exfil") && !collected.contains("\x1b]52;"),
+        "OSC 52 leaked: {collected:?}"
+    );
+
+    // 主动断开 PTY 流（仅 detach，不杀进程）
+    write_frame(
+        &mut pty_stream,
+        &PtyFrame {
+            payload: Some(pty_frame::Payload::Detach(true)),
+        },
+        &mut wbuf,
+    )
+    .await
+    .expect("detach");
+    drop(pty_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 控制面确认 PTY 仍存活
+    let list_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::PtyListReq(PtyListReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::PtyListResp(r) => r,
+        other => panic!("pty list: {other:?}"),
+    };
+    assert_eq!(list_resp.sessions.len(), 1);
+    assert_eq!(list_resp.sessions[0].session_id, sid);
+    assert!(list_resp.sessions[0].alive);
+
+    // 以同一 session_id 重附着，校验 scrollback 回放与后续交互
+    let mut re_stream = mux
+        .open_stream(StreamKind::Pty, sid)
+        .await
+        .expect("reattach");
+    write_frame(
+        &mut re_stream,
+        &PtyOpenReq {
+            session_id: sid,
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            shell: String::new(),
+        },
+        &mut wbuf,
+    )
+    .await
+    .expect("reattach req");
+    let re_resp: PtyOpenResp = read_frame(&mut re_stream, &mut rbuf)
+        .await
+        .expect("read re")
+        .expect("re resp");
+    assert!(re_resp.accepted);
+    assert!(re_resp.reattached);
+    let sb = String::from_utf8_lossy(&re_resp.scrollback);
+    assert!(
+        sb.contains("SAFE_ONE") && sb.contains("SAFE_TWO"),
+        "scrollback: {sb}"
+    );
+
+    write_frame(
+        &mut re_stream,
+        &PtyFrame {
+            payload: Some(pty_frame::Payload::Input(b"echo REATTACH_OK\n".to_vec())),
+        },
+        &mut wbuf,
+    )
+    .await
+    .expect("echo after reattach");
+    let mut after = String::new();
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl2 && !after.contains("REATTACH_OK") {
+        if let Ok(Ok(Some(frame))) = tokio::time::timeout(
+            Duration::from_millis(300),
+            read_frame::<_, PtyFrame>(&mut re_stream, &mut rbuf),
+        )
+        .await
+            && let Some(pty_frame::Payload::Output(bytes)) = frame.payload
+        {
+            after.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(after.contains("REATTACH_OK"), "after: {after}");
+    drop(re_stream);
+
+    // 显式 kill 清理
+    let kill_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::PtyKillReq(PtyKillReq { session_id: sid }),
+    )
+    .await
+    {
+        control_envelope::Payload::PtyKillResp(r) => r,
+        other => panic!("pty kill: {other:?}"),
+    };
+    assert!(kill_resp.killed);
+
+    drop(ctrl);
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn lsp_workspace_isolation_d65_trust_and_crash_restart() {
+    let rt_dir = unique_test_dir("lsp-rt");
+    let ws_a = unique_test_dir("lsp-wsa");
+    let ws_b = unique_test_dir("lsp-wsb");
+    let bin_dir = unique_test_dir("lsp-bin");
+    let _c1 = DirCleanup(rt_dir.clone());
+    let _c2 = DirCleanup(ws_a.clone());
+    let _c3 = DirCleanup(ws_b.clone());
+    let _c4 = DirCleanup(bin_dir.clone());
+    fs::create_dir_all(ws_a.join(".harnix")).expect("wsa");
+    fs::create_dir_all(ws_b.join(".harnix")).expect("wsb");
+    fs::create_dir_all(&bin_dir).expect("bin");
+
+    let mock_script = bin_dir.join("mock_lsp.py");
+    fs::write(
+        &mock_script,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("utf-8").strip()
+        if s == "":
+            break
+        if s.lower().startswith("content-length:"):
+            cl = int(s.split(":", 1)[1].strip())
+    if cl is None:
+        return None
+    body = sys.stdin.buffer.read(cl)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("utf-8") + data)
+    sys.stdout.buffer.flush()
+
+last_doc_uri = ""
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        root = Path.cwd()
+        (root / ".harnix").mkdir(exist_ok=True)
+        (root / ".harnix" / "last_init.json").write_text(json.dumps({
+            "pid": os.getpid(),
+            "init": params.get("initializationOptions", {}),
+            "has_secret": "HARNIX_TOKEN" in os.environ
+        }))
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"definitionProvider": True}}})
+    elif method == "textDocument/didOpen":
+        td = params.get("textDocument") or {}
+        last_doc_uri = td.get("uri", "")
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": last_doc_uri,
+                "diagnostics": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}},
+                    "severity": 2,
+                    "message": "mock warning",
+                    "source": "mock"
+                }]
+            }
+        })
+    elif method in ("textDocument/definition", "textDocument/references"):
+        uri = (params.get("textDocument") or {}).get("uri", last_doc_uri)
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": [{"uri": uri, "range": {"start": {"line": 3, "character": 5}, "end": {"line": 3, "character": 9}}}]})
+    elif method == "textDocument/hover":
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": {"contents": {"kind": "markdown", "value": "mock hover doc"}}})
+    elif method == "textDocument/rename":
+        uri = (params.get("textDocument") or {}).get("uri", last_doc_uri)
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": {"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": params.get("newName", "x")}]}}})
+    elif method == "textDocument/codeAction":
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": [{"title": "Apply mock fix"}]})
+    elif method == "workspace/symbol":
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": [{"name": "mock_fn", "kind": 12, "containerName": "lib", "location": {"uri": last_doc_uri, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}}}}]})
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": None})
+"#,
+    )
+    .expect("write mock lsp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    // ws_a 默认未信任（D65）；ws_b 显式信任且开放构建脚本/宏
+    fs::write(
+        ws_a.join(".harnix/config.toml"),
+        format!(
+            "[lsp]\nrust_analyzer_path = \"{}\"\n",
+            mock_script.display()
+        ),
+    )
+    .expect("cfg a");
+    fs::write(
+        ws_b.join(".harnix/workspace.toml"),
+        format!(
+            "[lsp]\nrust_analyzer_path = \"{}\"\n[workspace]\ntrusted = true\nallow_build_scripts = true\nallow_proc_macros = true\n",
+            mock_script.display()
+        ),
+    )
+    .expect("cfg b");
+    fs::write(ws_a.join("lib.rs"), "fn a() {}\n").expect("lib a");
+    fs::write(ws_b.join("lib.rs"), "fn b() {}\n").expect("lib b");
+
+    let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
+    let mut id = 0u64;
+
+    // 工作区 A & B 各自启动独立 LSP 进程
+    let ensure_a = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::LspEnsureReq(LspEnsureReq {
+            workspace_root: ws_a.to_string_lossy().into_owned(),
+            language: "rust".into(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::LspEnsureResp(r) => r,
+        other => panic!("ensure a: {other:?}"),
+    };
+    let ensure_b = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::LspEnsureReq(LspEnsureReq {
+            workspace_root: ws_b.to_string_lossy().into_owned(),
+            language: "rust".into(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::LspEnsureResp(r) => r,
+        other => panic!("ensure b: {other:?}"),
+    };
+
+    assert_ne!(ensure_a.pid, ensure_b.pid);
+    assert!(!ensure_a.trusted);
+    assert!(!ensure_a.build_scripts_enabled);
+    assert!(!ensure_a.proc_macros_enabled);
+    assert!(ensure_b.trusted);
+    assert!(ensure_b.build_scripts_enabled);
+    assert!(ensure_b.proc_macros_enabled);
+
+    // 校验 D65 下发给 mock_lsp 的真实 initializationOptions 与环境变量清洗
+    let init_a: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(ws_a.join(".harnix/last_init.json")).expect("init_a"),
+    )
+    .expect("json a");
+    assert_eq!(init_a["init"]["cargo"]["buildScripts"]["enable"], false);
+    assert_eq!(init_a["init"]["procMacro"]["enable"], false);
+    assert_eq!(init_a["has_secret"], false);
+
+    // 同步文档并测试所有 LSP 查询能力
+    let sync_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::LspDocSyncReq(LspDocSyncReq {
+            workspace_root: ws_a.to_string_lossy().into_owned(),
+            language: "rust".into(),
+            file_path: "lib.rs".into(),
+            action: "open".into(),
+            version: 1,
+            text: "fn a() {}\n".into(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::LspDocSyncResp(r) => r,
+        other => panic!("sync: {other:?}"),
+    };
+    assert!(sync_resp.ok);
+
+    for (kind, query) in [
+        ("definition", ""),
+        ("references", ""),
+        ("hover", ""),
+        ("rename", "renamed_a"),
+        ("code_action", ""),
+        ("workspace_symbol", "mock"),
+    ] {
+        let q = match rpc(
+            &mut ctrl,
+            &mut id,
+            control_envelope::Payload::LspQueryReq(LspQueryReq {
+                workspace_root: ws_a.to_string_lossy().into_owned(),
+                language: "rust".into(),
+                kind: kind.into(),
+                file_path: "lib.rs".into(),
+                line: 0,
+                col_utf16: 3,
+                query: query.into(),
+            }),
+        )
+        .await
+        {
+            control_envelope::Payload::LspQueryResp(r) => r,
+            other => panic!("query {kind}: {other:?}"),
+        };
+        match kind {
+            "definition" | "references" => assert_eq!(q.locations[0].line, 3),
+            "hover" => assert_eq!(q.hover_markdown, "mock hover doc"),
+            "rename" => assert_eq!(q.edits[0].new_text, "renamed_a"),
+            "code_action" => assert_eq!(q.action_titles[0], "Apply mock fix"),
+            "workspace_symbol" => assert_eq!(q.symbols[0].name, "mock_fn"),
+            _ => {}
+        }
+    }
+
+    // 强杀 ws_a 的 LSP 进程，验证崩溃自动重启并重放已打开文档 (FR-C9)
+    assert!(
+        Command::new("kill")
+            .args(["-9", &ensure_a.pid.to_string()])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let ensure_a2 = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::LspEnsureReq(LspEnsureReq {
+            workspace_root: ws_a.to_string_lossy().into_owned(),
+            language: "rust".into(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::LspEnsureResp(r) => r,
+        other => panic!("ensure after crash: {other:?}"),
+    };
+    assert!(ensure_a2.running);
+    assert_ne!(ensure_a2.pid, ensure_a.pid);
+    assert_eq!(ensure_a2.restarted_count, 1);
+
+    // 验证配置接口也能持久化开关工作区信任
+    let cfg_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::ConfigInspectReq(ConfigInspectReq {
+            workspace_root: ws_a.to_string_lossy().into_owned(),
+            set_trust: true,
+            trusted: true,
+            allow_build_scripts: true,
+            allow_proc_macros: false,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::ConfigInspectResp(r) => r,
+        other => panic!("cfg inspect: {other:?}"),
+    };
+    assert!(cfg_resp.trusted);
+    assert!(cfg_resp.allow_build_scripts);
+    assert!(!cfg_resp.allow_proc_macros);
+
+    drop(ctrl);
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn lsp_real_rust_analyzer_nfr_p6_cached_goto() {
+    let ra_bin = Path::new("/Users/xdo/.cargo/bin/rust-analyzer");
+    let ra_available = Command::new(ra_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !ra_available {
+        println!("SKIP lsp_real_rust_analyzer_nfr_p6_cached_goto: rust-analyzer not usable");
+        return;
+    }
+
+    let rt_dir = unique_test_dir("ra-rt");
+    let ws_dir = unique_test_dir("ra-ws");
+    let _c1 = DirCleanup(rt_dir.clone());
+    let _c2 = DirCleanup(ws_dir.clone());
+    fs::create_dir_all(ws_dir.join("src")).expect("src dir");
+
+    fs::write(
+        ws_dir.join("Cargo.toml"),
+        "[package]\nname = \"hx_ra_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    let lib_rs = "pub fn target_helper(x: i32) -> i32 { x + 1 }\n";
+    let main_rs = "fn main() {\n    let _v = hx_ra_probe::target_helper(41);\n}\n";
+    fs::write(ws_dir.join("src/lib.rs"), lib_rs).expect("lib.rs");
+    fs::write(ws_dir.join("src/main.rs"), main_rs).expect("main.rs");
+
+    let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
+    let mut id = 0u64;
+
+    let ensure = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::LspEnsureReq(LspEnsureReq {
+            workspace_root: ws_dir.to_string_lossy().into_owned(),
+            language: "rust".into(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::LspEnsureResp(r) => r,
+        other => panic!("ra ensure: {other:?}"),
+    };
+    assert!(ensure.running);
+    // D65：默认未信任工作区不跑 build scripts / proc macros
+    assert!(!ensure.trusted);
+    assert!(!ensure.build_scripts_enabled);
+
+    for (rel, content) in [("src/lib.rs", lib_rs), ("src/main.rs", main_rs)] {
+        let _ = rpc(
+            &mut ctrl,
+            &mut id,
+            control_envelope::Payload::LspDocSyncReq(LspDocSyncReq {
+                workspace_root: ws_dir.to_string_lossy().into_owned(),
+                language: "rust".into(),
+                file_path: rel.into(),
+                action: "open".into(),
+                version: 1,
+                text: content.into(),
+            }),
+        )
+        .await;
+    }
+
+    // 预热等待 rust-analyzer 完成微小工程索引并首次命中跳转目标 src/lib.rs
+    let prime_deadline = Instant::now() + Duration::from_secs(20);
+    let mut warmed = false;
+    while Instant::now() < prime_deadline {
+        let q = match rpc(
+            &mut ctrl,
+            &mut id,
+            control_envelope::Payload::LspQueryReq(LspQueryReq {
+                workspace_root: ws_dir.to_string_lossy().into_owned(),
+                language: "rust".into(),
+                kind: "definition".into(),
+                file_path: "src/main.rs".into(),
+                line: 1,
+                col_utf16: 29,
+                query: String::new(),
+            }),
+        )
+        .await
+        {
+            control_envelope::Payload::LspQueryResp(r) => r,
+            other => panic!("ra prime query: {other:?}"),
+        };
+        if q.locations
+            .iter()
+            .any(|l| l.file_path.ends_with("src/lib.rs"))
+        {
+            warmed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(
+        warmed,
+        "rust-analyzer failed to resolve definition within 20s"
+    );
+
+    // 缓存命中后连测 10 次定义跳转，验收 NFR-P6 (P95 < 300ms)
+    let mut samples = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        let q = match rpc(
+            &mut ctrl,
+            &mut id,
+            control_envelope::Payload::LspQueryReq(LspQueryReq {
+                workspace_root: ws_dir.to_string_lossy().into_owned(),
+                language: "rust".into(),
+                kind: "definition".into(),
+                file_path: "src/main.rs".into(),
+                line: 1,
+                col_utf16: 29,
+                query: String::new(),
+            }),
+        )
+        .await
+        {
+            control_envelope::Payload::LspQueryResp(r) => r,
+            other => panic!("ra query: {other:?}"),
+        };
+        assert!(
+            q.locations
+                .iter()
+                .any(|l| l.file_path.ends_with("src/lib.rs") && l.line == 0)
+        );
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let p50 = percentile_ms(&mut samples.clone(), 0.50);
+    let p95 = percentile_ms(&mut samples, 0.95);
+    println!("NFR_P6_RUST_ANALYZER_CACHED p50_ms={p50:.2} p95_ms={p95:.2}");
+    assert!(p95 < 300.0, "NFR-P6 P95 exceeded 300ms: {p95:.2}ms");
+
+    drop(ctrl);
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}

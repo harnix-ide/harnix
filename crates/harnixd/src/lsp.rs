@@ -1,0 +1,1038 @@
+//! 工作区隔离的异步 LSP 客户端与监管器（FR-C6–C9 / D42 / D65 / NFR-P6）。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use harnix_protocol::{
+    LspDiagnostic, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspLocation,
+    LspQueryReq, LspQueryResp, LspSymbol, LspTextEdit,
+};
+use harnix_workspace::load_resolved_config;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use url::Url;
+
+const SENSITIVE_ENV_VARS: &[&str] = &[
+    "HARNIX_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LspLanguage {
+    Rust,
+    Go,
+}
+
+impl LspLanguage {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Ok(Self::Rust),
+            "go" | "golang" => Ok(Self::Go),
+            other => Err(format!("M2 首批仅支持 Rust 与 Go，收到: {other}")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Go => "go",
+        }
+    }
+
+    pub const fn language_id(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Go => "go",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OpenDocState {
+    file_path: String,
+    version: i32,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+struct TrustPolicy {
+    trusted: bool,
+    build_scripts: bool,
+    proc_macros: bool,
+    request_timeout_ms: u64,
+    server_bin: PathBuf,
+}
+
+type PendingRpcMap = AsyncMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>;
+
+struct LspInstance {
+    workspace_root: PathBuf,
+    language: LspLanguage,
+    pid: u32,
+    policy: TrustPolicy,
+    next_id: AtomicU64,
+    alive: AtomicBool,
+    stdin: AsyncMutex<Option<ChildStdin>>,
+    child: AsyncMutex<Option<Child>>,
+    pending: Arc<PendingRpcMap>,
+    diagnostics: Arc<AsyncMutex<HashMap<String, Vec<LspDiagnostic>>>>,
+    open_docs: AsyncMutex<HashMap<String, OpenDocState>>,
+}
+
+impl LspInstance {
+    async fn send_raw_json(&self, msg: &Value) -> Result<(), String> {
+        let body = serde_json::to_vec(msg).map_err(|e| format!("序列化 LSP 消息失败: {e}"))?;
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        let mut guard = self.stdin.lock().await;
+        let Some(stdin) = guard.as_mut() else {
+            return Err("LSP stdin 已关闭".to_string());
+        };
+        stdin
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|e| format!("写 LSP header 失败: {e}"))?;
+        stdin
+            .write_all(&body)
+            .await
+            .map_err(|e| format!("写 LSP body 失败: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("flush LSP 失败: {e}"))?;
+        Ok(())
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send_raw_json(&msg).await
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err("LSP 进程未存活".to_string());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.send_raw_json(&msg).await {
+            self.pending.lock().await.remove(&id);
+            return Err(err);
+        }
+
+        let timeout = Duration::from_millis(self.policy.request_timeout_ms.max(500));
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("LSP 响应通道提前关闭".to_string()),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(format!(
+                    "LSP 请求 {method} 超时 ({}ms)",
+                    timeout.as_millis()
+                ))
+            }
+        }
+    }
+
+    async fn shutdown_clean(&self) {
+        if self.alive.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                self.request("shutdown", Value::Null),
+            )
+            .await;
+            let _ = self.notify("exit", Value::Null).await;
+        }
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(stdin) = self.stdin.lock().await.take() {
+            drop(stdin);
+        }
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+/// 工作区级 LSP 实例管理器。
+pub struct LspManager {
+    instances: AsyncMutex<HashMap<(PathBuf, LspLanguage), Arc<LspInstance>>>,
+    restarts: AsyncMutex<HashMap<(PathBuf, LspLanguage), Arc<AtomicU32>>>,
+}
+
+impl Default for LspManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LspManager {
+    pub fn new() -> Self {
+        Self {
+            instances: AsyncMutex::new(HashMap::new()),
+            restarts: AsyncMutex::new(HashMap::new()),
+        }
+    }
+
+    /// 确认指定工作区与语言的 LSP 存活；若崩溃或信任配置改变则自动重启并重放打开文档。
+    pub async fn ensure(&self, req: &LspEnsureReq) -> Result<LspEnsureResp, String> {
+        let lang = LspLanguage::parse(&req.language)?;
+        let (instance, _restarted, restart_count) =
+            self.ensure_instance(&req.workspace_root, lang).await?;
+        Ok(LspEnsureResp {
+            running: instance.alive.load(Ordering::SeqCst),
+            pid: instance.pid,
+            language: lang.as_str().to_string(),
+            trusted: instance.policy.trusted,
+            build_scripts_enabled: instance.policy.build_scripts,
+            proc_macros_enabled: instance.policy.proc_macros,
+            restarted_count: restart_count,
+            message: format!(
+                "{} 运行中 (pid={}, trusted={})",
+                instance.policy.server_bin.display(),
+                instance.pid,
+                instance.policy.trusted
+            ),
+        })
+    }
+
+    /// 同步 `didOpen` / `didChange` / `didSave` / `didClose` 到工作区隔离的 LSP 实例。
+    pub async fn doc_sync(&self, req: &LspDocSyncReq) -> Result<LspDocSyncResp, String> {
+        let lang = LspLanguage::parse(&req.language)?;
+        let (instance, restarted, _) = self.ensure_instance(&req.workspace_root, lang).await?;
+        let doc_path = resolve_doc_path(&instance.workspace_root, &req.file_path);
+        let uri = path_to_uri(&doc_path)?;
+
+        match req.action.as_str() {
+            "open" => {
+                instance.open_docs.lock().await.insert(
+                    uri.clone(),
+                    OpenDocState {
+                        file_path: doc_path.to_string_lossy().into_owned(),
+                        version: req.version,
+                        text: req.text.clone(),
+                    },
+                );
+                instance
+                    .notify(
+                        "textDocument/didOpen",
+                        json!({
+                            "textDocument": {
+                                "uri": uri,
+                                "languageId": lang.language_id(),
+                                "version": req.version,
+                                "text": req.text,
+                            }
+                        }),
+                    )
+                    .await?;
+            }
+            "change" => {
+                instance.open_docs.lock().await.insert(
+                    uri.clone(),
+                    OpenDocState {
+                        file_path: doc_path.to_string_lossy().into_owned(),
+                        version: req.version,
+                        text: req.text.clone(),
+                    },
+                );
+                instance
+                    .notify(
+                        "textDocument/didChange",
+                        json!({
+                            "textDocument": {
+                                "uri": uri,
+                                "version": req.version,
+                            },
+                            "contentChanges": [{ "text": req.text }],
+                        }),
+                    )
+                    .await?;
+            }
+            "save" => {
+                instance
+                    .notify(
+                        "textDocument/didSave",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "text": req.text,
+                        }),
+                    )
+                    .await?;
+            }
+            "close" => {
+                instance.open_docs.lock().await.remove(&uri);
+                instance
+                    .notify(
+                        "textDocument/didClose",
+                        json!({ "textDocument": { "uri": uri } }),
+                    )
+                    .await?;
+            }
+            other => return Err(format!("未知 doc_sync action: {other}")),
+        }
+
+        let diags = instance
+            .diagnostics
+            .lock()
+            .await
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        Ok(LspDocSyncResp {
+            ok: true,
+            restarted,
+            diagnostics: diags,
+        })
+    }
+
+    /// 执行 LSP 查询（定义跳转 / 引用 / 悬停 / 重命名 / 代码动作 / 工作区符号 / 诊断）。
+    pub async fn query(&self, req: &LspQueryReq) -> Result<LspQueryResp, String> {
+        let lang = LspLanguage::parse(&req.language)?;
+        let (instance, mut restarted, _) = self.ensure_instance(&req.workspace_root, lang).await?;
+        let t0 = Instant::now();
+
+        let mut resp = LspQueryResp {
+            hover_markdown: String::new(),
+            locations: Vec::new(),
+            symbols: Vec::new(),
+            diagnostics: Vec::new(),
+            edits: Vec::new(),
+            action_titles: Vec::new(),
+            elapsed_ms: 0,
+            restarted,
+        };
+
+        if req.kind == "diagnostics" {
+            resp.diagnostics = instance
+                .diagnostics
+                .lock()
+                .await
+                .values()
+                .flatten()
+                .cloned()
+                .collect();
+            resp.elapsed_ms = t0.elapsed().as_millis() as u64;
+            return Ok(resp);
+        }
+
+        if req.kind == "workspace_symbol" {
+            let val = match instance
+                .request("workspace/symbol", json!({ "query": req.query }))
+                .await
+            {
+                Ok(v) => v,
+                Err(_) if !instance.alive.load(Ordering::SeqCst) => {
+                    // 崩溃后立即自动拉起并重试一次
+                    let (new_inst, r2, _) = self.ensure_instance(&req.workspace_root, lang).await?;
+                    restarted |= r2;
+                    resp.restarted = restarted;
+                    new_inst
+                        .request("workspace/symbol", json!({ "query": req.query }))
+                        .await?
+                }
+                Err(e) => return Err(e),
+            };
+            resp.symbols = parse_workspace_symbols(&val);
+            resp.elapsed_ms = t0.elapsed().as_millis() as u64;
+            return Ok(resp);
+        }
+
+        let doc_path = resolve_doc_path(&instance.workspace_root, &req.file_path);
+        let uri = path_to_uri(&doc_path)?;
+
+        let rpc_res = self.dispatch_doc_rpc(&instance, req, &uri).await;
+        let val = match rpc_res {
+            Ok(v) => v,
+            Err(_) if !instance.alive.load(Ordering::SeqCst) => {
+                let (new_inst, r2, _) = self.ensure_instance(&req.workspace_root, lang).await?;
+                restarted |= r2;
+                resp.restarted = restarted;
+                self.dispatch_doc_rpc(&new_inst, req, &uri).await?
+            }
+            Err(e) => return Err(e),
+        };
+
+        match req.kind.as_str() {
+            "definition" | "references" => {
+                resp.locations = parse_locations(&val);
+            }
+            "hover" => {
+                resp.hover_markdown = parse_hover(&val);
+            }
+            "rename" => {
+                resp.edits = parse_workspace_edit(&val);
+            }
+            "code_action" => {
+                resp.action_titles = parse_code_action_titles(&val);
+            }
+            other => return Err(format!("未知 LSP 查询类型: {other}")),
+        }
+
+        resp.diagnostics = instance
+            .diagnostics
+            .lock()
+            .await
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        resp.elapsed_ms = t0.elapsed().as_millis() as u64;
+        Ok(resp)
+    }
+
+    async fn dispatch_doc_rpc(
+        &self,
+        instance: &LspInstance,
+        req: &LspQueryReq,
+        uri: &str,
+    ) -> Result<Value, String> {
+        let pos = json!({ "line": req.line, "character": req.col_utf16 });
+        match req.kind.as_str() {
+            "definition" => {
+                instance
+                    .request(
+                        "textDocument/definition",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": pos,
+                        }),
+                    )
+                    .await
+            }
+            "references" => {
+                instance
+                    .request(
+                        "textDocument/references",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": pos,
+                            "context": { "includeDeclaration": true },
+                        }),
+                    )
+                    .await
+            }
+            "hover" => {
+                instance
+                    .request(
+                        "textDocument/hover",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": pos,
+                        }),
+                    )
+                    .await
+            }
+            "rename" => {
+                instance
+                    .request(
+                        "textDocument/rename",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "position": pos,
+                            "newName": req.query,
+                        }),
+                    )
+                    .await
+            }
+            "code_action" => {
+                instance
+                    .request(
+                        "textDocument/codeAction",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "range": { "start": pos, "end": pos },
+                            "context": { "diagnostics": [] },
+                        }),
+                    )
+                    .await
+            }
+            other => Err(format!("未知 LSP 文档请求: {other}")),
+        }
+    }
+
+    async fn ensure_instance(
+        &self,
+        workspace_root_raw: &str,
+        language: LspLanguage,
+    ) -> Result<(Arc<LspInstance>, bool, u32), String> {
+        let raw_path = Path::new(workspace_root_raw);
+        if !raw_path.is_dir() {
+            return Err(format!("工作区目录不存在: {workspace_root_raw}"));
+        }
+        let canon_root = fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+        let key = (canon_root.clone(), language);
+
+        let policy = resolve_trust_policy(&canon_root, language)?;
+        let counter = {
+            let mut map = self.restarts.lock().await;
+            Arc::clone(
+                map.entry(key.clone())
+                    .or_insert_with(|| Arc::new(AtomicU32::new(0))),
+            )
+        };
+
+        let mut prev_docs = Vec::new();
+        let mut had_dead_prev = false;
+        let existing = self.instances.lock().await.get(&key).cloned();
+        if let Some(inst) = existing {
+            let alive = inst.alive.load(Ordering::SeqCst);
+            let policy_same = inst.policy.trusted == policy.trusted
+                && inst.policy.build_scripts == policy.build_scripts
+                && inst.policy.proc_macros == policy.proc_macros
+                && inst.policy.server_bin == policy.server_bin;
+            if alive && policy_same {
+                return Ok((inst, false, counter.load(Ordering::SeqCst)));
+            }
+            had_dead_prev = true;
+            prev_docs = inst.open_docs.lock().await.values().cloned().collect();
+            inst.shutdown_clean().await;
+        }
+
+        let spawned = spawn_lsp_instance(canon_root.clone(), language, policy).await?;
+        let restart_count = if had_dead_prev {
+            counter.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            counter.load(Ordering::SeqCst)
+        };
+
+        for doc in prev_docs {
+            if let Ok(uri) = path_to_uri(Path::new(&doc.file_path)) {
+                spawned
+                    .open_docs
+                    .lock()
+                    .await
+                    .insert(uri.clone(), doc.clone());
+                let _ = spawned
+                    .notify(
+                        "textDocument/didOpen",
+                        json!({
+                            "textDocument": {
+                                "uri": uri,
+                                "languageId": language.language_id(),
+                                "version": doc.version,
+                                "text": doc.text,
+                            }
+                        }),
+                    )
+                    .await;
+            }
+        }
+
+        self.instances
+            .lock()
+            .await
+            .insert(key, Arc::clone(&spawned));
+        Ok((spawned, had_dead_prev, restart_count))
+    }
+
+    /// 随守护进程退出优雅关闭全部工作区 LSP 实例。
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<Arc<LspInstance>> = {
+            let mut map = self.instances.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for inst in drained {
+            inst.shutdown_clean().await;
+        }
+    }
+}
+
+fn resolve_trust_policy(canon_root: &Path, language: LspLanguage) -> Result<TrustPolicy, String> {
+    let resolved = load_resolved_config(None, canon_root);
+    let trusted = resolved.effective.workspace.trusted;
+    let build_scripts = trusted && resolved.effective.workspace.allow_build_scripts;
+    let proc_macros = trusted && resolved.effective.workspace.allow_proc_macros;
+
+    let server_bin = match language {
+        LspLanguage::Rust => {
+            if let Some(custom) = resolved.effective.lsp.rust_analyzer_path {
+                PathBuf::from(custom)
+            } else {
+                find_binary(&[
+                    "/Users/xdo/.cargo/bin/rust-analyzer",
+                    "/opt/homebrew/bin/rust-analyzer",
+                    "/usr/local/bin/rust-analyzer",
+                ])
+                .unwrap_or_else(|| PathBuf::from("rust-analyzer"))
+            }
+        }
+        LspLanguage::Go => {
+            if let Some(custom) = resolved.effective.lsp.gopls_path {
+                PathBuf::from(custom)
+            } else {
+                find_binary(&[
+                    "/opt/homebrew/bin/gopls",
+                    "/usr/local/bin/gopls",
+                    "/usr/bin/gopls",
+                ])
+                .unwrap_or_else(|| PathBuf::from("gopls"))
+            }
+        }
+    };
+
+    Ok(TrustPolicy {
+        trusted,
+        build_scripts,
+        proc_macros,
+        request_timeout_ms: resolved.effective.lsp.request_timeout_ms,
+        server_bin,
+    })
+}
+
+fn find_binary(candidates: &[&str]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .map(Path::to_path_buf)
+}
+
+async fn spawn_lsp_instance(
+    workspace_root: PathBuf,
+    language: LspLanguage,
+    policy: TrustPolicy,
+) -> Result<Arc<LspInstance>, String> {
+    let mut cmd = Command::new(&policy.server_bin);
+    cmd.current_dir(&workspace_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for var in SENSITIVE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("启动 LSP ({}) 失败: {err}", policy.server_bin.display()))?;
+    let pid = child.id().unwrap_or(0);
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法获取 LSP stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法获取 LSP stdout".to_string())?;
+
+    let inst = Arc::new(LspInstance {
+        workspace_root: workspace_root.clone(),
+        language,
+        pid,
+        policy: policy.clone(),
+        next_id: AtomicU64::new(1),
+        alive: AtomicBool::new(true),
+        stdin: AsyncMutex::new(Some(stdin)),
+        child: AsyncMutex::new(Some(child)),
+        pending: Arc::new(AsyncMutex::new(HashMap::new())),
+        diagnostics: Arc::new(AsyncMutex::new(HashMap::new())),
+        open_docs: AsyncMutex::new(HashMap::new()),
+    });
+
+    let reader_inst = Arc::downgrade(&inst);
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
+            let Some(live) = reader_inst.upgrade() else {
+                break;
+            };
+            handle_lsp_inbound(&live, msg).await;
+        }
+        if let Some(live) = reader_inst.upgrade() {
+            live.alive.store(false, Ordering::SeqCst);
+            let mut pend = live.pending.lock().await;
+            for (_, tx) in pend.drain() {
+                let _ = tx.send(Err("LSP 进程意外退出".to_string()));
+            }
+            if let Some(mut ch) = live.child.lock().await.take() {
+                let _ = ch.wait().await;
+            }
+        }
+    });
+
+    let root_uri = path_to_uri(&workspace_root)?;
+    let init_options = match language {
+        LspLanguage::Rust => json!({
+            "cargo": {
+                "buildScripts": { "enable": policy.build_scripts }
+            },
+            "procMacro": { "enable": policy.proc_macros }
+        }),
+        LspLanguage::Go => json!({}),
+    };
+
+    let init_params = json!({
+        "processId": std::process::id(),
+        "rootUri": root_uri,
+        "workspaceFolders": [{
+            "uri": root_uri,
+            "name": workspace_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace"),
+        }],
+        "initializationOptions": init_options,
+        "capabilities": {
+            "textDocument": {
+                "hover": { "contentFormat": ["markdown", "plaintext"] },
+                "definition": { "linkSupport": true },
+                "publishDiagnostics": { "relatedInformation": false }
+            },
+            "workspace": {
+                "workspaceFolders": true,
+                "configuration": true
+            }
+        }
+    });
+
+    inst.request("initialize", init_params).await?;
+    inst.notify("initialized", json!({})).await?;
+    Ok(inst)
+}
+
+async fn handle_lsp_inbound(inst: &Arc<LspInstance>, msg: Value) {
+    let has_id = msg.get("id").is_some();
+    let method = msg.get("method").and_then(|m| m.as_str());
+
+    match (has_id, method) {
+        (true, Some(srv_method)) => {
+            // 服务端发起的反向请求：立刻礼貌应答，避免 rust-analyzer/gopls 阻塞
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let result = match srv_method {
+                "workspace/configuration" => {
+                    let count = msg
+                        .pointer("/params/items")
+                        .and_then(|v| v.as_array())
+                        .map_or(1, Vec::len);
+                    Value::Array(vec![json!({}); count])
+                }
+                "workspace/workspaceFolders" => {
+                    let uri = path_to_uri(&inst.workspace_root).unwrap_or_default();
+                    json!([{ "uri": uri, "name": "workspace" }])
+                }
+                _ => Value::Null,
+            };
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            });
+            let _ = inst.send_raw_json(&reply).await;
+        }
+        (true, None) => {
+            let Some(id) = msg.get("id").and_then(|v| v.as_u64()) else {
+                return;
+            };
+            let tx = inst.pending.lock().await.remove(&id);
+            if let Some(tx) = tx {
+                if let Some(err) = msg.get("error") {
+                    let msg_txt = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("LSP error");
+                    let _ = tx.send(Err(msg_txt.to_string()));
+                } else {
+                    let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                    let _ = tx.send(Ok(res));
+                }
+            }
+        }
+        (false, Some("textDocument/publishDiagnostics")) => {
+            if let Some(params) = msg.get("params") {
+                let uri = params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let file_path = uri_to_path_str(uri);
+                let mut diags = Vec::new();
+                if let Some(arr) = params.get("diagnostics").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let start = item.pointer("/range/start");
+                        let end = item.pointer("/range/end");
+                        let sev_num = item.get("severity").and_then(|v| v.as_u64()).unwrap_or(1);
+                        let severity = match sev_num {
+                            1 => "error",
+                            2 => "warning",
+                            3 => "info",
+                            _ => "hint",
+                        };
+                        diags.push(LspDiagnostic {
+                            file_path: file_path.clone(),
+                            line: start
+                                .and_then(|s| s.get("line"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32,
+                            col_utf16: start
+                                .and_then(|s| s.get("character"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32,
+                            end_line: end
+                                .and_then(|s| s.get("line"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32,
+                            end_col_utf16: end
+                                .and_then(|s| s.get("character"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32,
+                            severity: severity.to_string(),
+                            message: item
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            source: item
+                                .get("source")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(inst.language.as_str())
+                                .to_string(),
+                        });
+                    }
+                }
+                inst.diagnostics.lock().await.insert(file_path, diags);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn read_lsp_message<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Value>, String> {
+    let mut content_length: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("读取 LSP header 失败: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.eq_ignore_ascii_case("Content-Length")
+        {
+            content_length = v.trim().parse().ok();
+        }
+    }
+    let len = content_length.ok_or_else(|| "缺少 Content-Length 头".to_string())?;
+    if len > 16 * 1024 * 1024 {
+        return Err(format!("LSP 消息过大: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("读取 LSP body 失败: {e}"))?;
+    let val: Value =
+        serde_json::from_slice(&buf).map_err(|e| format!("解析 LSP JSON 失败: {e}"))?;
+    Ok(Some(val))
+}
+
+fn resolve_doc_path(workspace_root: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace_root.join(p)
+    };
+    fs::canonicalize(&joined).unwrap_or(joined)
+}
+
+fn path_to_uri(path: &Path) -> Result<String, String> {
+    Url::from_file_path(path)
+        .map(|u| u.to_string())
+        .map_err(|()| format!("无法将路径转为 file:// URI: {}", path.display()))
+}
+
+fn uri_to_path_str(uri: &str) -> String {
+    Url::parse(uri)
+        .ok()
+        .and_then(|u| u.to_file_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| uri.to_string())
+}
+
+fn parse_locations(val: &Value) -> Vec<LspLocation> {
+    let items = match val {
+        Value::Null => return Vec::new(),
+        Value::Array(arr) => arr.clone(),
+        obj @ Value::Object(_) => vec![obj.clone()],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let (uri, range) = if let Some(target_uri) = item.get("targetUri").and_then(|v| v.as_str())
+        {
+            (
+                target_uri,
+                item.get("targetSelectionRange")
+                    .or_else(|| item.get("targetRange")),
+            )
+        } else {
+            (
+                item.get("uri").and_then(|v| v.as_str()).unwrap_or_default(),
+                item.get("range"),
+            )
+        };
+        if uri.is_empty() {
+            continue;
+        }
+        let line = range
+            .and_then(|r| r.pointer("/start/line"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let col = range
+            .and_then(|r| r.pointer("/start/character"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let file_path = uri_to_path_str(uri);
+        out.push(LspLocation {
+            file_path: file_path.clone(),
+            line,
+            col_utf16: col,
+            preview: format!("{file_path}:{}:{}", line + 1, col + 1),
+        });
+    }
+    out
+}
+
+fn parse_hover(val: &Value) -> String {
+    let Some(contents) = val.get("contents") else {
+        return String::new();
+    };
+    match contents {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(m) => m.get("value").and_then(|s| s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    }
+}
+
+fn parse_workspace_symbols(val: &Value) -> Vec<LspSymbol> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_string();
+            let kind = format!("{}", item.get("kind").and_then(|v| v.as_u64()).unwrap_or(0));
+            let container = item
+                .get("containerName")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let loc = item
+                .get("location")
+                .and_then(|l| parse_locations(l).into_iter().next());
+            Some(LspSymbol {
+                name,
+                kind,
+                container,
+                location: loc,
+            })
+        })
+        .collect()
+}
+
+fn parse_workspace_edit(val: &Value) -> Vec<LspTextEdit> {
+    let mut out = Vec::new();
+    if let Some(changes) = val.get("changes").and_then(|v| v.as_object()) {
+        for (uri, edits_val) in changes {
+            let file_path = uri_to_path_str(uri);
+            if let Some(arr) = edits_val.as_array() {
+                push_text_edits(&file_path, arr, &mut out);
+            }
+        }
+    }
+    if let Some(doc_changes) = val.get("documentChanges").and_then(|v| v.as_array()) {
+        for item in doc_changes {
+            if let Some(uri) = item.pointer("/textDocument/uri").and_then(|v| v.as_str())
+                && let Some(arr) = item.get("edits").and_then(|v| v.as_array())
+            {
+                let file_path = uri_to_path_str(uri);
+                push_text_edits(&file_path, arr, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn push_text_edits(file_path: &str, arr: &[Value], out: &mut Vec<LspTextEdit>) {
+    for e in arr {
+        let start = e.pointer("/range/start");
+        let end = e.pointer("/range/end");
+        out.push(LspTextEdit {
+            file_path: file_path.to_string(),
+            start_line: start
+                .and_then(|s| s.get("line"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            start_col_utf16: start
+                .and_then(|s| s.get("character"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            end_line: end
+                .and_then(|s| s.get("line"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            end_col_utf16: end
+                .and_then(|s| s.get("character"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            new_text: e
+                .get("newText")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+}
+
+fn parse_code_action_titles(val: &Value) -> Vec<String> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("title").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}

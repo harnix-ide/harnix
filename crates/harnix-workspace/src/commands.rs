@@ -69,6 +69,60 @@ impl CommandRegistry {
                 shortcut_hint: "Cmd/Ctrl+L",
                 source_module: "core",
             },
+            CommandSpec {
+                id: "search.global",
+                title_key: TextKey::SearchGlobalCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+F",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "search.workspace_symbol",
+                title_key: TextKey::SearchWorkspaceSymbolCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+O",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "lsp.goto_definition",
+                title_key: TextKey::LspGotoDefinitionCmd,
+                shortcut_hint: "F12",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "lsp.hover",
+                title_key: TextKey::LspHoverCmd,
+                shortcut_hint: "Cmd/Ctrl+K",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "lsp.references",
+                title_key: TextKey::LspReferencesCmd,
+                shortcut_hint: "Shift+F12",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "lsp.diagnostics",
+                title_key: TextKey::LspDiagnosticsCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+M",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "git.panel",
+                title_key: TextKey::GitPanelCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+G",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "terminal.toggle",
+                title_key: TextKey::TerminalToggleCmd,
+                shortcut_hint: "Cmd/Ctrl+`",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "config.inspect",
+                title_key: TextKey::ConfigInspectCmd,
+                shortcut_hint: "Cmd/Ctrl+,",
+                source_module: "core",
+            },
         ] {
             reg.register(spec);
         }

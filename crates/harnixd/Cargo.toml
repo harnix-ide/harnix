@@ -9,7 +9,11 @@ publish = false
 [dependencies]
 getrandom.workspace = true
 harnix-protocol = { path = "../harnix-protocol" }
+harnix-workspace = { path = "../harnix-workspace" }
+portable-pty.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

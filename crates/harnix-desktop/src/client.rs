@@ -1,4 +1,4 @@
-//! 桌面端与 `harnixd` 通信客户端：建锁防并发拉起、握手鉴权以及 Ping/ServerInfo 收发。
+//! 桌面端与 `harnixd` 通信客户端：建锁防并发拉起、握手鉴权、控制面 RPC 与持久化 PTY 流复用。
 
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -9,10 +9,15 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harnix_protocol::{
-    ControlEnvelope, EndpointKind, HelloResp, LOCK_FILENAME, MuxClient, MuxStream, PingReq,
-    RUNTIME_INFO_FILENAME, RuntimeInfo, ServerInfoReq, ServerInfoResp, control_envelope,
-    ensure_secure_dir, read_frame, read_runtime_info, write_frame,
+    ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind, GitActionReq,
+    GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME,
+    LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp,
+    MuxClient, MuxStream, PingReq, PtyFrame, PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq,
+    PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp,
+    ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir, pty_frame,
+    read_frame, read_runtime_info, write_frame,
 };
+use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::sleep;
 
 const CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,22 +69,63 @@ impl ConnectionSnapshot {
     }
 }
 
+/// 异步推送到 UI 的 M2 后端结果事件。
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    SearchResult(SearchResp),
+    GitStatus(GitStatusResp),
+    GitDiff(GitDiffResp),
+    GitAction(GitActionResp),
+    LspEnsured(LspEnsureResp),
+    LspSynced(LspDocSyncResp),
+    LspQuery { kind: String, resp: LspQueryResp },
+    ConfigInspected(ConfigInspectResp),
+    PtyOpened(PtyOpenResp),
+    PtyOutput { session_id: u64, bytes: Vec<u8> },
+    PtyExited { session_id: u64, code: i32 },
+    PtyDetached { session_id: u64 },
+    PtyList(PtyListResp),
+    BackendError(String),
+}
+
 enum ClientCommand {
     Ping,
+    Search(SearchReq),
+    GitStatus(GitStatusReq),
+    GitDiff(GitDiffReq),
+    GitAction(GitActionReq),
+    LspEnsure(LspEnsureReq),
+    LspDocSync(LspDocSyncReq),
+    LspQuery(LspQueryReq),
+    ConfigInspect(ConfigInspectReq),
+    PtyOpen(PtyOpenReq),
+    PtyInput(Vec<u8>),
+    PtyResize(u32, u32),
+    PtyDetach,
+    PtyList(PtyListReq),
+    PtyKill(u64),
     Shutdown,
 }
 
-/// 后台网络线程句柄，用于 GUI 非阻塞发送控制请求和接收状态快照。
+enum PtyStreamCommand {
+    Input(Vec<u8>),
+    Resize(u32, u32),
+    Detach,
+}
+
+/// 后台网络线程句柄，用于 GUI 非阻塞发送控制请求和接收状态快照与 M2 后端事件。
 pub struct DaemonClientHandle {
-    cmd_tx: mpsc::Sender<ClientCommand>,
+    cmd_tx: tokio_mpsc::UnboundedSender<ClientCommand>,
     snap_rx: mpsc::Receiver<ConnectionSnapshot>,
+    ev_rx: mpsc::Receiver<ClientEvent>,
 }
 
 impl DaemonClientHandle {
     /// 启动后台 Tokio 线程并开始连接（必要时自动拉起）`harnixd`。
     pub fn start(runtime_dir: PathBuf, server_bin: Option<PathBuf>) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCommand>();
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<ClientCommand>();
         let (snap_tx, snap_rx) = mpsc::channel::<ConnectionSnapshot>();
+        let (ev_tx, ev_rx) = mpsc::channel::<ClientEvent>();
 
         thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
@@ -97,16 +143,86 @@ impl DaemonClientHandle {
             };
 
             rt.block_on(async move {
-                run_client_loop(runtime_dir, server_bin, cmd_rx, snap_tx).await;
+                run_client_loop(runtime_dir, server_bin, cmd_rx, snap_tx, ev_tx).await;
             });
         });
 
-        Self { cmd_tx, snap_rx }
+        Self {
+            cmd_tx,
+            snap_rx,
+            ev_rx,
+        }
     }
 
-    /// 触发一次异步 `Ping` + `ServerInfo` 探测。
     pub fn request_ping(&self) {
         let _ = self.cmd_tx.send(ClientCommand::Ping);
+    }
+
+    pub fn request_search(&self, req: SearchReq) {
+        let _ = self.cmd_tx.send(ClientCommand::Search(req));
+    }
+
+    pub fn request_git_status(&self, workspace_root: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::GitStatus(GitStatusReq { workspace_root }));
+    }
+
+    pub fn request_git_diff(&self, workspace_root: String, path: String, staged: bool) {
+        let _ = self.cmd_tx.send(ClientCommand::GitDiff(GitDiffReq {
+            workspace_root,
+            path,
+            staged,
+        }));
+    }
+
+    pub fn request_git_action(&self, req: GitActionReq) {
+        let _ = self.cmd_tx.send(ClientCommand::GitAction(req));
+    }
+
+    pub fn request_lsp_ensure(&self, workspace_root: String, language: String) {
+        let _ = self.cmd_tx.send(ClientCommand::LspEnsure(LspEnsureReq {
+            workspace_root,
+            language,
+        }));
+    }
+
+    pub fn request_lsp_doc_sync(&self, req: LspDocSyncReq) {
+        let _ = self.cmd_tx.send(ClientCommand::LspDocSync(req));
+    }
+
+    pub fn request_lsp_query(&self, req: LspQueryReq) {
+        let _ = self.cmd_tx.send(ClientCommand::LspQuery(req));
+    }
+
+    pub fn request_config_inspect(&self, req: ConfigInspectReq) {
+        let _ = self.cmd_tx.send(ClientCommand::ConfigInspect(req));
+    }
+
+    pub fn pty_open(&self, req: PtyOpenReq) {
+        let _ = self.cmd_tx.send(ClientCommand::PtyOpen(req));
+    }
+
+    pub fn pty_send_input(&self, bytes: Vec<u8>) {
+        let _ = self.cmd_tx.send(ClientCommand::PtyInput(bytes));
+    }
+
+    pub fn pty_resize(&self, cols: u32, rows: u32) {
+        let _ = self.cmd_tx.send(ClientCommand::PtyResize(cols, rows));
+    }
+
+    pub fn pty_detach(&self) {
+        let _ = self.cmd_tx.send(ClientCommand::PtyDetach);
+    }
+
+    pub fn pty_list(&self, workspace_root: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::PtyList(PtyListReq { workspace_root }));
+    }
+
+    pub fn pty_kill(&self, session_id: u64) {
+        let _ = self.cmd_tx.send(ClientCommand::PtyKill(session_id));
     }
 
     /// 取出后台推送的最新状态快照（非阻塞）。
@@ -116,6 +232,15 @@ impl DaemonClientHandle {
             latest = Some(snap);
         }
         latest
+    }
+
+    /// 取出全部待处理的 M2 后端结果事件（非阻塞）。
+    pub fn drain_events(&self) -> Vec<ClientEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.ev_rx.try_recv() {
+            out.push(ev);
+        }
+        out
     }
 }
 
@@ -128,13 +253,14 @@ impl Drop for DaemonClientHandle {
 async fn run_client_loop(
     runtime_dir: PathBuf,
     server_bin: Option<PathBuf>,
-    cmd_rx: mpsc::Receiver<ClientCommand>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<ClientCommand>,
     snap_tx: mpsc::Sender<ConnectionSnapshot>,
+    ev_tx: mpsc::Sender<ClientEvent>,
 ) {
     let mut snapshot = ConnectionSnapshot::default();
     let _ = snap_tx.send(snapshot.clone());
 
-    let (_mux, mut ctrl, info, hello) =
+    let (mux, mut ctrl, info, hello) =
         match connect_or_spawn(&runtime_dir, server_bin.as_deref()).await {
             Ok(res) => res,
             Err(err) => {
@@ -173,9 +299,17 @@ async fn run_client_loop(
     }
     let _ = snap_tx.send(snapshot.clone());
 
-    loop {
-        match cmd_rx.try_recv() {
-            Ok(ClientCommand::Ping) => {
+    let mut active_pty: Option<(u64, tokio_mpsc::UnboundedSender<PtyStreamCommand>)> = None;
+
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            ClientCommand::Shutdown => {
+                if let Some((_, tx)) = active_pty.take() {
+                    let _ = tx.send(PtyStreamCommand::Detach);
+                }
+                break;
+            }
+            ClientCommand::Ping => {
                 if let Err(err) =
                     execute_ping_and_info(&mut ctrl, &mut next_id, &mut ping_seq, &mut snapshot)
                         .await
@@ -186,12 +320,324 @@ async fn run_client_loop(
                 }
                 let _ = snap_tx.send(snapshot.clone());
             }
-            Ok(ClientCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => break,
-            Err(mpsc::TryRecvError::Empty) => {
-                sleep(Duration::from_millis(25)).await;
+            ClientCommand::Search(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::SearchReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::SearchResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::SearchResult(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "Search", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::GitStatus(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::GitStatusReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::GitStatusResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::GitStatus(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "GitStatus", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::GitDiff(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::GitDiffReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::GitDiffResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::GitDiff(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "GitDiff", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::GitAction(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::GitActionReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::GitActionResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::GitAction(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "GitAction", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::LspEnsure(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::LspEnsureReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::LspEnsureResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::LspEnsured(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "LspEnsure", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::LspDocSync(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::LspDocSyncReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::LspDocSyncResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::LspSynced(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "LspDocSync", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::LspQuery(req) => {
+                let kind = req.kind.clone();
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::LspQueryReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::LspQueryResp(resp)) => {
+                        let _ = ev_tx.send(ClientEvent::LspQuery { kind, resp });
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "LspQuery", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::ConfigInspect(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::ConfigInspectReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::ConfigInspectResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::ConfigInspected(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "ConfigInspect", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::PtyList(req) => {
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::PtyListReq(req),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::PtyListResp(r)) => {
+                        let _ = ev_tx.send(ClientEvent::PtyList(r));
+                    }
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "PtyList", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::PtyKill(session_id) => {
+                if let Some((cur_id, _)) = &active_pty
+                    && *cur_id == session_id
+                {
+                    active_pty = None;
+                }
+                match send_control_rpc(
+                    &mut ctrl,
+                    &mut next_id,
+                    control_envelope::Payload::PtyKillReq(PtyKillReq { session_id }),
+                )
+                .await
+                {
+                    Ok(control_envelope::Payload::PtyKillResp(_)) => {}
+                    Ok(other) => emit_unexpected_reply(&ev_tx, "PtyKill", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::PtyOpen(req) => {
+                if let Some((_, prev_tx)) = active_pty.take() {
+                    let _ = prev_tx.send(PtyStreamCommand::Detach);
+                }
+                match spawn_pty_stream_task(&mux, req, ev_tx.clone()).await {
+                    Ok((sid, pty_tx)) => active_pty = Some((sid, pty_tx)),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            ClientCommand::PtyInput(bytes) => {
+                if let Some((_, pty_tx)) = &active_pty {
+                    let _ = pty_tx.send(PtyStreamCommand::Input(bytes));
+                }
+            }
+            ClientCommand::PtyResize(cols, rows) => {
+                if let Some((_, pty_tx)) = &active_pty {
+                    let _ = pty_tx.send(PtyStreamCommand::Resize(cols, rows));
+                }
+            }
+            ClientCommand::PtyDetach => {
+                if let Some((sid, pty_tx)) = active_pty.take() {
+                    let _ = pty_tx.send(PtyStreamCommand::Detach);
+                    let _ = ev_tx.send(ClientEvent::PtyDetached { session_id: sid });
+                }
             }
         }
     }
+}
+
+async fn spawn_pty_stream_task(
+    mux: &MuxClient,
+    req: PtyOpenReq,
+    ev_tx: mpsc::Sender<ClientEvent>,
+) -> Result<(u64, tokio_mpsc::UnboundedSender<PtyStreamCommand>), String> {
+    let mut stream = mux
+        .open_stream(StreamKind::Pty, req.session_id)
+        .await
+        .map_err(|e| format!("打开 yamux PTY 流失败: {e}"))?;
+    let mut wbuf = Vec::with_capacity(256);
+    let mut rbuf = Vec::with_capacity(1024);
+    write_frame(&mut stream, &req, &mut wbuf)
+        .await
+        .map_err(|e| format!("发送 PtyOpenReq 失败: {e}"))?;
+    let resp: PtyOpenResp = read_frame(&mut stream, &mut rbuf)
+        .await
+        .map_err(|e| format!("读取 PtyOpenResp 失败: {e}"))?
+        .ok_or_else(|| "PTY 服务端关闭了建连响应".to_string())?;
+
+    if !resp.accepted {
+        return Err(resp.error_message);
+    }
+
+    let session_id = resp.session_id;
+    let _ = ev_tx.send(ClientEvent::PtyOpened(resp));
+
+    let (pty_tx, mut pty_rx) = tokio_mpsc::unbounded_channel::<PtyStreamCommand>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                cmd = pty_rx.recv() => {
+                    match cmd {
+                        Some(PtyStreamCommand::Input(data)) => {
+                            let frame = PtyFrame { payload: Some(pty_frame::Payload::Input(data)) };
+                            if write_frame(&mut stream, &frame, &mut wbuf).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(PtyStreamCommand::Resize(cols, rows)) => {
+                            let frame = PtyFrame { payload: Some(pty_frame::Payload::Resize(PtyResize { cols, rows })) };
+                            if write_frame(&mut stream, &frame, &mut wbuf).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(PtyStreamCommand::Detach) | None => {
+                            let frame = PtyFrame { payload: Some(pty_frame::Payload::Detach(true)) };
+                            let _ = write_frame(&mut stream, &frame, &mut wbuf).await;
+                            break;
+                        }
+                    }
+                }
+                inbound = read_frame::<_, PtyFrame>(&mut stream, &mut rbuf) => {
+                    match inbound {
+                        Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Output(bytes)) })) => {
+                            let _ = ev_tx.send(ClientEvent::PtyOutput { session_id, bytes });
+                        }
+                        Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Exit(code)) })) => {
+                            let _ = ev_tx.send(ClientEvent::PtyExited { session_id, code });
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((session_id, pty_tx))
+}
+
+async fn send_control_rpc(
+    ctrl: &mut MuxStream,
+    next_id: &mut u64,
+    payload: control_envelope::Payload,
+) -> Result<control_envelope::Payload, String> {
+    let req_id = *next_id;
+    *next_id += 1;
+    let mut wbuf = Vec::with_capacity(512);
+    let mut rbuf = Vec::with_capacity(512);
+
+    write_frame(
+        ctrl,
+        &ControlEnvelope {
+            id: req_id,
+            payload: Some(payload),
+        },
+        &mut wbuf,
+    )
+    .await
+    .map_err(|e| format!("发送控制请求失败: {e}"))?;
+
+    let env: ControlEnvelope = read_frame(ctrl, &mut rbuf)
+        .await
+        .map_err(|e| format!("读取控制响应失败: {e}"))?
+        .ok_or_else(|| "控制通道已关闭".to_string())?;
+    match env.payload {
+        Some(control_envelope::Payload::Error(err)) => {
+            Err(format!("{}: {}", err.code, err.message))
+        }
+        Some(other) => Ok(other),
+        None => Err("服务端返回空信封载荷".to_string()),
+    }
+}
+
+fn emit_unexpected_reply(
+    ev_tx: &mpsc::Sender<ClientEvent>,
+    op: &str,
+    other: control_envelope::Payload,
+) {
+    let _ = ev_tx.send(ClientEvent::BackendError(format!(
+        "{op} 收到非预期响应: {other:?}"
+    )));
 }
 
 /// 无界面 CLI 验证入口：连接或拉起 `harnixd`，完成 Hello + Ping + ServerInfo 并返回快照。

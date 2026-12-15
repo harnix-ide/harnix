@@ -1,4 +1,9 @@
-//! Harnix 无头服务端核心逻辑：运行目录建锁、令牌鉴权、协议分发与退出清理。
+//! Harnix 无头服务端核心逻辑：运行目录建锁、令牌鉴权、协议分发与 M2 后端服务托管。
+
+pub mod git;
+pub mod lsp;
+pub mod pty;
+pub mod search;
 
 use std::fs;
 use std::io;
@@ -8,14 +13,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use harnix_protocol::{
-    ControlEnvelope, EndpointKind, ErrorResp, HelloReq, HelloResp, MuxClient, PROTOCOL_VERSION_MAX,
-    PROTOCOL_VERSION_MIN, PingReq, PongResp, RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME,
-    ServerInfoReq, ServerInfoResp, StreamHeader, StreamKind, TOKEN_FILENAME, constant_time_eq,
-    control_envelope, default_runtime_dir, ensure_secure_dir, negotiate_version, read_frame,
+    ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind,
+    ErrorResp, HelloReq, HelloResp, PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, PingReq, PongResp,
+    PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp,
+    RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME, ServerInfoReq, ServerInfoResp,
+    StreamHeader, StreamKind, TOKEN_FILENAME, constant_time_eq, control_envelope,
+    default_runtime_dir, ensure_secure_dir, negotiate_version, pty_frame, read_frame,
     read_runtime_info, serve_connection, write_frame, write_runtime_info_atomic,
 };
+use harnix_workspace::{HarnixConfig, load_resolved_config, save_workspace_trust};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
+
+use crate::git::{handle_git_action, handle_git_diff, handle_git_status};
+use crate::lsp::LspManager;
+use crate::pty::{PtyEvent, PtyManager};
+use crate::search::run_ripgrep_search;
 
 #[cfg(not(unix))]
 use tokio::net::{TcpListener, TcpStream};
@@ -46,6 +59,8 @@ struct ServerState {
     had_client: AtomicBool,
     exit_with_clients: bool,
     exit_notify: Notify,
+    pty: PtyManager,
+    lsp: LspManager,
 }
 
 impl ServerState {
@@ -130,6 +145,8 @@ pub async fn run_daemon_until(
         had_client: AtomicBool::new(false),
         exit_with_clients: config.exit_with_clients,
         exit_notify: Notify::new(),
+        pty: PtyManager::new(),
+        lsp: LspManager::new(),
     });
 
     #[cfg(unix)]
@@ -204,6 +221,9 @@ pub async fn run_daemon_until(
         }
     }
 
+    state.pty.shutdown_all();
+    state.lsp.shutdown_all().await;
+
     Ok(())
 }
 
@@ -216,8 +236,8 @@ where
         let st = Arc::clone(&state);
         let conn_auth = Arc::clone(&authenticated);
         async move {
-            let mut rbuf = Vec::with_capacity(256);
-            let mut wbuf = Vec::with_capacity(256);
+            let mut rbuf = Vec::with_capacity(512);
+            let mut wbuf = Vec::with_capacity(512);
 
             let header: StreamHeader = match read_frame(&mut stream, &mut rbuf).await {
                 Ok(Some(h)) => h,
@@ -227,9 +247,26 @@ where
             let Ok(kind) = StreamKind::try_from(header.kind) else {
                 return;
             };
-            if kind != StreamKind::Control {
-                // M0 阶段只开放控制流。
-                return;
+            match kind {
+                StreamKind::Control => {}
+                StreamKind::Pty => {
+                    if !conn_auth.load(Ordering::SeqCst) {
+                        let deny = PtyOpenResp {
+                            accepted: false,
+                            session_id: 0,
+                            pid: 0,
+                            reattached: false,
+                            allow_osc52: false,
+                            scrollback: Vec::new(),
+                            error_message: "PTY 流尚未通过控制通道鉴权".to_string(),
+                        };
+                        let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
+                        return;
+                    }
+                    handle_pty_stream(stream, st, rbuf, wbuf).await;
+                    return;
+                }
+                _ => return,
             }
 
             let hello: HelloReq = match read_frame(&mut stream, &mut rbuf).await {
@@ -273,40 +310,26 @@ where
             };
 
             let accepted = resp.accepted;
+            if accepted {
+                conn_auth.store(true, Ordering::SeqCst);
+            }
             if write_frame(&mut stream, &resp, &mut wbuf).await.is_err() || !accepted {
                 return;
             }
-            conn_auth.store(true, Ordering::SeqCst);
 
             while let Ok(Some(env)) = read_frame::<_, ControlEnvelope>(&mut stream, &mut rbuf).await
             {
-                let reply_payload = match env.payload {
-                    Some(control_envelope::Payload::Ping(PingReq { seq, .. })) => {
-                        control_envelope::Payload::Pong(PongResp {
-                            seq,
-                            server_time_ms: current_unix_ms(),
-                        })
-                    }
-                    Some(control_envelope::Payload::ServerInfoReq(ServerInfoReq {})) => {
-                        control_envelope::Payload::ServerInfoResp(ServerInfoResp {
-                            version: env!("CARGO_PKG_VERSION").to_string(),
-                            protocol_version: PROTOCOL_VERSION_MAX,
-                            pid: std::process::id(),
-                            os: std::env::consts::OS.to_string(),
-                            arch: std::env::consts::ARCH.to_string(),
-                            uptime_ms: st.started_at.elapsed().as_millis() as u64,
-                        })
-                    }
-                    Some(control_envelope::Payload::Cancel(_)) => continue,
-                    _ => control_envelope::Payload::Error(ErrorResp {
-                        code: "UNSUPPORTED_IN_M0".to_string(),
-                        message: "payload not supported in M0".to_string(),
-                    }),
+                let reply_payload = dispatch_control_payload(&st, env.payload).await;
+                if matches!(reply_payload, DispatchReply::Skip) {
+                    continue;
+                }
+                let DispatchReply::Send(payload) = reply_payload else {
+                    continue;
                 };
 
                 let out = ControlEnvelope {
                     id: env.id,
-                    payload: Some(reply_payload),
+                    payload: Some(payload),
                 };
                 if write_frame(&mut stream, &out, &mut wbuf).await.is_err() {
                     break;
@@ -317,8 +340,230 @@ where
     .await
 }
 
+enum DispatchReply {
+    Send(control_envelope::Payload),
+    Skip,
+}
+
+async fn dispatch_control_payload(
+    st: &Arc<ServerState>,
+    payload: Option<control_envelope::Payload>,
+) -> DispatchReply {
+    let reply = match payload {
+        Some(control_envelope::Payload::Ping(PingReq { seq, .. })) => {
+            control_envelope::Payload::Pong(PongResp {
+                seq,
+                server_time_ms: current_unix_ms(),
+            })
+        }
+        Some(control_envelope::Payload::ServerInfoReq(ServerInfoReq {})) => {
+            control_envelope::Payload::ServerInfoResp(ServerInfoResp {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                protocol_version: PROTOCOL_VERSION_MAX,
+                pid: std::process::id(),
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                uptime_ms: st.started_at.elapsed().as_millis() as u64,
+            })
+        }
+        Some(control_envelope::Payload::Cancel(_)) => return DispatchReply::Skip,
+        Some(control_envelope::Payload::SearchReq(req)) => match run_ripgrep_search(&req).await {
+            Ok(resp) => control_envelope::Payload::SearchResp(resp),
+            Err(msg) => error_payload("SEARCH_FAILED", msg),
+        },
+        Some(control_envelope::Payload::GitStatusReq(req)) => match handle_git_status(&req).await {
+            Ok(resp) => control_envelope::Payload::GitStatusResp(resp),
+            Err(msg) => error_payload("GIT_STATUS_FAILED", msg),
+        },
+        Some(control_envelope::Payload::GitDiffReq(req)) => match handle_git_diff(&req).await {
+            Ok(resp) => control_envelope::Payload::GitDiffResp(resp),
+            Err(msg) => error_payload("GIT_DIFF_FAILED", msg),
+        },
+        Some(control_envelope::Payload::GitActionReq(req)) => match handle_git_action(&req).await {
+            Ok(resp) => control_envelope::Payload::GitActionResp(resp),
+            Err(msg) => error_payload("GIT_ACTION_FAILED", msg),
+        },
+        Some(control_envelope::Payload::LspEnsureReq(req)) => match st.lsp.ensure(&req).await {
+            Ok(resp) => control_envelope::Payload::LspEnsureResp(resp),
+            Err(msg) => error_payload("LSP_ENSURE_FAILED", msg),
+        },
+        Some(control_envelope::Payload::LspDocSyncReq(req)) => match st.lsp.doc_sync(&req).await {
+            Ok(resp) => control_envelope::Payload::LspDocSyncResp(resp),
+            Err(msg) => error_payload("LSP_SYNC_FAILED", msg),
+        },
+        Some(control_envelope::Payload::LspQueryReq(req)) => match st.lsp.query(&req).await {
+            Ok(resp) => control_envelope::Payload::LspQueryResp(resp),
+            Err(msg) => error_payload("LSP_QUERY_FAILED", msg),
+        },
+        Some(control_envelope::Payload::PtyListReq(PtyListReq { workspace_root })) => {
+            control_envelope::Payload::PtyListResp(PtyListResp {
+                sessions: st.pty.list_sessions(&workspace_root),
+            })
+        }
+        Some(control_envelope::Payload::PtyKillReq(PtyKillReq { session_id })) => {
+            control_envelope::Payload::PtyKillResp(PtyKillResp {
+                killed: st.pty.kill_session(session_id),
+            })
+        }
+        Some(control_envelope::Payload::ConfigInspectReq(req)) => handle_config_inspect(&req),
+        _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
+    };
+    DispatchReply::Send(reply)
+}
+
+fn error_payload(code: &str, message: impl Into<String>) -> control_envelope::Payload {
+    control_envelope::Payload::Error(ErrorResp {
+        code: code.to_string(),
+        message: message.into(),
+    })
+}
+
+fn handle_config_inspect(req: &ConfigInspectReq) -> control_envelope::Payload {
+    let root = Path::new(&req.workspace_root);
+    if !root.is_dir() {
+        return error_payload(
+            "CONFIG_INVALID_ROOT",
+            format!("工作区目录不存在: {}", req.workspace_root),
+        );
+    }
+    if req.set_trust
+        && let Err(err) = save_workspace_trust(
+            root,
+            req.trusted,
+            req.allow_build_scripts,
+            req.allow_proc_macros,
+        )
+    {
+        return error_payload(
+            "CONFIG_SAVE_FAILED",
+            format!("保存工作区信任配置失败: {err}"),
+        );
+    }
+
+    let user_dir = default_runtime_dir()
+        .ok()
+        .and_then(|d| d.parent().map(Path::to_path_buf));
+    let resolved = load_resolved_config(user_dir.as_deref(), root);
+    let effective_json = serde_json::to_string_pretty(&resolved.effective).unwrap_or_default();
+    let schema_json =
+        serde_json::to_string_pretty(&HarnixConfig::json_schema()).unwrap_or_default();
+    let sources = resolved
+        .loaded_sources
+        .into_iter()
+        .map(|(layer, path)| format!("{layer:?}: {}", path.display()))
+        .collect();
+    let diagnostics = resolved
+        .diagnostics
+        .into_iter()
+        .map(|d| ConfigDiagnosticProto {
+            level: d.level,
+            source: d.source,
+            path: d.path,
+            message: d.message,
+        })
+        .collect();
+
+    control_envelope::Payload::ConfigInspectResp(ConfigInspectResp {
+        effective_json,
+        schema_json,
+        sources,
+        diagnostics,
+        trusted: resolved.effective.workspace.trusted,
+        allow_build_scripts: resolved.effective.workspace.allow_build_scripts,
+        allow_proc_macros: resolved.effective.workspace.allow_proc_macros,
+        allow_osc52: resolved.effective.terminal.allow_osc52,
+    })
+}
+
+async fn handle_pty_stream(
+    mut stream: harnix_protocol::MuxStream,
+    st: Arc<ServerState>,
+    mut rbuf: Vec<u8>,
+    mut wbuf: Vec<u8>,
+) {
+    let req: PtyOpenReq = match read_frame(&mut stream, &mut rbuf).await {
+        Ok(Some(r)) => r,
+        _ => return,
+    };
+
+    let (session, mut resp) = match st.pty.open_or_reattach(&req) {
+        Ok(res) => res,
+        Err(msg) => {
+            let err_resp = PtyOpenResp {
+                accepted: false,
+                session_id: 0,
+                pid: 0,
+                reattached: false,
+                allow_osc52: false,
+                scrollback: Vec::new(),
+                error_message: msg,
+            };
+            let _ = write_frame(&mut stream, &err_resp, &mut wbuf).await;
+            return;
+        }
+    };
+
+    let (scrollback, mut rx, exit_code) = session.subscribe_with_scrollback();
+    resp.scrollback = scrollback;
+    if write_frame(&mut stream, &resp, &mut wbuf).await.is_err() {
+        session.detach_client();
+        return;
+    }
+    if let Some(code) = exit_code {
+        let frame = PtyFrame {
+            payload: Some(pty_frame::Payload::Exit(code)),
+        };
+        let _ = write_frame(&mut stream, &frame, &mut wbuf).await;
+        session.detach_client();
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            inbound = read_frame::<_, PtyFrame>(&mut stream, &mut rbuf) => {
+                match inbound {
+                    Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Input(data)) })) => {
+                        let _ = session.write_input(&data);
+                    }
+                    Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Resize(sz)) })) => {
+                        let _ = session.resize(sz.cols, sz.rows);
+                    }
+                    Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Detach(true)) })) => {
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Ok(PtyEvent::Output(bytes)) => {
+                        let frame = PtyFrame {
+                            payload: Some(pty_frame::Payload::Output(bytes)),
+                        };
+                        if write_frame(&mut stream, &frame, &mut wbuf).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(PtyEvent::Exited(code)) => {
+                        let frame = PtyFrame {
+                            payload: Some(pty_frame::Payload::Exit(code)),
+                        };
+                        let _ = write_frame(&mut stream, &frame, &mut wbuf).await;
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+    session.detach_client();
+}
+
 /// 供 `--health-check` 使用：读取 `runtime_dir` 下的 `harnix.json` 与令牌并完成一次握手+Ping。
 pub async fn run_health_check(runtime_dir: &Path) -> io::Result<ServerInfoResp> {
+    use harnix_protocol::MuxClient;
     let info_path = runtime_dir.join(RUNTIME_INFO_FILENAME);
     let info = read_runtime_info(&info_path)?;
     let token = fs::read_to_string(&info.token_file)?.trim().to_string();

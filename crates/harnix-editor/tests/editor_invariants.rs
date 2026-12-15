@@ -291,3 +291,27 @@ fn markdown_sanitizes_script_blocks_remote_images_and_extracts_outline() {
     let p = TextPosition::new(0, 0);
     assert_eq!(p.line, 0);
 }
+
+#[test]
+fn markdown_parses_gfm_table_hr_and_sanitizes_unsafe_links() {
+    let md = "| 名称 | 状态 |\n| :--- | ---: |\n| LSP | 就绪 |\n| PTY | 保活 |\n\n---\n\n[点我](javascript:alert(1)) 与 [官网](https://example.com)\n";
+    let parsed = parse_markdown(md);
+    assert!(parsed.blocks.iter().any(|b| matches!(
+        b,
+        MarkdownBlock::Table { headers, rows }
+            if headers == &vec!["名称".to_string(), "状态".to_string()]
+            && rows.len() == 2
+            && rows[0] == vec!["LSP".to_string(), "就绪".to_string()]
+    )));
+    assert!(
+        parsed
+            .blocks
+            .iter()
+            .any(|b| matches!(b, MarkdownBlock::HorizontalRule))
+    );
+    assert!(parsed.blocks.iter().any(|b| matches!(
+        b,
+        MarkdownBlock::Paragraph(p)
+            if p.contains("blocked:unsafe-link") && p.contains("外链·无referrer: https://example.com")
+    )));
+}

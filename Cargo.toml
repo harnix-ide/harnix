@@ -20,6 +20,7 @@ license = "Apache-2.0"
 crop = { version = "0.4", features = ["utf16-metric"] }
 futures = "0.3"
 getrandom = "0.3"
+portable-pty = "0.9"
 prost = "0.13"
 proptest = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "gles", "metal-backend", "wayland-csd-frame", "wayland-csd-title", "wgpu-metal-fallback", "x11"] }
@@ -28,9 +29,11 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+toml = "0.8"
 tree-sitter = "0.23"
 tree-sitter-go = "0.23"
 tree-sitter-rust = "0.23"
+url = "2"
 yamux = "0.13"
 
 [patch.crates-io]

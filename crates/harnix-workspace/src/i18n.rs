@@ -59,6 +59,15 @@ pub enum TextKey {
     ControlStandby,
     EditorViewportLabel,
     WorkspaceTreeLabel,
+    SearchGlobalCmd,
+    SearchWorkspaceSymbolCmd,
+    LspGotoDefinitionCmd,
+    LspHoverCmd,
+    LspReferencesCmd,
+    LspDiagnosticsCmd,
+    GitPanelCmd,
+    TerminalToggleCmd,
+    ConfigInspectCmd,
 }
 
 impl TextKey {
@@ -96,6 +105,15 @@ impl TextKey {
         Self::ControlStandby,
         Self::EditorViewportLabel,
         Self::WorkspaceTreeLabel,
+        Self::SearchGlobalCmd,
+        Self::SearchWorkspaceSymbolCmd,
+        Self::LspGotoDefinitionCmd,
+        Self::LspHoverCmd,
+        Self::LspReferencesCmd,
+        Self::LspDiagnosticsCmd,
+        Self::GitPanelCmd,
+        Self::TerminalToggleCmd,
+        Self::ConfigInspectCmd,
     ];
 }
 
@@ -172,6 +190,24 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::EnUs, TextKey::EditorViewportLabel) => "Code Editor Viewport",
         (Locale::ZhCn, TextKey::WorkspaceTreeLabel) => "工作区文件树",
         (Locale::EnUs, TextKey::WorkspaceTreeLabel) => "Workspace File Tree",
+        (Locale::ZhCn, TextKey::SearchGlobalCmd) => "全局全文搜索 (ripgrep)",
+        (Locale::EnUs, TextKey::SearchGlobalCmd) => "Global Search (ripgrep)",
+        (Locale::ZhCn, TextKey::SearchWorkspaceSymbolCmd) => "工作区符号检索 (LSP)",
+        (Locale::EnUs, TextKey::SearchWorkspaceSymbolCmd) => "Workspace Symbol Search",
+        (Locale::ZhCn, TextKey::LspGotoDefinitionCmd) => "LSP：跳转到定义",
+        (Locale::EnUs, TextKey::LspGotoDefinitionCmd) => "LSP: Go to Definition",
+        (Locale::ZhCn, TextKey::LspHoverCmd) => "LSP：查看悬停信息",
+        (Locale::EnUs, TextKey::LspHoverCmd) => "LSP: Hover Info",
+        (Locale::ZhCn, TextKey::LspReferencesCmd) => "LSP：查找全部引用",
+        (Locale::EnUs, TextKey::LspReferencesCmd) => "LSP: Find References",
+        (Locale::ZhCn, TextKey::LspDiagnosticsCmd) => "LSP：展开诊断列表",
+        (Locale::EnUs, TextKey::LspDiagnosticsCmd) => "LSP: Show Diagnostics",
+        (Locale::ZhCn, TextKey::GitPanelCmd) => "打开 Git 面板",
+        (Locale::EnUs, TextKey::GitPanelCmd) => "Open Git Panel",
+        (Locale::ZhCn, TextKey::TerminalToggleCmd) => "切换集成终端 (PTY)",
+        (Locale::EnUs, TextKey::TerminalToggleCmd) => "Toggle Integrated Terminal (PTY)",
+        (Locale::ZhCn, TextKey::ConfigInspectCmd) => "查看三级配置与工作区信任",
+        (Locale::EnUs, TextKey::ConfigInspectCmd) => "Inspect 3-Tier Config & Trust",
     }
 }
 
