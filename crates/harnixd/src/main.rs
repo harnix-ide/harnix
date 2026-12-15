@@ -5,11 +5,11 @@ use std::io;
 use std::path::PathBuf;
 use std::process;
 
-use harnixd::{DaemonConfig, run_daemon, run_health_check};
+use harnixd::{DaemonConfig, ensure_daemon_running, run_daemon, run_health_check};
 
 fn print_usage(bin: &str) {
     eprintln!(
-        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]"
+        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]"
     );
 }
 
@@ -21,6 +21,7 @@ async fn main() {
     let mut runtime_dir: Option<PathBuf> = None;
     let mut exit_with_clients = false;
     let mut health_check = false;
+    let mut ensure_daemon = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -39,6 +40,10 @@ async fn main() {
             }
             "--health-check" => {
                 health_check = true;
+                i += 1;
+            }
+            "--ensure-daemon" => {
+                ensure_daemon = true;
                 i += 1;
             }
             "-h" | "--help" => {
@@ -67,7 +72,15 @@ async fn main() {
         },
     };
 
-    let result: io::Result<()> = if health_check {
+    let result: io::Result<()> = if ensure_daemon {
+        match ensure_daemon_running(&config.runtime_dir).await {
+            Ok(info) => {
+                println!("{}", info.to_json_line());
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    } else if health_check {
         match run_health_check(&config.runtime_dir).await {
             Ok(info) => {
                 println!(

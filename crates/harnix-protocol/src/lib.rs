@@ -8,16 +8,22 @@ pub mod runtime_info;
 pub use framing::{MAX_FRAME_BYTES, decode_frame, encode_frame, read_frame, write_frame};
 pub use messages::{
     CancelReq, ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope,
-    ErrorResp, GitActionReq, GitActionResp, GitCommitSummary, GitDiffHunk, GitDiffLine, GitDiffReq,
-    GitDiffResp, GitFileDiff, GitStatusEntry, GitStatusReq, GitStatusResp, HelloReq, HelloResp,
-    LspDiagnostic, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspLocation,
-    LspQueryReq, LspQueryResp, LspSymbol, LspTextEdit, PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN,
-    PingReq, PongResp, PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq,
-    PtyOpenResp, PtyResize, PtySessionInfo, SearchMatch, SearchReq, SearchResp, ServerInfoReq,
-    ServerInfoResp, StreamHeader, StreamKind, constant_time_eq, control_envelope,
-    negotiate_version, pty_frame,
+    ErrorResp, EventPollReq, EventPollResp, FileTransferChunk, FileTransferDone,
+    FileTransferInitReq, FileTransferInitResp, FsEntry, FsListReq, FsListResp, FsReadReq,
+    FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitCommitSummary,
+    GitDiffHunk, GitDiffLine, GitDiffReq, GitDiffResp, GitFileDiff, GitStatusEntry, GitStatusReq,
+    GitStatusResp, HelloReq, HelloResp, LspDiagnostic, LspDocSyncReq, LspDocSyncResp, LspEnsureReq,
+    LspEnsureResp, LspLocation, LspQueryReq, LspQueryResp, LspSymbol, LspTextEdit,
+    PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, PingReq, PongResp, PortForwardOpenReq,
+    PortForwardOpenResp, PortForwardReq, PortForwardResp, PortForwardSpec, PtyFrame, PtyKillReq,
+    PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, PtySessionInfo,
+    SearchMatch, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp, SessionEvent, StreamHeader,
+    StreamKind, StreamPriority, constant_time_eq, control_envelope, negotiate_version, pty_frame,
 };
-pub use mux::{MuxClient, MuxStream, serve_connection, yamux_config};
+pub use mux::{
+    HighPriorityGuard, MuxClient, MuxServerHandle, MuxStream, PriorityGate, serve_connection,
+    serve_connection_duplex, yamux_config,
+};
 pub use runtime_info::{
     EndpointKind, LOCK_FILENAME, RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME,
     TOKEN_FILENAME, default_runtime_dir, ensure_secure_dir, read_runtime_info,

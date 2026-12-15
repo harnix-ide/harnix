@@ -35,4 +35,4 @@ cargo test --workspace --all-features
 - 业务、核心与协议 crate 保持 `unsafe_code = forbid`，不要关，也不要想办法绕过它；后续 OS 沙箱/PTY 等底层系统调用若必须用 `unsafe`，单独收进极薄的平台封装 crate 并单列代码审查清单（D57 补注）。
 - 所有 crate 都写了 `publish = false`，不往 crates.io 发东西（D64）。要改，先改规格。
 - 提交时带上签名：`git commit -s`。要求见 `CONTRIBUTING.md`。
-- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a（已签批 ADR 0001）、M0（工作区地基、协议握手、无头 `harnixd` 与桌面首帧联调）、M-1b（Codex 沙箱与只读缓存代理预研，已签批 ADR 0002）、M1（本地编辑器内核、完整工作台/轻量模式与 macOS 联调验收，Windows/Linux 与日韩输入法真机矩阵待跨平台补测）、M2（LSP 第一批 Rust/Go 与 D65 信任隔离、Git 状态差异与冲突引擎、持久化 PTY 与 OSC 52 过滤、ripgrep 全文检索、GFM 渲染与三级配置体系）与 M2.5（内部 dogfood 与阻塞缺陷清零，验收报告见 `docs/dogfood/M2.5-dogfood-report.md`）已完成，接下来按顺序推进 M3（远端工作区与 SSH 连接闭环）。
+- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a（已签批 ADR 0001）、M0（工作区地基、协议握手、无头 `harnixd` 与桌面首帧联调）、M-1b（Codex 沙箱与只读缓存代理预研，已签批 ADR 0002）、M1（本地编辑器内核、完整工作台/轻量模式与 macOS 联调验收，Windows/Linux 与日韩输入法真机矩阵待跨平台补测）、M2（LSP 第一批 Rust/Go 与 D65 信任隔离、Git 状态差异与冲突引擎、持久化 PTY 与 OSC 52 过滤、ripgrep 全文检索、GFM 渲染与三级配置体系）、M2.5（内部 dogfood 与阻塞缺陷清零，验收报告见 `docs/dogfood/M2.5-dogfood-report.md`）与 M3（系统 SSH 单隧道、统一分片传输与纯 SFTP 工具模式、双向端口转发、断线重连与 PTY 保活、LSP 第二批，验收报告见 `docs/reports/M3-remote-report.md`）已完成，接下来按顺序推进 M4a（单 Agent 顾问模式首发线）。

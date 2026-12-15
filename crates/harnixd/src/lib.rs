@@ -1,34 +1,44 @@
 //! Harnix 无头服务端核心逻辑：运行目录建锁、令牌鉴权、协议分发与 M2 后端服务托管。
 
+pub mod events;
+pub mod forward;
 pub mod git;
 pub mod lsp;
 pub mod pty;
 pub mod search;
+pub mod transfer;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harnix_protocol::{
     ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind,
-    ErrorResp, HelloReq, HelloResp, PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, PingReq, PongResp,
-    PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp,
+    ErrorResp, FileTransferInitResp, HelloReq, HelloResp, LOCK_FILENAME, PROTOCOL_VERSION_MAX,
+    PROTOCOL_VERSION_MIN, PingReq, PongResp, PortForwardOpenResp, PriorityGate, PtyFrame,
+    PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp,
     RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME, ServerInfoReq, ServerInfoResp,
     StreamHeader, StreamKind, TOKEN_FILENAME, constant_time_eq, control_envelope,
     default_runtime_dir, ensure_secure_dir, negotiate_version, pty_frame, read_frame,
-    read_runtime_info, serve_connection, write_frame, write_runtime_info_atomic,
+    read_runtime_info, serve_connection_duplex, write_frame, write_runtime_info_atomic,
 };
 use harnix_workspace::{HarnixConfig, load_resolved_config, save_workspace_trust};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, broadcast};
 
+use crate::events::EventLog;
+use crate::forward::{PortForwardManager, handle_port_forward_stream};
 use crate::git::{handle_git_action, handle_git_diff, handle_git_status};
 use crate::lsp::LspManager;
 use crate::pty::{PtyEvent, PtyManager};
 use crate::search::run_ripgrep_search;
+use crate::transfer::{
+    handle_file_transfer_stream, handle_fs_list, handle_fs_read, handle_fs_write,
+};
 
 #[cfg(not(unix))]
 use tokio::net::{TcpListener, TcpStream};
@@ -55,12 +65,16 @@ impl DaemonConfig {
 struct ServerState {
     token: String,
     started_at: Instant,
+    next_conn_id: AtomicU64,
     active_clients: AtomicUsize,
     had_client: AtomicBool,
     exit_with_clients: bool,
     exit_notify: Notify,
     pty: PtyManager,
     lsp: LspManager,
+    events: EventLog,
+    forwards: Arc<PortForwardManager>,
+    priority_gate: Arc<PriorityGate>,
 }
 
 impl ServerState {
@@ -141,12 +155,16 @@ pub async fn run_daemon_until(
     let state = Arc::new(ServerState {
         token,
         started_at: Instant::now(),
+        next_conn_id: AtomicU64::new(1),
         active_clients: AtomicUsize::new(0),
         had_client: AtomicBool::new(false),
         exit_with_clients: config.exit_with_clients,
         exit_notify: Notify::new(),
         pty: PtyManager::new(),
         lsp: LspManager::new(),
+        events: EventLog::new(),
+        forwards: Arc::new(PortForwardManager::new()),
+        priority_gate: PriorityGate::new(),
     });
 
     #[cfg(unix)]
@@ -197,9 +215,10 @@ pub async fn run_daemon_until(
             accepted = accept_fut => {
                 let (io, _) = accepted?;
                 let st = Arc::clone(&state);
+                let conn_id = st.next_conn_id.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     st.on_client_connected();
-                    let _ = handle_transport_connection(io, Arc::clone(&st)).await;
+                    let _ = handle_transport_connection(io, Arc::clone(&st), conn_id).await;
                     st.on_client_disconnected();
                 });
             }
@@ -223,16 +242,22 @@ pub async fn run_daemon_until(
 
     state.pty.shutdown_all();
     state.lsp.shutdown_all().await;
+    state.forwards.shutdown_all();
 
     Ok(())
 }
 
-async fn handle_transport_connection<T>(io: T, state: Arc<ServerState>) -> io::Result<()>
+async fn handle_transport_connection<T>(
+    io: T,
+    state: Arc<ServerState>,
+    conn_id: u64,
+) -> io::Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let authenticated = Arc::new(AtomicBool::new(false));
-    serve_connection(io, move |mut stream| {
+    let fwds = Arc::clone(&state.forwards);
+    let res = serve_connection_duplex(io, move |mut stream, srv_handle| {
         let st = Arc::clone(&state);
         let conn_auth = Arc::clone(&authenticated);
         async move {
@@ -266,7 +291,35 @@ where
                     handle_pty_stream(stream, st, rbuf, wbuf).await;
                     return;
                 }
-                _ => return,
+                StreamKind::FileTransfer => {
+                    if !conn_auth.load(Ordering::SeqCst) {
+                        let deny = FileTransferInitResp {
+                            accepted: false,
+                            resume_offset: 0,
+                            total_bytes: 0,
+                            sha256: String::new(),
+                            error_message: "文件传输流尚未通过控制通道鉴权".to_string(),
+                        };
+                        let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
+                        return;
+                    }
+                    handle_file_transfer_stream(stream, &st.events, &st.priority_gate, rbuf, wbuf)
+                        .await;
+                    return;
+                }
+                StreamKind::PortForward => {
+                    if !conn_auth.load(Ordering::SeqCst) {
+                        let deny = PortForwardOpenResp {
+                            accepted: false,
+                            error_message: "端口转发流尚未通过控制通道鉴权".to_string(),
+                        };
+                        let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
+                        return;
+                    }
+                    handle_port_forward_stream(stream, rbuf, wbuf).await;
+                    return;
+                }
+                StreamKind::AgentEvents => return,
             }
 
             let hello: HelloReq = match read_frame(&mut stream, &mut rbuf).await {
@@ -312,6 +365,16 @@ where
             let accepted = resp.accepted;
             if accepted {
                 conn_auth.store(true, Ordering::SeqCst);
+                st.forwards.register_mux(conn_id, srv_handle).await;
+                st.events.record(
+                    "client_connected",
+                    "",
+                    format!(
+                        "客户端 {} 完成 Hello v{}",
+                        hello.client_id,
+                        chosen_version_label(&resp)
+                    ),
+                );
             }
             if write_frame(&mut stream, &resp, &mut wbuf).await.is_err() || !accepted {
                 return;
@@ -319,6 +382,7 @@ where
 
             while let Ok(Some(env)) = read_frame::<_, ControlEnvelope>(&mut stream, &mut rbuf).await
             {
+                let _hp = st.priority_gate.enter_high();
                 let reply_payload = dispatch_control_payload(&st, env.payload).await;
                 if matches!(reply_payload, DispatchReply::Skip) {
                     continue;
@@ -337,7 +401,13 @@ where
             }
         }
     })
-    .await
+    .await;
+    fwds.unregister_mux(conn_id).await;
+    res
+}
+
+fn chosen_version_label(resp: &HelloResp) -> u32 {
+    resp.chosen_version
 }
 
 enum DispatchReply {
@@ -406,6 +476,28 @@ async fn dispatch_control_payload(
             })
         }
         Some(control_envelope::Payload::ConfigInspectReq(req)) => handle_config_inspect(&req),
+        Some(control_envelope::Payload::FsListReq(req)) => match handle_fs_list(&req) {
+            Ok(resp) => control_envelope::Payload::FsListResp(resp),
+            Err(msg) => error_payload("FS_LIST_FAILED", msg),
+        },
+        Some(control_envelope::Payload::FsReadReq(req)) => match handle_fs_read(&req) {
+            Ok(resp) => control_envelope::Payload::FsReadResp(resp),
+            Err(msg) => error_payload("FS_READ_FAILED", msg),
+        },
+        Some(control_envelope::Payload::FsWriteReq(req)) => {
+            match handle_fs_write(&req, &st.events) {
+                Ok(resp) => control_envelope::Payload::FsWriteResp(resp),
+                Err(msg) => error_payload("FS_WRITE_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::EventPollReq(req)) => {
+            control_envelope::Payload::EventPollResp(st.events.poll(req.since_seq, req.limit))
+        }
+        Some(control_envelope::Payload::PortForwardReq(req)) => {
+            control_envelope::Payload::PortForwardResp(
+                st.forwards.handle_control(&req, &st.events).await,
+            )
+        }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
     };
     DispatchReply::Send(reply)
@@ -505,6 +597,19 @@ async fn handle_pty_stream(
 
     let (scrollback, mut rx, exit_code) = session.subscribe_with_scrollback();
     resp.scrollback = scrollback;
+    if !resp.reattached {
+        st.events.record(
+            "pty_open",
+            &req.workspace_root,
+            format!("打开 PTY 会话 #{} (pid={})", resp.session_id, resp.pid),
+        );
+    } else {
+        st.events.record(
+            "pty_reattach",
+            &req.workspace_root,
+            format!("重连附着 PTY 会话 #{} (pid={})", resp.session_id, resp.pid),
+        );
+    }
     if write_frame(&mut stream, &resp, &mut wbuf).await.is_err() {
         session.detach_client();
         return;
@@ -538,6 +643,7 @@ async fn handle_pty_stream(
             ev = rx.recv() => {
                 match ev {
                     Ok(PtyEvent::Output(bytes)) => {
+                        st.priority_gate.yield_for_high().await;
                         let frame = PtyFrame {
                             payload: Some(pty_frame::Payload::Output(bytes)),
                         };
@@ -646,5 +752,133 @@ pub async fn run_health_check(runtime_dir: &Path) -> io::Result<ServerInfoResp> 
             io::ErrorKind::InvalidData,
             "unexpected reply to ServerInfoReq",
         )),
+    }
+}
+
+/// `--ensure-daemon` 返回给客户端的连接引导信息。
+#[derive(Debug, Clone)]
+pub struct EnsureDaemonInfo {
+    pub endpoint: String,
+    pub endpoint_kind: EndpointKind,
+    pub token: String,
+    pub pid: u32,
+    pub version: String,
+    pub protocol_version: u32,
+    pub reused: bool,
+}
+
+impl EnsureDaemonInfo {
+    /// 序列化为单行 JSON，便于通过系统 SSH `exec` 输出回传。
+    pub fn to_json_line(&self) -> String {
+        let kind = match self.endpoint_kind {
+            EndpointKind::UnixSocket => "unix_socket",
+            EndpointKind::TcpLoopback => "tcp_loopback",
+        };
+        serde_json::json!({
+            "endpoint": self.endpoint,
+            "endpoint_kind": kind,
+            "token": self.token,
+            "pid": self.pid,
+            "version": self.version,
+            "protocol_version": self.protocol_version,
+            "reused": self.reused,
+        })
+        .to_string()
+    }
+}
+
+struct EnsureLockGuard(PathBuf);
+
+impl Drop for EnsureLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+async fn acquire_ensure_lock(lock_path: &Path) -> io::Result<EnsureLockGuard> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(_) => return Ok(EnsureLockGuard(lock_path.to_path_buf())),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if Instant::now() >= deadline {
+                    // 若锁文件陈旧超 5 秒则回收接管，防止并发崩溃残留死锁
+                    let _ = fs::remove_file(lock_path);
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// 确保指定运行目录下存在健康的常驻 `harnixd`（未启动时以常驻模式拉起），返回 UDS 与令牌信息。
+pub async fn ensure_daemon_running(runtime_dir: &Path) -> io::Result<EnsureDaemonInfo> {
+    ensure_secure_dir(runtime_dir)?;
+    let lock_path = runtime_dir.join(LOCK_FILENAME);
+    let _lock = acquire_ensure_lock(&lock_path).await?;
+
+    let info_path = runtime_dir.join(RUNTIME_INFO_FILENAME);
+    if run_health_check(runtime_dir).await.is_ok()
+        && let Ok(rt) = read_runtime_info(&info_path)
+        && let Ok(token) = fs::read_to_string(&rt.token_file)
+    {
+        return Ok(EnsureDaemonInfo {
+            endpoint: rt.endpoint,
+            endpoint_kind: rt.endpoint_kind,
+            token: token.trim().to_string(),
+            pid: rt.pid,
+            version: rt.version,
+            protocol_version: rt.protocol_version,
+            reused: true,
+        });
+    }
+
+    // 清理失效运行信息与残留 UDS，准备拉起常驻实例
+    let _ = fs::remove_file(&info_path);
+    let _ = fs::remove_file(runtime_dir.join(SOCKET_FILENAME));
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--runtime-dir")
+        .arg(runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "harnixd 常驻启动提前退出 ({status})"
+            )));
+        }
+        if run_health_check(runtime_dir).await.is_ok()
+            && let Ok(rt) = read_runtime_info(&info_path)
+            && let Ok(token) = fs::read_to_string(&rt.token_file)
+        {
+            return Ok(EnsureDaemonInfo {
+                endpoint: rt.endpoint,
+                endpoint_kind: rt.endpoint_kind,
+                token: token.trim().to_string(),
+                pid: rt.pid,
+                version: rt.version,
+                protocol_version: rt.protocol_version,
+                reused: false,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "等待远端常驻 harnixd 就绪超时",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }

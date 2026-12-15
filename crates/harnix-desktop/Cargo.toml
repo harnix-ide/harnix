@@ -17,6 +17,8 @@ harnix-protocol = { path = "../harnix-protocol" }
 harnix-theme = { path = "../harnix-theme" }
 harnix-workspace = { path = "../harnix-workspace" }
 rune.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [lints]

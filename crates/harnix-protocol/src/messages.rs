@@ -15,6 +15,7 @@ pub enum StreamKind {
     Pty = 2,
     FileTransfer = 3,
     AgentEvents = 4,
+    PortForward = 5,
 }
 
 impl StreamKind {
@@ -33,18 +34,71 @@ impl TryFrom<u32> for StreamKind {
             2 => Ok(Self::Pty),
             3 => Ok(Self::FileTransfer),
             4 => Ok(Self::AgentEvents),
+            5 => Ok(Self::PortForward),
             other => Err(other),
         }
     }
 }
 
-/// 每条新建 `yamux` 流的头帧，声明通道类别和关联会话编号。
+/// 三级流优先级（高优防队头阻塞：高优编辑/控制 > 中优转发/查询 > 低优终端/传输）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum StreamPriority {
+    High = 1,
+    Medium = 2,
+    Low = 3,
+}
+
+impl StreamPriority {
+    /// 按流类别选取默认优先级。
+    pub const fn default_for_kind(kind: StreamKind) -> Self {
+        match kind {
+            StreamKind::Control => Self::High,
+            StreamKind::PortForward | StreamKind::AgentEvents => Self::Medium,
+            StreamKind::Pty | StreamKind::FileTransfer => Self::Low,
+        }
+    }
+
+    /// 转为 wire 编码整数。
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+impl TryFrom<u32> for StreamPriority {
+    type Error = u32;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::High),
+            2 => Ok(Self::Medium),
+            3 => Ok(Self::Low),
+            other => Err(other),
+        }
+    }
+}
+
+/// 每条新建 `yamux` 流的头帧，声明通道类别、关联会话编号与调度优先级。
 #[derive(Clone, PartialEq, Message)]
 pub struct StreamHeader {
     #[prost(uint32, tag = "1")]
     pub kind: u32,
     #[prost(uint64, tag = "2")]
     pub session_id: u64,
+    #[prost(uint32, tag = "3")]
+    pub priority: u32,
+}
+
+impl StreamHeader {
+    /// 解析生效优先级；`priority == 0` 时按流类别自动回退。
+    pub fn resolved_priority(&self) -> StreamPriority {
+        if let Ok(p) = StreamPriority::try_from(self.priority) {
+            return p;
+        }
+        StreamKind::try_from(self.kind)
+            .map(StreamPriority::default_for_kind)
+            .unwrap_or(StreamPriority::Low)
+    }
 }
 
 /// 客户端在控制流建立后发送的第一条握手请求。
@@ -626,6 +680,263 @@ pub struct ConfigInspectResp {
     pub allow_osc52: bool,
 }
 
+/// 远程/工作区目录条目。
+#[derive(Clone, PartialEq, Message)]
+pub struct FsEntry {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub rel_path: String,
+    #[prost(bool, tag = "3")]
+    pub is_dir: bool,
+    #[prost(uint64, tag = "4")]
+    pub size_bytes: u64,
+    #[prost(uint64, tag = "5")]
+    pub modified_ms: u64,
+    #[prost(bool, tag = "6")]
+    pub is_symlink: bool,
+}
+
+/// 工作区目录列举请求。
+#[derive(Clone, PartialEq, Message)]
+pub struct FsListReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub rel_path: String,
+    #[prost(bool, tag = "3")]
+    pub show_hidden: bool,
+}
+
+/// 工作区目录列举响应。
+#[derive(Clone, PartialEq, Message)]
+pub struct FsListResp {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: Vec<FsEntry>,
+}
+
+/// 远程工作区文本文件读取请求。
+#[derive(Clone, PartialEq, Message)]
+pub struct FsReadReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub rel_path: String,
+    #[prost(uint64, tag = "3")]
+    pub max_bytes: u64,
+}
+
+/// 远程工作区文本文件读取响应。
+#[derive(Clone, PartialEq, Message)]
+pub struct FsReadResp {
+    #[prost(bytes, tag = "1")]
+    pub content: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub size_bytes: u64,
+    #[prost(uint64, tag = "3")]
+    pub modified_ms: u64,
+    #[prost(bool, tag = "4")]
+    pub truncated: bool,
+    #[prost(string, tag = "5")]
+    pub sha256: String,
+}
+
+/// 远程工作区文件保存请求（支持乐观并发时间戳检测）。
+#[derive(Clone, PartialEq, Message)]
+pub struct FsWriteReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub rel_path: String,
+    #[prost(bytes, tag = "3")]
+    pub content: Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub expected_modified_ms: u64,
+    #[prost(bool, tag = "5")]
+    pub force: bool,
+}
+
+/// 远程工作区文件保存响应。
+#[derive(Clone, PartialEq, Message)]
+pub struct FsWriteResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(uint64, tag = "2")]
+    pub modified_ms: u64,
+    #[prost(string, tag = "3")]
+    pub sha256: String,
+    #[prost(bool, tag = "4")]
+    pub conflict: bool,
+    #[prost(string, tag = "5")]
+    pub message: String,
+}
+
+/// 会话有界审计事件条目（供断线重连按游标补拉）。
+#[derive(Clone, PartialEq, Message)]
+pub struct SessionEvent {
+    #[prost(uint64, tag = "1")]
+    pub seq: u64,
+    #[prost(uint64, tag = "2")]
+    pub timestamp_ms: u64,
+    #[prost(string, tag = "3")]
+    pub kind: String,
+    #[prost(string, tag = "4")]
+    pub workspace_root: String,
+    #[prost(string, tag = "5")]
+    pub summary: String,
+}
+
+/// 事件游标补拉请求（FR-G8）。
+#[derive(Clone, PartialEq, Message)]
+pub struct EventPollReq {
+    #[prost(uint64, tag = "1")]
+    pub since_seq: u64,
+    #[prost(uint32, tag = "2")]
+    pub limit: u32,
+}
+
+/// 事件游标补拉响应。
+#[derive(Clone, PartialEq, Message)]
+pub struct EventPollResp {
+    #[prost(uint64, tag = "1")]
+    pub latest_seq: u64,
+    #[prost(message, repeated, tag = "2")]
+    pub events: Vec<SessionEvent>,
+}
+
+/// 端口转发规则描述（`direction`: `"local"` / `"remote"`）。
+#[derive(Clone, PartialEq, Message)]
+pub struct PortForwardSpec {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub direction: String,
+    #[prost(string, tag = "3")]
+    pub bind_host: String,
+    #[prost(uint32, tag = "4")]
+    pub bind_port: u32,
+    #[prost(string, tag = "5")]
+    pub target_host: String,
+    #[prost(uint32, tag = "6")]
+    pub target_port: u32,
+    #[prost(bool, tag = "7")]
+    pub active: bool,
+    #[prost(string, tag = "8")]
+    pub status: String,
+}
+
+/// 端口转发增删查控制请求（`action`: `"add"` / `"remove"` / `"list"`）。
+#[derive(Clone, PartialEq, Message)]
+pub struct PortForwardReq {
+    #[prost(string, tag = "1")]
+    pub action: String,
+    #[prost(string, tag = "2")]
+    pub direction: String,
+    #[prost(string, tag = "3")]
+    pub bind_host: String,
+    #[prost(uint32, tag = "4")]
+    pub bind_port: u32,
+    #[prost(string, tag = "5")]
+    pub target_host: String,
+    #[prost(uint32, tag = "6")]
+    pub target_port: u32,
+    #[prost(string, tag = "7")]
+    pub id: String,
+}
+
+/// 端口转发管理响应。
+#[derive(Clone, PartialEq, Message)]
+pub struct PortForwardResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub message: String,
+    #[prost(message, repeated, tag = "3")]
+    pub forwards: Vec<PortForwardSpec>,
+}
+
+/// `StreamKind::PortForward` 逻辑流首帧，声明目标主机与端口。
+#[derive(Clone, PartialEq, Message)]
+pub struct PortForwardOpenReq {
+    #[prost(string, tag = "1")]
+    pub forward_id: String,
+    #[prost(string, tag = "2")]
+    pub target_host: String,
+    #[prost(uint32, tag = "3")]
+    pub target_port: u32,
+}
+
+/// `StreamKind::PortForward` 建连结果响应。
+#[derive(Clone, PartialEq, Message)]
+pub struct PortForwardOpenResp {
+    #[prost(bool, tag = "1")]
+    pub accepted: bool,
+    #[prost(string, tag = "2")]
+    pub error_message: String,
+}
+
+/// `StreamKind::FileTransfer` 首帧初始化请求（支持 64KB 分片、断点续传与 SHA-256 校验）。
+#[derive(Clone, PartialEq, Message)]
+pub struct FileTransferInitReq {
+    #[prost(string, tag = "1")]
+    pub direction: String,
+    #[prost(string, tag = "2")]
+    pub workspace_root: String,
+    #[prost(string, tag = "3")]
+    pub rel_path: String,
+    #[prost(uint64, tag = "4")]
+    pub total_bytes: u64,
+    #[prost(uint64, tag = "5")]
+    pub resume_offset: u64,
+    #[prost(string, tag = "6")]
+    pub expected_sha256: String,
+    #[prost(uint32, tag = "7")]
+    pub chunk_size: u32,
+    #[prost(string, tag = "8")]
+    pub transfer_id: String,
+}
+
+/// `StreamKind::FileTransfer` 初始化响应（返回服务端当前可续传偏移量）。
+#[derive(Clone, PartialEq, Message)]
+pub struct FileTransferInitResp {
+    #[prost(bool, tag = "1")]
+    pub accepted: bool,
+    #[prost(uint64, tag = "2")]
+    pub resume_offset: u64,
+    #[prost(uint64, tag = "3")]
+    pub total_bytes: u64,
+    #[prost(string, tag = "4")]
+    pub sha256: String,
+    #[prost(string, tag = "5")]
+    pub error_message: String,
+}
+
+/// 文件传输分片数据帧。
+#[derive(Clone, PartialEq, Message)]
+pub struct FileTransferChunk {
+    #[prost(uint64, tag = "1")]
+    pub offset: u64,
+    #[prost(bytes, tag = "2")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "3")]
+    pub eof: bool,
+    #[prost(bool, tag = "4")]
+    pub cancel: bool,
+}
+
+/// 文件传输结束与校验结果帧。
+#[derive(Clone, PartialEq, Message)]
+pub struct FileTransferDone {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(uint64, tag = "2")]
+    pub bytes_transferred: u64,
+    #[prost(string, tag = "3")]
+    pub sha256: String,
+    #[prost(string, tag = "4")]
+    pub message: String,
+}
+
 /// 控制流统一信封：`id` 对应请求/响应匹配编号。
 #[derive(Clone, PartialEq, Message)]
 pub struct ControlEnvelope {
@@ -633,17 +944,19 @@ pub struct ControlEnvelope {
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
 
 pub mod control_envelope {
     use super::{
-        CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, GitActionReq, GitActionResp,
-        GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq, LspDocSyncResp,
-        LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp, PtyKillReq,
-        PtyKillResp, PtyListReq, PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
+        CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp,
+        FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq,
+        GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq,
+        LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp,
+        PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp,
+        SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -700,6 +1013,26 @@ pub mod control_envelope {
         ConfigInspectReq(ConfigInspectReq),
         #[prost(message, tag = "39")]
         ConfigInspectResp(ConfigInspectResp),
+        #[prost(message, tag = "40")]
+        FsListReq(FsListReq),
+        #[prost(message, tag = "41")]
+        FsListResp(FsListResp),
+        #[prost(message, tag = "42")]
+        FsReadReq(FsReadReq),
+        #[prost(message, tag = "43")]
+        FsReadResp(FsReadResp),
+        #[prost(message, tag = "44")]
+        FsWriteReq(FsWriteReq),
+        #[prost(message, tag = "45")]
+        FsWriteResp(FsWriteResp),
+        #[prost(message, tag = "46")]
+        EventPollReq(EventPollReq),
+        #[prost(message, tag = "47")]
+        EventPollResp(EventPollResp),
+        #[prost(message, tag = "48")]
+        PortForwardReq(PortForwardReq),
+        #[prost(message, tag = "49")]
+        PortForwardResp(PortForwardResp),
     }
 }
 

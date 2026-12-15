@@ -69,6 +69,13 @@ pub enum TextKey {
     GitPanelCmd,
     TerminalToggleCmd,
     ConfigInspectCmd,
+    RemoteConnectCmd,
+    RemoteDisconnectCmd,
+    RemoteTransferCmd,
+    RemotePortForwardCmd,
+    RemotePanelTitle,
+    TransferPanelTitle,
+    SftpStandaloneBadge,
 }
 
 impl TextKey {
@@ -116,6 +123,13 @@ impl TextKey {
         Self::GitPanelCmd,
         Self::TerminalToggleCmd,
         Self::ConfigInspectCmd,
+        Self::RemoteConnectCmd,
+        Self::RemoteDisconnectCmd,
+        Self::RemoteTransferCmd,
+        Self::RemotePortForwardCmd,
+        Self::RemotePanelTitle,
+        Self::TransferPanelTitle,
+        Self::SftpStandaloneBadge,
     ];
 }
 
@@ -212,6 +226,20 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::EnUs, TextKey::TerminalToggleCmd) => "Toggle Integrated Terminal (PTY)",
         (Locale::ZhCn, TextKey::ConfigInspectCmd) => "查看三级配置与工作区信任",
         (Locale::EnUs, TextKey::ConfigInspectCmd) => "Inspect 3-Tier Config & Trust",
+        (Locale::ZhCn, TextKey::RemoteConnectCmd) => "SSH 连接远端工作区",
+        (Locale::EnUs, TextKey::RemoteConnectCmd) => "Connect Remote Workspace via SSH",
+        (Locale::ZhCn, TextKey::RemoteDisconnectCmd) => "断开 SSH 并切回本机",
+        (Locale::EnUs, TextKey::RemoteDisconnectCmd) => "Disconnect SSH & Return Local",
+        (Locale::ZhCn, TextKey::RemoteTransferCmd) => "打开文件传输与远程浏览",
+        (Locale::EnUs, TextKey::RemoteTransferCmd) => "Open File Transfer & Remote Browser",
+        (Locale::ZhCn, TextKey::RemotePortForwardCmd) => "管理 SSH 双向端口转发",
+        (Locale::EnUs, TextKey::RemotePortForwardCmd) => "Manage Bidirectional Port Forwards",
+        (Locale::ZhCn, TextKey::RemotePanelTitle) => "SSH 远端工作区与端口转发",
+        (Locale::EnUs, TextKey::RemotePanelTitle) => "SSH Remote & Port Forwards",
+        (Locale::ZhCn, TextKey::TransferPanelTitle) => "远程文件与分片传输",
+        (Locale::EnUs, TextKey::TransferPanelTitle) => "Remote Files & Chunked Transfer",
+        (Locale::ZhCn, TextKey::SftpStandaloneBadge) => "纯 SSH SFTP 工具模式（非工作区模式）",
+        (Locale::EnUs, TextKey::SftpStandaloneBadge) => "Standalone SSH SFTP Mode (Non-Workspace)",
     }
 }
 

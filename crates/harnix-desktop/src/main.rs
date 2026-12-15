@@ -1,26 +1,23 @@
 //! Harnix 桌面客户端二进制入口。
 
-mod client;
-mod ime;
-mod launch;
-mod ui;
-
 use std::env;
 use std::path::Path;
 use std::process;
 use std::time::{Duration, Instant};
 
+use harnix_desktop::client::{
+    DaemonClientHandle, check_connect_blocking, check_remote_connect_blocking,
+};
+use harnix_desktop::launch::{AppMode, LaunchOptions, parse_launch_args, resolve_workspace_root};
+use harnix_desktop::remote::RemoteTarget;
+use harnix_desktop::ui::{DesktopState, DrawerTab, run_window};
 use harnix_editor::{DocumentBackend, EditorDocument, LocalDiskBackend, OpenPayload};
 use harnix_protocol::default_runtime_dir;
 use harnix_workspace::WorkspaceTree;
 
-use client::{DaemonClientHandle, check_connect_blocking};
-use launch::{AppMode, LaunchOptions, parse_launch_args, resolve_workspace_root};
-use ui::{DesktopState, run_window};
-
 fn print_usage(bin: &str) {
     eprintln!(
-        "用法:\n  {bin} [path...] [--lite | --full] [--runtime-dir <dir>] [--server-bin <path>]\n  {bin} --check-connect [--runtime-dir <dir>] [--server-bin <path>]\n  {bin} --measure-startup [path...] [--lite | --full]\n  {bin} --bench-open-100mb <file>"
+        "用法:\n  {bin} [path...] [--lite | --full] [--runtime-dir <dir>] [--server-bin <path>]\n  {bin} --ssh <host> [--ssh-config <cfg>] [--remote-runtime-dir <dir>] [--remote-server-bin <path>] [--sftp-only] [remote_path]\n  {bin} --check-connect [--ssh <host>] [--ssh-config <cfg>] [--runtime-dir <dir>] [--server-bin <path>]\n  {bin} --measure-startup [path...] [--lite | --full]\n  {bin} --bench-open-100mb <file>"
     );
 }
 
@@ -51,6 +48,24 @@ fn bench_open_100mb(path: &Path) {
     );
 }
 
+fn build_remote_target(opts: &LaunchOptions) -> Option<RemoteTarget> {
+    let host = opts.ssh_host.as_ref()?.clone();
+    let remote_workspace = opts
+        .targets
+        .first()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".to_string());
+    Some(RemoteTarget {
+        host,
+        remote_workspace,
+        ssh_config: opts.ssh_config.clone(),
+        remote_runtime_dir: opts.remote_runtime_dir.clone(),
+        remote_server_bin: opts.remote_server_bin.clone(),
+        extra_ssh_args: Vec::new(),
+        connect_timeout_secs: 10,
+    })
+}
+
 fn main() {
     let proc_start = Instant::now();
     let args: Vec<String> = env::args().collect();
@@ -75,7 +90,7 @@ fn main() {
     }
 
     let runtime_dir = match opts.runtime_dir {
-        Some(dir) => dir,
+        Some(ref dir) => dir.clone(),
         None => match default_runtime_dir() {
             Ok(dir) => dir,
             Err(err) => {
@@ -85,7 +100,30 @@ fn main() {
         },
     };
 
+    let remote_target = build_remote_target(&opts);
+
     if opts.check_connect {
+        if let Some(ref target) = remote_target {
+            match check_remote_connect_blocking(target) {
+                Ok(snap) => {
+                    println!(
+                        "CONNECTED endpoint={} pid={} proto={} version={} os={} connect_ms={:.2} rtt_ms={:.2}",
+                        snap.endpoint_label,
+                        snap.server_pid.unwrap_or(0),
+                        snap.protocol_version,
+                        snap.server_version,
+                        snap.os_arch,
+                        snap.connect_ms.unwrap_or(-1.0),
+                        snap.last_ping_rtt_ms.unwrap_or(-1.0)
+                    );
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("远程连接验证失败: {err}");
+                    process::exit(1);
+                }
+            }
+        }
         match check_connect_blocking(&runtime_dir, opts.server_bin.as_deref()) {
             Ok(snap) => {
                 println!(
@@ -110,10 +148,19 @@ fn main() {
     let (workspace_tree, client) = match opts.mode {
         AppMode::LiteSingleFile => (None, None),
         AppMode::FullWorkspace => {
-            let root = resolve_workspace_root(&opts.targets);
-            let tree = WorkspaceTree::open(root).ok();
-            let client = Some(DaemonClientHandle::start(runtime_dir, opts.server_bin));
-            (tree, client)
+            if let Some(ref target) = remote_target {
+                let c = DaemonClientHandle::start_remote(
+                    runtime_dir.clone(),
+                    opts.server_bin.clone(),
+                    target.clone(),
+                );
+                (None, Some(c))
+            } else {
+                let root = resolve_workspace_root(&opts.targets);
+                let tree = WorkspaceTree::open(root).ok();
+                let client = Some(DaemonClientHandle::start(runtime_dir, opts.server_bin));
+                (tree, client)
+            }
         }
     };
 
@@ -124,9 +171,27 @@ fn main() {
         opts.measure_startup,
         proc_start,
     );
-    for path in &opts.targets {
-        if path.is_file() {
-            state.open_file(path);
+    if let Some(target) = remote_target {
+        state.remote_host_input = rune::TextEdit::new(&target.host);
+        state.remote_ws_input = rune::TextEdit::new(&target.remote_workspace);
+        state.remote_ssh_cfg_input = rune::TextEdit::new(
+            target
+                .ssh_config
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        state.remote_sftp_mode = opts.sftp_only;
+        state.drawer_tab = if opts.sftp_only {
+            DrawerTab::Transfer
+        } else {
+            DrawerTab::Remote
+        };
+    } else {
+        for path in &opts.targets {
+            if path.is_file() {
+                state.open_file(path);
+            }
         }
     }
     state.poll_external_clean_reload();

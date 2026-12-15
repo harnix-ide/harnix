@@ -26,6 +26,7 @@ pub struct HarnixConfig {
     pub lsp: LspConfig,
     pub terminal: TerminalConfig,
     pub workspace: WorkspaceTrustConfig,
+    pub remote: RemoteConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,8 @@ pub struct LspConfig {
     pub request_timeout_ms: u64,
     pub rust_analyzer_path: Option<String>,
     pub gopls_path: Option<String>,
+    pub ts_server_path: Option<String>,
+    pub python_server_path: Option<String>,
 }
 
 impl Default for LspConfig {
@@ -96,6 +99,8 @@ impl Default for LspConfig {
             request_timeout_ms: 5000,
             rust_analyzer_path: None,
             gopls_path: None,
+            ts_server_path: None,
+            python_server_path: None,
         }
     }
 }
@@ -126,6 +131,24 @@ pub struct WorkspaceTrustConfig {
     pub trusted: bool,
     pub allow_build_scripts: bool,
     pub allow_proc_macros: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteConfig {
+    pub connect_timeout_secs: u64,
+    pub heartbeat_interval_secs: u64,
+    pub auto_reconnect: bool,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout_secs: 10,
+            heartbeat_interval_secs: 5,
+            auto_reconnect: true,
+        }
+    }
 }
 
 /// 校验或解析配置过程中产生的诊断条目。
@@ -187,7 +210,9 @@ impl HarnixConfig {
                         "enabled": { "type": "boolean", "default": true },
                         "request_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 5000 },
                         "rust_analyzer_path": { "type": ["string", "null"] },
-                        "gopls_path": { "type": ["string", "null"] }
+                        "gopls_path": { "type": ["string", "null"] },
+                        "ts_server_path": { "type": ["string", "null"] },
+                        "python_server_path": { "type": ["string", "null"] }
                     }
                 },
                 "terminal": {
@@ -206,6 +231,15 @@ impl HarnixConfig {
                         "trusted": { "type": "boolean", "default": false },
                         "allow_build_scripts": { "type": "boolean", "default": false },
                         "allow_proc_macros": { "type": "boolean", "default": false }
+                    }
+                },
+                "remote": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "connect_timeout_secs": { "type": "integer", "minimum": 2, "maximum": 120, "default": 10 },
+                        "heartbeat_interval_secs": { "type": "integer", "minimum": 1, "maximum": 60, "default": 5 },
+                        "auto_reconnect": { "type": "boolean", "default": true }
                     }
                 }
             }
@@ -269,6 +303,28 @@ impl HarnixConfig {
                 message: format!(
                     "scrollback_lines={} 超出允许范围 100..=100000",
                     self.terminal.scrollback_lines
+                ),
+            });
+        }
+        if !(2..=120).contains(&self.remote.connect_timeout_secs) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "remote.connect_timeout_secs".to_string(),
+                message: format!(
+                    "connect_timeout_secs={} 超出允许范围 2..=120",
+                    self.remote.connect_timeout_secs
+                ),
+            });
+        }
+        if !(1..=60).contains(&self.remote.heartbeat_interval_secs) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "remote.heartbeat_interval_secs".to_string(),
+                message: format!(
+                    "heartbeat_interval_secs={} 超出允许范围 1..=60",
+                    self.remote.heartbeat_interval_secs
                 ),
             });
         }
@@ -352,6 +408,12 @@ pub fn load_resolved_config(user_dir: Option<&Path>, workspace_root: &Path) -> R
         }
         if !(100..=100_000).contains(&effective.terminal.scrollback_lines) {
             effective.terminal.scrollback_lines = def.terminal.scrollback_lines;
+        }
+        if !(2..=120).contains(&effective.remote.connect_timeout_secs) {
+            effective.remote.connect_timeout_secs = def.remote.connect_timeout_secs;
+        }
+        if !(1..=60).contains(&effective.remote.heartbeat_interval_secs) {
+            effective.remote.heartbeat_interval_secs = def.remote.heartbeat_interval_secs;
         }
         diagnostics.extend(val_diags);
     }
@@ -577,6 +639,9 @@ mod tests {
         assert!(after.effective.workspace.trusted);
         assert!(after.effective.workspace.allow_build_scripts);
         assert!(!after.effective.workspace.allow_proc_macros);
+        assert_eq!(after.effective.remote.connect_timeout_secs, 10);
+        assert_eq!(after.effective.remote.heartbeat_interval_secs, 5);
+        assert!(after.effective.remote.auto_reconnect);
 
         let _ = fs::remove_dir_all(&root);
     }

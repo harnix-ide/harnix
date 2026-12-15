@@ -1,11 +1,13 @@
 //! 协议编解码单元测试、端到端双工测试与 `proptest` 不变量测试（FR-A15）。
 
 use harnix_protocol::{
-    CancelReq, ConfigInspectReq, ControlEnvelope, EndpointKind, ErrorResp, GitDiffReq, HelloReq,
-    HelloResp, LspQueryReq, MAX_FRAME_BYTES, MuxClient, PingReq, PongResp, PtyFrame, PtyOpenReq,
-    PtyResize, RuntimeInfo, SearchReq, ServerInfoReq, ServerInfoResp, StreamHeader, StreamKind,
-    constant_time_eq, control_envelope, decode_frame, encode_frame, negotiate_version, pty_frame,
-    read_frame, read_runtime_info, serve_connection, write_frame, write_runtime_info_atomic,
+    CancelReq, ConfigInspectReq, ControlEnvelope, EndpointKind, ErrorResp, EventPollReq,
+    FileTransferChunk, FileTransferInitReq, FsListReq, FsReadReq, FsWriteReq, GitDiffReq, HelloReq,
+    HelloResp, LspQueryReq, MAX_FRAME_BYTES, MuxClient, PingReq, PongResp, PortForwardOpenReq,
+    PortForwardReq, PtyFrame, PtyOpenReq, PtyResize, RuntimeInfo, SearchReq, ServerInfoReq,
+    ServerInfoResp, StreamHeader, StreamKind, StreamPriority, constant_time_eq, control_envelope,
+    decode_frame, encode_frame, negotiate_version, pty_frame, read_frame, read_runtime_info,
+    serve_connection, serve_connection_duplex, write_frame, write_runtime_info_atomic,
 };
 use proptest::prelude::*;
 use prost::Message;
@@ -353,4 +355,161 @@ fn m2_protocol_messages_round_trip() {
     buf.clear();
     encode_frame(&frame, &mut buf).expect("encode PtyFrame");
     assert_eq!(decode_frame::<PtyFrame>(&buf).expect("decode"), frame);
+}
+
+#[test]
+fn m3_protocol_messages_round_trip_and_priority_defaults() {
+    let m3_envs = vec![
+        ControlEnvelope {
+            id: 200,
+            payload: Some(control_envelope::Payload::FsListReq(FsListReq {
+                workspace_root: "/remote/ws".into(),
+                rel_path: "crates".into(),
+                show_hidden: false,
+            })),
+        },
+        ControlEnvelope {
+            id: 201,
+            payload: Some(control_envelope::Payload::FsReadReq(FsReadReq {
+                workspace_root: "/remote/ws".into(),
+                rel_path: "README.md".into(),
+                max_bytes: 1024 * 1024,
+            })),
+        },
+        ControlEnvelope {
+            id: 202,
+            payload: Some(control_envelope::Payload::FsWriteReq(FsWriteReq {
+                workspace_root: "/remote/ws".into(),
+                rel_path: "README.md".into(),
+                content: b"hello m3".to_vec(),
+                expected_modified_ms: 12345,
+                force: false,
+            })),
+        },
+        ControlEnvelope {
+            id: 203,
+            payload: Some(control_envelope::Payload::EventPollReq(EventPollReq {
+                since_seq: 42,
+                limit: 100,
+            })),
+        },
+        ControlEnvelope {
+            id: 204,
+            payload: Some(control_envelope::Payload::PortForwardReq(PortForwardReq {
+                action: "add".into(),
+                direction: "local".into(),
+                bind_host: "127.0.0.1".into(),
+                bind_port: 18080,
+                target_host: "127.0.0.1".into(),
+                target_port: 8080,
+                id: String::new(),
+            })),
+        },
+    ];
+    for env in m3_envs {
+        let mut buf = Vec::new();
+        encode_frame(&env, &mut buf).expect("encode m3 envelope");
+        let decoded: ControlEnvelope = decode_frame(&buf).expect("decode m3 envelope");
+        assert_eq!(decoded, env);
+    }
+
+    let init = FileTransferInitReq {
+        direction: "upload".into(),
+        workspace_root: "/remote/ws".into(),
+        rel_path: "bin.dat".into(),
+        total_bytes: 128 * 1024,
+        resume_offset: 65536,
+        expected_sha256: "abc".into(),
+        chunk_size: 65536,
+        transfer_id: "tx-1".into(),
+    };
+    let mut buf = Vec::new();
+    encode_frame(&init, &mut buf).expect("encode init");
+    assert_eq!(
+        decode_frame::<FileTransferInitReq>(&buf).expect("decode init"),
+        init
+    );
+
+    let chunk = FileTransferChunk {
+        offset: 65536,
+        data: vec![7u8; 64],
+        eof: true,
+        cancel: false,
+    };
+    buf.clear();
+    encode_frame(&chunk, &mut buf).expect("encode chunk");
+    assert_eq!(
+        decode_frame::<FileTransferChunk>(&buf).expect("decode chunk"),
+        chunk
+    );
+
+    let hdr = StreamHeader {
+        kind: StreamKind::PortForward.as_u32(),
+        session_id: 9,
+        priority: 0,
+    };
+    assert_eq!(hdr.resolved_priority(), StreamPriority::Medium);
+}
+
+#[tokio::test]
+async fn mux_duplex_reverse_stream_round_trip() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (rev_tx, rev_rx) = tokio::sync::oneshot::channel::<String>();
+    let rev_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(rev_tx)));
+
+    let client = MuxClient::connect_with_inbound(client_io, move |mut inbound| {
+        let rev_tx = std::sync::Arc::clone(&rev_tx);
+        async move {
+            let mut rbuf = Vec::new();
+            let hdr: StreamHeader = read_frame(&mut inbound, &mut rbuf)
+                .await
+                .expect("read rev header")
+                .expect("hdr");
+            assert_eq!(hdr.kind, StreamKind::PortForward.as_u32());
+            let open: PortForwardOpenReq = read_frame(&mut inbound, &mut rbuf)
+                .await
+                .expect("read open")
+                .expect("open");
+            if let Some(tx) = rev_tx.lock().await.take() {
+                let _ = tx.send(format!("{}:{}", open.target_host, open.target_port));
+            }
+        }
+    });
+
+    let server_task = tokio::spawn(async move {
+        serve_connection_duplex(server_io, |mut stream, srv| async move {
+            let mut rbuf = Vec::new();
+            let mut wbuf = Vec::new();
+            let _hdr: StreamHeader = read_frame(&mut stream, &mut rbuf)
+                .await
+                .expect("hdr")
+                .expect("hdr");
+            let mut rev = srv
+                .open_stream(StreamKind::PortForward, 77)
+                .await
+                .expect("server reverse open");
+            write_frame(
+                &mut rev,
+                &PortForwardOpenReq {
+                    forward_id: "pf-1".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: 9001,
+                },
+                &mut wbuf,
+            )
+            .await
+            .expect("write reverse req");
+        })
+        .await
+    });
+
+    let _stream = client
+        .open_stream(StreamKind::Control, 0)
+        .await
+        .expect("open ctrl");
+    let target = rev_rx.await.expect("receive reverse target");
+    assert_eq!(target, "127.0.0.1:9001");
+    drop(_stream);
+    drop(client);
+    let _ = server_task.await;
 }

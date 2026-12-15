@@ -129,6 +129,30 @@ impl CommandRegistry {
                 shortcut_hint: "Cmd/Ctrl+,",
                 source_module: "core",
             },
+            CommandSpec {
+                id: "remote.connect",
+                title_key: TextKey::RemoteConnectCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+R",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "remote.disconnect",
+                title_key: TextKey::RemoteDisconnectCmd,
+                shortcut_hint: "",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "remote.transfer",
+                title_key: TextKey::RemoteTransferCmd,
+                shortcut_hint: "",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "remote.port_forward",
+                title_key: TextKey::RemotePortForwardCmd,
+                shortcut_hint: "",
+                source_module: "core",
+            },
         ] {
             reg.register(spec);
         }

@@ -16,6 +16,11 @@ pub struct LaunchOptions {
     pub targets: Vec<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub server_bin: Option<PathBuf>,
+    pub ssh_host: Option<String>,
+    pub ssh_config: Option<PathBuf>,
+    pub remote_runtime_dir: Option<String>,
+    pub remote_server_bin: Option<String>,
+    pub sftp_only: bool,
     pub check_connect: bool,
     pub measure_startup: bool,
     pub bench_open_100mb: Option<PathBuf>,
@@ -30,10 +35,15 @@ where
     let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let mut force_lite = false;
     let mut force_full = false;
+    let mut sftp_only = false;
     let mut check_connect = false;
     let mut measure_startup = false;
     let mut runtime_dir: Option<PathBuf> = None;
     let mut server_bin: Option<PathBuf> = None;
+    let mut ssh_host: Option<String> = None;
+    let mut ssh_config: Option<PathBuf> = None;
+    let mut remote_runtime_dir: Option<String> = None;
+    let mut remote_server_bin: Option<String> = None;
     let mut bench_open_100mb: Option<PathBuf> = None;
     let mut targets: Vec<PathBuf> = Vec::new();
 
@@ -70,6 +80,38 @@ where
                 server_bin = Some(PathBuf::from(&raw[i + 1]));
                 i += 2;
             }
+            "--ssh" => {
+                if i + 1 >= raw.len() {
+                    return Err("缺少 --ssh 参数值".to_string());
+                }
+                ssh_host = Some(raw[i + 1].clone());
+                i += 2;
+            }
+            "--ssh-config" => {
+                if i + 1 >= raw.len() {
+                    return Err("缺少 --ssh-config 参数值".to_string());
+                }
+                ssh_config = Some(PathBuf::from(&raw[i + 1]));
+                i += 2;
+            }
+            "--remote-runtime-dir" => {
+                if i + 1 >= raw.len() {
+                    return Err("缺少 --remote-runtime-dir 参数值".to_string());
+                }
+                remote_runtime_dir = Some(raw[i + 1].clone());
+                i += 2;
+            }
+            "--remote-server-bin" => {
+                if i + 1 >= raw.len() {
+                    return Err("缺少 --remote-server-bin 参数值".to_string());
+                }
+                remote_server_bin = Some(raw[i + 1].clone());
+                i += 2;
+            }
+            "--sftp-only" => {
+                sftp_only = true;
+                i += 1;
+            }
             "--bench-open-100mb" => {
                 if i + 1 >= raw.len() {
                     return Err("缺少 --bench-open-100mb 参数值".to_string());
@@ -90,16 +132,25 @@ where
         }
     }
 
-    if force_lite && force_full {
-        return Err("--lite 与 --full 不能同时指定".to_string());
+    if force_lite && (force_full || ssh_host.is_some()) {
+        return Err("--lite 与 --full / --ssh 不能同时指定".to_string());
     }
 
-    let mode = resolve_mode(force_lite, force_full, &targets)?;
+    let mode = if ssh_host.is_some() {
+        AppMode::FullWorkspace
+    } else {
+        resolve_mode(force_lite, force_full, &targets)?
+    };
     Ok(LaunchOptions {
         mode,
         targets,
         runtime_dir,
         server_bin,
+        ssh_host,
+        ssh_config,
+        remote_runtime_dir,
+        remote_server_bin,
+        sftp_only,
         check_connect,
         measure_startup,
         bench_open_100mb,
@@ -181,5 +232,31 @@ mod tests {
     fn lite_and_full_are_mutually_exclusive() {
         let err = parse_launch_args(["harnix", "--lite", "--full"]).expect_err("conflict");
         assert!(err.contains("--lite"));
+    }
+
+    #[test]
+    fn ssh_args_parse_into_full_workspace_remote_options() {
+        let opts = parse_launch_args([
+            "harnix",
+            "--ssh",
+            "gpu-dev-01",
+            "--ssh-config",
+            "/tmp/ssh_cfg",
+            "--remote-runtime-dir",
+            "/tmp/hx-rt",
+            "--remote-server-bin",
+            "/usr/local/bin/harnixd",
+            "/srv/repo",
+        ])
+        .expect("parse ssh");
+        assert_eq!(opts.mode, AppMode::FullWorkspace);
+        assert_eq!(opts.ssh_host.as_deref(), Some("gpu-dev-01"));
+        assert_eq!(opts.ssh_config, Some(PathBuf::from("/tmp/ssh_cfg")));
+        assert_eq!(opts.remote_runtime_dir.as_deref(), Some("/tmp/hx-rt"));
+        assert_eq!(
+            opts.remote_server_bin.as_deref(),
+            Some("/usr/local/bin/harnixd")
+        );
+        assert_eq!(opts.targets, vec![PathBuf::from("/srv/repo")]);
     }
 }

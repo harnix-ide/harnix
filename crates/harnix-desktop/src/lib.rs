@@ -1,0 +1,8 @@
+//! Harnix 桌面客户端核心库模块导出，供二进制入口与端到端集成测试复用。
+
+pub mod client;
+pub mod ime;
+pub mod launch;
+pub mod remote;
+pub mod sftp;
+pub mod ui;

@@ -13,9 +13,10 @@ use harnix_editor::{
     ViewportCache, parse_markdown,
 };
 use harnix_protocol::{
-    ConfigInspectReq, ConfigInspectResp, GitActionReq, GitCommitSummary, GitDiffResp,
-    GitStatusResp, LspDiagnostic, LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PtyOpenReq,
-    PtySessionInfo, SearchMatch, SearchReq,
+    ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq, FsWriteReq, GitActionReq,
+    GitCommitSummary, GitDiffResp, GitStatusResp, LspDiagnostic, LspDocSyncReq, LspEnsureResp,
+    LspQueryReq, LspSymbol, PortForwardReq, PortForwardSpec, PtyOpenReq, PtySessionInfo,
+    SearchMatch, SearchReq, SessionEvent,
 };
 use harnix_theme::{Rgba, ThemeKind, ThemeTokens};
 use harnix_workspace::{
@@ -32,12 +33,15 @@ use rune::{
 use crate::client::{ClientEvent, ConnectionSnapshot, DaemonClientHandle};
 use crate::ime::{HarnixImeEvent, PreeditState};
 use crate::launch::AppMode;
+use crate::remote::RemoteTarget;
 
 const VISIBLE_COLS: usize = 160;
 
 /// 单个打开的标签页与对应文档状态。
 pub struct TabDoc {
     pub path: PathBuf,
+    pub remote_rel_path: Option<String>,
+    pub remote_modified_ms: u64,
     pub title: String,
     pub doc: EditorDocument,
     pub cursors: CursorSet,
@@ -66,6 +70,8 @@ impl TabDoc {
             .to_string();
         Self {
             path,
+            remote_rel_path: None,
+            remote_modified_ms: 0,
             title,
             doc,
             cursors: CursorSet::single(0),
@@ -75,6 +81,13 @@ impl TabDoc {
             cached_markdown,
             scroll_col: 0,
         }
+    }
+
+    fn from_remote(rel_path: String, modified_ms: u64, doc: EditorDocument) -> Self {
+        let mut tab = Self::from_loaded(PathBuf::from(&rel_path), doc);
+        tab.remote_rel_path = Some(rel_path);
+        tab.remote_modified_ms = modified_ms;
+        tab
     }
 
     fn sync_derived(&mut self) {
@@ -140,6 +153,8 @@ pub enum DrawerTab {
     Git,
     Terminal,
     Lsp,
+    Remote,
+    Transfer,
 }
 
 impl DrawerTab {
@@ -149,6 +164,8 @@ impl DrawerTab {
         Self::Git,
         Self::Terminal,
         Self::Lsp,
+        Self::Remote,
+        Self::Transfer,
     ];
 
     const fn label(self) -> &'static str {
@@ -158,6 +175,8 @@ impl DrawerTab {
             Self::Git => "Git",
             Self::Terminal => "终端",
             Self::Lsp => "LSP",
+            Self::Remote => "SSH",
+            Self::Transfer => "传输",
         }
     }
 }
@@ -220,6 +239,21 @@ pub struct DesktopState {
     pub lsp_doc_version: i32,
     pub lsp_synced_tabs: HashSet<PathBuf>,
     pub config_inspect: Option<ConfigInspectResp>,
+    pub remote_host_input: TextEdit,
+    pub remote_ws_input: TextEdit,
+    pub remote_ssh_cfg_input: TextEdit,
+    pub remote_sftp_mode: bool,
+    pub remote_entries: Vec<FsEntry>,
+    pub remote_cur_dir: String,
+    pub transfer_local_input: TextEdit,
+    pub transfer_remote_input: TextEdit,
+    pub transfer_exclude_input: TextEdit,
+    pub transfer_history: Vec<String>,
+    pub pf_direction: String,
+    pub pf_bind_input: TextEdit,
+    pub pf_target_input: TextEdit,
+    pub port_forwards: Vec<PortForwardSpec>,
+    pub polled_events: Vec<SessionEvent>,
     pub client: Option<DaemonClientHandle>,
     pub measure_startup: bool,
     pub startup_armed: bool,
@@ -317,6 +351,21 @@ impl DesktopState {
             lsp_doc_version: 0,
             lsp_synced_tabs: HashSet::new(),
             config_inspect: None,
+            remote_host_input: TextEdit::new(""),
+            remote_ws_input: TextEdit::new("."),
+            remote_ssh_cfg_input: TextEdit::new(""),
+            remote_sftp_mode: false,
+            remote_entries: Vec::new(),
+            remote_cur_dir: String::new(),
+            transfer_local_input: TextEdit::new(""),
+            transfer_remote_input: TextEdit::new(""),
+            transfer_exclude_input: TextEdit::new("target, .git, node_modules"),
+            transfer_history: Vec::new(),
+            pf_direction: "local".to_string(),
+            pf_bind_input: TextEdit::new("18080"),
+            pf_target_input: TextEdit::new("127.0.0.1:8080"),
+            port_forwards: Vec::new(),
+            polled_events: Vec::new(),
             client,
             measure_startup,
             startup_armed: false,
@@ -340,6 +389,14 @@ impl DesktopState {
             || self.search_input.focused
             || self.git_commit_input.focused
             || self.pty_cmd_input.focused
+            || self.remote_host_input.focused
+            || self.remote_ws_input.focused
+            || self.remote_ssh_cfg_input.focused
+            || self.transfer_local_input.focused
+            || self.transfer_remote_input.focused
+            || self.transfer_exclude_input.focused
+            || self.pf_bind_input.focused
+            || self.pf_target_input.focused
     }
 
     fn blur_text_inputs(&mut self, tx: Option<&mut Tx>) {
@@ -349,6 +406,14 @@ impl DesktopState {
         self.search_input.focused = false;
         self.git_commit_input.focused = false;
         self.pty_cmd_input.focused = false;
+        self.remote_host_input.focused = false;
+        self.remote_ws_input.focused = false;
+        self.remote_ssh_cfg_input.focused = false;
+        self.transfer_local_input.focused = false;
+        self.transfer_remote_input.focused = false;
+        self.transfer_exclude_input.focused = false;
+        self.pf_bind_input.focused = false;
+        self.pf_target_input.focused = false;
         if let Some(tx) = tx {
             tx.blur();
         }
@@ -398,6 +463,23 @@ impl DesktopState {
         };
         if !tab.doc.is_stream_done() {
             self.status_notice = "大文件仍在后台加载中，暂不允许保存".to_string();
+            return;
+        }
+        if let Some(rel) = tab.remote_rel_path.clone()
+            && self.snapshot.is_remote
+        {
+            let expected_ms = tab.remote_modified_ms;
+            let text = tab.doc.export_string();
+            if let Some(client) = &self.client {
+                client.request_fs_write(FsWriteReq {
+                    workspace_root: self.workspace_root_str(),
+                    rel_path: rel.clone(),
+                    content: text.into_bytes(),
+                    expected_modified_ms: expected_ms,
+                    force: force_overwrite,
+                });
+                self.status_notice = format!("正在远端保存 {rel}…");
+            }
             return;
         }
         let backend = LocalDiskBackend;
@@ -590,6 +672,29 @@ impl DesktopState {
                 self.drawer_tab = DrawerTab::Overview;
                 self.trigger_config_inspect(None);
             }
+            "remote.connect" => {
+                self.drawer_open = true;
+                self.drawer_tab = DrawerTab::Remote;
+                if !self.remote_host_input.text.trim().is_empty() {
+                    self.trigger_remote_connect();
+                }
+            }
+            "remote.disconnect" => {
+                if let Some(client) = &self.client {
+                    client.switch_local();
+                    self.status_notice = "正在切回本机 harnixd…".to_string();
+                }
+            }
+            "remote.transfer" => {
+                self.drawer_open = true;
+                self.drawer_tab = DrawerTab::Transfer;
+                self.trigger_remote_fs_list(self.remote_cur_dir.clone());
+            }
+            "remote.port_forward" => {
+                self.drawer_open = true;
+                self.drawer_tab = DrawerTab::Remote;
+                self.trigger_port_forward_list();
+            }
             other => {
                 let active_doc = self.tabs.get(self.active_tab).map(|t| &t.doc);
                 if let Some(out) = self.module_host.dispatch(other, active_doc, self.locale) {
@@ -748,13 +853,49 @@ impl DesktopState {
     }
 
     fn workspace_root_str(&self) -> String {
-        self.workspace_root.to_string_lossy().into_owned()
+        if self.snapshot.is_remote {
+            let r = self.remote_ws_input.text.trim();
+            if r.is_empty() {
+                ".".to_string()
+            } else {
+                r.to_string()
+            }
+        } else {
+            self.workspace_root.to_string_lossy().into_owned()
+        }
+    }
+
+    fn remote_target(&self) -> RemoteTarget {
+        let cfg_raw = self.remote_ssh_cfg_input.text.trim();
+        RemoteTarget {
+            host: self.remote_host_input.text.trim().to_string(),
+            remote_workspace: self.workspace_root_str(),
+            ssh_config: if cfg_raw.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(cfg_raw))
+            },
+            remote_runtime_dir: None,
+            remote_server_bin: None,
+            extra_ssh_args: Vec::new(),
+            connect_timeout_secs: 10,
+        }
     }
 
     fn lsp_language_for_path(path: &Path) -> Option<&'static str> {
         match LanguageId::from_path(path) {
-            LanguageId::Rust => Some("rust"),
-            LanguageId::Go => Some("go"),
+            LanguageId::Rust => return Some("rust"),
+            LanguageId::Go => return Some("go"),
+            _ => {}
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some("typescript"),
+            "py" | "pyi" => Some("python"),
             _ => None,
         }
     }
@@ -935,6 +1076,71 @@ impl DesktopState {
         }
     }
 
+    fn trigger_remote_connect(&mut self) {
+        let tgt = self.remote_target();
+        if tgt.host.is_empty() {
+            self.status_notice = "请先填写 SSH 主机名或 ~/.ssh/config 别名".to_string();
+            return;
+        }
+        if let Some(client) = &self.client {
+            self.remote_sftp_mode = false;
+            client.connect_remote(tgt);
+        }
+    }
+
+    fn trigger_remote_fs_list(&self, rel_path: String) {
+        let Some(client) = &self.client else { return };
+        if self.remote_sftp_mode {
+            let tgt = self.remote_target();
+            let dir = if rel_path.trim().is_empty() {
+                tgt.remote_workspace.clone()
+            } else {
+                rel_path
+            };
+            client.request_sftp_list(tgt, dir);
+        } else {
+            client.request_fs_list(FsListReq {
+                workspace_root: self.workspace_root_str(),
+                rel_path,
+                show_hidden: false,
+            });
+        }
+    }
+
+    fn trigger_port_forward_list(&self) {
+        if let Some(client) = &self.client {
+            client.request_port_forward(PortForwardReq {
+                action: "list".to_string(),
+                direction: String::new(),
+                bind_host: String::new(),
+                bind_port: 0,
+                target_host: String::new(),
+                target_port: 0,
+                id: String::new(),
+            });
+        }
+    }
+
+    fn trigger_port_forward_add(&mut self) {
+        let bind_port: u32 = self.pf_bind_input.text.trim().parse().unwrap_or(0);
+        let target_raw = self.pf_target_input.text.trim();
+        let (target_host, target_port_str) = target_raw
+            .rsplit_once(':')
+            .unwrap_or(("127.0.0.1", target_raw));
+        let target_port: u32 = target_port_str.trim().parse().unwrap_or(8080);
+        if let Some(client) = &self.client {
+            client.request_port_forward(PortForwardReq {
+                action: "add".to_string(),
+                direction: self.pf_direction.clone(),
+                bind_host: "127.0.0.1".to_string(),
+                bind_port,
+                target_host: target_host.trim().to_string(),
+                target_port,
+                id: String::new(),
+            });
+        }
+    }
+
     fn handle_client_event(&mut self, ev: ClientEvent) {
         match ev {
             ClientEvent::SearchResult(resp) => {
@@ -1060,6 +1266,82 @@ impl DesktopState {
             }
             ClientEvent::PtyList(resp) => {
                 self.pty_sessions = resp.sessions;
+            }
+            ClientEvent::FsListed {
+                rel_path,
+                entries,
+                via_sftp,
+            } => {
+                self.remote_cur_dir = rel_path;
+                self.remote_entries = entries;
+                if via_sftp {
+                    self.remote_sftp_mode = true;
+                }
+            }
+            ClientEvent::FsRead { rel_path, resp } => {
+                let text = String::from_utf8_lossy(&resp.content).into_owned();
+                let doc = EditorDocument::from_text(&text);
+                if let Some(idx) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.remote_rel_path.as_deref() == Some(rel_path.as_str()))
+                {
+                    let tab = TabDoc::from_remote(rel_path.clone(), resp.modified_ms, doc);
+                    self.tabs[idx] = tab;
+                    self.active_tab = idx;
+                } else {
+                    self.tabs
+                        .push(TabDoc::from_remote(rel_path.clone(), resp.modified_ms, doc));
+                    self.active_tab = self.tabs.len() - 1;
+                }
+                self.status_notice = format!("已打开远端文件 {rel_path}");
+                self.sync_active_tab_to_lsp("open");
+            }
+            ClientEvent::FsWritten { rel_path, resp } => {
+                if resp.ok {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.remote_rel_path.as_deref() == Some(rel_path.as_str()))
+                    {
+                        tab.remote_modified_ms = resp.modified_ms;
+                        tab.doc.mark_saved(resp.sha256);
+                    }
+                    self.status_notice = format!("远端保存成功: {rel_path}");
+                } else {
+                    self.status_notice = resp.message;
+                }
+            }
+            ClientEvent::TransferCompleted {
+                direction,
+                rel_path,
+                bytes,
+                sha256,
+                message,
+            } => {
+                let short_sha: String = sha256.chars().take(12).collect();
+                let log =
+                    format!("[{direction}] {rel_path} ({bytes}B) sha256={short_sha} · {message}");
+                self.status_notice = log.clone();
+                self.transfer_history.push(log);
+                if self.transfer_history.len() > 20 {
+                    self.transfer_history.remove(0);
+                }
+                self.trigger_remote_fs_list(self.remote_cur_dir.clone());
+            }
+            ClientEvent::PortForwards(resp) => {
+                self.port_forwards = resp.forwards;
+                self.status_notice = resp.message;
+            }
+            ClientEvent::EventsPolled(resp) => {
+                self.snapshot.event_cursor = resp.latest_seq;
+                for ev in resp.events {
+                    self.polled_events.push(ev);
+                }
+                if self.polled_events.len() > 40 {
+                    let drop_n = self.polled_events.len() - 40;
+                    self.polled_events.drain(0..drop_n);
+                }
             }
             ClientEvent::BackendError(err) => {
                 self.status_notice = format!("服务端错误: {err}");
@@ -2259,6 +2541,15 @@ fn build_right_drawer(
                             }
                             DrawerTab::Lsp => s.trigger_lsp_query("diagnostics", String::new()),
                             DrawerTab::Search => {}
+                            DrawerTab::Remote => {
+                                s.trigger_port_forward_list();
+                                if let Some(client) = &s.client {
+                                    client.request_event_poll(s.snapshot.event_cursor);
+                                }
+                            }
+                            DrawerTab::Transfer => {
+                                s.trigger_remote_fs_list(s.remote_cur_dir.clone());
+                            }
                         }
                     })
                     .child(text(tab_kind.label()).font(style_xs).color(if active {
@@ -2280,6 +2571,10 @@ fn build_right_drawer(
                 drawer.child(build_drawer_terminal(s, p, style_xs, style_sm_med))
             }
             DrawerTab::Lsp => drawer.child(build_drawer_lsp(s, p, style_xs, style_sm_med)),
+            DrawerTab::Remote => drawer.child(build_drawer_remote(s, p, style_xs, style_sm_med)),
+            DrawerTab::Transfer => {
+                drawer.child(build_drawer_transfer(s, p, style_xs, style_sm_med))
+            }
         }
     } else {
         drawer = drawer.child(
@@ -3287,10 +3582,514 @@ fn build_drawer_lsp(
     panel.child(list)
 }
 
+fn build_drawer_remote(
+    s: &DesktopState,
+    p: &Palette,
+    style_xs: TextStyle,
+    style_sm_med: TextStyle,
+) -> El {
+    let conn_summary = if s.snapshot.is_remote {
+        format!(
+            "当前目标: ssh:{} ({})",
+            s.snapshot.remote_host,
+            if s.snapshot.reconnecting {
+                "正在自动重连"
+            } else if s.snapshot.connected {
+                "单隧道已连通"
+            } else {
+                "已断开"
+            }
+        )
+    } else {
+        "当前目标: 本机工作区（填好 SSH 主机即可一键切换）".to_string()
+    };
+
+    let mut body = col()
+        .key("drawer-remote")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(
+            text(t(s.locale, TextKey::RemotePanelTitle))
+                .font(style_sm_med)
+                .color(p.fg_primary),
+        )
+        .child(text(conn_summary).font(style_xs).color(p.fg_secondary))
+        .child(
+            el().key("remote-host-box")
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .center_y()
+                .child(
+                    text_input(&s.remote_host_input, style_xs)
+                        .key("remote-host-input")
+                        .label("SSH 主机 / ~/.ssh/config 别名 (如 gpu-dev-01)")
+                        .color(p.fg_primary)
+                        .on_edit(|s: &mut DesktopState| &mut s.remote_host_input),
+                ),
+        )
+        .child(
+            el().key("remote-ws-box")
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .center_y()
+                .child(
+                    text_input(&s.remote_ws_input, style_xs)
+                        .key("remote-ws-input")
+                        .label("远端工作区路径 (默认 .)")
+                        .color(p.fg_primary)
+                        .on_edit(|s: &mut DesktopState| &mut s.remote_ws_input),
+                ),
+        )
+        .child(
+            el().key("remote-cfg-box")
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .center_y()
+                .child(
+                    text_input(&s.remote_ssh_cfg_input, style_xs)
+                        .key("remote-ssh-cfg-input")
+                        .label("可选 ssh_config 路径")
+                        .color(p.fg_primary)
+                        .on_edit(|s: &mut DesktopState| &mut s.remote_ssh_cfg_input),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    el().key("remote-connect-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_remote_connect();
+                        })
+                        .child(text("SSH 连接").font(style_xs).color(p.canvas)),
+                )
+                .child(
+                    el().key("remote-reconnect-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            if let Some(client) = &s.client {
+                                client.reconnect();
+                            }
+                        })
+                        .child(text("重连").font(style_xs).color(p.fg_primary)),
+                )
+                .child(
+                    el().key("remote-local-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            if let Some(client) = &s.client {
+                                client.switch_local();
+                            }
+                        })
+                        .child(text("切回本机").font(style_xs).color(p.fg_primary)),
+                ),
+        );
+
+    if !s.snapshot.last_stage_error.is_empty() {
+        body = body.child(
+            text(format!("诊断: {}", s.snapshot.last_stage_error))
+                .font(style_xs)
+                .color(p.danger),
+        );
+    }
+
+    body = body
+        .child(
+            text("双向端口转发 (单隧道 yamux)")
+                .font(style_sm_med)
+                .color(p.fg_primary),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    el().key("pf-dir-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.pf_direction = if s.pf_direction == "local" {
+                                "remote".to_string()
+                            } else {
+                                "local".to_string()
+                            };
+                        })
+                        .child(
+                            text(format!("方向: {}", s.pf_direction))
+                                .font(style_xs)
+                                .color(p.accent),
+                        ),
+                )
+                .child(
+                    el().key("pf-bind-box")
+                        .w(68.0)
+                        .h(24.0)
+                        .px(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.pf_bind_input, style_xs)
+                                .key("pf-bind-input")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.pf_bind_input),
+                        ),
+                )
+                .child(
+                    el().key("pf-target-box")
+                        .grow(1.0)
+                        .h(24.0)
+                        .px(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.pf_target_input, style_xs)
+                                .key("pf-target-input")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.pf_target_input),
+                        ),
+                )
+                .child(
+                    el().key("pf-add-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_port_forward_add();
+                        })
+                        .child(text("添加").font(style_xs).color(p.canvas)),
+                ),
+        );
+
+    let mut list = col()
+        .key("remote-pf-and-events")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for pf in &s.port_forwards {
+        let rm_id = pf.id.clone();
+        list = list.child(
+            row()
+                .key(format!("pf-row-{}", pf.id))
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(6.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.elevated)
+                .center_y()
+                .child(
+                    text(format!(
+                        "[{}] {}:{} -> {}:{} ({})",
+                        pf.direction,
+                        pf.bind_host,
+                        pf.bind_port,
+                        pf.target_host,
+                        pf.target_port,
+                        pf.status
+                    ))
+                    .font(style_xs)
+                    .color(p.fg_primary)
+                    .truncate(),
+                )
+                .child(
+                    el().key(format!("pf-del-{}", pf.id))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.panel)
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            if let Some(client) = &s.client {
+                                client.request_port_forward(PortForwardReq {
+                                    action: "remove".to_string(),
+                                    direction: String::new(),
+                                    bind_host: String::new(),
+                                    bind_port: 0,
+                                    target_host: String::new(),
+                                    target_port: 0,
+                                    id: rm_id.clone(),
+                                });
+                            }
+                        })
+                        .child(text("停止").font(style_xs).color(p.danger)),
+                ),
+        );
+    }
+
+    if !s.polled_events.is_empty() {
+        list = list.child(
+            text(format!("事件游标补拉 (cursor={})", s.snapshot.event_cursor))
+                .font(style_xs)
+                .color(p.fg_muted),
+        );
+        for ev in s.polled_events.iter().rev().take(8) {
+            list = list.child(
+                text(format!("#{} [{}] {}", ev.seq, ev.kind, ev.summary))
+                    .font(style_xs)
+                    .color(p.fg_secondary)
+                    .truncate(),
+            );
+        }
+    }
+
+    body.child(list)
+}
+
+fn build_drawer_transfer(
+    s: &DesktopState,
+    p: &Palette,
+    style_xs: TextStyle,
+    style_sm_med: TextStyle,
+) -> El {
+    let mode_badge = if s.remote_sftp_mode {
+        t(s.locale, TextKey::SftpStandaloneBadge)
+    } else {
+        "harnixd 统一分片传输流 (64KB 分片 / 断点续传 / SHA-256)"
+    };
+
+    let body = col()
+        .key("drawer-transfer")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(
+            text(t(s.locale, TextKey::TransferPanelTitle))
+                .font(style_sm_med)
+                .color(p.fg_primary),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(mode_badge)
+                        .font(style_xs)
+                        .color(if s.remote_sftp_mode {
+                            p.advisor
+                        } else {
+                            p.safe
+                        })
+                        .truncate(),
+                )
+                .child(
+                    el().key("xfer-mode-toggle")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.remote_sftp_mode = !s.remote_sftp_mode;
+                        })
+                        .child(text("切换 SFTP/Mux").font(style_xs).color(p.fg_primary)),
+                ),
+        )
+        .child(
+            el().key("xfer-local-box")
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .center_y()
+                .child(
+                    text_input(&s.transfer_local_input, style_xs)
+                        .key("xfer-local-input")
+                        .label("本地文件路径 (上传源 / 下载落盘位置)")
+                        .color(p.fg_primary)
+                        .on_edit(|s: &mut DesktopState| &mut s.transfer_local_input),
+                ),
+        )
+        .child(
+            el().key("xfer-remote-box")
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .center_y()
+                .child(
+                    text_input(&s.transfer_remote_input, style_xs)
+                        .key("xfer-remote-input")
+                        .label("远端相对路径 (或目录)")
+                        .color(p.fg_primary)
+                        .on_edit(|s: &mut DesktopState| &mut s.transfer_remote_input),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    el().key("xfer-list-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            let dir = s.transfer_remote_input.text.trim().to_string();
+                            s.trigger_remote_fs_list(dir);
+                        })
+                        .child(text("刷新目录").font(style_xs).color(p.fg_primary)),
+                )
+                .child(
+                    el().key("xfer-up-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            let local = PathBuf::from(s.transfer_local_input.text.trim());
+                            let rel = s.transfer_remote_input.text.trim().to_string();
+                            if let Some(client) = &s.client {
+                                if s.remote_sftp_mode {
+                                    client.request_sftp_upload(s.remote_target(), local, rel);
+                                } else {
+                                    client.request_transfer_upload(
+                                        local,
+                                        s.workspace_root_str(),
+                                        rel,
+                                    );
+                                }
+                            }
+                        })
+                        .child(text("上传").font(style_xs).color(p.canvas)),
+                )
+                .child(
+                    el().key("xfer-dl-btn")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            let local = PathBuf::from(s.transfer_local_input.text.trim());
+                            let rel = s.transfer_remote_input.text.trim().to_string();
+                            if let Some(client) = &s.client {
+                                if s.remote_sftp_mode {
+                                    client.request_sftp_download(s.remote_target(), rel, local);
+                                } else {
+                                    client.request_transfer_download(
+                                        s.workspace_root_str(),
+                                        rel,
+                                        local,
+                                    );
+                                }
+                            }
+                        })
+                        .child(text("下载").font(style_xs).color(p.fg_primary)),
+                ),
+        );
+
+    let mut list = col()
+        .key("xfer-entries-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(3.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for (idx, ent) in s.remote_entries.iter().take(120).enumerate() {
+        let rel = ent.rel_path.clone();
+        let is_dir = ent.is_dir;
+        list = list.child(
+            el().key(format!("xfer-ent-{idx}"))
+                .w_full()
+                .px(8.0)
+                .py(3.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.elevated)
+                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                    if is_dir {
+                        s.transfer_remote_input = TextEdit::new(&rel);
+                        s.trigger_remote_fs_list(rel.clone());
+                    } else {
+                        s.transfer_remote_input = TextEdit::new(&rel);
+                        if !s.remote_sftp_mode
+                            && let Some(client) = &s.client
+                        {
+                            client.request_fs_read(FsReadReq {
+                                workspace_root: s.workspace_root_str(),
+                                rel_path: rel.clone(),
+                                max_bytes: 0,
+                            });
+                        }
+                    }
+                })
+                .child(
+                    text(if ent.is_dir {
+                        format!("▸ {}/", ent.name)
+                    } else {
+                        format!("  {} ({} B)", ent.name, ent.size_bytes)
+                    })
+                    .font(style_xs)
+                    .color(if ent.is_dir { p.accent } else { p.fg_primary })
+                    .truncate(),
+                ),
+        );
+    }
+
+    for (idx, item) in s.transfer_history.iter().rev().take(8).enumerate() {
+        list = list.child(
+            text(item.clone())
+                .key(format!("xfer-log-{idx}"))
+                .font(style_xs)
+                .color(p.safe)
+                .truncate(),
+        );
+    }
+
+    body.child(list)
+}
+
 fn build_statusbar(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
     let status_dot = if s.mode == AppMode::LiteSingleFile || s.snapshot.connected {
         p.safe
-    } else if s.snapshot.connecting {
+    } else if s.snapshot.connecting || s.snapshot.reconnecting {
         p.advisor
     } else {
         p.danger
@@ -3332,25 +4131,38 @@ fn build_statusbar(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
         )
     };
 
-    let mut left_row = row()
-        .key("statusbar-left")
-        .gap(8.0)
-        .center_y()
-        .child(
-            el().key("status-dot")
-                .w(7.0)
-                .h(7.0)
-                .radius(p.tokens.layout.radius_pill)
-                .fill(status_dot),
-        )
-        .child(
-            text(format!(
-                "{} · {}",
-                s.snapshot.status_label, s.snapshot.endpoint_label
-            ))
-            .font(style_xs)
-            .color(p.fg_secondary),
-        );
+    let mut left_row = row().key("statusbar-left").gap(8.0).center_y().child(
+        el().key("status-conn-pill")
+            .px(6.0)
+            .py(1.0)
+            .radius(p.tokens.layout.radius_sm)
+            .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                if s.mode == AppMode::FullWorkspace {
+                    s.drawer_open = true;
+                    s.drawer_tab = DrawerTab::Remote;
+                }
+            })
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el().key("status-dot")
+                            .w(7.0)
+                            .h(7.0)
+                            .radius(p.tokens.layout.radius_pill)
+                            .fill(status_dot),
+                    )
+                    .child(
+                        text(format!(
+                            "{} · {}",
+                            s.snapshot.status_label, s.snapshot.endpoint_label
+                        ))
+                        .font(style_xs)
+                        .color(p.fg_secondary),
+                    ),
+            ),
+    );
 
     if let Some(st) = &s.git_status
         && st.is_repo
@@ -3951,13 +4763,24 @@ mod tests {
         assert!(!rt.state.active_tab_ref().expect("md tab").markdown_preview);
         rt.frame(1.0 / 60.0);
 
-        // 测试 M2 五个抽屉标签与命令分发
+        // 测试 M2 五个抽屉标签及 M3 SSH / 传输抽屉与命令分发
+        assert_eq!(
+            DesktopState::lsp_language_for_path(Path::new("src/index.ts")),
+            Some("typescript")
+        );
+        assert_eq!(
+            DesktopState::lsp_language_for_path(Path::new("app.py")),
+            Some("python")
+        );
         for cmd in [
             "search.global",
             "git.panel",
             "terminal.toggle",
             "lsp.diagnostics",
             "config.inspect",
+            "remote.connect",
+            "remote.transfer",
+            "remote.port_forward",
         ] {
             rt.state.execute_command(cmd, None);
             assert!(rt.state.drawer_open);

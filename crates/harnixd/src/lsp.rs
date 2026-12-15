@@ -32,6 +32,8 @@ const SENSITIVE_ENV_VARS: &[&str] = &[
 pub enum LspLanguage {
     Rust,
     Go,
+    TypeScript,
+    Python,
 }
 
 impl LspLanguage {
@@ -39,7 +41,11 @@ impl LspLanguage {
         match raw.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Ok(Self::Rust),
             "go" | "golang" => Ok(Self::Go),
-            other => Err(format!("M2 首批仅支持 Rust 与 Go，收到: {other}")),
+            "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" => Ok(Self::TypeScript),
+            "py" | "python" => Ok(Self::Python),
+            other => Err(format!(
+                "当前支持 Rust / Go / TS(JS) / Python，收到不支持语言: {other}"
+            )),
         }
     }
 
@@ -47,6 +53,8 @@ impl LspLanguage {
         match self {
             Self::Rust => "rust",
             Self::Go => "go",
+            Self::TypeScript => "typescript",
+            Self::Python => "python",
         }
     }
 
@@ -54,6 +62,8 @@ impl LspLanguage {
         match self {
             Self::Rust => "rust",
             Self::Go => "go",
+            Self::TypeScript => "typescript",
+            Self::Python => "python",
         }
     }
 }
@@ -591,6 +601,32 @@ fn resolve_trust_policy(canon_root: &Path, language: LspLanguage) -> Result<Trus
                 .unwrap_or_else(|| PathBuf::from("gopls"))
             }
         }
+        LspLanguage::TypeScript => {
+            if let Some(custom) = resolved.effective.lsp.ts_server_path {
+                PathBuf::from(custom)
+            } else {
+                find_binary(&[
+                    "/opt/homebrew/bin/typescript-language-server",
+                    "/usr/local/bin/typescript-language-server",
+                    "/usr/bin/typescript-language-server",
+                ])
+                .unwrap_or_else(|| PathBuf::from("typescript-language-server"))
+            }
+        }
+        LspLanguage::Python => {
+            if let Some(custom) = resolved.effective.lsp.python_server_path {
+                PathBuf::from(custom)
+            } else {
+                find_binary(&[
+                    "/opt/homebrew/bin/pyright-langserver",
+                    "/usr/local/bin/pyright-langserver",
+                    "/opt/homebrew/bin/pylsp",
+                    "/usr/local/bin/pylsp",
+                    "/usr/bin/pylsp",
+                ])
+                .unwrap_or_else(|| PathBuf::from("pyright-langserver"))
+            }
+        }
     };
 
     Ok(TrustPolicy {
@@ -616,6 +652,14 @@ async fn spawn_lsp_instance(
     policy: TrustPolicy,
 ) -> Result<Arc<LspInstance>, String> {
     let mut cmd = Command::new(&policy.server_bin);
+    let bin_name = policy
+        .server_bin
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if bin_name.contains("typescript-language-server") || bin_name.contains("pyright-langserver") {
+        cmd.arg("--stdio");
+    }
     cmd.current_dir(&workspace_root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -681,6 +725,21 @@ async fn spawn_lsp_instance(
             "procMacro": { "enable": policy.proc_macros }
         }),
         LspLanguage::Go => json!({}),
+        LspLanguage::TypeScript => json!({
+            "hostInfo": "harnixd",
+            "preferences": {
+                "includeCompletionsForImportStatements": policy.trusted,
+                "disableSuggestions": !policy.trusted
+            }
+        }),
+        LspLanguage::Python => json!({
+            "python": {
+                "analysis": {
+                    "autoImportCompletions": policy.trusted,
+                    "diagnosticMode": if policy.trusted { "workspace" } else { "openFilesOnly" }
+                }
+            }
+        }),
     };
 
     let init_params = json!({
