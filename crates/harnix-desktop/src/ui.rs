@@ -13,9 +13,9 @@ use harnix_editor::{
     ViewportCache, parse_markdown,
 };
 use harnix_protocol::{
-    ConfigInspectReq, ConfigInspectResp, GitActionReq, GitDiffResp, GitStatusResp, LspDiagnostic,
-    LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PtyOpenReq, PtySessionInfo, SearchMatch,
-    SearchReq,
+    ConfigInspectReq, ConfigInspectResp, GitActionReq, GitCommitSummary, GitDiffResp,
+    GitStatusResp, LspDiagnostic, LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PtyOpenReq,
+    PtySessionInfo, SearchMatch, SearchReq,
 };
 use harnix_theme::{Rgba, ThemeKind, ThemeTokens};
 use harnix_workspace::{
@@ -24,8 +24,9 @@ use harnix_workspace::{
 };
 use rune::text::advance;
 use rune::{
-    App, AppSpec, Color, Cx, El, GrowthSpec, Ime, Key, KeyEvent, PresentedOutcome, ScrollSpec,
-    Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, memo, rich, row, text, text_input,
+    App, AppSpec, Color, Cx, Drag, El, GrowthSpec, Ime, Key, KeyEvent, Phase, PresentedOutcome,
+    ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, memo, rich, row, text,
+    text_input,
 };
 
 use crate::client::{ClientEvent, ConnectionSnapshot, DaemonClientHandle};
@@ -201,6 +202,9 @@ pub struct DesktopState {
     pub git_diff: Option<GitDiffResp>,
     pub git_commit_input: TextEdit,
     pub git_message: String,
+    pub git_signoff: bool,
+    pub git_commits: Vec<GitCommitSummary>,
+    pub git_show_log: bool,
     pub pty_session_id: Option<u64>,
     pub pty_pid: u32,
     pub pty_attached: bool,
@@ -295,6 +299,9 @@ impl DesktopState {
             git_diff: None,
             git_commit_input: TextEdit::new(""),
             git_message: String::new(),
+            git_signoff: true,
+            git_commits: Vec::new(),
+            git_show_log: false,
             pty_session_id: None,
             pty_pid: 0,
             pty_attached: false,
@@ -352,6 +359,7 @@ impl DesktopState {
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(idx) = self.tabs.iter().position(|tab| tab.path == canon) {
             self.active_tab = idx;
+            self.sync_active_tab_to_lsp("open");
             return;
         }
 
@@ -480,6 +488,7 @@ impl DesktopState {
             .code_line_height;
         match cmd_id {
             "file.save" => self.save_active(false),
+            "file.close_tab" => self.close_active_tab(),
             "workbench.command_palette" => {
                 self.command_palette_open = !self.command_palette_open;
                 if !self.command_palette_open {
@@ -646,6 +655,96 @@ impl DesktopState {
             tab.markdown_preview = false;
             tab.ensure_caret_visible(lh, tx);
         }
+    }
+
+    /// 关闭指定下标标签页，同步通知 LSP 并安全更新 `active_tab`。
+    pub fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(idx);
+        if self.lsp_synced_tabs.remove(&removed.path)
+            && self.mode == AppMode::FullWorkspace
+            && self.snapshot.connected
+            && let (Some(client), Some(lang)) =
+                (&self.client, Self::lsp_language_for_path(&removed.path))
+        {
+            self.lsp_doc_version += 1;
+            client.request_lsp_doc_sync(LspDocSyncReq {
+                workspace_root: self.workspace_root_str(),
+                language: lang.to_string(),
+                file_path: removed.path.to_string_lossy().into_owned(),
+                action: "close".to_string(),
+                version: self.lsp_doc_version,
+                text: String::new(),
+            });
+        }
+        if let Some(prompt) = &self.conflict_prompt
+            && prompt.tab_idx == idx
+        {
+            self.conflict_prompt = None;
+        }
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx < self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        }
+    }
+
+    pub fn close_active_tab(&mut self) {
+        let idx = self.active_tab;
+        self.close_tab(idx);
+    }
+
+    fn set_caret_from_row_x(
+        &mut self,
+        tab_idx: usize,
+        line_idx: usize,
+        click_x: f32,
+        code_style: TextStyle,
+        tx: Option<&mut Tx>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        if line_idx >= tab.doc.line_count() {
+            return;
+        }
+        let doc_line_start = tab.doc.line_start_byte(line_idx);
+        let prefix_bytes = if tab.scroll_col == 0 {
+            0
+        } else {
+            let (full_prefix, _) = tab.doc.line_window_chars(line_idx, 0, tab.scroll_col);
+            full_prefix.len()
+        };
+        let (visible_text, _) = tab
+            .doc
+            .line_window_chars(line_idx, tab.scroll_col, VISIBLE_COLS);
+        let target_x = click_x.max(0.0);
+        let mut best_rel = 0usize;
+        let mut prev_x = 0.0_f32;
+        for (start, ch) in visible_text.char_indices() {
+            let end = start + ch.len_utf8();
+            let next_x = visible_text
+                .get(..end)
+                .map_or(prev_x, |slice| advance(slice, code_style));
+            let mid = (prev_x + next_x) * 0.5;
+            if target_x < mid {
+                break;
+            }
+            best_rel = end;
+            prev_x = next_x;
+        }
+        let target_byte = tab
+            .doc
+            .clamp_char_boundary(doc_line_start + prefix_bytes + best_rel);
+        tab.cursors.set_single(target_byte);
+        let lh = ThemeTokens::for_kind(self.theme_kind)
+            .typography
+            .code_line_height;
+        tab.ensure_caret_visible(lh, tx);
     }
 
     fn workspace_root_str(&self) -> String {
@@ -855,8 +954,11 @@ impl DesktopState {
                 self.git_diff = Some(resp);
             }
             ClientEvent::GitAction(resp) => {
+                if !resp.commits.is_empty() {
+                    self.git_commits = resp.commits;
+                }
                 self.git_message = resp.message;
-                if resp.ok {
+                if resp.ok && !self.git_message.contains("提交记录") {
                     self.git_commit_input = TextEdit::new("");
                     self.trigger_git_status();
                 }
@@ -1056,7 +1158,30 @@ pub fn view_desktop(s: &DesktopState, _: &mut Cx<DesktopState>) -> El {
 
     let mut body = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
     if s.left_rail_open {
-        body = body.child(build_left_rail(s, &p, style_xs, style_sm));
+        body = body
+            .child(build_left_rail(s, &p, style_xs, style_sm))
+            .child(
+                el().key("left-splitter")
+                    .label("调整左侧栏宽度")
+                    .w(4.0)
+                    .h_full()
+                    .fill(p.border_subtle)
+                    .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+                        let layout = ThemeTokens::for_kind(s.theme_kind).layout;
+                        match drag.phase {
+                            Phase::Down => drag.data = s.left_rail_width,
+                            Phase::Move => {
+                                s.left_rail_width = (drag.data + drag.dx)
+                                    .clamp(layout.left_rail_min, layout.left_rail_max);
+                            }
+                            Phase::Up => {}
+                        }
+                    })
+                    .on_double_press(|s: &mut DesktopState| {
+                        s.left_rail_width =
+                            ThemeTokens::for_kind(s.theme_kind).layout.left_rail_default;
+                    }),
+            );
     }
     body = body.child(build_center_editor(
         s,
@@ -1068,7 +1193,29 @@ pub fn view_desktop(s: &DesktopState, _: &mut Cx<DesktopState>) -> El {
         code_style,
     ));
     if s.drawer_open {
-        body = body.child(build_right_drawer(s, &p, style_xs, style_sm_med));
+        body = body
+            .child(
+                el().key("right-splitter")
+                    .label("调整右侧抽屉宽度")
+                    .w(4.0)
+                    .h_full()
+                    .fill(p.border_subtle)
+                    .on_drag(|s: &mut DesktopState, drag: &mut Drag, _tx: &mut Tx| {
+                        let layout = ThemeTokens::for_kind(s.theme_kind).layout;
+                        match drag.phase {
+                            Phase::Down => drag.data = s.drawer_width,
+                            Phase::Move => {
+                                s.drawer_width = (drag.data - drag.dx)
+                                    .clamp(layout.drawer_min, layout.drawer_max);
+                            }
+                            Phase::Up => {}
+                        }
+                    })
+                    .on_double_press(|s: &mut DesktopState| {
+                        s.drawer_width = ThemeTokens::for_kind(s.theme_kind).layout.drawer_default;
+                    }),
+            )
+            .child(build_right_drawer(s, &p, style_xs, style_sm_med));
     }
 
     let statusbar = build_statusbar(s, &p, style_xs);
@@ -1319,10 +1466,12 @@ fn build_center_editor(
         let active = idx == s.active_tab;
         let dirty_mark = if tab.doc.is_dirty() { " ●" } else { "" };
         tab_strip = tab_strip.child(
-            el().key(format!("tab-{idx}"))
-                .label(tab.title.clone())
-                .px(10.0)
+            row()
+                .key(format!("tab-{idx}"))
+                .px(8.0)
                 .py(4.0)
+                .gap(6.0)
+                .center_y()
                 .radius(p.tokens.layout.radius_sm)
                 .fill(if active { p.elevated } else { p.panel })
                 .border(
@@ -1333,14 +1482,28 @@ fn build_center_editor(
                         p.border_subtle
                     },
                 )
-                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.blur_text_inputs(Some(tx));
-                    s.active_tab = idx;
-                })
                 .child(
-                    text(format!("{}{dirty_mark}", tab.title))
-                        .font(style_xs)
-                        .color(if active { p.fg_primary } else { p.fg_secondary }),
+                    el().key(format!("tab-sel-{idx}"))
+                        .label(tab.title.clone())
+                        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.active_tab = idx;
+                            s.sync_active_tab_to_lsp("open");
+                        })
+                        .child(
+                            text(format!("{}{dirty_mark}", tab.title))
+                                .font(style_xs)
+                                .color(if active { p.fg_primary } else { p.fg_secondary }),
+                        ),
+                )
+                .child(
+                    el().key(format!("tab-close-{idx}"))
+                        .label("关闭标签")
+                        .px(3.0)
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.close_tab(idx);
+                        })
+                        .child(text("×").font(style_xs).color(p.fg_muted)),
                 ),
         );
     }
@@ -1922,6 +2085,12 @@ fn build_editor_row(
                 el().key("caret-line-box")
                     .grow(1.0)
                     .h(line_height)
+                    .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+                        if drag.phase == Phase::Down {
+                            s.blur_text_inputs(Some(tx));
+                            s.set_caret_from_row_x(tab_idx, line_idx, drag.x, code_style, Some(tx));
+                        }
+                    })
                     .child(text_el)
                     .child(caret_anchor)
             } else {
@@ -1962,6 +2131,12 @@ fn build_editor_row(
                 el().key("caret-line-box")
                     .grow(1.0)
                     .h(line_height)
+                    .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+                        if drag.phase == Phase::Down {
+                            s.blur_text_inputs(Some(tx));
+                            s.set_caret_from_row_x(tab_idx, line_idx, drag.x, code_style, Some(tx));
+                        }
+                    })
                     .child(text_el)
                     .child(caret_anchor)
             }
@@ -1992,6 +2167,12 @@ fn build_editor_row(
                 el().key(format!("sec-caret-box-{line_idx}"))
                     .grow(1.0)
                     .h(line_height)
+                    .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+                        if drag.phase == Phase::Down {
+                            s.blur_text_inputs(Some(tx));
+                            s.set_caret_from_row_x(tab_idx, line_idx, drag.x, code_style, Some(tx));
+                        }
+                    })
                     .child(
                         rich(visible_text, rune_spans)
                             .font(code_style)
@@ -2004,10 +2185,20 @@ fn build_editor_row(
                             .fill(p.accent.alpha(0.8)),
                     )
             } else {
-                rich(visible_text, rune_spans)
-                    .font(code_style)
-                    .color(p.fg_primary)
+                el().key(format!("line-box-{line_idx}"))
                     .grow(1.0)
+                    .h(line_height)
+                    .on_drag(move |s: &mut DesktopState, drag: &mut Drag, tx: &mut Tx| {
+                        if drag.phase == Phase::Down {
+                            s.blur_text_inputs(Some(tx));
+                            s.set_caret_from_row_x(tab_idx, line_idx, drag.x, code_style, Some(tx));
+                        }
+                    })
+                    .child(
+                        rich(visible_text, rune_spans)
+                            .font(code_style)
+                            .color(p.fg_primary),
+                    )
             }
         };
 
@@ -2464,13 +2655,52 @@ fn build_drawer_git(
                 .center_y()
                 .child(text(branch_label).font(style_sm_med).color(p.fg_primary))
                 .child(
-                    el().key("git-refresh-btn")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| s.trigger_git_status())
-                        .child(text("刷新").font(style_xs).color(p.fg_primary)),
+                    row()
+                        .gap(4.0)
+                        .child(
+                            el().key("git-signoff-btn")
+                                .px(6.0)
+                                .py(3.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(if s.git_signoff { p.safe } else { p.elevated })
+                                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                    s.git_signoff = !s.git_signoff;
+                                })
+                                .child(text("DCO -s").font(style_xs).color(if s.git_signoff {
+                                    p.canvas
+                                } else {
+                                    p.fg_primary
+                                })),
+                        )
+                        .child(
+                            el().key("git-log-btn")
+                                .px(6.0)
+                                .py(3.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(if s.git_show_log { p.accent } else { p.elevated })
+                                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                    s.git_show_log = !s.git_show_log;
+                                    if s.git_show_log {
+                                        s.trigger_git_action("log", Vec::new(), String::new());
+                                    }
+                                })
+                                .child(text("日志").font(style_xs).color(if s.git_show_log {
+                                    p.canvas
+                                } else {
+                                    p.fg_primary
+                                })),
+                        )
+                        .child(
+                            el().key("git-refresh-btn")
+                                .px(8.0)
+                                .py(3.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.elevated)
+                                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                    s.trigger_git_status();
+                                })
+                                .child(text("刷新").font(style_xs).color(p.fg_primary)),
+                        ),
                 ),
         )
         .child(
@@ -2504,7 +2734,7 @@ fn build_drawer_git(
                         .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
                             s.trigger_git_action("stage", Vec::new(), String::new());
                         })
-                        .child(text("暂存").font(style_xs).color(p.fg_primary)),
+                        .child(text("全暂存").font(style_xs).color(p.fg_primary)),
                 )
                 .child(
                     el().key("git-commit-btn")
@@ -2514,7 +2744,12 @@ fn build_drawer_git(
                         .fill(p.accent)
                         .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
                             let msg = s.git_commit_input.text.clone();
-                            s.trigger_git_action("commit", Vec::new(), msg);
+                            let action = if s.git_signoff {
+                                "commit_signed"
+                            } else {
+                                "commit"
+                            };
+                            s.trigger_git_action(action, Vec::new(), msg);
                         })
                         .child(text("提交").font(style_xs).color(p.canvas)),
                 ),
@@ -2539,34 +2774,71 @@ fn build_drawer_git(
             stick_bottom: false,
         });
 
+    if s.git_show_log && !s.git_commits.is_empty() {
+        for (idx, cmt) in s.git_commits.iter().take(15).enumerate() {
+            body = body.child(
+                text(format!("{} {} ({})", cmt.hash, cmt.summary, cmt.time))
+                    .key(format!("git-cmt-{idx}"))
+                    .font(style_xs)
+                    .color(p.fg_secondary)
+                    .truncate(),
+            );
+        }
+    }
+
     if let Some(st) = &s.git_status {
         for (idx, e) in st.entries.iter().take(60).enumerate() {
             let path = e.path.clone();
+            let path_stage = e.path.clone();
             let staged = !e.staged.is_empty();
+            let can_unstage = staged && e.unstaged.is_empty();
             body = body.child(
-                el().key(format!("git-entry-{idx}"))
+                row()
+                    .key(format!("git-entry-{idx}"))
                     .w_full()
                     .px(8.0)
                     .py(3.0)
+                    .gap(6.0)
+                    .center_y()
                     .radius(p.tokens.layout.radius_sm)
                     .fill(p.elevated)
-                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                        s.trigger_git_diff(path.clone(), staged);
-                    })
                     .child(
-                        text(format!(
-                            "[{}|{}] {}",
-                            if e.staged.is_empty() { "-" } else { &e.staged },
-                            if e.unstaged.is_empty() {
-                                "-"
-                            } else {
-                                &e.unstaged
-                            },
-                            e.path
-                        ))
-                        .font(style_xs)
-                        .color(if e.conflicted { p.danger } else { p.fg_primary })
-                        .truncate(),
+                        el().key(format!("git-diff-open-{idx}"))
+                            .grow(1.0)
+                            .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                s.trigger_git_diff(path.clone(), staged);
+                            })
+                            .child(
+                                text(format!(
+                                    "[{}|{}] {}",
+                                    if e.staged.is_empty() { "-" } else { &e.staged },
+                                    if e.unstaged.is_empty() {
+                                        "-"
+                                    } else {
+                                        &e.unstaged
+                                    },
+                                    e.path
+                                ))
+                                .font(style_xs)
+                                .color(if e.conflicted { p.danger } else { p.fg_primary })
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("git-stage-one-{idx}"))
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.canvas)
+                            .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                let act = if can_unstage { "unstage" } else { "stage" };
+                                s.trigger_git_action(act, vec![path_stage.clone()], String::new());
+                            })
+                            .child(
+                                text(if can_unstage { "-" } else { "+" })
+                                    .font(style_xs)
+                                    .color(p.accent),
+                            ),
                     ),
             );
         }
@@ -2697,6 +2969,28 @@ fn build_drawer_terminal(
                         .child(text("120x36").font(style_xs).color(p.fg_secondary)),
                 )
                 .child(
+                    el().key("pty-ctrlc-btn")
+                        .px(6.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            if let Some(client) = &s.client {
+                                client.pty_send_input(vec![0x03]);
+                            }
+                        })
+                        .child(text("Ctrl+C").font(style_xs).color(p.advisor)),
+                )
+                .child(
+                    el().key("pty-clear-btn")
+                        .px(6.0)
+                        .py(3.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| s.pty_output.clear())
+                        .child(text("清屏").font(style_xs).color(p.fg_secondary)),
+                )
+                .child(
                     el().key("pty-kill-btn")
                         .px(8.0)
                         .py(3.0)
@@ -2763,12 +3057,81 @@ fn build_drawer_terminal(
                             s.pty_sessions.len()
                         )
                     } else {
-                        s.pty_output.clone()
+                        sanitize_pty_display(&s.pty_output)
                     })
                     .font(style_xs)
                     .color(p.fg_primary),
                 ),
         )
+}
+
+/// 清洗 PTY 输出中的 ANSI CSI/OSC 控制转义并模拟 `\r` 覆盖，保证终端视图可读。
+pub fn sanitize_pty_display(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() && matches!(bytes[i + 1], b'(' | b')' | b'*' | b'+') {
+                i += 3.min(bytes.len() - i);
+                continue;
+            } else {
+                i += 2.min(bytes.len() - i);
+                continue;
+            }
+        }
+        if b == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1;
+                continue;
+            }
+            if let Some(last_nl) = out.rfind('\n') {
+                out.truncate(last_nl + 1);
+            } else {
+                out.clear();
+            }
+            i += 1;
+            continue;
+        }
+        if b == 0x08 {
+            out.pop();
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) {
+            if ch == '\n' || ch == '\t' || !ch.is_control() {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn build_drawer_lsp(
@@ -2969,6 +3332,80 @@ fn build_statusbar(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
         )
     };
 
+    let mut left_row = row()
+        .key("statusbar-left")
+        .gap(8.0)
+        .center_y()
+        .child(
+            el().key("status-dot")
+                .w(7.0)
+                .h(7.0)
+                .radius(p.tokens.layout.radius_pill)
+                .fill(status_dot),
+        )
+        .child(
+            text(format!(
+                "{} · {}",
+                s.snapshot.status_label, s.snapshot.endpoint_label
+            ))
+            .font(style_xs)
+            .color(p.fg_secondary),
+        );
+
+    if let Some(st) = &s.git_status
+        && st.is_repo
+    {
+        left_row = left_row.child(
+            el().key("status-git-branch")
+                .px(6.0)
+                .py(1.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.elevated)
+                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                    s.drawer_open = true;
+                    s.drawer_tab = DrawerTab::Git;
+                    s.trigger_git_status();
+                })
+                .child(
+                    text(format!("git:{}", st.branch))
+                        .font(style_xs)
+                        .color(p.fg_primary),
+                ),
+        );
+    }
+    if s.mode == AppMode::FullWorkspace {
+        let err_cnt = s
+            .lsp_diagnostics
+            .iter()
+            .filter(|d| d.severity == "error")
+            .count();
+        let warn_cnt = s
+            .lsp_diagnostics
+            .iter()
+            .filter(|d| d.severity == "warning")
+            .count();
+        left_row = left_row.child(
+            el().key("status-lsp-diags")
+                .px(6.0)
+                .py(1.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.elevated)
+                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                    s.drawer_open = true;
+                    s.drawer_tab = DrawerTab::Lsp;
+                })
+                .child(
+                    text(format!("E:{err_cnt} W:{warn_cnt}"))
+                        .font(style_xs)
+                        .color(if err_cnt > 0 {
+                            p.danger
+                        } else {
+                            p.fg_secondary
+                        }),
+                ),
+        );
+    }
+
     row()
         .key("statusbar")
         .w_full()
@@ -2978,27 +3415,7 @@ fn build_statusbar(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
         .center_y()
         .fill(p.panel)
         .border(1.0, p.border_subtle)
-        .child(
-            row()
-                .key("statusbar-left")
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().key("status-dot")
-                        .w(7.0)
-                        .h(7.0)
-                        .radius(p.tokens.layout.radius_pill)
-                        .fill(status_dot),
-                )
-                .child(
-                    text(format!(
-                        "{} · {}",
-                        s.snapshot.status_label, s.snapshot.endpoint_label
-                    ))
-                    .font(style_xs)
-                    .color(p.fg_secondary),
-                ),
-        )
+        .child(left_row)
         .child(text(right_note).font(style_xs).color(p.fg_muted))
 }
 
@@ -3097,6 +3514,7 @@ fn key_to_chord(ev: &KeyEvent) -> Option<KeyChord> {
         Key::Backspace => KeyCode::Backspace,
         Key::Delete => KeyCode::Delete,
         Key::Home => KeyCode::Home,
+        Key::End => KeyCode::End,
         Key::PageUp => KeyCode::PageUp,
         Key::PageDown => KeyCode::PageDown,
         Key::Function(12) => KeyCode::F12,
@@ -3121,6 +3539,39 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if s.text_inputs_focused() {
+        if matches!(ev.key, Key::Enter) {
+            if s.command_palette_open && s.palette_input.focused {
+                let first_id = s
+                    .commands
+                    .search(&s.palette_input.text, s.locale)
+                    .first()
+                    .map(|c| c.id);
+                if let Some(cmd_id) = first_id {
+                    s.command_palette_open = false;
+                    s.blur_text_inputs(Some(tx));
+                    s.execute_command(cmd_id, Some(tx));
+                    return true;
+                }
+            } else if s.find_input.focused {
+                s.find_next_in_active(Some(tx));
+                return true;
+            } else if s.search_input.focused {
+                s.trigger_search();
+                return true;
+            } else if s.pty_cmd_input.focused {
+                s.trigger_pty_send_line();
+                return true;
+            } else if s.git_commit_input.focused {
+                let msg = s.git_commit_input.text.clone();
+                let act = if s.git_signoff {
+                    "commit_signed"
+                } else {
+                    "commit"
+                };
+                s.trigger_git_action(act, Vec::new(), msg);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -3148,10 +3599,48 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             Key::Enter => {
-                tab.doc.insert_at_cursors(&mut tab.cursors, "\n");
+                let line = tab.caret_pos().line as usize;
+                let ls = tab.doc.line_start_byte(line);
+                let cur = tab.cursors.primary().max(ls);
+                let before = tab.doc.slice_string(ls..cur);
+                let indent: String = before
+                    .chars()
+                    .take_while(|&ch| ch == ' ' || ch == '\t')
+                    .collect();
+                let nl = format!("\n{indent}");
+                tab.doc.insert_at_cursors(&mut tab.cursors, &nl);
                 tab.sync_derived();
                 tab.ensure_caret_visible(lh, Some(tx));
                 true
+            }
+            Key::Tab => {
+                if ev.mods.shift {
+                    let line = tab.caret_pos().line as usize;
+                    let ls = tab.doc.line_start_byte(line);
+                    let le = tab.doc.line_content_end_byte(line);
+                    let prefix = tab.doc.slice_string(ls..(ls + 4).min(le));
+                    let remove_bytes = if prefix.starts_with('\t') {
+                        1
+                    } else {
+                        prefix.bytes().take_while(|&b| b == b' ').count().min(4)
+                    };
+                    if remove_bytes > 0 {
+                        tab.cursors.set_single(ls);
+                        for _ in 0..remove_bytes {
+                            tab.doc.delete_at_cursors(&mut tab.cursors);
+                        }
+                        tab.sync_derived();
+                        tab.ensure_caret_visible(lh, Some(tx));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    tab.doc.insert_at_cursors(&mut tab.cursors, "    ");
+                    tab.sync_derived();
+                    tab.ensure_caret_visible(lh, Some(tx));
+                    true
+                }
             }
             Key::Backspace => {
                 tab.doc.backspace_at_cursors(&mut tab.cursors);
@@ -3207,6 +3696,12 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Home => {
                 let line = tab.caret_pos().line as usize;
                 tab.cursors.set_single(tab.doc.line_start_byte(line));
+                tab.ensure_caret_visible(lh, Some(tx));
+                return true;
+            }
+            Key::End => {
+                let line = tab.caret_pos().line as usize;
+                tab.cursors.set_single(tab.doc.line_content_end_byte(line));
                 tab.ensure_caret_visible(lh, Some(tx));
                 return true;
             }
@@ -3468,5 +3963,100 @@ mod tests {
             assert!(rt.state.drawer_open);
             rt.frame(1.0 / 60.0);
         }
+
+        // 测试 M2.5 dogfood 修复项：DCO -s 默认开启、Tab/Shift+Tab/自动缩进/End、ANSI 清洗与 Cmd+W 关标签
+        assert!(rt.state.git_signoff);
+        assert_eq!(
+            sanitize_pty_display("\x1b[32mCompiling\x1b(B\x1b[m foo\rDONE  "),
+            "DONE  "
+        );
+        rt.state.search_input = TextEdit::new("hello");
+        rt.state.search_input.focused = true;
+        rt.update(|s, tx| {
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: rune::Mods::default(),
+                },
+                tx
+            ));
+        });
+        rt.state.blur_text_inputs(None);
+
+        let rs2 = EditorDocument::from_text("    let x = 1;\n");
+        rt.state.push_tab(PathBuf::from("src/lib.rs"), rs2);
+        let tab_before_close = rt.state.tabs.len();
+        if let Some(tab) = rt.state.active_tab_mut() {
+            tab.cursors.set_single(0);
+        }
+        rt.update(|s, tx| {
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::End,
+                    mods: rune::Mods::default(),
+                },
+                tx
+            ));
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: rune::Mods::default(),
+                },
+                tx
+            ));
+        });
+        assert!(
+            rt.state
+                .active_tab_ref()
+                .expect("tab")
+                .doc
+                .export_string()
+                .contains("    let x = 1;\n    ")
+        );
+        rt.update(|s, tx| {
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Tab,
+                    mods: rune::Mods::default(),
+                },
+                tx
+            ));
+        });
+        assert!(
+            rt.state
+                .active_tab_ref()
+                .expect("tab")
+                .doc
+                .export_string()
+                .contains("    let x = 1;\n        ")
+        );
+        rt.update(|s, tx| {
+            assert!(on_key(
+                s,
+                &KeyEvent {
+                    key: Key::Tab,
+                    mods: rune::Mods {
+                        shift: true,
+                        ..rune::Mods::default()
+                    },
+                },
+                tx
+            ));
+        });
+        assert!(
+            rt.state
+                .active_tab_ref()
+                .expect("tab")
+                .doc
+                .export_string()
+                .contains("    let x = 1;\n    ")
+        );
+        rt.state.execute_command("file.close_tab", None);
+        assert_eq!(rt.state.tabs.len(), tab_before_close - 1);
+        rt.frame(1.0 / 60.0);
     }
 }

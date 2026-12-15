@@ -28,6 +28,12 @@ impl CommandRegistry {
                 source_module: "core",
             },
             CommandSpec {
+                id: "file.close_tab",
+                title_key: TextKey::CloseTab,
+                shortcut_hint: "Cmd/Ctrl+W",
+                source_module: "core",
+            },
+            CommandSpec {
                 id: "editor.find",
                 title_key: TextKey::FindToggle,
                 shortcut_hint: "Cmd/Ctrl+F",

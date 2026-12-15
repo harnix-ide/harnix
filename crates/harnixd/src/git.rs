@@ -373,7 +373,7 @@ pub async fn handle_git_action(req: &GitActionReq) -> Result<GitActionResp, Stri
             let (ok, stdout, stderr) = run_git(root, &args).await?;
             Ok(action_result(ok, stdout, stderr, "已取消暂存"))
         }
-        "commit" => {
+        "commit" | "commit_signed" => {
             let msg = req.arg.trim();
             if msg.is_empty() {
                 return Ok(GitActionResp {
@@ -383,7 +383,12 @@ pub async fn handle_git_action(req: &GitActionReq) -> Result<GitActionResp, Stri
                     branches: Vec::new(),
                 });
             }
-            let (ok, stdout, stderr) = run_git(root, &["commit", "-m", msg]).await?;
+            let args: Vec<&str> = if req.action == "commit_signed" {
+                vec!["commit", "-s", "-m", msg]
+            } else {
+                vec!["commit", "-m", msg]
+            };
+            let (ok, stdout, stderr) = run_git(root, &args).await?;
             Ok(action_result(ok, stdout, stderr, "提交成功"))
         }
         "branch_create" => {

@@ -64,6 +64,10 @@ impl Keymap {
             "file.save",
         );
         map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('w')),
+            "file.close_tab",
+        );
+        map.insert(
             KeyChord::new(true, true, false, KeyCode::Char('p')),
             "workbench.command_palette",
         );
