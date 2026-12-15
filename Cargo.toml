@@ -6,6 +6,7 @@ members = [
     "crates/harnix-protocol",
     "crates/harnix-editor",
     "crates/harnix-workspace",
+    "crates/harnix-agent",
     "crates/harnixd",
     "crates/harnix-desktop",
 ]

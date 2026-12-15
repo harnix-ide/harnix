@@ -937,6 +937,368 @@ pub struct FileTransferDone {
     pub message: String,
 }
 
+// ---------------- M4a 单 Agent 顾问模式与审计协议 ----------------
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentRoleInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub title: String,
+    #[prost(string, tag = "3")]
+    pub description: String,
+    #[prost(string, tag = "4")]
+    pub source: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPendingPatch {
+    #[prost(string, tag = "1")]
+    pub patch_id: String,
+    #[prost(string, tag = "2")]
+    pub task_id: String,
+    #[prost(string, tag = "3")]
+    pub rel_path: String,
+    #[prost(string, tag = "4")]
+    pub summary: String,
+    #[prost(string, tag = "5")]
+    pub unified_diff: String,
+    #[prost(string, tag = "6")]
+    pub human_exec_trigger_warning: String,
+    #[prost(string, tag = "7")]
+    pub approval_token: String,
+    #[prost(string, tag = "8")]
+    pub status: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPendingGrant {
+    #[prost(string, tag = "1")]
+    pub request_id: String,
+    #[prost(string, tag = "2")]
+    pub task_id: String,
+    #[prost(string, tag = "3")]
+    pub profile: String,
+    #[prost(string, tag = "4")]
+    pub reason: String,
+    #[prost(string, tag = "5")]
+    pub command_preview: String,
+    #[prost(string, tag = "6")]
+    pub approval_token: String,
+    #[prost(string, tag = "7")]
+    pub status: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentActiveGrant {
+    #[prost(string, tag = "1")]
+    pub grant_id: String,
+    #[prost(string, tag = "2")]
+    pub profile: String,
+    #[prost(string, tag = "3")]
+    pub scope: String,
+    #[prost(bool, tag = "4")]
+    pub revoked: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentShadowSnapshot {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub label: String,
+    #[prost(uint64, tag = "3")]
+    pub created_ms: u64,
+    #[prost(string, tag = "4")]
+    pub git_commit: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentProvenanceSummary {
+    #[prost(string, tag = "1")]
+    pub task_id: String,
+    #[prost(string, tag = "2")]
+    pub role: String,
+    #[prost(string, tag = "3")]
+    pub provider: String,
+    #[prost(string, tag = "4")]
+    pub model: String,
+    #[prost(string, tag = "5")]
+    pub status: String,
+    #[prost(string, tag = "6")]
+    pub prompt: String,
+    #[prost(uint64, tag = "7")]
+    pub created_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentRunReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub prompt: String,
+    #[prost(string, tag = "3")]
+    pub role: String,
+    #[prost(string, tag = "4")]
+    pub active_file: String,
+    #[prost(string, tag = "5")]
+    pub provider_override: String,
+    #[prost(string, tag = "6")]
+    pub model_override: String,
+    #[prost(string, tag = "7")]
+    pub base_url_override: String,
+    #[prost(string, tag = "8")]
+    pub api_key_override: String,
+    #[prost(string, tag = "9")]
+    pub egress_mode: String,
+    #[prost(string, tag = "10")]
+    pub implementer_model: String,
+    #[prost(bool, tag = "11")]
+    pub enable_package_proxy: bool,
+    #[prost(bool, tag = "12")]
+    pub proxy_offline_only: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentRunResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub task_id: String,
+    #[prost(string, tag = "3")]
+    pub status: String,
+    #[prost(string, tag = "4")]
+    pub assistant_summary: String,
+    #[prost(string, tag = "5")]
+    pub role: String,
+    #[prost(string, tag = "6")]
+    pub provider: String,
+    #[prost(string, tag = "7")]
+    pub model: String,
+    #[prost(string, tag = "8")]
+    pub model_source_layer: String,
+    #[prost(string, repeated, tag = "9")]
+    pub binding_warnings: Vec<String>,
+    #[prost(string, repeated, tag = "10")]
+    pub loaded_instructions: Vec<String>,
+    #[prost(string, repeated, tag = "11")]
+    pub degradations: Vec<String>,
+    #[prost(uint64, tag = "12")]
+    pub input_tokens: u64,
+    #[prost(uint64, tag = "13")]
+    pub output_tokens: u64,
+    #[prost(string, tag = "14")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentCancelReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub task_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentCancelResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPatchDecisionReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub patch_id: String,
+    #[prost(bool, tag = "3")]
+    pub approved: bool,
+    #[prost(bool, tag = "4")]
+    pub is_trusted_input: bool,
+    #[prost(string, tag = "5")]
+    pub approval_token: String,
+    #[prost(string, repeated, tag = "6")]
+    pub dirty_files: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPatchDecisionResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub patch_id: String,
+    #[prost(string, tag = "3")]
+    pub status: String,
+    #[prost(string, tag = "4")]
+    pub snapshot_id: String,
+    #[prost(string, tag = "5")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentGrantDecisionReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub request_id: String,
+    #[prost(bool, tag = "3")]
+    pub approved: bool,
+    #[prost(bool, tag = "4")]
+    pub is_trusted_input: bool,
+    #[prost(string, tag = "5")]
+    pub approval_token: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentGrantDecisionResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub request_id: String,
+    #[prost(string, tag = "3")]
+    pub grant_id: String,
+    #[prost(string, tag = "4")]
+    pub status: String,
+    #[prost(string, tag = "5")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentStatusReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentStatusResp {
+    #[prost(string, tag = "1")]
+    pub active_task_id: String,
+    #[prost(string, tag = "2")]
+    pub active_task_status: String,
+    #[prost(message, repeated, tag = "3")]
+    pub roles: Vec<AgentRoleInfo>,
+    #[prost(message, repeated, tag = "4")]
+    pub pending_patches: Vec<AgentPendingPatch>,
+    #[prost(message, repeated, tag = "5")]
+    pub pending_grants: Vec<AgentPendingGrant>,
+    #[prost(message, repeated, tag = "6")]
+    pub active_grants: Vec<AgentActiveGrant>,
+    #[prost(message, repeated, tag = "7")]
+    pub snapshots: Vec<AgentShadowSnapshot>,
+    #[prost(uint64, tag = "8")]
+    pub audit_head_seq: u64,
+    #[prost(string, tag = "9")]
+    pub audit_head_hash: String,
+    #[prost(bool, tag = "10")]
+    pub audit_ok: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentAuditVerifyReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentAuditVerifyResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(uint64, tag = "2")]
+    pub entry_count: u64,
+    #[prost(uint64, tag = "3")]
+    pub head_seq: u64,
+    #[prost(string, tag = "4")]
+    pub head_hash: String,
+    #[prost(uint64, tag = "5")]
+    pub checkpoint_seq: u64,
+    #[prost(string, tag = "6")]
+    pub summary: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentAuditExportReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(bool, tag = "2")]
+    pub confirmed: bool,
+    #[prost(string, tag = "3")]
+    pub exporter: String,
+    #[prost(string, tag = "4")]
+    pub dest_path: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentAuditExportResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(uint64, tag = "2")]
+    pub exported_count: u64,
+    #[prost(string, tag = "3")]
+    pub dest_path: String,
+    #[prost(string, tag = "4")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentProvenanceReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub task_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentProvenanceResp {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: Vec<AgentProvenanceSummary>,
+    #[prost(string, tag = "2")]
+    pub detail_json: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentRollbackReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub snapshot_id: String,
+    #[prost(bool, tag = "3")]
+    pub is_trusted_input: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentRollbackResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub snapshot_id: String,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+/// `StreamKind::AgentEvents` 订阅初始化帧。
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentEventsSubReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+}
+
+/// `StreamKind::AgentEvents` 服务端流式推送事件帧。
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentStreamEvent {
+    #[prost(string, tag = "1")]
+    pub task_id: String,
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(string, tag = "3")]
+    pub delta: String,
+    #[prost(string, tag = "4")]
+    pub detail_json: String,
+    #[prost(uint64, tag = "5")]
+    pub timestamp_ms: u64,
+}
+
 /// 控制流统一信封：`id` 对应请求/响应匹配编号。
 #[derive(Clone, PartialEq, Message)]
 pub struct ControlEnvelope {
@@ -944,19 +1306,23 @@ pub struct ControlEnvelope {
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
 
 pub mod control_envelope {
     use super::{
-        CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp,
-        FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq,
-        GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq,
-        LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp,
-        PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp,
-        SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
+        AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
+        AgentCancelReq, AgentCancelResp, AgentGrantDecisionReq, AgentGrantDecisionResp,
+        AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp,
+        AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp, AgentStatusReq,
+        AgentStatusResp, CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq,
+        EventPollResp, FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
+        GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp,
+        LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp,
+        PingReq, PongResp, PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq,
+        PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -1033,6 +1399,42 @@ pub mod control_envelope {
         PortForwardReq(PortForwardReq),
         #[prost(message, tag = "49")]
         PortForwardResp(PortForwardResp),
+        #[prost(message, tag = "50")]
+        AgentRunReq(AgentRunReq),
+        #[prost(message, tag = "51")]
+        AgentRunResp(AgentRunResp),
+        #[prost(message, tag = "52")]
+        AgentCancelReq(AgentCancelReq),
+        #[prost(message, tag = "53")]
+        AgentCancelResp(AgentCancelResp),
+        #[prost(message, tag = "54")]
+        AgentPatchDecisionReq(AgentPatchDecisionReq),
+        #[prost(message, tag = "55")]
+        AgentPatchDecisionResp(AgentPatchDecisionResp),
+        #[prost(message, tag = "56")]
+        AgentGrantDecisionReq(AgentGrantDecisionReq),
+        #[prost(message, tag = "57")]
+        AgentGrantDecisionResp(AgentGrantDecisionResp),
+        #[prost(message, tag = "58")]
+        AgentStatusReq(AgentStatusReq),
+        #[prost(message, tag = "59")]
+        AgentStatusResp(AgentStatusResp),
+        #[prost(message, tag = "60")]
+        AgentAuditVerifyReq(AgentAuditVerifyReq),
+        #[prost(message, tag = "61")]
+        AgentAuditVerifyResp(AgentAuditVerifyResp),
+        #[prost(message, tag = "62")]
+        AgentAuditExportReq(AgentAuditExportReq),
+        #[prost(message, tag = "63")]
+        AgentAuditExportResp(AgentAuditExportResp),
+        #[prost(message, tag = "64")]
+        AgentProvenanceReq(AgentProvenanceReq),
+        #[prost(message, tag = "65")]
+        AgentProvenanceResp(AgentProvenanceResp),
+        #[prost(message, tag = "66")]
+        AgentRollbackReq(AgentRollbackReq),
+        #[prost(message, tag = "67")]
+        AgentRollbackResp(AgentRollbackResp),
     }
 }
 

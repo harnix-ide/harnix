@@ -1,0 +1,279 @@
+//! 预设角色定义、自定义 `.harnix/agents/*.md` 加载与 D26 四层模型绑定覆盖链。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// 角色与模型绑定解析结果（D26 四层：全局 → 角色默认 → 项目级 → 单任务）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelBinding {
+    pub provider: String,
+    pub model: String,
+    pub source_layer: String,
+    pub fallbacks: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// 单个 Agent 角色定义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleProfile {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub system_prompt: String,
+    pub default_model: Option<String>,
+    pub source: String,
+}
+
+/// 内置五个预设角色（FR-F12）。
+pub fn preset_roles() -> Vec<RoleProfile> {
+    vec![
+        RoleProfile {
+            name: "designer".to_string(),
+            title: "架构设计 (designer)".to_string(),
+            description: "分析需求与技术方案，给出清晰接口边界与实施计划。".to_string(),
+            system_prompt: "你是 Harnix 的架构设计顾问（designer）。先阅读相关源码与规格文档，分析边界与风险，再给出清晰结论和可验证步骤。所有输出必须完全基于实际观测到的文件与命令输出。".to_string(),
+            default_model: None,
+            source: "builtin".to_string(),
+        },
+        RoleProfile {
+            name: "implementer".to_string(),
+            title: "代码实现 (implementer)".to_string(),
+            description: "在工作区中检索上下文、构造验证命令并生成待审代码补丁。".to_string(),
+            system_prompt: "你是 Harnix 的实现工程师（implementer）。当前工作在顾问模式（Advisor）：你可以在沙箱内运行构建/测试命令验证想法，但禁止绕过审批直接落盘；所有代码修改都必须通过 propose_patch 提交补丁等待人工确认。".to_string(),
+            default_model: None,
+            source: "builtin".to_string(),
+        },
+        RoleProfile {
+            name: "diagnoser".to_string(),
+            title: "故障诊断 (diagnoser)".to_string(),
+            description: "根据错误日志与现象定位根因，列出可复现的验证证据。".to_string(),
+            system_prompt: "你是 Harnix 的故障诊断专家（diagnoser）。用只读检查与沙箱复现命令定位真实根因，不要凭猜测下结论，并明确指出受影响文件、行号与复现证据。".to_string(),
+            default_model: None,
+            source: "builtin".to_string(),
+        },
+        RoleProfile {
+            name: "fixer".to_string(),
+            title: "缺陷修复 (fixer)".to_string(),
+            description: "围绕已定位的缺陷做最小范围修复与回归验证补丁。".to_string(),
+            system_prompt: "你是 Harnix 的缺陷修复工程师（fixer）。做最小化且可逆的补丁提议，同步说明如何在沙箱中验证修复生效，不修改无关逻辑。".to_string(),
+            default_model: None,
+            source: "builtin".to_string(),
+        },
+        RoleProfile {
+            name: "reviewer".to_string(),
+            title: "代码审查 (reviewer)".to_string(),
+            description: "独立审校变更、安全性、边界条件与文档一致性。".to_string(),
+            system_prompt: "你是 Harnix 的独立代码审查员（reviewer）。优先审查越界风险、权限安全、未处理错误与规格偏差，按严重程度列出问题与具体改进建议。".to_string(),
+            default_model: None,
+            source: "builtin".to_string(),
+        },
+    ]
+}
+
+/// 加载预设角色并合并 `.harnix/agents/*.md` 自定义角色模板（FR-F12）。
+pub fn load_roles(workspace_root: &Path) -> Vec<RoleProfile> {
+    let mut map: BTreeMap<String, RoleProfile> = preset_roles()
+        .into_iter()
+        .map(|r| (r.name.clone(), r))
+        .collect();
+
+    let agents_dir = workspace_root.join(".harnix").join("agents");
+    if agents_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&agents_dir)
+    {
+        let mut paths: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "md") && p.is_file())
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let name = stem.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            let (title_fm, desc_fm, model_fm, body) = parse_role_markdown(&raw);
+            let title = title_fm.unwrap_or_else(|| format!("{name} (custom)"));
+            let description = desc_fm.unwrap_or_else(|| "工作区自定义角色模板".to_string());
+            let prompt = body.trim().to_string();
+            if prompt.is_empty() {
+                continue;
+            }
+            map.insert(
+                name.clone(),
+                RoleProfile {
+                    name,
+                    title,
+                    description,
+                    system_prompt: prompt,
+                    default_model: model_fm,
+                    source: path.display().to_string(),
+                },
+            );
+        }
+    }
+
+    map.into_values().collect()
+}
+
+fn parse_role_markdown(raw: &str) -> (Option<String>, Option<String>, Option<String>, &str) {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if let Some(after_start) = trimmed.strip_prefix("---\n")
+        && let Some(end_idx) = after_start.find("\n---")
+    {
+        let fm = &after_start[..end_idx];
+        let body = after_start[end_idx + 4..].trim_start_matches(['\r', '\n']);
+        let mut title = None;
+        let mut desc = None;
+        let mut model = None;
+        for line in fm.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                if val.is_empty() {
+                    continue;
+                }
+                match key.as_str() {
+                    "title" => title = Some(val),
+                    "description" => desc = Some(val),
+                    "model" | "default_model" => model = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        return (title, desc, model, body);
+    }
+    (None, None, None, trimmed)
+}
+
+/// D26 四层模型绑定覆盖链：全局默认 → 角色默认 → 项目级配置 → 单任务临时指定。
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_model_binding(
+    role_name: &str,
+    global_provider: &str,
+    global_model: &str,
+    role_default_model: Option<&str>,
+    role_config_map: &BTreeMap<String, String>,
+    project_model_override: Option<&str>,
+    task_provider_override: Option<&str>,
+    task_model_override: Option<&str>,
+    fallbacks: Vec<String>,
+    implementer_model: Option<&str>,
+) -> ModelBinding {
+    let mut provider = global_provider.to_string();
+    let mut model = global_model.to_string();
+    let mut source_layer = "global".to_string();
+
+    if let Some(m) = role_default_model.filter(|s| !s.trim().is_empty()) {
+        apply_provider_model_spec(m, &mut provider, &mut model);
+        source_layer = format!("role_template({role_name})");
+    }
+    if let Some(m) = role_config_map
+        .get(role_name)
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        apply_provider_model_spec(m, &mut provider, &mut model);
+        source_layer = format!("role_config({role_name})");
+    }
+    if let Some(m) = project_model_override.filter(|s| !s.trim().is_empty()) {
+        apply_provider_model_spec(m, &mut provider, &mut model);
+        source_layer = "project".to_string();
+    }
+    if let Some(p) = task_provider_override.filter(|s| !s.trim().is_empty()) {
+        provider = p.to_string();
+        source_layer = "task".to_string();
+    }
+    if let Some(m) = task_model_override.filter(|s| !s.trim().is_empty()) {
+        apply_provider_model_spec(m, &mut provider, &mut model);
+        source_layer = "task".to_string();
+    }
+
+    let mut warnings = Vec::new();
+    // FR-F17: reviewer 与 implementer 使用同模型时给出温柔提示，允许保留但记录提醒。
+    if role_name == "reviewer"
+        && let Some(impl_model) = implementer_model
+        && impl_model == format!("{provider}/{model}")
+    {
+        warnings.push(format!(
+            "提示（FR-F17）：当前 reviewer 与 implementer 使用了相同模型（{impl_model}），交叉审查盲区风险较高，建议绑定不同模型或调整温度。"
+        ));
+    }
+
+    ModelBinding {
+        provider,
+        model,
+        source_layer,
+        fallbacks,
+        warnings,
+    }
+}
+
+fn apply_provider_model_spec(spec: &str, provider: &mut String, model: &mut String) {
+    let trimmed = spec.trim();
+    if let Some((p, m)) = trimmed.split_once("::")
+        && !p.trim().is_empty()
+        && !m.trim().is_empty()
+    {
+        *provider = p.trim().to_string();
+        *model = m.trim().to_string();
+        return;
+    }
+    *model = trimmed.to_string();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_binding_four_layer_override_and_reviewer_warning() {
+        let mut role_map = BTreeMap::new();
+        role_map.insert("implementer".to_string(), "openai::gpt-5".to_string());
+        role_map.insert(
+            "reviewer".to_string(),
+            "anthropic::claude-sonnet".to_string(),
+        );
+
+        let b1 = resolve_model_binding(
+            "implementer",
+            "ollama",
+            "qwen2.5-coder:7b",
+            Some("ollama::qwen2.5-coder:14b"),
+            &role_map,
+            None,
+            None,
+            None,
+            vec!["ollama::qwen2.5-coder:7b".to_string()],
+            None,
+        );
+        assert_eq!(b1.provider, "openai");
+        assert_eq!(b1.model, "gpt-5");
+        assert_eq!(b1.source_layer, "role_config(implementer)");
+
+        let b2 = resolve_model_binding(
+            "reviewer",
+            "ollama",
+            "qwen2.5-coder:7b",
+            None,
+            &role_map,
+            Some("openai::gpt-5"),
+            None,
+            None,
+            Vec::new(),
+            Some("openai/gpt-5"),
+        );
+        assert_eq!(b2.source_layer, "project");
+        assert_eq!(b2.warnings.len(), 1);
+    }
+}

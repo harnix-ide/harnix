@@ -1,5 +1,6 @@
 //! 三级配置体系（D36）：内置默认 → 用户级 → 项目级 → 工作区级，支持 TOML/JSON 与 Schema 校验。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ pub struct HarnixConfig {
     pub terminal: TerminalConfig,
     pub workspace: WorkspaceTrustConfig,
     pub remote: RemoteConfig,
+    pub agent: AgentConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +153,41 @@ impl Default for RemoteConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    pub default_provider: String,
+    pub default_model: String,
+    pub default_role: String,
+    /// D60 数据出境模式：`local_only`（默认）/ `client_proxy` / `cloud_direct`。
+    pub egress_mode: String,
+    pub base_url: Option<String>,
+    pub project_model_override: Option<String>,
+    pub role_bindings: BTreeMap<String, String>,
+    pub extra_instruction_files: Vec<String>,
+    pub max_grants_per_task: u32,
+    pub task_max_steps: u32,
+    pub checkpoint_interval: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            default_provider: "ollama".to_string(),
+            default_model: "qwen2.5-coder:7b".to_string(),
+            default_role: "implementer".to_string(),
+            egress_mode: "local_only".to_string(),
+            base_url: None,
+            project_model_override: None,
+            role_bindings: BTreeMap::new(),
+            extra_instruction_files: vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()],
+            max_grants_per_task: 5,
+            task_max_steps: 16,
+            checkpoint_interval: 1000,
+        }
+    }
+}
+
 /// 校验或解析配置过程中产生的诊断条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigDiagnostic {
@@ -241,6 +278,23 @@ impl HarnixConfig {
                         "heartbeat_interval_secs": { "type": "integer", "minimum": 1, "maximum": 60, "default": 5 },
                         "auto_reconnect": { "type": "boolean", "default": true }
                     }
+                },
+                "agent": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "default_provider": { "type": "string", "default": "ollama" },
+                        "default_model": { "type": "string", "default": "qwen2.5-coder:7b" },
+                        "default_role": { "type": "string", "default": "implementer" },
+                        "egress_mode": { "type": "string", "enum": ["local_only", "client_proxy", "cloud_direct"], "default": "local_only" },
+                        "base_url": { "type": ["string", "null"] },
+                        "project_model_override": { "type": ["string", "null"] },
+                        "role_bindings": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "extra_instruction_files": { "type": "array", "items": { "type": "string" } },
+                        "max_grants_per_task": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
+                        "task_max_steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 16 },
+                        "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 }
+                    }
                 }
             }
         })
@@ -325,6 +379,53 @@ impl HarnixConfig {
                 message: format!(
                     "heartbeat_interval_secs={} 超出允许范围 1..=60",
                     self.remote.heartbeat_interval_secs
+                ),
+            });
+        }
+        if !matches!(
+            self.agent.egress_mode.as_str(),
+            "local_only" | "client_proxy" | "cloud_direct"
+        ) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "agent.egress_mode".to_string(),
+                message: format!(
+                    "未知出境模式 '{}', 仅支持 local_only/client_proxy/cloud_direct",
+                    self.agent.egress_mode
+                ),
+            });
+        }
+        if !(1..=50).contains(&self.agent.max_grants_per_task) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "agent.max_grants_per_task".to_string(),
+                message: format!(
+                    "max_grants_per_task={} 超出允许范围 1..=50",
+                    self.agent.max_grants_per_task
+                ),
+            });
+        }
+        if !(1..=100).contains(&self.agent.task_max_steps) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "agent.task_max_steps".to_string(),
+                message: format!(
+                    "task_max_steps={} 超出允许范围 1..=100",
+                    self.agent.task_max_steps
+                ),
+            });
+        }
+        if !(1..=10_000).contains(&self.agent.checkpoint_interval) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "agent.checkpoint_interval".to_string(),
+                message: format!(
+                    "checkpoint_interval={} 超出允许范围 1..=10000",
+                    self.agent.checkpoint_interval
                 ),
             });
         }
@@ -414,6 +515,21 @@ pub fn load_resolved_config(user_dir: Option<&Path>, workspace_root: &Path) -> R
         }
         if !(1..=60).contains(&effective.remote.heartbeat_interval_secs) {
             effective.remote.heartbeat_interval_secs = def.remote.heartbeat_interval_secs;
+        }
+        if !matches!(
+            effective.agent.egress_mode.as_str(),
+            "local_only" | "client_proxy" | "cloud_direct"
+        ) {
+            effective.agent.egress_mode = def.agent.egress_mode;
+        }
+        if !(1..=50).contains(&effective.agent.max_grants_per_task) {
+            effective.agent.max_grants_per_task = def.agent.max_grants_per_task;
+        }
+        if !(1..=100).contains(&effective.agent.task_max_steps) {
+            effective.agent.task_max_steps = def.agent.task_max_steps;
+        }
+        if !(1..=10_000).contains(&effective.agent.checkpoint_interval) {
+            effective.agent.checkpoint_interval = def.agent.checkpoint_interval;
         }
         diagnostics.extend(val_diags);
     }

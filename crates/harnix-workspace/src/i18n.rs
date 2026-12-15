@@ -76,6 +76,10 @@ pub enum TextKey {
     RemotePanelTitle,
     TransferPanelTitle,
     SftpStandaloneBadge,
+    AgentToggleViewCmd,
+    AgentNewTaskCmd,
+    AgentReviewDrawerCmd,
+    AgentAuditVerifyCmd,
 }
 
 impl TextKey {
@@ -130,6 +134,10 @@ impl TextKey {
         Self::RemotePanelTitle,
         Self::TransferPanelTitle,
         Self::SftpStandaloneBadge,
+        Self::AgentToggleViewCmd,
+        Self::AgentNewTaskCmd,
+        Self::AgentReviewDrawerCmd,
+        Self::AgentAuditVerifyCmd,
     ];
 }
 
@@ -240,6 +248,14 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::EnUs, TextKey::TransferPanelTitle) => "Remote Files & Chunked Transfer",
         (Locale::ZhCn, TextKey::SftpStandaloneBadge) => "纯 SSH SFTP 工具模式（非工作区模式）",
         (Locale::EnUs, TextKey::SftpStandaloneBadge) => "Standalone SSH SFTP Mode (Non-Workspace)",
+        (Locale::ZhCn, TextKey::AgentToggleViewCmd) => "切换 Agent 顾问/编辑器主视角",
+        (Locale::EnUs, TextKey::AgentToggleViewCmd) => "Toggle Agent Advisor / Editor View",
+        (Locale::ZhCn, TextKey::AgentNewTaskCmd) => "新建 Agent 顾问会话任务",
+        (Locale::EnUs, TextKey::AgentNewTaskCmd) => "New Agent Advisor Task",
+        (Locale::ZhCn, TextKey::AgentReviewDrawerCmd) => "打开 Agent 审批与审计抽屉",
+        (Locale::EnUs, TextKey::AgentReviewDrawerCmd) => "Open Agent Review & Audit Drawer",
+        (Locale::ZhCn, TextKey::AgentAuditVerifyCmd) => "校验 Agent 审计哈希链与检查点",
+        (Locale::EnUs, TextKey::AgentAuditVerifyCmd) => "Verify Agent Audit Chain & Checkpoint",
     }
 }
 

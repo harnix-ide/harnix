@@ -7,6 +7,12 @@ pub mod runtime_info;
 
 pub use framing::{MAX_FRAME_BYTES, decode_frame, encode_frame, read_frame, write_frame};
 pub use messages::{
+    AgentActiveGrant, AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq,
+    AgentAuditVerifyResp, AgentCancelReq, AgentCancelResp, AgentEventsSubReq,
+    AgentGrantDecisionReq, AgentGrantDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp,
+    AgentPendingGrant, AgentPendingPatch, AgentProvenanceReq, AgentProvenanceResp,
+    AgentProvenanceSummary, AgentRoleInfo, AgentRollbackReq, AgentRollbackResp, AgentRunReq,
+    AgentRunResp, AgentShadowSnapshot, AgentStatusReq, AgentStatusResp, AgentStreamEvent,
     CancelReq, ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope,
     ErrorResp, EventPollReq, EventPollResp, FileTransferChunk, FileTransferDone,
     FileTransferInitReq, FileTransferInitResp, FsEntry, FsListReq, FsListResp, FsReadReq,

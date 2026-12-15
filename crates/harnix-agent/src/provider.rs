@@ -1,0 +1,2324 @@
+//! 双类 LLM Provider 适配器（OpenAI 兼容 + Anthropic 原生）、统一语义中间层、D60 出境门禁与韧性重试。
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use url::Url;
+
+/// D60 数据出境模式：默认仅本机 `local_only`，云端外发必须显式开启。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataEgressMode {
+    #[default]
+    LocalOnly,
+    ClientProxy,
+    CloudDirect,
+}
+
+impl DataEgressMode {
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local_only" | "local" => Some(Self::LocalOnly),
+            "client_proxy" | "proxy" => Some(Self::ClientProxy),
+            "cloud_direct" | "cloud" => Some(Self::CloudDirect),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::ClientProxy => "client_proxy",
+            Self::CloudDirect => "cloud_direct",
+        }
+    }
+}
+
+/// Provider 协议族：OpenAI 兼容与 Anthropic 原生两类覆盖主流生态（FR-F1/F2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    OpenAiCompat,
+    AnthropicNative,
+}
+
+/// 模型能力声明（FR-F3 能力协商与显式降级）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    pub supports_streaming: bool,
+    pub supports_tools: bool,
+    pub supports_reasoning: bool,
+    pub supports_vision: bool,
+    pub supports_prompt_cache: bool,
+    pub context_window: u32,
+}
+
+impl Default for ProviderCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_streaming: true,
+            supports_tools: true,
+            supports_reasoning: true,
+            supports_vision: false,
+            supports_prompt_cache: false,
+            context_window: 128_000,
+        }
+    }
+}
+
+/// 预设服务商元数据（覆盖国内/海外/本机三大类）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPreset {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub kind: ProviderKind,
+    pub default_base_url: &'static str,
+    pub default_model: &'static str,
+    pub is_local: bool,
+    pub default_caps: ProviderCapabilities,
+}
+
+/// 返回内建预设服务商列表。
+pub fn preset_providers() -> Vec<ProviderPreset> {
+    vec![
+        ProviderPreset {
+            id: "ollama",
+            display_name: "Ollama (本机)",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "http://127.0.0.1:11434/v1",
+            default_model: "qwen2.5-coder:7b",
+            is_local: true,
+            default_caps: ProviderCapabilities {
+                supports_prompt_cache: false,
+                context_window: 32_768,
+                ..ProviderCapabilities::default()
+            },
+        },
+        ProviderPreset {
+            id: "vllm",
+            display_name: "vLLM (本机)",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "http://127.0.0.1:8000/v1",
+            default_model: "Qwen/Qwen2.5-Coder-7B-Instruct",
+            is_local: true,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "lmstudio",
+            display_name: "LM Studio (本机)",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "http://127.0.0.1:1234/v1",
+            default_model: "local-model",
+            is_local: true,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "openai",
+            display_name: "OpenAI",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.openai.com/v1",
+            default_model: "gpt-4.1",
+            is_local: false,
+            default_caps: ProviderCapabilities {
+                supports_vision: true,
+                context_window: 128_000,
+                ..ProviderCapabilities::default()
+            },
+        },
+        ProviderPreset {
+            id: "anthropic",
+            display_name: "Anthropic Claude",
+            kind: ProviderKind::AnthropicNative,
+            default_base_url: "https://api.anthropic.com",
+            default_model: "claude-sonnet-4-20250514",
+            is_local: false,
+            default_caps: ProviderCapabilities {
+                supports_vision: true,
+                supports_prompt_cache: true,
+                context_window: 200_000,
+                ..ProviderCapabilities::default()
+            },
+        },
+        ProviderPreset {
+            id: "deepseek",
+            display_name: "DeepSeek",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.deepseek.com/v1",
+            default_model: "deepseek-chat",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "qwen",
+            display_name: "通义千问 DashScope",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            default_model: "qwen-coder-plus",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "glm",
+            display_name: "智谱 GLM",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://open.bigmodel.cn/api/paas/v4",
+            default_model: "glm-4-plus",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "kimi",
+            display_name: "Moonshot Kimi",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.moonshot.cn/v1",
+            default_model: "moonshot-v1-128k",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "minimax",
+            display_name: "MiniMax",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.minimax.chat/v1",
+            default_model: "MiniMax-Text-01",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+        ProviderPreset {
+            id: "doubao",
+            display_name: "豆包 Ark",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://ark.cn-beijing.volces.com/api/v3",
+            default_model: "doubao-pro-128k",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        },
+    ]
+}
+
+/// 按服务商标识查找预设配置。
+pub fn find_preset(id: &str) -> Option<ProviderPreset> {
+    let lower = id.trim().to_ascii_lowercase();
+    preset_providers().into_iter().find(|p| p.id == lower)
+}
+
+/// 运行时服务商连接配置（手写 `Debug` 确保永不打印 `api_key`）。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub egress_mode: DataEgressMode,
+    pub capabilities: ProviderCapabilities,
+    pub max_retries: u32,
+    pub retry_base_delay_ms: u64,
+    pub task_token_budget: u64,
+    pub task_call_limit: u32,
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &format!("[REDACTED len={}]", self.api_key.len()))
+            .field("egress_mode", &self.egress_mode)
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
+}
+
+impl ProviderConfig {
+    pub fn from_preset_or_default(
+        provider_id: &str,
+        model_override: Option<&str>,
+        base_url_override: Option<&str>,
+        api_key: String,
+        egress_mode: DataEgressMode,
+    ) -> Self {
+        let preset = find_preset(provider_id).unwrap_or_else(|| ProviderPreset {
+            id: "ollama",
+            display_name: "Ollama (本机)",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "http://127.0.0.1:11434/v1",
+            default_model: "qwen2.5-coder:7b",
+            is_local: true,
+            default_caps: ProviderCapabilities::default(),
+        });
+        Self {
+            id: provider_id.trim().to_string(),
+            kind: preset.kind,
+            base_url: base_url_override
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(preset.default_base_url)
+                .trim_end_matches('/')
+                .to_string(),
+            model: model_override
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(preset.default_model)
+                .to_string(),
+            api_key,
+            egress_mode,
+            capabilities: preset.default_caps,
+            max_retries: 3,
+            retry_base_delay_ms: 250,
+            task_token_budget: 500_000,
+            task_call_limit: 40,
+        }
+    }
+}
+
+/// D60 数据出境检查：`LocalOnly` 模式下仅允许 loopback 地址通信。
+pub fn check_egress_allowed(base_url: &str, mode: DataEgressMode) -> Result<(), ProviderError> {
+    let parsed = Url::parse(base_url).map_err(|err| ProviderError::Fatal {
+        code: "INVALID_BASE_URL".to_string(),
+        message: format!("服务商 URL 非法 ({base_url}): {err}"),
+    })?;
+    let host = parsed.host_str().unwrap_or("");
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if mode == DataEgressMode::LocalOnly && !is_loopback {
+        return Err(ProviderError::Fatal {
+            code: "DATA_EGRESS_BLOCKED".to_string(),
+            message: format!(
+                "当前处于 D60 local_only（零外发）模式，已阻止向非本机端点 {host} 发送上下文；请改用本机端点或显式开启 client_proxy / cloud_direct"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 统一语义中间层：消息角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// 统一语义中间层：结构化内容块（FR-F1/F2）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentBlock {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+    },
+    ToolResult {
+        tool_call_id: String,
+        content: String,
+        is_error: bool,
+    },
+    ImageRef {
+        mime: String,
+        url_or_data: String,
+    },
+}
+
+/// 统一语义消息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: Vec<ContentBlock>,
+}
+
+impl ChatMessage {
+    pub fn text(role: ChatRole, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+}
+
+/// 工具模式定义。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// 统一推理请求。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub max_tokens: u32,
+    pub temperature: Option<f32>,
+    pub stream: bool,
+}
+
+/// 用量统计（含未定型厂商扩展字段保留）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub raw: Option<Value>,
+}
+
+/// 能力降级提示（FR-F3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradationNotice {
+    pub capability: String,
+    pub message: String,
+}
+
+/// 流式增量事件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum StreamDelta {
+    Text(String),
+    Reasoning(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: Value,
+    },
+    Usage(Usage),
+    Done,
+}
+
+/// 统一完整响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatResponse {
+    pub provider_id: String,
+    pub model: String,
+    pub content: Vec<ContentBlock>,
+    pub usage: Usage,
+    pub stop_reason: String,
+    pub degradations: Vec<DegradationNotice>,
+}
+
+impl ChatResponse {
+    pub fn text_concat(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn reasoning_concat(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Reasoning { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn tool_calls(&self) -> Vec<(&str, &str, &Value)> {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => Some((id.as_str(), name.as_str(), arguments)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// 运行时三类错误模型（`docs/design/agent.md` 第 3 节）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    Retryable {
+        status: Option<u16>,
+        retry_after_ms: Option<u64>,
+        message: String,
+    },
+    ContextTooLong {
+        message: String,
+    },
+    Fatal {
+        code: String,
+        message: String,
+    },
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retryable {
+                status,
+                retry_after_ms,
+                message,
+            } => write!(
+                f,
+                "可重试错误 (status={status:?}, retry_after_ms={retry_after_ms:?}): {message}"
+            ),
+            Self::ContextTooLong { message } => write!(f, "上下文过长: {message}"),
+            Self::Fatal { code, message } => write!(f, "不可恢复错误 [{code}]: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// 统一 Provider 适配器接口。
+pub trait ProviderAdapter: Send + Sync {
+    fn adapter_name(&self) -> &'static str;
+    fn complete<'a>(
+        &'a self,
+        cfg: &'a ProviderConfig,
+        req: &'a ChatRequest,
+        stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+    ) -> BoxFuture<'a, Result<ChatResponse, ProviderError>>;
+}
+
+/// 返回对应的内置适配器。
+pub fn adapter_for_kind(kind: ProviderKind) -> Arc<dyn ProviderAdapter> {
+    match kind {
+        ProviderKind::OpenAiCompat => Arc::new(OpenAiCompatAdapter),
+        ProviderKind::AnthropicNative => Arc::new(AnthropicNativeAdapter),
+    }
+}
+
+/// 根据能力清单预先对齐请求，并记录所有显式降级条目（FR-F3）。
+pub fn negotiate_capabilities(
+    cfg: &ProviderConfig,
+    req: &ChatRequest,
+) -> (ChatRequest, Vec<DegradationNotice>) {
+    let mut adjusted = req.clone();
+    let mut degradations = Vec::new();
+
+    if adjusted.stream && !cfg.capabilities.supports_streaming {
+        adjusted.stream = false;
+        degradations.push(DegradationNotice {
+            capability: "streaming".to_string(),
+            message: format!("模型 {} 不支持流式输出，已显式降级为整包响应", cfg.model),
+        });
+    }
+
+    if !adjusted.tools.is_empty() && !cfg.capabilities.supports_tools {
+        let tool_summary = adjusted
+            .tools
+            .iter()
+            .map(|t| format!("- {}: {}", t.name, t.description))
+            .collect::<Vec<_>>()
+            .join("\n");
+        adjusted.tools.clear();
+        adjusted.messages.insert(
+            0,
+            ChatMessage::text(
+                ChatRole::System,
+                format!(
+                    "当前模型未声明原生工具调用支持，以下工具清单仅供分析建议：\n{tool_summary}"
+                ),
+            ),
+        );
+        degradations.push(DegradationNotice {
+            capability: "tools".to_string(),
+            message: format!(
+                "模型 {} 未开启 tools 能力，已降级为纯文本顾问建议模式",
+                cfg.model
+            ),
+        });
+    }
+
+    if !cfg.capabilities.supports_vision {
+        let mut stripped = false;
+        for msg in &mut adjusted.messages {
+            let before = msg.content.len();
+            msg.content
+                .retain(|b| !matches!(b, ContentBlock::ImageRef { .. }));
+            if msg.content.len() != before {
+                stripped = true;
+                msg.content.push(ContentBlock::Text {
+                    text: "[图片输入已省略：当前模型未声明视觉支持]".to_string(),
+                });
+            }
+        }
+        if stripped {
+            degradations.push(DegradationNotice {
+                capability: "vision".to_string(),
+                message: format!("模型 {} 不支持图像输入，已降级为文本占位说明", cfg.model),
+            });
+        }
+    }
+
+    (adjusted, degradations)
+}
+
+/// OpenAI 兼容适配器：覆盖 OpenAI、国内兼容端点与本机 Ollama / vLLM / LM Studio。
+pub struct OpenAiCompatAdapter;
+
+impl ProviderAdapter for OpenAiCompatAdapter {
+    fn adapter_name(&self) -> &'static str {
+        "openai_compat"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        cfg: &'a ProviderConfig,
+        req: &'a ChatRequest,
+        stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+    ) -> BoxFuture<'a, Result<ChatResponse, ProviderError>> {
+        Box::pin(async move {
+            check_egress_allowed(&cfg.base_url, cfg.egress_mode)?;
+            let (eff_req, degradations) = negotiate_capabilities(cfg, req);
+
+            let endpoint = if cfg.base_url.ends_with("/chat/completions") {
+                cfg.base_url.clone()
+            } else {
+                format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'))
+            };
+
+            let mut headers = Vec::new();
+            if !cfg.api_key.trim().is_empty() {
+                headers.push((
+                    "Authorization".to_string(),
+                    format!("Bearer {}", cfg.api_key.trim()),
+                ));
+            }
+
+            let body = build_openai_payload(cfg, &eff_req);
+            let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError::Fatal {
+                code: "SERIALIZE_FAILED".to_string(),
+                message: e.to_string(),
+            })?;
+
+            if eff_req.stream {
+                let mut acc = OpenAiStreamAccumulator::new(&cfg.id, &cfg.model, degradations);
+                post_json_stream(&endpoint, &headers, body_bytes, |ev_name, data| {
+                    acc.feed_sse(ev_name, data, stream_tx.as_ref());
+                })
+                .await?;
+                Ok(acc.finish())
+            } else {
+                let resp_bytes = post_json_bytes(&endpoint, &headers, body_bytes).await?;
+                parse_openai_non_stream(&cfg.id, &cfg.model, &resp_bytes, degradations)
+            }
+        })
+    }
+}
+
+/// Anthropic 原生适配器：适配 `/v1/messages`、top-level system、thinking 与 tool_use/tool_result。
+pub struct AnthropicNativeAdapter;
+
+impl ProviderAdapter for AnthropicNativeAdapter {
+    fn adapter_name(&self) -> &'static str {
+        "anthropic_native"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        cfg: &'a ProviderConfig,
+        req: &'a ChatRequest,
+        stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+    ) -> BoxFuture<'a, Result<ChatResponse, ProviderError>> {
+        Box::pin(async move {
+            check_egress_allowed(&cfg.base_url, cfg.egress_mode)?;
+            let (eff_req, degradations) = negotiate_capabilities(cfg, req);
+
+            let endpoint = if cfg.base_url.ends_with("/v1/messages") {
+                cfg.base_url.clone()
+            } else if cfg.base_url.ends_with("/v1") {
+                format!("{}/messages", cfg.base_url.trim_end_matches('/'))
+            } else {
+                format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'))
+            };
+
+            let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+            if !cfg.api_key.trim().is_empty() {
+                headers.push(("x-api-key".to_string(), cfg.api_key.trim().to_string()));
+            }
+
+            let body = build_anthropic_payload(cfg, &eff_req);
+            let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError::Fatal {
+                code: "SERIALIZE_FAILED".to_string(),
+                message: e.to_string(),
+            })?;
+
+            if eff_req.stream {
+                let mut acc = AnthropicStreamAccumulator::new(&cfg.id, &cfg.model, degradations);
+                post_json_stream(&endpoint, &headers, body_bytes, |ev_name, data| {
+                    acc.feed_sse(ev_name, data, stream_tx.as_ref());
+                })
+                .await?;
+                Ok(acc.finish())
+            } else {
+                let resp_bytes = post_json_bytes(&endpoint, &headers, body_bytes).await?;
+                parse_anthropic_non_stream(&cfg.id, &cfg.model, &resp_bytes, degradations)
+            }
+        })
+    }
+}
+
+/// 韧性调用包装器：三类错误退避重试与单任务调用/Token 熔断。
+pub struct ResilientProvider {
+    pub config: ProviderConfig,
+    pub calls_used: u32,
+    pub tokens_used: u64,
+}
+
+impl ResilientProvider {
+    pub fn new(config: ProviderConfig) -> Self {
+        Self {
+            config,
+            calls_used: 0,
+            tokens_used: 0,
+        }
+    }
+
+    pub async fn complete(
+        &mut self,
+        req: &ChatRequest,
+        stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+    ) -> Result<ChatResponse, ProviderError> {
+        if self.calls_used >= self.config.task_call_limit {
+            return Err(ProviderError::Fatal {
+                code: "TASK_CALL_LIMIT_EXCEEDED".to_string(),
+                message: format!(
+                    "单任务模型调用已达到上限 {} 次，已触发熔断",
+                    self.config.task_call_limit
+                ),
+            });
+        }
+        if self.tokens_used >= self.config.task_token_budget {
+            return Err(ProviderError::Fatal {
+                code: "TASK_TOKEN_BUDGET_EXCEEDED".to_string(),
+                message: format!(
+                    "单任务累计 Token 消耗 {} 已达到预算上限 {}，已触发熔断",
+                    self.tokens_used, self.config.task_token_budget
+                ),
+            });
+        }
+
+        let adapter = adapter_for_kind(self.config.kind);
+        let max_attempts = self.config.max_retries.saturating_add(1).max(1);
+        let mut last_err = None;
+
+        for attempt in 0..max_attempts {
+            self.calls_used += 1;
+            match adapter.complete(&self.config, req, stream_tx.clone()).await {
+                Ok(resp) => {
+                    self.tokens_used = self
+                        .tokens_used
+                        .saturating_add(resp.usage.input_tokens)
+                        .saturating_add(resp.usage.output_tokens);
+                    return Ok(resp);
+                }
+                Err(ProviderError::Retryable {
+                    retry_after_ms,
+                    message,
+                    status,
+                }) => {
+                    last_err = Some(ProviderError::Retryable {
+                        status,
+                        retry_after_ms,
+                        message,
+                    });
+                    if attempt + 1 < max_attempts {
+                        let exp = self
+                            .config
+                            .retry_base_delay_ms
+                            .saturating_mul(1u64 << attempt.min(5));
+                        let delay_ms = retry_after_ms.unwrap_or(exp).min(15_000);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| ProviderError::Fatal {
+            code: "RETRY_EXHAUSTED".to_string(),
+            message: "重试次数已用尽".to_string(),
+        }))
+    }
+}
+
+// ---------------- OpenAI 兼容载荷编解码 ----------------
+
+fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
+    let mut msgs = Vec::new();
+    for msg in &req.messages {
+        match msg.role {
+            ChatRole::System | ChatRole::User => {
+                let role = if msg.role == ChatRole::System {
+                    "system"
+                } else {
+                    "user"
+                };
+                let mut text_parts = Vec::new();
+                for block in &msg.content {
+                    if let ContentBlock::Text { text } = block {
+                        text_parts.push(text.clone());
+                    }
+                }
+                msgs.push(json!({
+                    "role": role,
+                    "content": text_parts.join("\n"),
+                }));
+            }
+            ChatRole::Assistant => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } => text_parts.push(text.clone()),
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            let arg_str = serde_json::to_string(arguments)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            tool_calls.push(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arg_str,
+                                }
+                            }));
+                        }
+                        ContentBlock::Reasoning { .. }
+                        | ContentBlock::ToolResult { .. }
+                        | ContentBlock::ImageRef { .. } => {}
+                    }
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("role".to_string(), Value::String("assistant".to_string()));
+                if !text_parts.is_empty() || tool_calls.is_empty() {
+                    obj.insert("content".to_string(), Value::String(text_parts.join("\n")));
+                } else {
+                    obj.insert("content".to_string(), Value::Null);
+                }
+                if !tool_calls.is_empty() {
+                    obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
+                }
+                msgs.push(Value::Object(obj));
+            }
+            ChatRole::Tool => {
+                for block in &msg.content {
+                    if let ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        ..
+                    } = block
+                    {
+                        msgs.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": content,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("model".to_string(), Value::String(cfg.model.clone()));
+    payload.insert("messages".to_string(), Value::Array(msgs));
+    payload.insert(
+        "max_tokens".to_string(),
+        Value::Number(req.max_tokens.into()),
+    );
+    payload.insert("stream".to_string(), Value::Bool(req.stream));
+    if let Some(temp) = req.temperature {
+        payload.insert("temperature".to_string(), json!(temp));
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    }
+                })
+            })
+            .collect();
+        payload.insert("tools".to_string(), Value::Array(tools));
+    }
+    Value::Object(payload)
+}
+
+fn parse_openai_non_stream(
+    provider_id: &str,
+    model: &str,
+    bytes: &[u8],
+    degradations: Vec<DegradationNotice>,
+) -> Result<ChatResponse, ProviderError> {
+    let val: Value = serde_json::from_slice(bytes).map_err(|e| ProviderError::Fatal {
+        code: "INVALID_JSON".to_string(),
+        message: format!("解析 OpenAI 兼容响应失败: {e}"),
+    })?;
+    let mut blocks = Vec::new();
+    let choice = val
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| ProviderError::Fatal {
+            code: "MISSING_CHOICES".to_string(),
+            message: "响应缺少 choices 数组".to_string(),
+        })?;
+    let msg = choice.get("message").unwrap_or(&Value::Null);
+    if let Some(reasoning) = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(Value::as_str)
+        && !reasoning.is_empty()
+    {
+        blocks.push(ContentBlock::Reasoning {
+            text: reasoning.to_string(),
+        });
+    }
+    if let Some(text) = msg.get("content").and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        blocks.push(ContentBlock::Text {
+            text: text.to_string(),
+        });
+    }
+    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+        for tc in tcs {
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call_0")
+                .to_string();
+            let func = tc.get("function").unwrap_or(&Value::Null);
+            let name = func
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let args_raw = func
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let arguments =
+                serde_json::from_str(args_raw).unwrap_or(Value::String(args_raw.to_string()));
+            if !name.is_empty() {
+                blocks.push(ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+    }
+
+    let usage_val = val.get("usage");
+    let usage = Usage {
+        input_tokens: usage_val
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: usage_val
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_read_tokens: usage_val
+            .and_then(|u| u.get("prompt_tokens_details"))
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_write_tokens: 0,
+        raw: usage_val.cloned(),
+    };
+    let stop_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("stop")
+        .to_string();
+
+    Ok(ChatResponse {
+        provider_id: provider_id.to_string(),
+        model: model.to_string(),
+        content: blocks,
+        usage,
+        stop_reason,
+        degradations,
+    })
+}
+
+#[derive(Default)]
+struct OpenAiPartialTool {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+struct OpenAiStreamAccumulator {
+    provider_id: String,
+    model: String,
+    degradations: Vec<DegradationNotice>,
+    reasoning: String,
+    text: String,
+    tools: BTreeMap<usize, OpenAiPartialTool>,
+    usage: Usage,
+    stop_reason: String,
+}
+
+impl OpenAiStreamAccumulator {
+    fn new(provider_id: &str, model: &str, degradations: Vec<DegradationNotice>) -> Self {
+        Self {
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+            degradations,
+            reasoning: String::new(),
+            text: String::new(),
+            tools: BTreeMap::new(),
+            usage: Usage::default(),
+            stop_reason: "stop".to_string(),
+        }
+    }
+
+    fn feed_sse(
+        &mut self,
+        _event: Option<&str>,
+        data: &str,
+        tx: Option<&mpsc::UnboundedSender<StreamDelta>>,
+    ) {
+        let trimmed = data.trim();
+        if trimmed == "[DONE]" || trimmed.is_empty() {
+            if trimmed == "[DONE]"
+                && let Some(sender) = tx
+            {
+                let _ = sender.send(StreamDelta::Done);
+            }
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        if let Some(usage_val) = val.get("usage")
+            && !usage_val.is_null()
+        {
+            self.usage = Usage {
+                input_tokens: usage_val
+                    .get("prompt_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.usage.input_tokens),
+                output_tokens: usage_val
+                    .get("completion_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.usage.output_tokens),
+                cache_read_tokens: usage_val
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.usage.cache_read_tokens),
+                cache_write_tokens: 0,
+                raw: Some(usage_val.clone()),
+            };
+            if let Some(sender) = tx {
+                let _ = sender.send(StreamDelta::Usage(self.usage.clone()));
+            }
+        }
+        let Some(choice) = val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        else {
+            return;
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.stop_reason = reason.to_string();
+        }
+        let delta = choice.get("delta").unwrap_or(&Value::Null);
+        if let Some(r) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(Value::as_str)
+            && !r.is_empty()
+        {
+            self.reasoning.push_str(r);
+            if let Some(sender) = tx {
+                let _ = sender.send(StreamDelta::Reasoning(r.to_string()));
+            }
+        }
+        if let Some(t) = delta.get("content").and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            self.text.push_str(t);
+            if let Some(sender) = tx {
+                let _ = sender.send(StreamDelta::Text(t.to_string()));
+            }
+        }
+        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+            for (fallback_idx, tc) in tcs.iter().enumerate() {
+                let idx = tc
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(fallback_idx);
+                let entry = self.tools.entry(idx).or_default();
+                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                    entry.id = id.to_string();
+                }
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(Value::as_str) {
+                        entry.name.push_str(name);
+                    }
+                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                        entry.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> ChatResponse {
+        let mut blocks = Vec::new();
+        if !self.reasoning.is_empty() {
+            blocks.push(ContentBlock::Reasoning {
+                text: self.reasoning,
+            });
+        }
+        if !self.text.is_empty() {
+            blocks.push(ContentBlock::Text { text: self.text });
+        }
+        for (idx, tc) in self.tools {
+            if !tc.name.is_empty() {
+                let arguments =
+                    serde_json::from_str(&tc.arguments).unwrap_or(Value::String(tc.arguments));
+                let id = if tc.id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    tc.id
+                };
+                blocks.push(ContentBlock::ToolCall {
+                    id,
+                    name: tc.name,
+                    arguments,
+                });
+            }
+        }
+        ChatResponse {
+            provider_id: self.provider_id,
+            model: self.model,
+            content: blocks,
+            usage: self.usage,
+            stop_reason: self.stop_reason,
+            degradations: self.degradations,
+        }
+    }
+}
+
+// ---------------- Anthropic 原生载荷编解码 ----------------
+
+fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
+    let mut system_blocks = Vec::new();
+    let mut messages = Vec::new();
+
+    for msg in &req.messages {
+        match msg.role {
+            ChatRole::System => {
+                for b in &msg.content {
+                    if let ContentBlock::Text { text } = b {
+                        let mut blk = json!({ "type": "text", "text": text });
+                        if cfg.capabilities.supports_prompt_cache
+                            && let Some(obj) = blk.as_object_mut()
+                        {
+                            obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+                        }
+                        system_blocks.push(blk);
+                    }
+                }
+            }
+            ChatRole::User => {
+                let mut content = Vec::new();
+                for b in &msg.content {
+                    match b {
+                        ContentBlock::Text { text } => {
+                            content.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentBlock::ToolResult {
+                            tool_call_id,
+                            content: res,
+                            is_error,
+                        } => {
+                            content.push(json!({
+                                "type": "tool_result",
+                                "tool_use_id": tool_call_id,
+                                "content": res,
+                                "is_error": is_error,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !content.is_empty() {
+                    messages.push(json!({ "role": "user", "content": content }));
+                }
+            }
+            ChatRole::Assistant => {
+                let mut content = Vec::new();
+                for b in &msg.content {
+                    match b {
+                        ContentBlock::Text { text } => {
+                            content.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            content.push(json!({
+                                "type": "tool_use",
+                                "id": id,
+                                "name": name,
+                                "input": arguments,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if !content.is_empty() {
+                    messages.push(json!({ "role": "assistant", "content": content }));
+                }
+            }
+            ChatRole::Tool => {
+                let mut content = Vec::new();
+                for b in &msg.content {
+                    if let ContentBlock::ToolResult {
+                        tool_call_id,
+                        content: res,
+                        is_error,
+                    } = b
+                    {
+                        content.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_call_id,
+                            "content": res,
+                            "is_error": is_error,
+                        }));
+                    }
+                }
+                if !content.is_empty() {
+                    messages.push(json!({ "role": "user", "content": content }));
+                }
+            }
+        }
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("model".to_string(), Value::String(cfg.model.clone()));
+    payload.insert(
+        "max_tokens".to_string(),
+        Value::Number(req.max_tokens.into()),
+    );
+    payload.insert("messages".to_string(), Value::Array(messages));
+    payload.insert("stream".to_string(), Value::Bool(req.stream));
+    if !system_blocks.is_empty() {
+        payload.insert("system".to_string(), Value::Array(system_blocks));
+    }
+    if let Some(temp) = req.temperature {
+        payload.insert("temperature".to_string(), json!(temp));
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                })
+            })
+            .collect();
+        payload.insert("tools".to_string(), Value::Array(tools));
+    }
+    Value::Object(payload)
+}
+
+fn parse_anthropic_non_stream(
+    provider_id: &str,
+    model: &str,
+    bytes: &[u8],
+    degradations: Vec<DegradationNotice>,
+) -> Result<ChatResponse, ProviderError> {
+    let val: Value = serde_json::from_slice(bytes).map_err(|e| ProviderError::Fatal {
+        code: "INVALID_JSON".to_string(),
+        message: format!("解析 Anthropic 响应失败: {e}"),
+    })?;
+    let mut blocks = Vec::new();
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        for item in arr {
+            match item.get("type").and_then(Value::as_str) {
+                Some("thinking") => {
+                    if let Some(t) = item.get("thinking").and_then(Value::as_str) {
+                        blocks.push(ContentBlock::Reasoning {
+                            text: t.to_string(),
+                        });
+                    }
+                }
+                Some("text") => {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        blocks.push(ContentBlock::Text {
+                            text: t.to_string(),
+                        });
+                    }
+                }
+                Some("tool_use") => {
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("toolu_0")
+                        .to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let input = item.get("input").cloned().unwrap_or_else(|| json!({}));
+                    if !name.is_empty() {
+                        blocks.push(ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments: input,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let u = val.get("usage");
+    let usage = Usage {
+        input_tokens: u
+            .and_then(|x| x.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: u
+            .and_then(|x| x.get("output_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_read_tokens: u
+            .and_then(|x| x.get("cache_read_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_write_tokens: u
+            .and_then(|x| x.get("cache_creation_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        raw: u.cloned(),
+    };
+    let stop_reason = val
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("end_turn")
+        .to_string();
+
+    Ok(ChatResponse {
+        provider_id: provider_id.to_string(),
+        model: model.to_string(),
+        content: blocks,
+        usage,
+        stop_reason,
+        degradations,
+    })
+}
+
+enum AnthropicBlockInProgress {
+    Text(String),
+    Thinking(String),
+    ToolUse {
+        id: String,
+        name: String,
+        input_json: String,
+    },
+}
+
+struct AnthropicStreamAccumulator {
+    provider_id: String,
+    model: String,
+    degradations: Vec<DegradationNotice>,
+    blocks: BTreeMap<usize, AnthropicBlockInProgress>,
+    usage: Usage,
+    stop_reason: String,
+}
+
+impl AnthropicStreamAccumulator {
+    fn new(provider_id: &str, model: &str, degradations: Vec<DegradationNotice>) -> Self {
+        Self {
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+            degradations,
+            blocks: BTreeMap::new(),
+            usage: Usage::default(),
+            stop_reason: "end_turn".to_string(),
+        }
+    }
+
+    fn feed_sse(
+        &mut self,
+        _event: Option<&str>,
+        data: &str,
+        tx: Option<&mpsc::UnboundedSender<StreamDelta>>,
+    ) {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "message_start" => {
+                if let Some(u) = val.get("message").and_then(|m| m.get("usage")) {
+                    self.usage.input_tokens = u
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.input_tokens);
+                    self.usage.cache_read_tokens = u
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.cache_read_tokens);
+                }
+            }
+            "content_block_start" => {
+                let idx = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let cb = val.get("content_block").unwrap_or(&Value::Null);
+                match cb.get("type").and_then(Value::as_str) {
+                    Some("thinking") => {
+                        let initial = cb
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        self.blocks
+                            .insert(idx, AnthropicBlockInProgress::Thinking(initial));
+                    }
+                    Some("tool_use") => {
+                        let id = cb
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("toolu_0")
+                            .to_string();
+                        let name = cb
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        self.blocks.insert(
+                            idx,
+                            AnthropicBlockInProgress::ToolUse {
+                                id,
+                                name,
+                                input_json: String::new(),
+                            },
+                        );
+                    }
+                    _ => {
+                        let initial = cb
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        self.blocks
+                            .insert(idx, AnthropicBlockInProgress::Text(initial));
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let idx = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let delta = val.get("delta").unwrap_or(&Value::Null);
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                            let entry = self
+                                .blocks
+                                .entry(idx)
+                                .or_insert_with(|| AnthropicBlockInProgress::Text(String::new()));
+                            if let AnthropicBlockInProgress::Text(buf) = entry {
+                                buf.push_str(t);
+                            }
+                            if let Some(sender) = tx {
+                                let _ = sender.send(StreamDelta::Text(t.to_string()));
+                            }
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                            let entry = self.blocks.entry(idx).or_insert_with(|| {
+                                AnthropicBlockInProgress::Thinking(String::new())
+                            });
+                            if let AnthropicBlockInProgress::Thinking(buf) = entry {
+                                buf.push_str(t);
+                            }
+                            if let Some(sender) = tx {
+                                let _ = sender.send(StreamDelta::Reasoning(t.to_string()));
+                            }
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(part) = delta.get("partial_json").and_then(Value::as_str)
+                            && let Some(AnthropicBlockInProgress::ToolUse { input_json, .. }) =
+                                self.blocks.get_mut(&idx)
+                        {
+                            input_json.push_str(part);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(sr) = val
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = sr.to_string();
+                }
+                if let Some(u) = val.get("usage") {
+                    self.usage.output_tokens = u
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.output_tokens);
+                    self.usage.raw = Some(u.clone());
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamDelta::Usage(self.usage.clone()));
+                    }
+                }
+            }
+            "message_stop" => {
+                if let Some(sender) = tx {
+                    let _ = sender.send(StreamDelta::Done);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> ChatResponse {
+        let mut content = Vec::new();
+        for blk in self.blocks.into_values() {
+            match blk {
+                AnthropicBlockInProgress::Thinking(t) => {
+                    if !t.is_empty() {
+                        content.push(ContentBlock::Reasoning { text: t });
+                    }
+                }
+                AnthropicBlockInProgress::Text(t) => {
+                    if !t.is_empty() {
+                        content.push(ContentBlock::Text { text: t });
+                    }
+                }
+                AnthropicBlockInProgress::ToolUse {
+                    id,
+                    name,
+                    input_json,
+                } => {
+                    let arguments = if input_json.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&input_json).unwrap_or(Value::String(input_json))
+                    };
+                    if !name.is_empty() {
+                        content.push(ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                }
+            }
+        }
+        ChatResponse {
+            provider_id: self.provider_id,
+            model: self.model,
+            content,
+            usage: self.usage,
+            stop_reason: self.stop_reason,
+            degradations: self.degradations,
+        }
+    }
+}
+
+// ---------------- 零额外依赖 HTTP/1.1 + SSE 传输 ----------------
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Default)]
+struct HttpHead {
+    status: u16,
+    retry_after_ms: Option<u64>,
+    content_length: Option<usize>,
+    chunked: bool,
+}
+
+fn map_http_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> ProviderError {
+    let lower = body.to_ascii_lowercase();
+    if status == 413
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("too many tokens")
+    {
+        return ProviderError::ContextTooLong {
+            message: format!("HTTP {status}: {body}"),
+        };
+    }
+    if status == 429 || status == 408 || (500..600).contains(&status) {
+        return ProviderError::Retryable {
+            status: Some(status),
+            retry_after_ms,
+            message: format!("HTTP {status}: {body}"),
+        };
+    }
+    ProviderError::Fatal {
+        code: format!("HTTP_{status}"),
+        message: format!("HTTP {status}: {body}"),
+    }
+}
+
+async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<HttpHead> {
+    let mut head = HttpHead::default();
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line).await?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "空 HTTP 响应"));
+    }
+    head.status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    loop {
+        let mut line = String::new();
+        let hn = reader.read_line(&mut line).await?;
+        if hn == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "content-length" => {
+                    head.content_length = val.parse::<usize>().ok();
+                }
+                "transfer-encoding" => {
+                    if val.to_ascii_lowercase().contains("chunked") {
+                        head.chunked = true;
+                    }
+                }
+                "retry-after" => {
+                    if let Ok(secs) = val.parse::<u64>() {
+                        head.retry_after_ms = Some(secs.saturating_mul(1000));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(head)
+}
+
+async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line).await?;
+        if n == 0 {
+            break;
+        }
+        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunked 长度非法"))?;
+        if chunk_len == 0 {
+            // 读取尾部空行/trailer
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer).await;
+            break;
+        }
+        let mut buf = vec![0u8; chunk_len];
+        reader.read_exact(&mut buf).await?;
+        out.extend_from_slice(&buf);
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await?;
+    }
+    Ok(out)
+}
+
+async fn read_body_bytes<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    head: &HttpHead,
+) -> io::Result<Vec<u8>> {
+    if head.chunked {
+        read_chunked_body(reader).await
+    } else if let Some(len) = head.content_length {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await?;
+        Ok(buf)
+    } else {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await?;
+        Ok(buf)
+    }
+}
+
+struct SseParser {
+    line_buf: String,
+    event_name: Option<String>,
+    data_lines: Vec<String>,
+}
+
+impl SseParser {
+    fn new() -> Self {
+        Self {
+            line_buf: String::new(),
+            event_name: None,
+            data_lines: Vec::new(),
+        }
+    }
+
+    fn feed_bytes<F: FnMut(Option<&str>, &str)>(&mut self, bytes: &[u8], on_event: &mut F) {
+        let text = String::from_utf8_lossy(bytes);
+        self.line_buf.push_str(&text);
+        while let Some(pos) = self.line_buf.find('\n') {
+            let line = self.line_buf[..pos].trim_end_matches('\r').to_string();
+            self.line_buf.drain(..=pos);
+            self.process_line(&line, on_event);
+        }
+    }
+
+    fn finish<F: FnMut(Option<&str>, &str)>(&mut self, on_event: &mut F) {
+        if !self.line_buf.is_empty() {
+            let rem = std::mem::take(&mut self.line_buf);
+            self.process_line(rem.trim_end_matches('\r'), on_event);
+        }
+        self.dispatch_pending(on_event);
+    }
+
+    fn process_line<F: FnMut(Option<&str>, &str)>(&mut self, line: &str, on_event: &mut F) {
+        if line.is_empty() {
+            self.dispatch_pending(on_event);
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            self.event_name = Some(ev.trim().to_string());
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let val = data.strip_prefix(' ').unwrap_or(data);
+            self.data_lines.push(val.to_string());
+        }
+    }
+
+    fn dispatch_pending<F: FnMut(Option<&str>, &str)>(&mut self, on_event: &mut F) {
+        if self.data_lines.is_empty() {
+            self.event_name = None;
+            return;
+        }
+        let joined = self.data_lines.join("\n");
+        let ev = self.event_name.take();
+        self.data_lines.clear();
+        on_event(ev.as_deref(), &joined);
+    }
+}
+
+async fn post_json_bytes(
+    url_str: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> Result<Vec<u8>, ProviderError> {
+    let parsed = Url::parse(url_str).map_err(|e| ProviderError::Fatal {
+        code: "INVALID_URL".to_string(),
+        message: e.to_string(),
+    })?;
+    if parsed.scheme() == "http" {
+        let mut reader = open_http_tcp_response(&parsed, headers, &body).await?;
+        let head = read_http_head(&mut reader)
+            .await
+            .map_err(|e| ProviderError::Retryable {
+                status: None,
+                retry_after_ms: None,
+                message: e.to_string(),
+            })?;
+        let bytes =
+            read_body_bytes(&mut reader, &head)
+                .await
+                .map_err(|e| ProviderError::Retryable {
+                    status: None,
+                    retry_after_ms: None,
+                    message: e.to_string(),
+                })?;
+        if !(200..300).contains(&head.status) {
+            return Err(map_http_error(
+                head.status,
+                head.retry_after_ms,
+                &String::from_utf8_lossy(&bytes),
+            ));
+        }
+        Ok(bytes)
+    } else {
+        post_via_curl_bytes(url_str, headers, &body).await
+    }
+}
+
+async fn consume_http_sse_stream<R, F>(reader: &mut R, mut on_event: F) -> Result<(), ProviderError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    F: FnMut(Option<&str>, &str),
+{
+    let head = read_http_head(reader)
+        .await
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: e.to_string(),
+        })?;
+    if !(200..300).contains(&head.status) {
+        let err_bytes = read_body_bytes(reader, &head).await.unwrap_or_default();
+        return Err(map_http_error(
+            head.status,
+            head.retry_after_ms,
+            &String::from_utf8_lossy(&err_bytes),
+        ));
+    }
+
+    let mut sse = SseParser::new();
+    if head.chunked {
+        loop {
+            let mut size_line = String::new();
+            let n = reader.read_line(&mut size_line).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+                break;
+            };
+            if chunk_len == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; chunk_len];
+            if reader.read_exact(&mut chunk).await.is_err() {
+                break;
+            }
+            sse.feed_bytes(&chunk, &mut on_event);
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf).await;
+        }
+    } else {
+        let mut buf = [0u8; 4096];
+        let mut remaining = head.content_length.unwrap_or(usize::MAX);
+        while remaining > 0 {
+            let to_read = buf.len().min(remaining);
+            let n =
+                reader
+                    .read(&mut buf[..to_read])
+                    .await
+                    .map_err(|e| ProviderError::Retryable {
+                        status: None,
+                        retry_after_ms: None,
+                        message: e.to_string(),
+                    })?;
+            if n == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(n);
+            sse.feed_bytes(&buf[..n], &mut on_event);
+        }
+    }
+    sse.finish(&mut on_event);
+    Ok(())
+}
+
+async fn post_json_stream<F>(
+    url_str: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    on_event: F,
+) -> Result<(), ProviderError>
+where
+    F: FnMut(Option<&str>, &str),
+{
+    let parsed = Url::parse(url_str).map_err(|e| ProviderError::Fatal {
+        code: "INVALID_URL".to_string(),
+        message: e.to_string(),
+    })?;
+    if parsed.scheme() == "http" {
+        let mut reader = open_http_tcp_response(&parsed, headers, &body).await?;
+        consume_http_sse_stream(&mut reader, on_event).await
+    } else {
+        post_via_curl_stream(url_str, headers, &body, on_event).await
+    }
+}
+
+async fn open_http_tcp_response(
+    parsed: &Url,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<BufReader<TcpStream>, ProviderError> {
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: format!("连接 {addr} 失败: {e}"),
+        })?;
+
+    let mut path_q = parsed.path().to_string();
+    if path_q.is_empty() {
+        path_q = "/".to_string();
+    }
+    if let Some(q) = parsed.query() {
+        path_q.push('?');
+        path_q.push_str(q);
+    }
+
+    let mut req_head = format!(
+        "POST {path_q} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        let safe_k = k.replace(['\r', '\n'], "");
+        let safe_v = v.replace(['\r', '\n'], "");
+        req_head.push_str(&format!("{safe_k}: {safe_v}\r\n"));
+    }
+    req_head.push_str("\r\n");
+
+    stream
+        .write_all(req_head.as_bytes())
+        .await
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: e.to_string(),
+        })?;
+    stream
+        .write_all(body)
+        .await
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: e.to_string(),
+        })?;
+    stream.flush().await.map_err(|e| ProviderError::Retryable {
+        status: None,
+        retry_after_ms: None,
+        message: e.to_string(),
+    })?;
+
+    Ok(BufReader::new(stream))
+}
+
+fn write_private_temp_body(body: &[u8]) -> Result<TempFileGuard, ProviderError> {
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "harnix-prov-body-{}-{uniq}.json",
+        std::process::id()
+    ));
+    fs::write(&path, body).map_err(|e| ProviderError::Fatal {
+        code: "TMP_WRITE_FAILED".to_string(),
+        message: e.to_string(),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(TempFileGuard(path))
+}
+
+fn build_curl_stdin_config(url_str: &str, headers: &[(String, String)]) -> String {
+    let mut cfg = format!(
+        "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: application/json, text/event-stream\"\n",
+        url_str.replace('"', "\\\"")
+    );
+    for (k, v) in headers {
+        let escaped = format!("{k}: {v}")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], "");
+        cfg.push_str(&format!("header = \"{escaped}\"\n"));
+    }
+    cfg
+}
+
+async fn post_via_curl_bytes(
+    url_str: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Vec<u8>, ProviderError> {
+    let tmp_guard = write_private_temp_body(body)?;
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-i",
+            "--max-time",
+            "120",
+            "--config",
+            "-",
+            "--data-binary",
+        ])
+        .arg(format!("@{}", tmp_guard.0.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: format!("启动 curl 失败: {e}"),
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg_str = build_curl_stdin_config(url_str, headers);
+        let _ = stdin.write_all(cfg_str.as_bytes()).await;
+    }
+
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: e.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+
+    let mut cursor = BufReader::new(std::io::Cursor::new(out.stdout));
+    let mut head = read_http_head(&mut cursor)
+        .await
+        .map_err(|e| ProviderError::Fatal {
+            code: "CURL_PARSE_FAILED".to_string(),
+            message: e.to_string(),
+        })?;
+    // 若存在代理 100/200 CONNECT 响应头再剥掉第二段头
+    while head.status == 100 {
+        head = read_http_head(&mut cursor)
+            .await
+            .map_err(|e| ProviderError::Fatal {
+                code: "CURL_PARSE_FAILED".to_string(),
+                message: e.to_string(),
+            })?;
+    }
+    let mut rest = Vec::new();
+    let _ = cursor.read_to_end(&mut rest).await;
+    if !(200..300).contains(&head.status) {
+        return Err(map_http_error(
+            head.status,
+            head.retry_after_ms,
+            &String::from_utf8_lossy(&rest),
+        ));
+    }
+    Ok(rest)
+}
+
+async fn post_via_curl_stream<F>(
+    url_str: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    mut on_event: F,
+) -> Result<(), ProviderError>
+where
+    F: FnMut(Option<&str>, &str),
+{
+    let tmp_guard = write_private_temp_body(body)?;
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-N",
+            "--no-buffer",
+            "-i",
+            "--max-time",
+            "120",
+            "--config",
+            "-",
+            "--data-binary",
+        ])
+        .arg(format!("@{}", tmp_guard.0.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: format!("启动流式 curl 失败: {e}"),
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg_str = build_curl_stdin_config(url_str, headers);
+        let _ = stdin.write_all(cfg_str.as_bytes()).await;
+    }
+
+    let stdout = child.stdout.take().ok_or_else(|| ProviderError::Fatal {
+        code: "CURL_NO_STDOUT".to_string(),
+        message: "curl 未提供 stdout".to_string(),
+    })?;
+    let mut reader = BufReader::new(stdout);
+    let mut head = read_http_head(&mut reader)
+        .await
+        .map_err(|e| ProviderError::Retryable {
+            status: None,
+            retry_after_ms: None,
+            message: e.to_string(),
+        })?;
+    while head.status == 100 {
+        head = read_http_head(&mut reader)
+            .await
+            .map_err(|e| ProviderError::Retryable {
+                status: None,
+                retry_after_ms: None,
+                message: e.to_string(),
+            })?;
+    }
+
+    if !(200..300).contains(&head.status) {
+        let mut err_body = Vec::new();
+        let _ = reader.read_to_end(&mut err_body).await;
+        let _ = child.wait().await;
+        return Err(map_http_error(
+            head.status,
+            head.retry_after_ms,
+            &String::from_utf8_lossy(&err_body),
+        ));
+    }
+
+    let mut sse = SseParser::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| ProviderError::Retryable {
+                status: None,
+                retry_after_ms: None,
+                message: e.to_string(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        sse.feed_bytes(&buf[..n], &mut on_event);
+    }
+    sse.finish(&mut on_event);
+    let _ = child.wait().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_conformance_openai_and_anthropic_over_duplex_stream() {
+        // 1. 验证 HTTP 429 Retry-After 解析为 Retryable 错误
+        let raw_429 = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 12\r\n\r\nrate limited";
+        let mut cursor_429 = BufReader::new(&raw_429[..]);
+        let err_429 = consume_http_sse_stream(&mut cursor_429, |_, _| {})
+            .await
+            .expect_err("429 must map to Retryable");
+        assert!(matches!(
+            err_429,
+            ProviderError::Retryable {
+                status: Some(429),
+                retry_after_ms: Some(2000),
+                ..
+            }
+        ));
+
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "sys"),
+                ChatMessage::text(ChatRole::User, "hello"),
+            ],
+            tools: vec![ToolSpec {
+                name: "fs_read".to_string(),
+                description: "read file".to_string(),
+                input_schema: json!({"type":"object"}),
+            }],
+            max_tokens: 512,
+            temperature: Some(0.0),
+            stream: true,
+        };
+
+        // 2. 验证 OpenAI 兼容请求构造 + 流式思考/文本/工具调用聚合
+        let oa_cfg = ProviderConfig::from_preset_or_default(
+            "ollama",
+            Some("mock-oa"),
+            None,
+            "sk-secret-value".to_string(),
+            DataEgressMode::LocalOnly,
+        );
+        assert!(!format!("{oa_cfg:?}").contains("sk-secret-value"));
+        let oa_body = build_openai_payload(&oa_cfg, &req);
+        assert_eq!(oa_body["messages"][0]["role"], "system");
+        assert_eq!(oa_body["tools"][0]["type"], "function");
+
+        let openai_sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think-1 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (mut client_oa, mut server_oa) = tokio::io::duplex(64 * 1024);
+        server_oa.write_all(openai_sse.as_bytes()).await.unwrap();
+        drop(server_oa);
+        let mut oa_reader = BufReader::new(&mut client_oa);
+        let mut oa_acc = OpenAiStreamAccumulator::new(&oa_cfg.id, &oa_cfg.model, Vec::new());
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        consume_http_sse_stream(&mut oa_reader, |ev, data| {
+            oa_acc.feed_sse(ev, data, Some(&tx1));
+        })
+        .await
+        .unwrap();
+        let oa_resp = oa_acc.finish();
+        assert_eq!(oa_resp.reasoning_concat(), "think-1 ");
+        assert_eq!(oa_resp.text_concat(), "hi ");
+        assert_eq!(oa_resp.tool_calls().len(), 1);
+        assert_eq!(oa_resp.tool_calls()[0].1, "fs_read");
+        assert!(rx1.try_recv().is_ok());
+
+        // 3. 验证 Anthropic 原生请求构造（top-level system + cache_control）+ SSE 事件聚合
+        let an_cfg = ProviderConfig::from_preset_or_default(
+            "anthropic",
+            Some("claude-sonnet"),
+            None,
+            "sk-ant-secret".to_string(),
+            DataEgressMode::ClientProxy,
+        );
+        let an_body = build_anthropic_payload(&an_cfg, &req);
+        assert_eq!(an_body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(an_body["tools"][0]["name"], "fs_read");
+
+        let anthropic_sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think-1 \"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi \"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"fs_read\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (mut client_an, mut server_an) = tokio::io::duplex(64 * 1024);
+        server_an.write_all(anthropic_sse.as_bytes()).await.unwrap();
+        drop(server_an);
+        let mut an_reader = BufReader::new(&mut client_an);
+        let mut an_acc = AnthropicStreamAccumulator::new(&an_cfg.id, &an_cfg.model, Vec::new());
+        consume_http_sse_stream(&mut an_reader, |ev, data| {
+            an_acc.feed_sse(ev, data, None);
+        })
+        .await
+        .unwrap();
+        let an_resp = an_acc.finish();
+        assert_eq!(an_resp.reasoning_concat(), "think-1 ");
+        assert_eq!(an_resp.text_concat(), "hi ");
+        assert_eq!(an_resp.tool_calls().len(), 1);
+        assert_eq!(an_resp.tool_calls()[0].1, "fs_read");
+        assert_eq!(an_resp.usage.input_tokens, 12);
+        assert_eq!(an_resp.usage.output_tokens, 7);
+    }
+
+    #[test]
+    fn egress_gate_and_capability_degradation() {
+        let err = check_egress_allowed("https://api.openai.com/v1", DataEgressMode::LocalOnly)
+            .expect_err("must block remote egress in LocalOnly");
+        assert!(matches!(err, ProviderError::Fatal { .. }));
+        check_egress_allowed("http://127.0.0.1:11434/v1", DataEgressMode::LocalOnly).unwrap();
+        check_egress_allowed("https://api.openai.com/v1", DataEgressMode::CloudDirect).unwrap();
+
+        let mut cfg = ProviderConfig::from_preset_or_default(
+            "ollama",
+            None,
+            None,
+            String::new(),
+            DataEgressMode::LocalOnly,
+        );
+        cfg.capabilities.supports_tools = false;
+        cfg.capabilities.supports_streaming = false;
+        let req = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "test")],
+            tools: vec![ToolSpec {
+                name: "proc_exec".to_string(),
+                description: "run cmd".to_string(),
+                input_schema: json!({}),
+            }],
+            max_tokens: 100,
+            temperature: None,
+            stream: true,
+        };
+        let (adj, degs) = negotiate_capabilities(&cfg, &req);
+        assert!(!adj.stream);
+        assert!(adj.tools.is_empty());
+        assert_eq!(degs.len(), 2);
+    }
+}

@@ -153,6 +153,30 @@ impl CommandRegistry {
                 shortcut_hint: "",
                 source_module: "core",
             },
+            CommandSpec {
+                id: "agent.toggle_view",
+                title_key: TextKey::AgentToggleViewCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+A",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "agent.new_task",
+                title_key: TextKey::AgentNewTaskCmd,
+                shortcut_hint: "",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "agent.review_drawer",
+                title_key: TextKey::AgentReviewDrawerCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+R",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "agent.audit_verify",
+                title_key: TextKey::AgentAuditVerifyCmd,
+                shortcut_hint: "",
+                source_module: "core",
+            },
         ] {
             reg.register(spec);
         }

@@ -1,5 +1,6 @@
 //! Harnix 无头服务端核心逻辑：运行目录建锁、令牌鉴权、协议分发与 M2 后端服务托管。
 
+pub mod agent;
 pub mod events;
 pub mod forward;
 pub mod git;
@@ -17,12 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harnix_protocol::{
-    ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind,
-    ErrorResp, FileTransferInitResp, HelloReq, HelloResp, LOCK_FILENAME, PROTOCOL_VERSION_MAX,
-    PROTOCOL_VERSION_MIN, PingReq, PongResp, PortForwardOpenResp, PriorityGate, PtyFrame,
-    PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp,
-    RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME, ServerInfoReq, ServerInfoResp,
-    StreamHeader, StreamKind, TOKEN_FILENAME, constant_time_eq, control_envelope,
+    AgentStreamEvent, ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope,
+    EndpointKind, ErrorResp, FileTransferInitResp, HelloReq, HelloResp, LOCK_FILENAME,
+    PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, PingReq, PongResp, PortForwardOpenResp,
+    PriorityGate, PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq,
+    PtyOpenResp, RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME, ServerInfoReq,
+    ServerInfoResp, StreamHeader, StreamKind, TOKEN_FILENAME, constant_time_eq, control_envelope,
     default_runtime_dir, ensure_secure_dir, negotiate_version, pty_frame, read_frame,
     read_runtime_info, serve_connection_duplex, write_frame, write_runtime_info_atomic,
 };
@@ -30,6 +31,7 @@ use harnix_workspace::{HarnixConfig, load_resolved_config, save_workspace_trust}
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, broadcast};
 
+use crate::agent::{AgentManager, handle_agent_events_stream};
 use crate::events::EventLog;
 use crate::forward::{PortForwardManager, handle_port_forward_stream};
 use crate::git::{handle_git_action, handle_git_diff, handle_git_status};
@@ -75,6 +77,7 @@ struct ServerState {
     events: EventLog,
     forwards: Arc<PortForwardManager>,
     priority_gate: Arc<PriorityGate>,
+    agent: Arc<AgentManager>,
 }
 
 impl ServerState {
@@ -165,6 +168,7 @@ pub async fn run_daemon_until(
         events: EventLog::new(),
         forwards: Arc::new(PortForwardManager::new()),
         priority_gate: PriorityGate::new(),
+        agent: Arc::new(AgentManager::new(config.runtime_dir.clone())),
     });
 
     #[cfg(unix)]
@@ -243,6 +247,7 @@ pub async fn run_daemon_until(
     state.pty.shutdown_all();
     state.lsp.shutdown_all().await;
     state.forwards.shutdown_all();
+    state.agent.shutdown_all().await;
 
     Ok(())
 }
@@ -319,7 +324,21 @@ where
                     handle_port_forward_stream(stream, rbuf, wbuf).await;
                     return;
                 }
-                StreamKind::AgentEvents => return,
+                StreamKind::AgentEvents => {
+                    if !conn_auth.load(Ordering::SeqCst) {
+                        let deny = AgentStreamEvent {
+                            task_id: String::new(),
+                            kind: "error".to_string(),
+                            delta: "Agent 事件流尚未通过控制通道鉴权".to_string(),
+                            detail_json: String::new(),
+                            timestamp_ms: 0,
+                        };
+                        let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
+                        return;
+                    }
+                    handle_agent_events_stream(stream, Arc::clone(&st.agent), rbuf, wbuf).await;
+                    return;
+                }
             }
 
             let hello: HelloReq = match read_frame(&mut stream, &mut rbuf).await {
@@ -393,7 +412,7 @@ where
 
                 let out = ControlEnvelope {
                     id: env.id,
-                    payload: Some(payload),
+                    payload: Some(*payload),
                 };
                 if write_frame(&mut stream, &out, &mut wbuf).await.is_err() {
                     break;
@@ -411,7 +430,7 @@ fn chosen_version_label(resp: &HelloResp) -> u32 {
 }
 
 enum DispatchReply {
-    Send(control_envelope::Payload),
+    Send(Box<control_envelope::Payload>),
     Skip,
 }
 
@@ -498,9 +517,63 @@ async fn dispatch_control_payload(
                 st.forwards.handle_control(&req, &st.events).await,
             )
         }
+        Some(control_envelope::Payload::AgentRunReq(req)) => {
+            match st.agent.handle_run(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentRunResp(resp),
+                Err(msg) => error_payload("AGENT_RUN_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentCancelReq(req)) => {
+            match st.agent.handle_cancel(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentCancelResp(resp),
+                Err(msg) => error_payload("AGENT_CANCEL_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentPatchDecisionReq(req)) => {
+            match st.agent.handle_patch_decision(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentPatchDecisionResp(resp),
+                Err(msg) => error_payload("AGENT_PATCH_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentGrantDecisionReq(req)) => {
+            match st.agent.handle_grant_decision(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentGrantDecisionResp(resp),
+                Err(msg) => error_payload("AGENT_GRANT_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentStatusReq(req)) => {
+            match st.agent.handle_status(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentStatusResp(resp),
+                Err(msg) => error_payload("AGENT_STATUS_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentAuditVerifyReq(req)) => {
+            match st.agent.handle_audit_verify(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentAuditVerifyResp(resp),
+                Err(msg) => error_payload("AGENT_AUDIT_VERIFY_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentAuditExportReq(req)) => {
+            match st.agent.handle_audit_export(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentAuditExportResp(resp),
+                Err(msg) => error_payload("AGENT_AUDIT_EXPORT_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentProvenanceReq(req)) => {
+            match st.agent.handle_provenance(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentProvenanceResp(resp),
+                Err(msg) => error_payload("AGENT_PROVENANCE_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentRollbackReq(req)) => {
+            match st.agent.handle_rollback(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentRollbackResp(resp),
+                Err(msg) => error_payload("AGENT_ROLLBACK_FAILED", msg),
+            }
+        }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
     };
-    DispatchReply::Send(reply)
+    DispatchReply::Send(Box::new(reply))
 }
 
 fn error_payload(code: &str, message: impl Into<String>) -> control_envelope::Payload {

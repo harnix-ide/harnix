@@ -9,8 +9,8 @@ pub mod tree;
 
 pub use commands::{CommandRegistry, CommandSpec};
 pub use config::{
-    ConfigDiagnostic, ConfigLayer, EditorConfig, HarnixConfig, LspConfig, RemoteConfig,
-    ResolvedConfig, SearchConfig, TerminalConfig, ThemeConfig, WorkspaceTrustConfig,
+    AgentConfig, ConfigDiagnostic, ConfigLayer, EditorConfig, HarnixConfig, LspConfig,
+    RemoteConfig, ResolvedConfig, SearchConfig, TerminalConfig, ThemeConfig, WorkspaceTrustConfig,
     load_resolved_config, save_workspace_trust,
 };
 pub use i18n::{Locale, TextKey, t};

@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 getrandom.workspace = true
+harnix-agent = { path = "../harnix-agent" }
 harnix-protocol = { path = "../harnix-protocol" }
 harnix-workspace = { path = "../harnix-workspace" }
 portable-pty.workspace = true

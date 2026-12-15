@@ -1,0 +1,161 @@
+//! 外部 `GIT_DIR` 影子树快照管理器（ADR 0002 转正：绝不改写工作区 `.git`）。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// 单条外部快照记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowSnapshot {
+    pub id: String,
+    pub label: String,
+    pub created_ms: u64,
+    pub git_commit: String,
+}
+
+/// 外部 `GIT_DIR` 快照仓库管理器，保存在工作区与沙箱可写根外部。
+#[derive(Debug, Clone)]
+pub struct ShadowSnapshotManager {
+    workspace_root: PathBuf,
+    git_dir: PathBuf,
+    manifest_path: PathBuf,
+}
+
+impl ShadowSnapshotManager {
+    pub fn new(workspace_root: PathBuf, shadow_root: PathBuf) -> io::Result<Self> {
+        let git_dir = shadow_root.join("git-shadow");
+        let manifest_path = shadow_root.join("snapshots.json");
+        init_external_git_dir(&git_dir)?;
+        Ok(Self {
+            workspace_root,
+            git_dir,
+            manifest_path,
+        })
+    }
+
+    pub fn list(&self) -> io::Result<Vec<ShadowSnapshot>> {
+        if !self.manifest_path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read(&self.manifest_path)?;
+        serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// 写入操作前对当前工作区拍一份外部 `GIT_DIR` 快照。
+    pub fn capture(&self, label: &str) -> io::Result<ShadowSnapshot> {
+        let commit = capture_git_shadow(&self.workspace_root, &self.git_dir)?;
+        let created_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut items = self.list()?;
+        let id = format!("snap-{:04}", items.len() + 1);
+        let snap = ShadowSnapshot {
+            id,
+            label: label.to_string(),
+            created_ms,
+            git_commit: commit,
+        };
+        items.push(snap.clone());
+        let encoded = serde_json::to_vec_pretty(&items)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = self.manifest_path.with_extension("json.tmp");
+        fs::write(&tmp, encoded)?;
+        fs::rename(&tmp, &self.manifest_path)?;
+        Ok(snap)
+    }
+
+    /// 按快照编号从外部 `GIT_DIR` 精确回滚工作区文件。
+    pub fn restore(&self, snapshot_id: &str) -> io::Result<ShadowSnapshot> {
+        let items = self.list()?;
+        let snap = items
+            .into_iter()
+            .find(|s| s.id == snapshot_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("未找到影子快照 {snapshot_id}"),
+                )
+            })?;
+        restore_git_shadow(&self.workspace_root, &self.git_dir, &snap.git_commit)?;
+        Ok(snap)
+    }
+}
+
+fn init_external_git_dir(git_dir: &Path) -> io::Result<()> {
+    if git_dir.join("HEAD").is_file() {
+        return Ok(());
+    }
+    fs::create_dir_all(git_dir)?;
+    let out = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(git_dir)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    fs::create_dir_all(git_dir.join("info"))?;
+    fs::write(git_dir.join("info").join("exclude"), "target/\n.harnix/\n")?;
+    Ok(())
+}
+
+fn capture_git_shadow(repo: &Path, git_dir: &Path) -> io::Result<String> {
+    let add = Command::new("git")
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", repo)
+        .args(["add", "-A"])
+        .output()?;
+    if !add.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&add.stderr).into_owned(),
+        ));
+    }
+    let tree_out = Command::new("git")
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", repo)
+        .args(["write-tree"])
+        .output()?;
+    if !tree_out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&tree_out.stderr).into_owned(),
+        ));
+    }
+    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    let commit_out = Command::new("git")
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", repo)
+        .env("GIT_AUTHOR_NAME", "Harnix Snapshot")
+        .env("GIT_AUTHOR_EMAIL", "snapshot@harnix.local")
+        .env("GIT_COMMITTER_NAME", "Harnix Snapshot")
+        .env("GIT_COMMITTER_EMAIL", "snapshot@harnix.local")
+        .args(["commit-tree", &tree, "-m", "harnix shadow snapshot"])
+        .output()?;
+    if !commit_out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&commit_out.stderr).into_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string())
+}
+
+fn restore_git_shadow(repo: &Path, git_dir: &Path, commit_id: &str) -> io::Result<()> {
+    let out = Command::new("git")
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", repo)
+        .args(["checkout", "-f", commit_id, "--", "."])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    Ok(())
+}

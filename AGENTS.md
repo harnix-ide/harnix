@@ -11,7 +11,7 @@
 ## 这个项目现在是什么样子
 
 - Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（harnixd），桌面端和移动网页端只是看和操作的界面。完整说法看索引页 `docs/requirements.md`（v0.33 起拆分结构：决策在 `docs/decisions.md`，需求在 `docs/requirements/`，技术机制在 `docs/design/`）。
-- 现在仓库工作区有 7 个 crate：`crates/harnix-core`（文本位置换算）、`crates/harnix-theme`（界面色彩与布局令牌）、`crates/harnix-protocol`（`yamux` + protobuf 协议与运行信息文件）、`crates/harnix-editor`（编辑器内核、文件后端、Tree-sitter 高亮与 GFM Markdown 预览）、`crates/harnix-workspace`（多语言字典、命令面板、快捷键映射、文件树、三级配置体系与 L1 模块宿主）、`crates/harnixd`（无头服务端，托管 ripgrep 检索、Git、持久化 PTY 与工作区隔离 LSP）和 `crates/harnix-desktop`（`rune` 桌面外壳，含完整工作台与轻量单文件模式）。
+- 现在仓库工作区有 8 个 crate：`crates/harnix-core`（文本位置换算）、`crates/harnix-theme`（界面色彩与布局令牌）、`crates/harnix-protocol`（`yamux` + protobuf 协议与运行信息文件）、`crates/harnix-editor`（编辑器内核、文件后端、Tree-sitter 高亮与 GFM Markdown 预览）、`crates/harnix-workspace`（多语言字典、命令面板、快捷键映射、文件树、三级配置体系与 L1 模块宿主）、`crates/harnix-agent`（单 Agent 顾问模式内核：OpenAI 兼容/Anthropic 原生双类适配器、OS 沙箱与只读包缓存代理、六层命令权限、外部 `GIT_DIR` 影子快照与防篡改加密审计）、`crates/harnixd`（无头服务端，托管 ripgrep 检索、Git、持久化 PTY、工作区隔离 LSP 与 Agent 运行时）和 `crates/harnix-desktop`（`rune` 桌面外壳，含 Agent 顾问主视角、代码编辑器、审批审计抽屉与轻量单文件模式）。
 - GitHub 组织和仓库已建：`harnix-ide/harnix`（2026-12-13 创建并推送，细节见 `docs/design/security-and-ops.md`）。不要引用任何 lodestar 的地址，那些已经不存在（D68）。
 
 ## 动手之前先看什么
@@ -35,4 +35,4 @@ cargo test --workspace --all-features
 - 业务、核心与协议 crate 保持 `unsafe_code = forbid`，不要关，也不要想办法绕过它；后续 OS 沙箱/PTY 等底层系统调用若必须用 `unsafe`，单独收进极薄的平台封装 crate 并单列代码审查清单（D57 补注）。
 - 所有 crate 都写了 `publish = false`，不往 crates.io 发东西（D64）。要改，先改规格。
 - 提交时带上签名：`git commit -s`。要求见 `CONTRIBUTING.md`。
-- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a（已签批 ADR 0001）、M0（工作区地基、协议握手、无头 `harnixd` 与桌面首帧联调）、M-1b（Codex 沙箱与只读缓存代理预研，已签批 ADR 0002）、M1（本地编辑器内核、完整工作台/轻量模式与 macOS 联调验收，Windows/Linux 与日韩输入法真机矩阵待跨平台补测）、M2（LSP 第一批 Rust/Go 与 D65 信任隔离、Git 状态差异与冲突引擎、持久化 PTY 与 OSC 52 过滤、ripgrep 全文检索、GFM 渲染与三级配置体系）、M2.5（内部 dogfood 与阻塞缺陷清零，验收报告见 `docs/dogfood/M2.5-dogfood-report.md`）与 M3（系统 SSH 单隧道、统一分片传输与纯 SFTP 工具模式、双向端口转发、断线重连与 PTY 保活、LSP 第二批，验收报告见 `docs/reports/M3-remote-report.md`）已完成，接下来按顺序推进 M4a（单 Agent 顾问模式首发线）。
+- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a（已签批 ADR 0001）、M0（工作区地基、协议握手、无头 `harnixd` 与桌面首帧联调）、M-1b（Codex 沙箱与只读缓存代理预研，已签批 ADR 0002）、M1（本地编辑器内核、完整工作台/轻量模式与 macOS 联调验收，Windows/Linux 与日韩输入法真机矩阵待跨平台补测）、M2（LSP 第一批 Rust/Go 与 D65 信任隔离、Git 状态差异与冲突引擎、持久化 PTY 与 OSC 52 过滤、ripgrep 全文检索、GFM 渲染与三级配置体系）、M2.5（内部 dogfood 与阻塞缺陷清零，验收报告见 `docs/dogfood/M2.5-dogfood-report.md`）、M3（系统 SSH 单隧道、统一分片传输与纯 SFTP 工具模式、双向端口转发、断线重连与 PTY 保活、LSP 第二批，验收报告见 `docs/reports/M3-remote-report.md`）与 M4a（单 Agent 顾问模式首发线：双类 Provider、OS 沙箱与只读包缓存代理、待审补丁队列与 HMAC 审批、防篡改加密审计与外部检查点、任务溯源与分层指令加载，验收报告见 `docs/reports/M4a-agent-advisor-report.md`）已完成，接下来按顺序推进 M4b（执行模式与生态跟进）。

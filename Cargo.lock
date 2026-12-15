@@ -1156,6 +1156,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harnix-agent"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "harnix-core"
 version = "0.1.0"
 dependencies = [
@@ -1223,6 +1235,7 @@ name = "harnixd"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "harnix-agent",
  "harnix-protocol",
  "harnix-workspace",
  "portable-pty",

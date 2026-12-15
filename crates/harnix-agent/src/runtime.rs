@@ -1,0 +1,1628 @@
+//! 单 Agent 顾问模式运行时：工具调度、沙箱命令、待审补丁队列、授权审批与任务溯源。
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast, mpsc};
+
+use crate::audit::{AuditVerificationReport, TamperEvidentAuditLog};
+use crate::crypto::{load_or_create_key, sha256_hex};
+use crate::instructions::{
+    InstructionBundle, ensure_inside_workspace, load_project_instructions,
+    sanitize_instruction_text,
+};
+use crate::permissions::{
+    ActiveGrant, ApprovalTokenManager, CommandDecision, GrantProfile, GrantStore, PermissionRules,
+    detect_human_exec_trigger, evaluate_command, now_unix_ms,
+};
+use crate::provider::{
+    ChatMessage, ChatRequest, ChatRole, ContentBlock, DataEgressMode, DegradationNotice,
+    ProviderConfig, ProviderKind, ResilientProvider, StreamDelta, ToolSpec, find_preset,
+};
+use crate::roles::{ModelBinding, RoleProfile, load_roles, resolve_model_binding};
+use crate::sandbox::{
+    DegradePolicy, PackageCacheProxy, SandboxBackend, SandboxPolicy, ShadowSnapshot,
+    ShadowSnapshotManager, default_sandbox_backend, run_with_degrade_gate,
+};
+
+/// 启动单次 Agent 任务的请求参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunRequest {
+    pub workspace_root: PathBuf,
+    pub prompt: String,
+    pub role: String,
+    pub active_file: Option<PathBuf>,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    pub base_url_override: Option<String>,
+    pub api_key_override: Option<String>,
+    pub egress_mode_override: Option<DataEgressMode>,
+    pub extra_instruction_files: Vec<String>,
+    pub max_steps: Option<u32>,
+    /// D26 校验与 FR-F17 同模型提醒用（可选传入最近 implementer 所用 provider/model）。
+    pub implementer_model: Option<String>,
+    pub enable_package_proxy: bool,
+    pub proxy_offline_only: bool,
+}
+
+/// 静态配置参数（由上层 `HarnixConfig.agent` 映射）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRuntimeConfig {
+    pub default_provider: String,
+    pub default_model: String,
+    pub default_role: String,
+    pub base_url: Option<String>,
+    pub api_key: String,
+    pub egress_mode: DataEgressMode,
+    pub role_bindings: BTreeMap<String, String>,
+    pub project_model_override: Option<String>,
+    pub extra_instruction_files: Vec<String>,
+    pub max_grants_per_task: u32,
+    pub task_max_steps: u32,
+    pub checkpoint_interval: u64,
+    pub permission_rules: PermissionRules,
+    pub degrade_policy: DegradePolicy,
+}
+
+impl Default for AgentRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            default_provider: "ollama".to_string(),
+            default_model: "qwen2.5-coder:7b".to_string(),
+            default_role: "implementer".to_string(),
+            base_url: None,
+            api_key: String::new(),
+            egress_mode: DataEgressMode::LocalOnly,
+            role_bindings: BTreeMap::new(),
+            project_model_override: None,
+            extra_instruction_files: vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()],
+            max_grants_per_task: 5,
+            task_max_steps: 16,
+            checkpoint_interval: 1000,
+            permission_rules: PermissionRules::default(),
+            degrade_policy: DegradePolicy::FailClosed,
+        }
+    }
+}
+
+/// 顾问模式待审补丁条目（FR-F6/F7/F9）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPatch {
+    pub patch_id: String,
+    pub task_id: String,
+    pub rel_path: String,
+    pub summary: String,
+    pub unified_diff: String,
+    pub base_sha256: String,
+    pub new_content: String,
+    pub new_sha256: String,
+    pub human_exec_trigger_warning: Option<String>,
+    pub approval_token: String,
+    pub expires_at_ms: u64,
+    pub status: String,
+}
+
+/// 待审权限画像申请。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingGrantRequest {
+    pub request_id: String,
+    pub task_id: String,
+    pub profile: GrantProfile,
+    pub reason: String,
+    pub command_preview: String,
+    pub approval_token: String,
+    pub expires_at_ms: u64,
+    pub status: String,
+}
+
+/// 工具调用留痕条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecutionRecord {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub output: String,
+    pub is_error: bool,
+    pub sandbox_backend: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+/// 完整任务溯源记录（FR-F27）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskProvenance {
+    pub task_id: String,
+    pub workspace_root: String,
+    pub role: String,
+    pub prompt: String,
+    pub model_binding: ModelBinding,
+    pub egress_mode: DataEgressMode,
+    pub loaded_instructions: Vec<String>,
+    pub degradations: Vec<DegradationNotice>,
+    pub messages: Vec<ChatMessage>,
+    pub tool_records: Vec<ToolExecutionRecord>,
+    pub patch_ids: Vec<String>,
+    pub snapshot_ids: Vec<String>,
+    pub assistant_summary: String,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub status: String,
+    pub error: Option<String>,
+    pub created_ms: u64,
+    pub finished_ms: Option<u64>,
+}
+
+/// 流式推送到前端的 Agent 事件。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub task_id: String,
+    pub kind: String,
+    pub delta: String,
+    pub detail_json: String,
+    pub timestamp_ms: u64,
+}
+
+/// 工作区实时状态快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStatusSnapshot {
+    pub workspace_root: String,
+    pub active_task_id: Option<String>,
+    pub active_task_status: String,
+    pub roles: Vec<RoleProfile>,
+    pub pending_patches: Vec<PendingPatch>,
+    pub pending_grants: Vec<PendingGrantRequest>,
+    pub active_grants: Vec<ActiveGrant>,
+    pub snapshots: Vec<ShadowSnapshot>,
+    pub audit_head_seq: u64,
+    pub audit_head_hash: String,
+    pub audit_ok: bool,
+}
+
+/// 工作区级 Agent 运行时容器。
+pub struct AgentRuntime {
+    workspace_root: PathBuf,
+    workspace_canon: PathBuf,
+    state_dir: PathBuf,
+    scratch_dir: PathBuf,
+    provenance_dir: PathBuf,
+    pub config: Mutex<AgentRuntimeConfig>,
+    audit: Mutex<TamperEvidentAuditLog>,
+    token_mgr: Mutex<ApprovalTokenManager>,
+    grants: Mutex<GrantStore>,
+    snapshots: ShadowSnapshotManager,
+    pending_patches: Mutex<Vec<PendingPatch>>,
+    pending_grants: Mutex<Vec<PendingGrantRequest>>,
+    cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_task_id: Mutex<Option<String>>,
+    proxy: Mutex<Option<Arc<PackageCacheProxy>>>,
+    events_tx: broadcast::Sender<AgentEvent>,
+    sandbox_override: Option<Arc<dyn SandboxBackend>>,
+}
+
+impl AgentRuntime {
+    pub fn open(
+        workspace_root: PathBuf,
+        state_dir: PathBuf,
+        checkpoint_path: PathBuf,
+        config: AgentRuntimeConfig,
+    ) -> io::Result<Arc<Self>> {
+        let workspace_canon = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.clone());
+        fs::create_dir_all(&state_dir)?;
+        let scratch_dir = state_dir.join("scratch");
+        fs::create_dir_all(&scratch_dir)?;
+        let provenance_dir = state_dir.join("provenance");
+        fs::create_dir_all(&provenance_dir)?;
+
+        let audit_key_path = state_dir.join("keys").join("audit.key");
+        let approval_key_path = state_dir.join("keys").join("approval.key");
+        let approval_secret = load_or_create_key(&approval_key_path)?;
+
+        let audit = TamperEvidentAuditLog::open(
+            state_dir.join("logs").join("audit.jsonl"),
+            checkpoint_path,
+            &audit_key_path,
+            config.checkpoint_interval,
+        )?;
+        let snapshots =
+            ShadowSnapshotManager::new(workspace_canon.clone(), state_dir.join("shadow"))?;
+
+        let (events_tx, _) = broadcast::channel(512);
+        Ok(Arc::new(Self {
+            workspace_root,
+            workspace_canon,
+            state_dir,
+            scratch_dir,
+            provenance_dir,
+            config: Mutex::new(config),
+            audit: Mutex::new(audit),
+            token_mgr: Mutex::new(ApprovalTokenManager::new(approval_secret)),
+            grants: Mutex::new(GrantStore::default()),
+            snapshots,
+            pending_patches: Mutex::new(Vec::new()),
+            pending_grants: Mutex::new(Vec::new()),
+            cancel_flags: Mutex::new(HashMap::new()),
+            active_task_id: Mutex::new(None),
+            proxy: Mutex::new(None),
+            events_tx,
+            sandbox_override: None,
+        }))
+    }
+
+    pub fn with_sandbox_override(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
+        self.sandbox_override = Some(backend);
+        self
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn update_config(&self, cfg: AgentRuntimeConfig) {
+        *self.config.lock().await = cfg;
+    }
+
+    pub async fn seed_package_proxy_cache(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        offline_only: bool,
+    ) -> io::Result<u16> {
+        let proxy = self.ensure_proxy(offline_only).await?;
+        proxy.set_offline_only(offline_only);
+        proxy.seed_cache_entry(url, bytes)?;
+        Ok(proxy.tcp_port())
+    }
+
+    pub async fn ensure_proxy(&self, offline_only: bool) -> io::Result<Arc<PackageCacheProxy>> {
+        let mut guard = self.proxy.lock().await;
+        if let Some(p) = &*guard {
+            p.set_offline_only(offline_only);
+            return Ok(Arc::clone(p));
+        }
+        let cache_dir = self.state_dir.join("pkg-cache");
+        let uds = Some(self.state_dir.join("proxy.sock"));
+        let p = Arc::new(PackageCacheProxy::start(cache_dir, None, uds).await?);
+        p.set_offline_only(offline_only);
+        *guard = Some(Arc::clone(&p));
+        Ok(p)
+    }
+
+    pub async fn audit_log_path(&self) -> PathBuf {
+        self.audit.lock().await.log_path().to_path_buf()
+    }
+
+    pub async fn audit_checkpoint_path(&self) -> PathBuf {
+        self.audit.lock().await.checkpoint_path().to_path_buf()
+    }
+
+    pub async fn verify_audit(&self) -> AuditVerificationReport {
+        self.audit.lock().await.verify()
+    }
+
+    pub async fn export_audit_jsonl(
+        &self,
+        confirmed: bool,
+        exporter: &str,
+        dest_path: &Path,
+    ) -> Result<u64, String> {
+        let mut audit = self.audit.lock().await;
+        let _ = audit.append(
+            "audit_export_attempt",
+            "system",
+            json!({ "confirmed": confirmed, "exporter": exporter, "dest": dest_path.display().to_string() }),
+        );
+        let res = audit.export_jsonl(confirmed, exporter, dest_path);
+        let _ = audit.flush_checkpoint();
+        res
+    }
+
+    pub async fn status_snapshot(&self) -> AgentStatusSnapshot {
+        let active_id = self.active_task_id.lock().await.clone();
+        let active_status = if let Some(ref tid) = active_id {
+            self.load_provenance(tid)
+                .ok()
+                .map(|p| p.status)
+                .unwrap_or_else(|| "running".to_string())
+        } else {
+            "idle".to_string()
+        };
+        let roles = load_roles(&self.workspace_canon);
+        let patches = self.pending_patches.lock().await.clone();
+        let grants_req = self.pending_grants.lock().await.clone();
+        let active_grants = self.grants.lock().await.active.clone();
+        let snaps = self.snapshots.list().unwrap_or_default();
+        let (head_seq, head_hash, audit_ok) = {
+            let guard = self.audit.lock().await;
+            let (s, h) = guard.head();
+            let rep = guard.verify();
+            (s, h.to_string(), rep.ok)
+        };
+        AgentStatusSnapshot {
+            workspace_root: self.workspace_root.display().to_string(),
+            active_task_id: active_id,
+            active_task_status: active_status,
+            roles,
+            pending_patches: patches,
+            pending_grants: grants_req,
+            active_grants,
+            snapshots: snaps,
+            audit_head_seq: head_seq,
+            audit_head_hash: head_hash,
+            audit_ok,
+        }
+    }
+
+    pub fn list_provenance(&self) -> io::Result<Vec<TaskProvenance>> {
+        let mut list = Vec::new();
+        if !self.provenance_dir.is_dir() {
+            return Ok(list);
+        }
+        for entry in fs::read_dir(&self.provenance_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "json")
+                && path.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                && let Ok(prov) = serde_json::from_slice::<TaskProvenance>(&bytes)
+            {
+                list.push(prov);
+            }
+        }
+        list.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        Ok(list)
+    }
+
+    pub fn load_provenance(&self, task_id: &str) -> io::Result<TaskProvenance> {
+        let safe_id = task_id.replace(['/', '\\', '.'], "_");
+        let path = self.provenance_dir.join(format!("{safe_id}.json"));
+        let bytes = fs::read(path)?;
+        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn save_provenance(&self, prov: &TaskProvenance) -> io::Result<()> {
+        let safe_id = prov.task_id.replace(['/', '\\', '.'], "_");
+        let path = self.provenance_dir.join(format!("{safe_id}.json"));
+        let bytes = serde_json::to_vec_pretty(prov)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)
+    }
+
+    /// 取消正在执行的任务。
+    pub async fn cancel_task(&self, task_id: &str) -> bool {
+        let flags = self.cancel_flags.lock().await;
+        if let Some(flag) = flags.get(task_id) {
+            flag.store(true, Ordering::SeqCst);
+            let _ = self.audit.lock().await.append(
+                "task_cancelled",
+                task_id,
+                json!({ "task_id": task_id }),
+            );
+            let _ = self.audit.lock().await.flush_checkpoint();
+            self.emit_event(task_id, "task_cancelled", "任务已取消", &json!({}));
+            return true;
+        }
+        false
+    }
+
+    /// 运行完整单 Agent 顾问模式任务（FR-F6/F7/F27/F28）。
+    pub async fn run_advisor_task(&self, req: AgentRunRequest) -> Result<TaskProvenance, String> {
+        let cfg = self.config.lock().await.clone();
+        let created_ms = now_unix_ms();
+        let task_id = format!("task-{created_ms}");
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_flags
+            .lock()
+            .await
+            .insert(task_id.clone(), Arc::clone(&cancel_flag));
+        *self.active_task_id.lock().await = Some(task_id.clone());
+
+        let roles = load_roles(&self.workspace_canon);
+        let role_name = if req.role.trim().is_empty() {
+            cfg.default_role.clone()
+        } else {
+            req.role.trim().to_ascii_lowercase()
+        };
+        let role_profile = roles
+            .into_iter()
+            .find(|r| r.name == role_name)
+            .unwrap_or_else(|| crate::roles::preset_roles().remove(1));
+
+        let model_binding = resolve_model_binding(
+            &role_profile.name,
+            &cfg.default_provider,
+            &cfg.default_model,
+            role_profile.default_model.as_deref(),
+            &cfg.role_bindings,
+            cfg.project_model_override.as_deref(),
+            req.provider_override.as_deref(),
+            req.model_override.as_deref(),
+            Vec::new(),
+            req.implementer_model.as_deref(),
+        );
+
+        let egress_mode = req.egress_mode_override.unwrap_or(cfg.egress_mode);
+        let api_key = req
+            .api_key_override
+            .clone()
+            .unwrap_or_else(|| cfg.api_key.clone());
+        let mut provider_cfg = ProviderConfig::from_preset_or_default(
+            &model_binding.provider,
+            Some(&model_binding.model),
+            req.base_url_override.as_deref().or(cfg.base_url.as_deref()),
+            api_key,
+            egress_mode,
+        );
+        if find_preset(&model_binding.provider).is_none()
+            && model_binding.provider.contains("anthropic")
+        {
+            provider_cfg.kind = ProviderKind::AnthropicNative;
+        }
+
+        let mut extra_files = cfg.extra_instruction_files.clone();
+        for f in &req.extra_instruction_files {
+            if !extra_files.contains(f) {
+                extra_files.push(f.clone());
+            }
+        }
+        let instructions: InstructionBundle = load_project_instructions(
+            &self.workspace_canon,
+            req.active_file.as_deref(),
+            &extra_files,
+        );
+        let loaded_instruction_paths: Vec<String> = instructions
+            .files
+            .iter()
+            .map(|f| f.rel_path.clone())
+            .collect();
+
+        let (sanitized_prompt, _) = sanitize_instruction_text(&req.prompt, 64 * 1024);
+        let system_prompt = if instructions.combined_context.is_empty() {
+            role_profile.system_prompt.clone()
+        } else {
+            format!(
+                "{}\n\n{}",
+                role_profile.system_prompt, instructions.combined_context
+            )
+        };
+
+        let mut messages = vec![
+            ChatMessage::text(ChatRole::System, system_prompt),
+            ChatMessage::text(ChatRole::User, sanitized_prompt.clone()),
+        ];
+
+        let mut prov = TaskProvenance {
+            task_id: task_id.clone(),
+            workspace_root: self.workspace_root.display().to_string(),
+            role: role_profile.name.clone(),
+            prompt: sanitized_prompt,
+            model_binding: model_binding.clone(),
+            egress_mode,
+            loaded_instructions: loaded_instruction_paths.clone(),
+            degradations: Vec::new(),
+            messages: messages.clone(),
+            tool_records: Vec::new(),
+            patch_ids: Vec::new(),
+            snapshot_ids: Vec::new(),
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            status: "running".to_string(),
+            error: None,
+            created_ms,
+            finished_ms: None,
+        };
+        let _ = self.save_provenance(&prov);
+
+        self.emit_event(
+            &task_id,
+            "task_started",
+            &format!(
+                "任务启动 [{} · {}/{}]",
+                role_profile.name, model_binding.provider, model_binding.model
+            ),
+            &json!({
+                "role": role_profile.name,
+                "binding": model_binding,
+                "instructions": loaded_instruction_paths,
+            }),
+        );
+        let _ = self.audit.lock().await.append(
+            "task_started",
+            &task_id,
+            json!({
+                "role": role_profile.name,
+                "provider": provider_cfg.id,
+                "model": provider_cfg.model,
+                "egress_mode": egress_mode.as_str(),
+                "api_key": provider_cfg.api_key,
+                "instructions": loaded_instruction_paths,
+            }),
+        );
+
+        let proxy_port = if req.enable_package_proxy {
+            self.ensure_proxy(req.proxy_offline_only)
+                .await
+                .ok()
+                .map(|p| p.tcp_port())
+        } else {
+            None
+        };
+
+        let max_steps = req.max_steps.unwrap_or(cfg.task_max_steps).max(1);
+        let tools = advisor_tool_specs();
+        let mut resilient = ResilientProvider::new(provider_cfg.clone());
+        let context_char_budget =
+            (provider_cfg.capabilities.context_window as usize).saturating_mul(3);
+
+        for _step in 0..max_steps {
+            if cancel_flag.load(Ordering::SeqCst) {
+                prov.status = "cancelled".to_string();
+                prov.finished_ms = Some(now_unix_ms());
+                let _ = self.save_provenance(&prov);
+                self.cancel_flags.lock().await.remove(&task_id);
+                return Err("任务已被用户取消".to_string());
+            }
+
+            if trim_messages_if_needed(&mut messages, context_char_budget) {
+                let _ = self.audit.lock().await.append(
+                    "context_trimmed",
+                    &task_id,
+                    json!({ "remaining_messages": messages.len() }),
+                );
+            }
+
+            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<StreamDelta>();
+            let chat_req = ChatRequest {
+                messages: messages.clone(),
+                tools: tools.clone(),
+                max_tokens: 4096,
+                temperature: Some(0.1),
+                stream: true,
+            };
+
+            let events_tx = self.events_tx.clone();
+            let tid_for_stream = task_id.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(delta) = delta_rx.recv().await {
+                    match delta {
+                        StreamDelta::Text(t) => {
+                            let _ = events_tx.send(AgentEvent {
+                                task_id: tid_for_stream.clone(),
+                                kind: "text_delta".to_string(),
+                                delta: t,
+                                detail_json: String::new(),
+                                timestamp_ms: now_unix_ms(),
+                            });
+                        }
+                        StreamDelta::Reasoning(r) => {
+                            let _ = events_tx.send(AgentEvent {
+                                task_id: tid_for_stream.clone(),
+                                kind: "reasoning_delta".to_string(),
+                                delta: r,
+                                detail_json: String::new(),
+                                timestamp_ms: now_unix_ms(),
+                            });
+                        }
+                        StreamDelta::Usage(u) => {
+                            let _ = events_tx.send(AgentEvent {
+                                task_id: tid_for_stream.clone(),
+                                kind: "usage".to_string(),
+                                delta: String::new(),
+                                detail_json: serde_json::to_string(&u).unwrap_or_default(),
+                                timestamp_ms: now_unix_ms(),
+                            });
+                        }
+                        StreamDelta::ToolCall { .. } | StreamDelta::Done => {}
+                    }
+                }
+            });
+
+            let resp_res = resilient.complete(&chat_req, Some(delta_tx)).await;
+            let _ = forwarder.await;
+
+            let resp = match resp_res {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = err.to_string();
+                    prov.status = "failed".to_string();
+                    prov.error = Some(msg.clone());
+                    prov.finished_ms = Some(now_unix_ms());
+                    prov.messages = messages;
+                    let _ = self.save_provenance(&prov);
+                    let _ = self.audit.lock().await.append(
+                        "task_failed",
+                        &task_id,
+                        json!({ "error": msg }),
+                    );
+                    let _ = self.audit.lock().await.flush_checkpoint();
+                    self.emit_event(&task_id, "task_failed", &msg, &json!({}));
+                    self.cancel_flags.lock().await.remove(&task_id);
+                    return Err(msg);
+                }
+            };
+
+            prov.total_input_tokens = prov
+                .total_input_tokens
+                .saturating_add(resp.usage.input_tokens);
+            prov.total_output_tokens = prov
+                .total_output_tokens
+                .saturating_add(resp.usage.output_tokens);
+            for d in &resp.degradations {
+                if !prov.degradations.contains(d) {
+                    prov.degradations.push(d.clone());
+                }
+            }
+
+            messages.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: resp.content.clone(),
+            });
+
+            let calls: Vec<(String, String, Value)> = resp
+                .tool_calls()
+                .into_iter()
+                .map(|(id, name, args)| (id.to_string(), name.to_string(), args.clone()))
+                .collect();
+
+            if calls.is_empty() {
+                prov.assistant_summary = resp.text_concat();
+                prov.status = "completed".to_string();
+                prov.finished_ms = Some(now_unix_ms());
+                prov.messages = messages;
+                let _ = self.save_provenance(&prov);
+                let _ = self.audit.lock().await.append(
+                    "task_completed",
+                    &task_id,
+                    json!({
+                        "input_tokens": prov.total_input_tokens,
+                        "output_tokens": prov.total_output_tokens,
+                        "patch_count": prov.patch_ids.len(),
+                    }),
+                );
+                let _ = self.audit.lock().await.flush_checkpoint();
+                self.emit_event(
+                    &task_id,
+                    "task_completed",
+                    &prov.assistant_summary,
+                    &json!({ "patch_ids": prov.patch_ids }),
+                );
+                self.cancel_flags.lock().await.remove(&task_id);
+                return Ok(prov);
+            }
+
+            let mut tool_results = Vec::new();
+            for (call_id, tool_name, arguments) in calls {
+                let rec = self
+                    .execute_advisor_tool(
+                        &task_id, &call_id, &tool_name, &arguments, &cfg, proxy_port, &mut prov,
+                    )
+                    .await;
+                tool_results.push(ContentBlock::ToolResult {
+                    tool_call_id: rec.call_id.clone(),
+                    content: rec.output.clone(),
+                    is_error: rec.is_error,
+                });
+                prov.tool_records.push(rec);
+            }
+            messages.push(ChatMessage {
+                role: ChatRole::Tool,
+                content: tool_results,
+            });
+            prov.messages = messages.clone();
+            let _ = self.save_provenance(&prov);
+        }
+
+        prov.status = "max_steps_reached".to_string();
+        prov.assistant_summary = "已达到单任务最大步数上限，任务已停留在当前待审阶段。".to_string();
+        prov.finished_ms = Some(now_unix_ms());
+        let _ = self.save_provenance(&prov);
+        let _ = self.audit.lock().await.flush_checkpoint();
+        self.cancel_flags.lock().await.remove(&task_id);
+        Ok(prov)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_advisor_tool(
+        &self,
+        task_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentRuntimeConfig,
+        proxy_port: Option<u16>,
+        prov: &mut TaskProvenance,
+    ) -> ToolExecutionRecord {
+        self.emit_event(task_id, "tool_call", &format!("调用工具 {tool_name}"), args);
+
+        let rec = match tool_name {
+            "fs_read" => {
+                let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
+                match self.tool_fs_read(rel) {
+                    Ok(content) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: content,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            "fs_search" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                match self.tool_fs_search(query) {
+                    Ok(hits) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: hits,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            "proc_exec" => {
+                let program = args.get("program").and_then(Value::as_str).unwrap_or("");
+                let cmd_args: Vec<String> = args
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.tool_proc_exec(task_id, call_id, program, &cmd_args, cfg, proxy_port)
+                    .await
+            }
+            "fs_propose_patch" => {
+                let rel_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let new_content = args
+                    .get("new_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("顾问模式代码修改建议");
+                match self
+                    .tool_propose_patch(task_id, rel_path, new_content, summary)
+                    .await
+                {
+                    Ok(patch) => {
+                        prov.patch_ids.push(patch.patch_id.clone());
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: serde_json::to_string_pretty(&patch).unwrap_or_default(),
+                            is_error: false,
+                            sandbox_backend: None,
+                            exit_code: None,
+                        }
+                    }
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            other => ToolExecutionRecord {
+                call_id: call_id.to_string(),
+                tool_name: other.to_string(),
+                arguments: args.clone(),
+                output: format!("未知工具: {other}"),
+                is_error: true,
+                sandbox_backend: None,
+                exit_code: None,
+            },
+        };
+
+        let _ = self.audit.lock().await.append(
+            "tool_exec",
+            task_id,
+            json!({
+                "tool": rec.tool_name,
+                "arguments": rec.arguments,
+                "is_error": rec.is_error,
+                "exit_code": rec.exit_code,
+                "sandbox_backend": rec.sandbox_backend,
+            }),
+        );
+        rec
+    }
+
+    fn tool_fs_read(&self, rel_path: &str) -> Result<String, String> {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() {
+            return Err("文件路径不能为空".to_string());
+        }
+        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(trimmed))
+            .ok_or_else(|| format!("权限拒绝：路径 `{trimmed}` 越出当前工作区或不存在"))?;
+        let bytes = fs::read(&target).map_err(|e| format!("读取失败: {e}"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        if text.len() > 64 * 1024 {
+            Ok(format!(
+                "{}...\n[已截断：仅显示前 64KiB]",
+                &text[..64 * 1024]
+            ))
+        } else {
+            Ok(text.into_owned())
+        }
+    }
+
+    fn tool_fs_search(&self, query: &str) -> Result<String, String> {
+        if query.trim().is_empty() {
+            return Err("检索关键字不能为空".to_string());
+        }
+        let mut hits = Vec::new();
+        collect_search_hits(
+            &self.workspace_canon,
+            &self.workspace_canon,
+            query,
+            &mut hits,
+        );
+        if hits.is_empty() {
+            Ok("未找到匹配文本".to_string())
+        } else {
+            Ok(hits.join("\n"))
+        }
+    }
+
+    async fn tool_proc_exec(
+        &self,
+        task_id: &str,
+        call_id: &str,
+        program: &str,
+        cmd_args: &[String],
+        cfg: &AgentRuntimeConfig,
+        proxy_port: Option<u16>,
+    ) -> ToolExecutionRecord {
+        let arg_refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
+        let ws_str = self.workspace_canon.display().to_string();
+        let decision = {
+            let mut grants = self.grants.lock().await;
+            let req_count = grants.requested_count(task_id);
+            let dec = evaluate_command(
+                program,
+                &arg_refs,
+                &ws_str,
+                &cfg.permission_rules,
+                &grants.active,
+                req_count,
+                cfg.max_grants_per_task,
+                now_unix_ms(),
+            );
+            if matches!(
+                dec,
+                CommandDecision::NeedsGrant {
+                    budget_exhausted: false,
+                    ..
+                }
+            ) {
+                grants.record_request(task_id);
+            }
+            dec
+        };
+
+        match decision {
+            CommandDecision::HardDenied {
+                matched_layer,
+                reason,
+            } => ToolExecutionRecord {
+                call_id: call_id.to_string(),
+                tool_name: "proc_exec".to_string(),
+                arguments: json!({ "program": program, "args": cmd_args }),
+                output: format!("命令被拒绝 [{matched_layer}]: {reason}"),
+                is_error: true,
+                sandbox_backend: None,
+                exit_code: Some(126),
+            },
+            CommandDecision::NeedsGrant {
+                profile,
+                reason,
+                budget_exhausted,
+            } => {
+                if budget_exhausted {
+                    return ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: "proc_exec".to_string(),
+                        arguments: json!({ "program": program, "args": cmd_args }),
+                        output: format!(
+                            "已达到单任务授权申请上限（{} 次），无法再申请画像 {}: {reason}",
+                            cfg.max_grants_per_task,
+                            profile.as_str()
+                        ),
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: Some(126),
+                    };
+                }
+                let req_id = format!("grantreq-{}-{}", now_unix_ms(), call_id);
+                let cmd_preview = format!("{} {}", program, cmd_args.join(" "));
+                let payload = format!("grant|{}|{}|{}", req_id, profile.as_str(), cmd_preview);
+                let (token, exp) = self.token_mgr.lock().await.issue(
+                    task_id,
+                    &req_id,
+                    payload.as_bytes(),
+                    300_000,
+                );
+                let pending = PendingGrantRequest {
+                    request_id: req_id.clone(),
+                    task_id: task_id.to_string(),
+                    profile,
+                    reason: reason.clone(),
+                    command_preview: cmd_preview,
+                    approval_token: token,
+                    expires_at_ms: exp,
+                    status: "pending".to_string(),
+                };
+                self.pending_grants.lock().await.push(pending.clone());
+                self.emit_event(
+                    task_id,
+                    "grant_requested",
+                    &format!("申请授权画像 {}: {reason}", profile.display_title()),
+                    &serde_json::to_value(&pending).unwrap_or_default(),
+                );
+                // FR-F32: 拒后解释 + 下一步可升级授权画像指引
+                ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: "proc_exec".to_string(),
+                    arguments: json!({ "program": program, "args": cmd_args }),
+                    output: format!(
+                        "命令暂停等待授权 [grant_req_id={req_id}]：{reason}。请在审批面板批准 `{}` 授权画像后重试。",
+                        profile.as_str()
+                    ),
+                    is_error: true,
+                    sandbox_backend: None,
+                    exit_code: Some(126),
+                }
+            }
+            CommandDecision::AllowDefault { .. } | CommandDecision::AllowByGrant { .. } => {
+                let mut policy = SandboxPolicy::default_for_workspace(
+                    self.workspace_canon.clone(),
+                    self.scratch_dir.clone(),
+                );
+                policy.proxy_port = proxy_port;
+                if let Some(p) = proxy_port {
+                    let proxy_url = format!("http://127.0.0.1:{p}");
+                    policy
+                        .extra_env
+                        .push(("HARNIX_PROXY_URL".to_string(), proxy_url.clone()));
+                    policy.extra_env.push(("HTTP_PROXY".to_string(), proxy_url));
+                    // 为隔离 Cargo 配置一个 scratch 下的 CARGO_HOME 指向只读缓存代理
+                    let cargo_home = self.scratch_dir.join("cargo-home");
+                    let _ = fs::create_dir_all(&cargo_home);
+                    let _ = fs::write(
+                        cargo_home.join("config.toml"),
+                        format!(
+                            "[source.crates-io]\nreplace-with = \"harnix-proxy\"\n\n[source.harnix-proxy]\nregistry = \"sparse+http://127.0.0.1:{p}/index/\"\n"
+                        ),
+                    );
+                    policy.extra_env.push((
+                        "CARGO_HOME".to_string(),
+                        cargo_home.to_string_lossy().into_owned(),
+                    ));
+                }
+
+                let backend: Box<dyn SandboxBackend> =
+                    if let Some(ref custom) = self.sandbox_override {
+                        struct ArcWrap(Arc<dyn SandboxBackend>);
+                        impl SandboxBackend for ArcWrap {
+                            fn name(&self) -> &'static str {
+                                self.0.name()
+                            }
+                            fn is_available(&self) -> bool {
+                                self.0.is_available()
+                            }
+                            fn run(
+                                &self,
+                                policy: &SandboxPolicy,
+                                cwd: &Path,
+                                program: &str,
+                                args: &[&str],
+                            ) -> Result<crate::sandbox::CommandOutput, crate::sandbox::SandboxError>
+                            {
+                                self.0.run(policy, cwd, program, args)
+                            }
+                        }
+                        Box::new(ArcWrap(Arc::clone(custom)))
+                    } else {
+                        default_sandbox_backend()
+                    };
+
+                let backend_name = backend.name().to_string();
+                let res = run_with_degrade_gate(
+                    backend.as_ref(),
+                    cfg.degrade_policy,
+                    &policy,
+                    &self.workspace_canon,
+                    program,
+                    &arg_refs,
+                );
+
+                match res {
+                    Ok(out) => {
+                        let combined = format!(
+                            "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                            out.exit_code, out.stdout, out.stderr
+                        );
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: "proc_exec".to_string(),
+                            arguments: json!({ "program": program, "args": cmd_args }),
+                            output: combined,
+                            is_error: out.exit_code != 0,
+                            sandbox_backend: Some(backend_name),
+                            exit_code: Some(out.exit_code),
+                        }
+                    }
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: "proc_exec".to_string(),
+                        arguments: json!({ "program": program, "args": cmd_args }),
+                        output: format!("沙箱执行失败: {err}"),
+                        is_error: true,
+                        sandbox_backend: Some(backend_name),
+                        exit_code: Some(125),
+                    },
+                }
+            }
+        }
+    }
+
+    async fn tool_propose_patch(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+        new_content: &str,
+        summary: &str,
+    ) -> Result<PendingPatch, String> {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            return Err(format!("非法相对路径: `{rel}`"));
+        }
+        let target = self.workspace_canon.join(&rel);
+        // 校验已存在的父路径不会通过符号链接逃逸工作区
+        if let Some(parent) = target.parent()
+            && parent.exists()
+        {
+            let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+            if !canon_parent.starts_with(&self.workspace_canon) {
+                return Err(format!("安全拦截：目标路径 `{rel}` 试图指向工作区外部"));
+            }
+        }
+
+        let old_content = if target.is_file() {
+            fs::read_to_string(&target).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let base_sha256 = sha256_hex(old_content.as_bytes());
+        let new_sha256 = sha256_hex(new_content.as_bytes());
+        let unified_diff = build_simple_unified_diff(&rel, &old_content, new_content);
+        let trigger_warning = detect_human_exec_trigger(&rel).map(ToOwned::to_owned);
+
+        let patch_id = format!(
+            "patch-{}-{}",
+            now_unix_ms(),
+            self.pending_patches.lock().await.len() + 1
+        );
+        let payload = canonical_patch_payload(task_id, &patch_id, &rel, &base_sha256, &new_sha256);
+        let (token, expires_at_ms) = self
+            .token_mgr
+            .lock()
+            .await
+            .issue(task_id, &patch_id, &payload, 3_600_000);
+
+        let patch = PendingPatch {
+            patch_id: patch_id.clone(),
+            task_id: task_id.to_string(),
+            rel_path: rel.clone(),
+            summary: summary.to_string(),
+            unified_diff,
+            base_sha256,
+            new_content: new_content.to_string(),
+            new_sha256,
+            human_exec_trigger_warning: trigger_warning.clone(),
+            approval_token: token,
+            expires_at_ms,
+            status: "pending".to_string(),
+        };
+        self.pending_patches.lock().await.push(patch.clone());
+
+        let _ = self.audit.lock().await.append(
+            "patch_proposed",
+            task_id,
+            json!({
+                "patch_id": patch_id,
+                "rel_path": rel,
+                "human_exec_trigger": trigger_warning,
+            }),
+        );
+        self.emit_event(
+            task_id,
+            "patch_proposed",
+            &format!("待审补丁: {rel}"),
+            &serde_json::to_value(&patch).unwrap_or_default(),
+        );
+        Ok(patch)
+    }
+
+    /// 审批并决定是否落地待审补丁（严格验证 `is_trusted_input`、HMAC 令牌、脏缓冲区保护与外部快照）。
+    pub async fn decide_patch(
+        &self,
+        patch_id: &str,
+        approved: bool,
+        is_trusted_input: bool,
+        approval_token: &str,
+        dirty_files: &[String],
+    ) -> Result<(PendingPatch, Option<ShadowSnapshot>), String> {
+        let mut patches = self.pending_patches.lock().await;
+        let idx = patches
+            .iter()
+            .position(|p| p.patch_id == patch_id)
+            .ok_or_else(|| format!("未找到待审补丁 `{patch_id}`"))?;
+        if patches[idx].status != "pending" {
+            return Err(format!(
+                "补丁 `{patch_id}` 状态为 {}，不可重复审批",
+                patches[idx].status
+            ));
+        }
+
+        let patch_snapshot = patches[idx].clone();
+        let payload = canonical_patch_payload(
+            &patch_snapshot.task_id,
+            &patch_snapshot.patch_id,
+            &patch_snapshot.rel_path,
+            &patch_snapshot.base_sha256,
+            &patch_snapshot.new_sha256,
+        );
+        self.token_mgr.lock().await.verify(
+            is_trusted_input,
+            &patch_snapshot.task_id,
+            &patch_snapshot.patch_id,
+            &payload,
+            approval_token,
+        )?;
+
+        if !approved {
+            self.token_mgr
+                .lock()
+                .await
+                .consume(&patch_snapshot.task_id, &patch_snapshot.patch_id);
+            patches[idx].status = "rejected".to_string();
+            let updated = patches[idx].clone();
+            drop(patches);
+            let _ = self.audit.lock().await.append(
+                "patch_rejected",
+                &updated.task_id,
+                json!({ "patch_id": updated.patch_id, "rel_path": updated.rel_path }),
+            );
+            let _ = self.audit.lock().await.flush_checkpoint();
+            self.emit_event(
+                &updated.task_id,
+                "patch_rejected",
+                &updated.rel_path,
+                &json!({}),
+            );
+            return Ok((updated, None));
+        }
+
+        // FR-F7: 脏缓冲区保护（在消耗令牌前检查，保存编辑器后仍可凭原令牌继续审批）。
+        let norm_rel = patch_snapshot.rel_path.replace('\\', "/");
+        if dirty_files.iter().any(|d| {
+            let dn = d.replace('\\', "/");
+            dn == norm_rel || dn.ends_with(&format!("/{norm_rel}"))
+        }) {
+            return Err(format!(
+                "安全保护（FR-F7）：文件 `{}` 在编辑器中有未保存的脏修改，请先保存或丢弃本地编辑后再批准落地",
+                patch_snapshot.rel_path
+            ));
+        }
+
+        let target = self.workspace_canon.join(&patch_snapshot.rel_path);
+        let cur_content = if target.is_file() {
+            fs::read_to_string(&target).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if sha256_hex(cur_content.as_bytes()) != patch_snapshot.base_sha256 {
+            return Err(format!(
+                "冲突：磁盘文件 `{}` 在补丁生成后已被外部修改，已中止覆盖",
+                patch_snapshot.rel_path
+            ));
+        }
+
+        // 所有前置校验通过，正式消耗审批令牌并生成外部快照 + 原子落盘
+        self.token_mgr
+            .lock()
+            .await
+            .consume(&patch_snapshot.task_id, &patch_snapshot.patch_id);
+
+        // 落地前生成外部 `GIT_DIR` 影子快照
+        let snap = self
+            .snapshots
+            .capture(&format!("pre-apply-{}", patch_snapshot.patch_id))
+            .map_err(|e| format!("创建外部影子快照失败: {e}"))?;
+
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+        }
+        let tmp = target.with_extension("harnix.patch.tmp");
+        fs::write(&tmp, patch_snapshot.new_content.as_bytes())
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+        fs::rename(&tmp, &target).map_err(|e| format!("原子落盘失败: {e}"))?;
+
+        patches[idx].status = "applied".to_string();
+        let updated = patches[idx].clone();
+        drop(patches);
+
+        if let Ok(mut prov) = self.load_provenance(&updated.task_id) {
+            prov.snapshot_ids.push(snap.id.clone());
+            let _ = self.save_provenance(&prov);
+        }
+
+        let _ = self.audit.lock().await.append(
+            "patch_applied",
+            &updated.task_id,
+            json!({
+                "patch_id": updated.patch_id,
+                "rel_path": updated.rel_path,
+                "snapshot_id": snap.id,
+                "human_exec_trigger": updated.human_exec_trigger_warning,
+            }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        self.emit_event(
+            &updated.task_id,
+            "patch_applied",
+            &format!("已落地 {} (快照 {})", updated.rel_path, snap.id),
+            &json!({ "patch_id": updated.patch_id, "snapshot_id": snap.id }),
+        );
+        Ok((updated, Some(snap)))
+    }
+
+    /// 审批或拒绝权限画像申请。
+    pub async fn decide_grant(
+        &self,
+        request_id: &str,
+        approved: bool,
+        is_trusted_input: bool,
+        approval_token: &str,
+    ) -> Result<(PendingGrantRequest, Option<ActiveGrant>), String> {
+        let mut reqs = self.pending_grants.lock().await;
+        let idx = reqs
+            .iter()
+            .position(|r| r.request_id == request_id)
+            .ok_or_else(|| format!("未找到权限申请 `{request_id}`"))?;
+        if reqs[idx].status != "pending" {
+            return Err(format!("权限申请 `{request_id}` 已处理"));
+        }
+
+        let snap = reqs[idx].clone();
+        let payload = format!(
+            "grant|{}|{}|{}",
+            snap.request_id,
+            snap.profile.as_str(),
+            snap.command_preview
+        );
+        self.token_mgr.lock().await.verify_and_consume(
+            is_trusted_input,
+            &snap.task_id,
+            &snap.request_id,
+            payload.as_bytes(),
+            approval_token,
+        )?;
+
+        if !approved {
+            reqs[idx].status = "rejected".to_string();
+            let updated = reqs[idx].clone();
+            drop(reqs);
+            let _ = self.audit.lock().await.append(
+                "grant_rejected",
+                &updated.task_id,
+                json!({ "request_id": updated.request_id, "profile": updated.profile.as_str() }),
+            );
+            return Ok((updated, None));
+        }
+
+        let ws_str = self.workspace_canon.display().to_string();
+        let grant = self.grants.lock().await.approve_grant(
+            &ws_str,
+            snap.profile,
+            &snap.command_preview,
+            Some(3_600_000),
+        );
+        reqs[idx].status = "approved".to_string();
+        let updated = reqs[idx].clone();
+        drop(reqs);
+
+        let _ = self.audit.lock().await.append(
+            "grant_approved",
+            &updated.task_id,
+            json!({
+                "request_id": updated.request_id,
+                "grant_id": grant.grant_id,
+                "profile": grant.profile.as_str(),
+            }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        Ok((updated, Some(grant)))
+    }
+
+    /// 撤销已生效授权画像。
+    pub async fn revoke_grant(&self, grant_id: &str) -> bool {
+        let ok = self.grants.lock().await.revoke(grant_id);
+        if ok {
+            let _ = self.audit.lock().await.append(
+                "grant_revoked",
+                "system",
+                json!({ "grant_id": grant_id }),
+            );
+        }
+        ok
+    }
+
+    /// 回滚到外部 `GIT_DIR` 影子快照。
+    pub async fn rollback_snapshot(
+        &self,
+        snapshot_id: &str,
+        is_trusted_input: bool,
+    ) -> Result<ShadowSnapshot, String> {
+        if !is_trusted_input {
+            return Err(
+                "安全拦截：回滚快照必须由真实人工交互触发（is_trusted_input=true）".to_string(),
+            );
+        }
+        let snap = self
+            .snapshots
+            .restore(snapshot_id)
+            .map_err(|e| format!("回滚失败: {e}"))?;
+        let _ = self.audit.lock().await.append(
+            "snapshot_restored",
+            "system",
+            json!({ "snapshot_id": snap.id, "git_commit": snap.git_commit }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        Ok(snap)
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(p) = self.proxy.lock().await.take() {
+            p.shutdown();
+        }
+        let _ = self.audit.lock().await.flush_checkpoint();
+    }
+
+    fn emit_event(&self, task_id: &str, kind: &str, delta: &str, detail: &Value) {
+        let _ = self.events_tx.send(AgentEvent {
+            task_id: task_id.to_string(),
+            kind: kind.to_string(),
+            delta: delta.to_string(),
+            detail_json: detail.to_string(),
+            timestamp_ms: now_unix_ms(),
+        });
+    }
+}
+
+fn canonical_patch_payload(
+    task_id: &str,
+    patch_id: &str,
+    rel_path: &str,
+    base_sha256: &str,
+    new_sha256: &str,
+) -> Vec<u8> {
+    format!("patch|{task_id}|{patch_id}|{rel_path}|{base_sha256}|{new_sha256}").into_bytes()
+}
+
+fn advisor_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "fs_read".to_string(),
+            description: "只读读取工作区内指定文件的内容".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "相对工作区的路径" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "fs_search".to_string(),
+            description: "在工作区文本文件中检索关键字".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "要搜索的文本" }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "proc_exec".to_string(),
+            description: "在 OS 沙箱隔离环境下运行验证/构建/诊断命令".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "program": { "type": "string", "description": "可执行程序名" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["program"]
+            }),
+        },
+        ToolSpec {
+            name: "fs_propose_patch".to_string(),
+            description: "顾问模式：生成待审代码补丁与 Diff 队列（绝不跳过审批直接改写工作区文件）"
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "目标文件相对路径" },
+                    "new_content": { "type": "string", "description": "修改后的完整文件内容" },
+                    "summary": { "type": "string", "description": "补丁摘要说明" }
+                },
+                "required": ["path", "new_content"]
+            }),
+        },
+    ]
+}
+
+fn collect_search_hits(root: &Path, dir: &Path, query: &str, out: &mut Vec<String>) {
+    if out.len() >= 100 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name == ".git" || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_search_hits(root, &path, query, out);
+        } else if path.is_file()
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            let rel = path.strip_prefix(root).unwrap_or(&path).display();
+            for (idx, line) in text.lines().enumerate() {
+                if line.contains(query) {
+                    out.push(format!("{rel}:{}: {line}", idx + 1));
+                    if out.len() >= 100 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_simple_unified_diff(rel_path: &str, old: &str, new: &str) -> String {
+    let mut out = format!("--- a/{rel_path}\n+++ b/{rel_path}\n");
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    out.push_str(&format!(
+        "@@ -1,{} +1,{} @@\n",
+        old_lines.len(),
+        new_lines.len()
+    ));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < old_lines.len() || j < new_lines.len() {
+        match (old_lines.get(i), new_lines.get(j)) {
+            (Some(o), Some(n)) if o == n => {
+                out.push_str(&format!(" {o}\n"));
+                i += 1;
+                j += 1;
+            }
+            (Some(o), Some(n)) => {
+                out.push_str(&format!("-{o}\n"));
+                out.push_str(&format!("+{n}\n"));
+                i += 1;
+                j += 1;
+            }
+            (Some(o), None) => {
+                out.push_str(&format!("-{o}\n"));
+                i += 1;
+            }
+            (None, Some(n)) => {
+                out.push_str(&format!("+{n}\n"));
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+fn trim_messages_if_needed(messages: &mut [ChatMessage], char_budget: usize) -> bool {
+    let total_chars = |msgs: &[ChatMessage]| -> usize {
+        msgs.iter()
+            .map(|m| {
+                m.content
+                    .iter()
+                    .map(|b| match b {
+                        ContentBlock::Text { text } | ContentBlock::Reasoning { text } => {
+                            text.len()
+                        }
+                        ContentBlock::ToolResult { content, .. } => content.len(),
+                        ContentBlock::ToolCall { name, .. } => name.len() + 32,
+                        ContentBlock::ImageRef { .. } => 64,
+                    })
+                    .sum::<usize>()
+            })
+            .sum()
+    };
+
+    if total_chars(messages) <= char_budget {
+        return false;
+    }
+
+    let mut trimmed = false;
+    for msg in messages.iter_mut().skip(2) {
+        if total_chars_slice_check(&msg.content) <= 200 {
+            continue;
+        }
+        if msg.role == ChatRole::Tool {
+            for b in &mut msg.content {
+                if let ContentBlock::ToolResult { content, .. } = b
+                    && content.len() > 240
+                {
+                    *content = format!("{}...\n[历史工具输出已按预算裁剪]", &content[..200]);
+                    trimmed = true;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn total_chars_slice_check(blocks: &[ContentBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => content.len(),
+            _ => 0,
+        })
+        .sum()
+}

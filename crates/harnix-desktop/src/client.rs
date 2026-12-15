@@ -10,14 +10,19 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harnix_protocol::{
-    ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind, EventPollReq,
-    EventPollResp, FsEntry, FsListReq, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
-    GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, HelloResp,
-    LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq,
-    LspQueryResp, MuxClient, MuxStream, PingReq, PortForwardReq, PortForwardResp, PtyFrame,
-    PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME,
-    RuntimeInfo, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp, StreamKind,
-    control_envelope, ensure_secure_dir, pty_frame, read_frame, read_runtime_info, write_frame,
+    AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
+    AgentCancelReq, AgentCancelResp, AgentEventsSubReq, AgentGrantDecisionReq,
+    AgentGrantDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq,
+    AgentProvenanceResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
+    AgentStatusReq, AgentStatusResp, AgentStreamEvent, ConfigInspectReq, ConfigInspectResp,
+    ControlEnvelope, EndpointKind, EventPollReq, EventPollResp, FsEntry, FsListReq, FsReadReq,
+    FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp,
+    GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp,
+    LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream, PingReq,
+    PortForwardReq, PortForwardResp, PtyFrame, PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq,
+    PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp,
+    ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir, pty_frame,
+    read_frame, read_runtime_info, write_frame,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinHandle;
@@ -142,6 +147,16 @@ pub enum ClientEvent {
     },
     PortForwards(PortForwardResp),
     EventsPolled(EventPollResp),
+    AgentStream(AgentStreamEvent),
+    AgentRunCompleted(AgentRunResp),
+    AgentCancelled(AgentCancelResp),
+    AgentPatchDecided(AgentPatchDecisionResp),
+    AgentGrantDecided(AgentGrantDecisionResp),
+    AgentStatus(AgentStatusResp),
+    AgentAuditVerified(AgentAuditVerifyResp),
+    AgentAuditExported(AgentAuditExportResp),
+    AgentProvenance(AgentProvenanceResp),
+    AgentRolledBack(AgentRollbackResp),
     BackendError(String),
 }
 
@@ -179,6 +194,16 @@ enum ClientCommand {
     },
     PortForward(PortForwardReq),
     EventPoll(u64),
+    AgentSubscribeEvents(String),
+    AgentRun(AgentRunReq),
+    AgentCancel(AgentCancelReq),
+    AgentPatchDecision(AgentPatchDecisionReq),
+    AgentGrantDecision(AgentGrantDecisionReq),
+    AgentStatus(AgentStatusReq),
+    AgentAuditVerify(AgentAuditVerifyReq),
+    AgentAuditExport(AgentAuditExportReq),
+    AgentProvenance(AgentProvenanceReq),
+    AgentRollback(AgentRollbackReq),
     SftpList {
         target: RemoteTarget,
         remote_dir: String,
@@ -413,6 +438,54 @@ impl DaemonClientHandle {
         let _ = self.cmd_tx.send(ClientCommand::EventPoll(since_seq));
     }
 
+    pub fn request_agent_subscribe(&self, workspace_root: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentSubscribeEvents(workspace_root));
+    }
+
+    pub fn request_agent_run(&self, req: AgentRunReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentRun(req));
+    }
+
+    pub fn request_agent_cancel(&self, req: AgentCancelReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentCancel(req));
+    }
+
+    pub fn request_agent_patch_decision(&self, req: AgentPatchDecisionReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentPatchDecision(req));
+    }
+
+    pub fn request_agent_grant_decision(&self, req: AgentGrantDecisionReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentGrantDecision(req));
+    }
+
+    pub fn request_agent_status(&self, workspace_root: String) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentStatus(AgentStatusReq {
+            workspace_root,
+        }));
+    }
+
+    pub fn request_agent_audit_verify(&self, workspace_root: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentAuditVerify(AgentAuditVerifyReq {
+                workspace_root,
+            }));
+    }
+
+    pub fn request_agent_audit_export(&self, req: AgentAuditExportReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentAuditExport(req));
+    }
+
+    pub fn request_agent_provenance(&self, req: AgentProvenanceReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentProvenance(req));
+    }
+
+    pub fn request_agent_rollback(&self, req: AgentRollbackReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentRollback(req));
+    }
+
     pub fn request_sftp_list(&self, target: RemoteTarget, remote_dir: String) {
         let _ = self
             .cmd_tx
@@ -618,6 +691,7 @@ async fn run_client_loop(
 
     let mut active_pty: Option<(u64, tokio_mpsc::UnboundedSender<PtyStreamCommand>)> = None;
     let mut last_pty_meta: Option<(u64, String)> = None;
+    let mut agent_events_task: Option<JoinHandle<()>> = None;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.tick().await;
 
@@ -816,6 +890,18 @@ async fn run_client_loop(
                             Err(e) => {
                                 let _ = ev_tx.send(ClientEvent::BackendError(e.to_string()));
                             }
+                        }
+                    }
+                    ClientCommand::AgentSubscribeEvents(ws_root) => {
+                        if let Some(old) = agent_events_task.take() {
+                            old.abort();
+                        }
+                        if let Some(ref c) = conn {
+                            agent_events_task = Some(spawn_agent_events_task(
+                                c.mux.clone(),
+                                ws_root,
+                                ev_tx.clone(),
+                            ));
                         }
                     }
                     other => {
@@ -1339,14 +1425,197 @@ async fn dispatch_connected_command(
                 }
             }
         }
+        ClientCommand::AgentRun(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentRunReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentRunResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentRunCompleted(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentRun", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentCancel(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentCancelReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentCancelResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentCancelled(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentCancel", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentPatchDecision(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentPatchDecisionReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentPatchDecisionResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentPatchDecided(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentPatchDecision", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentGrantDecision(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentGrantDecisionReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentGrantDecisionResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentGrantDecided(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentGrantDecision", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentStatus(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentStatusReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentStatusResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentStatus(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentStatus", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentAuditVerify(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentAuditVerifyReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentAuditVerifyResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentAuditVerified(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentAuditVerify", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentAuditExport(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentAuditExportReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentAuditExportResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentAuditExported(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentAuditExport", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentProvenance(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentProvenanceReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentProvenanceResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentProvenance(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentProvenance", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentRollback(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentRollbackReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentRollbackResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentRolledBack(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentRollback", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
         ClientCommand::ConnectRemote(_)
         | ClientCommand::SwitchLocal
         | ClientCommand::Reconnect
+        | ClientCommand::AgentSubscribeEvents(_)
         | ClientCommand::SftpList { .. }
         | ClientCommand::SftpUpload { .. }
         | ClientCommand::SftpDownload { .. }
         | ClientCommand::Shutdown => {}
     }
+}
+
+fn spawn_agent_events_task(
+    mux: MuxClient,
+    workspace_root: String,
+    ev_tx: mpsc::Sender<ClientEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut stream) = mux.open_stream(StreamKind::AgentEvents, 0).await else {
+            return;
+        };
+        let mut wbuf = Vec::with_capacity(256);
+        let mut rbuf = Vec::with_capacity(1024);
+        if write_frame(
+            &mut stream,
+            &AgentEventsSubReq { workspace_root },
+            &mut wbuf,
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        while let Ok(Some(ev)) = read_frame::<_, AgentStreamEvent>(&mut stream, &mut rbuf).await {
+            if ev_tx.send(ClientEvent::AgentStream(ev)).is_err() {
+                break;
+            }
+        }
+    })
 }
 
 async fn spawn_pty_stream_task(
