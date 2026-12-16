@@ -1,5 +1,6 @@
 //! 外部 `GIT_DIR` 影子树快照管理器（ADR 0002 转正：绝不改写工作区 `.git`）。
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -101,11 +102,35 @@ fn init_external_git_dir(git_dir: &Path) -> io::Result<()> {
         ));
     }
     fs::create_dir_all(git_dir.join("info"))?;
-    fs::write(git_dir.join("info").join("exclude"), "target/\n.harnix/\n")?;
+    fs::write(
+        git_dir.join("info").join("exclude"),
+        "target/\n.harnix/\nnode_modules/\n",
+    )?;
     Ok(())
 }
 
 fn capture_git_shadow(repo: &Path, git_dir: &Path) -> io::Result<String> {
+    let tree = write_git_shadow_tree(repo, git_dir)?;
+    let commit_out = Command::new("git")
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", repo)
+        .env("GIT_AUTHOR_NAME", "Harnix Snapshot")
+        .env("GIT_AUTHOR_EMAIL", "snapshot@harnix.local")
+        .env("GIT_COMMITTER_NAME", "Harnix Snapshot")
+        .env("GIT_COMMITTER_EMAIL", "snapshot@harnix.local")
+        .args(["commit-tree", &tree, "-m", "harnix shadow snapshot"])
+        .output()?;
+    if !commit_out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&commit_out.stderr).into_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string())
+}
+
+fn write_git_shadow_tree(repo: &Path, git_dir: &Path) -> io::Result<String> {
     let add = Command::new("git")
         .env("GIT_DIR", git_dir)
         .env("GIT_WORK_TREE", repo)
@@ -126,27 +151,32 @@ fn capture_git_shadow(repo: &Path, git_dir: &Path) -> io::Result<String> {
             String::from_utf8_lossy(&tree_out.stderr).into_owned(),
         ));
     }
-    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
-    let commit_out = Command::new("git")
+    Ok(String::from_utf8_lossy(&tree_out.stdout).trim().to_string())
+}
+
+fn list_tree_paths(git_dir: &Path, tree_or_commit: &str) -> io::Result<Vec<String>> {
+    let out = Command::new("git")
         .env("GIT_DIR", git_dir)
-        .env("GIT_WORK_TREE", repo)
-        .env("GIT_AUTHOR_NAME", "Harnix Snapshot")
-        .env("GIT_AUTHOR_EMAIL", "snapshot@harnix.local")
-        .env("GIT_COMMITTER_NAME", "Harnix Snapshot")
-        .env("GIT_COMMITTER_EMAIL", "snapshot@harnix.local")
-        .args(["commit-tree", &tree, "-m", "harnix shadow snapshot"])
+        .args(["ls-tree", "-r", "-z", "--name-only", tree_or_commit])
         .output()?;
-    if !commit_out.status.success() {
+    if !out.status.success() {
         return Err(io::Error::other(
-            String::from_utf8_lossy(&commit_out.stderr).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
         ));
     }
-    Ok(String::from_utf8_lossy(&commit_out.stdout)
-        .trim()
-        .to_string())
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect())
 }
 
 fn restore_git_shadow(repo: &Path, git_dir: &Path, commit_id: &str) -> io::Result<()> {
+    let cur_tree = write_git_shadow_tree(repo, git_dir)?;
+    let cur_paths = list_tree_paths(git_dir, &cur_tree)?;
+    let target_paths: HashSet<String> = list_tree_paths(git_dir, commit_id)?.into_iter().collect();
+
     let out = Command::new("git")
         .env("GIT_DIR", git_dir)
         .env("GIT_WORK_TREE", repo)
@@ -157,5 +187,73 @@ fn restore_git_shadow(repo: &Path, git_dir: &Path, commit_id: &str) -> io::Resul
             String::from_utf8_lossy(&out.stderr).into_owned(),
         ));
     }
+
+    for rel in cur_paths {
+        if target_paths.contains(&rel) {
+            continue;
+        }
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains("..")
+            || rel == ".git"
+            || rel.starts_with(".git/")
+        {
+            continue;
+        }
+        let candidate = repo.join(&rel);
+        if !candidate.starts_with(repo) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && !meta.is_dir()
+        {
+            let _ = fs::remove_file(&candidate);
+            let mut parent = candidate.parent();
+            while let Some(dir) = parent {
+                if dir == repo {
+                    break;
+                }
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_removes_post_snapshot_files_and_keeps_excluded() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("hx_snap_{}_{nanos}", std::process::id()));
+        let ws = root.join("ws");
+        let shadow = root.join("shadow");
+        fs::create_dir_all(ws.join(".harnix")).expect("mkdir");
+        fs::write(ws.join("keep.txt"), "v1\n").expect("write keep");
+        fs::write(ws.join(".harnix/mcp.json"), "{}\n").expect("write harnix");
+
+        let mgr = ShadowSnapshotManager::new(ws.clone(), shadow).expect("open shadow");
+        let snap1 = mgr.capture("before").expect("capture");
+
+        // 快照后修改旧文件并新建带子目录的文件
+        fs::write(ws.join("keep.txt"), "v2\n").expect("modify keep");
+        fs::create_dir_all(ws.join("sub")).expect("mkdir sub");
+        fs::write(ws.join("sub/created_later.txt"), "temp\n").expect("write created_later");
+
+        mgr.restore(&snap1.id).expect("restore");
+        assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "v1\n");
+        assert!(!ws.join("sub/created_later.txt").exists());
+        assert!(!ws.join("sub").exists());
+        assert!(ws.join(".harnix/mcp.json").exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

@@ -1,7 +1,7 @@
 //! M1 原生编辑器与轻量/完整工作台界面（基于 `rune` + `harnix-theme` + `harnix-editor` + `harnix-workspace`）。
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -16,11 +16,11 @@ use harnix_protocol::{
     AgentAuditExportReq, AgentAuditVerifyResp, AgentCancelReq, AgentGrantDecisionReq,
     AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq, AgentPatchDecisionReq,
     AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
-    AgentRollbackReq, AgentSessionSummaryProto, AgentSessionTurnReq, AgentStatusResp,
-    ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq, FsWriteReq, GitActionReq,
-    GitCommitSummary, GitDiffResp, GitStatusResp, LspDiagnostic, LspDocSyncReq, LspEnsureResp,
-    LspQueryReq, LspSymbol, PortForwardReq, PortForwardSpec, PtyOpenReq, PtySessionInfo,
-    SearchMatch, SearchReq, SessionEvent,
+    AgentRollbackReq, AgentSessionBranchReq, AgentSessionSearchHitProto, AgentSessionSummaryProto,
+    AgentSessionTurnReq, AgentStatusResp, ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq,
+    FsReadReq, FsWriteReq, GitActionReq, GitCommitSummary, GitDiffResp, GitStatusResp,
+    LspDiagnostic, LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PortForwardReq,
+    PortForwardSpec, PtyOpenReq, PtySessionInfo, SearchMatch, SearchReq, SessionEvent,
 };
 use harnix_theme::{Rgba, ThemeKind, ThemeTokens};
 use harnix_workspace::{
@@ -230,6 +230,8 @@ pub struct AgentTimelineEntry {
     pub reasoning: String,
     pub meta: String,
     pub tool_cards: Vec<AgentToolCard>,
+    pub message_index: Option<usize>,
+    pub checkpoint_snapshot_id: Option<String>,
 }
 
 /// 右侧工作抽屉的功能标签页（按 UI 原型组织，保留全部 M2/M3/M4a 能力）。
@@ -362,6 +364,8 @@ pub struct DesktopState {
     pub agent_egress_mode: String,
     pub agent_presets: Vec<AgentProviderPresetProto>,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
+    pub session_search_input: TextEdit,
+    pub session_search_hits: Vec<AgentSessionSearchHitProto>,
     pub agent_active_session_id: String,
     pub agent_prompt_input: TextEdit,
     pub agent_model_input: TextEdit,
@@ -517,6 +521,8 @@ impl DesktopState {
             agent_egress_mode: "cloud_direct".to_string(),
             agent_presets: Vec::new(),
             agent_sessions: Vec::new(),
+            session_search_input: TextEdit::new(""),
+            session_search_hits: Vec::new(),
             agent_active_session_id: String::new(),
             agent_prompt_input: TextEdit::new(""),
             agent_model_input: TextEdit::new("deepseek-chat"),
@@ -530,6 +536,8 @@ impl DesktopState {
                 reasoning: String::new(),
                 meta: "M4b-1 日用版 · 影子快照与高危补丁保护开启".to_string(),
                 tool_cards: Vec::new(),
+                message_index: None,
+                checkpoint_snapshot_id: None,
             }],
             agent_pending_tool_cards: Vec::new(),
             agent_streaming_text: String::new(),
@@ -581,6 +589,7 @@ impl DesktopState {
             || self.agent_api_key_input.focused
             || self.tree_filter_input.focused
             || self.settings_search_input.focused
+            || self.session_search_input.focused
             || self.mcp_draft_name.focused
             || self.mcp_draft_command.focused
             || self.mcp_draft_args.focused
@@ -608,6 +617,7 @@ impl DesktopState {
         self.agent_api_key_input.focused = false;
         self.tree_filter_input.focused = false;
         self.settings_search_input.focused = false;
+        self.session_search_input.focused = false;
         self.mcp_draft_name.focused = false;
         self.mcp_draft_command.focused = false;
         self.mcp_draft_args.focused = false;
@@ -1561,6 +1571,181 @@ impl DesktopState {
         self.status_notice = "正在中止当前任务…".to_string();
     }
 
+    fn trigger_session_search(&mut self) {
+        let q = self.session_search_input.text.trim().to_string();
+        if q.is_empty() {
+            self.session_search_hits.clear();
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_session_search(self.workspace_root_str(), q);
+        }
+    }
+
+    fn trigger_session_compact(&mut self, focus_hint: &str) {
+        if self.agent_active_session_id.trim().is_empty() {
+            self.status_notice = "请先开始或选中一个会话再压缩上下文".to_string();
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_session_compact(
+                self.workspace_root_str(),
+                self.agent_active_session_id.clone(),
+                focus_hint.trim().to_string(),
+            );
+        }
+        self.status_notice = "正在结构化压缩历史对话…".to_string();
+    }
+
+    fn trigger_session_branch(&mut self, target_message_index: usize, action: &str) {
+        if self.agent_active_session_id.trim().is_empty() {
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_session_branch(AgentSessionBranchReq {
+                workspace_root: self.workspace_root_str(),
+                session_id: self.agent_active_session_id.clone(),
+                target_message_index: target_message_index as u32,
+                action: action.to_string(),
+                is_trusted_input: true,
+            });
+        }
+    }
+
+    fn apply_loaded_session_json(&mut self, session_json: &str) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(session_json) else {
+            return;
+        };
+        self.agent_active_session_id = val["session_id"].as_str().unwrap_or_default().to_string();
+        if let Some(m) = val["mode"].as_str() {
+            self.agent_exec_mode = m.to_string();
+        }
+        if let Some(p) = val["provider"].as_str() {
+            self.agent_provider = p.to_string();
+        }
+        if let Some(model) = val["model"].as_str() {
+            self.agent_model = model.to_string();
+            self.agent_model_input = TextEdit::new(model);
+        }
+
+        let mut cp_map: HashMap<usize, Option<String>> = HashMap::new();
+        if let Some(cps) = val["turn_checkpoints"].as_array() {
+            for cp in cps {
+                if let Some(msg_idx) = cp["message_index"].as_u64() {
+                    let snap = cp["pre_edit_snapshot_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    cp_map.insert(msg_idx as usize, snap);
+                }
+            }
+        }
+
+        let compaction_info = val.get("compaction").and_then(|c| {
+            let anchor = c.get("anchor_message_index")?.as_u64()? as usize;
+            let summary = c.get("summary")?.as_str().unwrap_or("").trim().to_string();
+            let mode = c.get("mode")?.as_str().unwrap_or("llm").to_string();
+            (!summary.is_empty()).then_some((anchor, mode, summary))
+        });
+
+        let mut rebuilt = Vec::new();
+        let mut compaction_inserted = false;
+        let mut pending_cards: Vec<AgentToolCard> = Vec::new();
+        if let Some(msgs) = val["messages"].as_array() {
+            for (raw_idx, m) in msgs.iter().enumerate() {
+                if !compaction_inserted
+                    && let Some((anchor, ref c_mode, ref c_summary)) = compaction_info
+                    && raw_idx >= anchor
+                    && anchor > 1
+                {
+                    compaction_inserted = true;
+                    rebuilt.push(AgentTimelineEntry {
+                        role_tag: "system".to_string(),
+                        body: format!("**已结构化压缩早先对话**（方式：{c_mode}）\n\n{c_summary}"),
+                        reasoning: String::new(),
+                        meta: "历史压缩摘要（磁盘保留完整原文）".to_string(),
+                        tool_cards: Vec::new(),
+                        message_index: None,
+                        checkpoint_snapshot_id: None,
+                    });
+                }
+                let role = m["role"].as_str().unwrap_or("");
+                if role == "system" {
+                    continue;
+                }
+                let mut text_parts = Vec::new();
+                let mut reason_parts = Vec::new();
+                if let Some(blocks) = m["content"].as_array() {
+                    for b in blocks {
+                        match b["type"].as_str().unwrap_or("") {
+                            "text" => {
+                                if let Some(t) = b["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                            "reasoning" => {
+                                if let Some(t) = b["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    reason_parts.push(t.to_string());
+                                }
+                            }
+                            "tool_result" => {
+                                let content = b["content"].as_str().unwrap_or_default();
+                                let err_tag = if b["is_error"].as_bool().unwrap_or(false) {
+                                    " [err]"
+                                } else {
+                                    ""
+                                };
+                                pending_cards.push(AgentToolCard {
+                                    title: format!("工具输出{err_tag}"),
+                                    detail: content.to_string(),
+                                    expanded: false,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if role == "user" && !text_parts.is_empty() {
+                    rebuilt.push(AgentTimelineEntry {
+                        role_tag: "user".to_string(),
+                        body: text_parts.join("\n"),
+                        reasoning: String::new(),
+                        meta: format!("{}/{}", self.agent_provider, self.agent_model),
+                        tool_cards: Vec::new(),
+                        message_index: Some(raw_idx),
+                        checkpoint_snapshot_id: cp_map.get(&raw_idx).cloned().flatten(),
+                    });
+                } else if role == "assistant"
+                    && (!text_parts.is_empty()
+                        || !reason_parts.is_empty()
+                        || !pending_cards.is_empty())
+                {
+                    let cards = std::mem::take(&mut pending_cards);
+                    rebuilt.push(AgentTimelineEntry {
+                        role_tag: self.agent_role.clone(),
+                        body: text_parts.join("\n"),
+                        reasoning: reason_parts.join("\n"),
+                        meta: format!(
+                            "{} · {}/{}",
+                            self.agent_exec_mode, self.agent_provider, self.agent_model
+                        ),
+                        tool_cards: cards,
+                        message_index: None,
+                        checkpoint_snapshot_id: None,
+                    });
+                }
+            }
+        }
+        self.agent_timeline = rebuilt;
+        self.agent_streaming_text.clear();
+        self.agent_streaming_reasoning.clear();
+        self.agent_pending_tool_cards.clear();
+    }
+
     fn try_handle_slash_command(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
         if !trimmed.starts_with('/') {
@@ -1625,12 +1810,17 @@ impl DesktopState {
             "/mcp" => {
                 self.open_settings(SettingsSection::Extensions);
             }
+            "/compact" => {
+                let hint = trimmed.strip_prefix("/compact").unwrap_or("").trim();
+                self.trigger_session_compact(hint);
+            }
             "/help" => {
                 self.agent_timeline.push(AgentTimelineEntry {
                     role_tag: "system".to_string(),
                     body: concat!(
                         "可用斜杠命令与引用语法：\n",
                         "- `/clear` 或 `/new`：新建空白会话\n",
+                        "- `/compact [重点]`：手动结构化压缩早期历史对话\n",
                         "- `/mode [advisor|execute]`：切换顾问 / 执行模式\n",
                         "- `/role <implementer|designer|diagnoser|fixer|reviewer>`：切换角色\n",
                         "- `/diff`：打开右侧待审补丁与 Diff 视图\n",
@@ -1642,6 +1832,8 @@ impl DesktopState {
                     reasoning: String::new(),
                     meta: "本地命令帮助".to_string(),
                     tool_cards: Vec::new(),
+                    message_index: None,
+                    checkpoint_snapshot_id: None,
                 });
             }
             other => {
@@ -1676,6 +1868,8 @@ impl DesktopState {
                 self.agent_exec_mode, self.agent_role, self.agent_provider, self.agent_model
             ),
             tool_cards: Vec::new(),
+            message_index: None,
+            checkpoint_snapshot_id: None,
         });
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
@@ -1983,6 +2177,27 @@ impl DesktopState {
                         });
                         self.trigger_git_status();
                     }
+                    "context_compacted" => {
+                        let summary = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            .ok()
+                            .and_then(|v| v["summary"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let body = if summary.is_empty() {
+                            ev.delta.clone()
+                        } else {
+                            format!("{}\n\n{summary}", ev.delta)
+                        };
+                        self.agent_timeline.push(AgentTimelineEntry {
+                            role_tag: "system".to_string(),
+                            body,
+                            reasoning: String::new(),
+                            meta: "上下文两阶段压缩".to_string(),
+                            tool_cards: Vec::new(),
+                            message_index: None,
+                            checkpoint_snapshot_id: None,
+                        });
+                        self.status_notice = ev.delta;
+                    }
                     "task_completed" | "task_failed" | "task_cancelled" => {
                         let was_running = self.agent_running;
                         self.agent_running = false;
@@ -2012,9 +2227,19 @@ impl DesktopState {
                                     self.agent_exec_mode, self.agent_provider, self.agent_model
                                 ),
                                 tool_cards,
+                                message_index: None,
+                                checkpoint_snapshot_id: None,
                             });
                         }
                         self.trigger_agent_refresh();
+                        if !self.agent_active_session_id.is_empty()
+                            && let Some(client) = &self.client
+                        {
+                            client.request_agent_session_get(
+                                self.workspace_root_str(),
+                                self.agent_active_session_id.clone(),
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -2048,6 +2273,8 @@ impl DesktopState {
                         resp.loaded_instructions.len()
                     ),
                     tool_cards,
+                    message_index: None,
+                    checkpoint_snapshot_id: None,
                 });
                 self.trigger_agent_refresh();
             }
@@ -2059,97 +2286,8 @@ impl DesktopState {
                     self.status_notice = resp.message;
                     return;
                 }
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp.session_json) {
-                    self.agent_active_session_id =
-                        val["session_id"].as_str().unwrap_or_default().to_string();
-                    if let Some(m) = val["mode"].as_str() {
-                        self.agent_exec_mode = m.to_string();
-                    }
-                    if let Some(p) = val["provider"].as_str() {
-                        self.agent_provider = p.to_string();
-                    }
-                    if let Some(model) = val["model"].as_str() {
-                        self.agent_model = model.to_string();
-                        self.agent_model_input = TextEdit::new(model);
-                    }
-                    let mut rebuilt = Vec::new();
-                    let mut pending_cards: Vec<AgentToolCard> = Vec::new();
-                    if let Some(msgs) = val["messages"].as_array() {
-                        for m in msgs {
-                            let role = m["role"].as_str().unwrap_or("");
-                            if role == "system" {
-                                continue;
-                            }
-                            let mut text_parts = Vec::new();
-                            let mut reason_parts = Vec::new();
-                            if let Some(blocks) = m["content"].as_array() {
-                                for b in blocks {
-                                    match b["type"].as_str().unwrap_or("") {
-                                        "text" => {
-                                            if let Some(t) = b["text"].as_str()
-                                                && !t.is_empty()
-                                            {
-                                                text_parts.push(t.to_string());
-                                            }
-                                        }
-                                        "reasoning" => {
-                                            if let Some(t) = b["text"].as_str()
-                                                && !t.is_empty()
-                                            {
-                                                reason_parts.push(t.to_string());
-                                            }
-                                        }
-                                        "tool_result" => {
-                                            let content = b["content"].as_str().unwrap_or_default();
-                                            let err_tag =
-                                                if b["is_error"].as_bool().unwrap_or(false) {
-                                                    " [err]"
-                                                } else {
-                                                    ""
-                                                };
-                                            pending_cards.push(AgentToolCard {
-                                                title: format!("工具输出{err_tag}"),
-                                                detail: content.to_string(),
-                                                expanded: false,
-                                            });
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            if role == "user" && !text_parts.is_empty() {
-                                rebuilt.push(AgentTimelineEntry {
-                                    role_tag: "user".to_string(),
-                                    body: text_parts.join("\n"),
-                                    reasoning: String::new(),
-                                    meta: format!("{}/{}", self.agent_provider, self.agent_model),
-                                    tool_cards: Vec::new(),
-                                });
-                            } else if role == "assistant"
-                                && (!text_parts.is_empty()
-                                    || !reason_parts.is_empty()
-                                    || !pending_cards.is_empty())
-                            {
-                                let cards = std::mem::take(&mut pending_cards);
-                                rebuilt.push(AgentTimelineEntry {
-                                    role_tag: self.agent_role.clone(),
-                                    body: text_parts.join("\n"),
-                                    reasoning: reason_parts.join("\n"),
-                                    meta: format!(
-                                        "{} · {}/{}",
-                                        self.agent_exec_mode, self.agent_provider, self.agent_model
-                                    ),
-                                    tool_cards: cards,
-                                });
-                            }
-                        }
-                    }
-                    self.agent_timeline = rebuilt;
-                    self.agent_streaming_text.clear();
-                    self.agent_streaming_reasoning.clear();
-                    self.agent_pending_tool_cards.clear();
-                    self.status_notice = format!("已恢复会话 {}", self.agent_active_session_id);
-                }
+                self.apply_loaded_session_json(&resp.session_json);
+                self.status_notice = format!("已恢复会话 {}", self.agent_active_session_id);
             }
             ClientEvent::AgentSessionTurnStarted(resp) => {
                 if resp.ok {
@@ -2207,6 +2345,40 @@ impl DesktopState {
             ClientEvent::AgentMcpDeleted(resp) => {
                 self.status_notice = resp.message;
                 self.trigger_agent_mcp_list();
+            }
+            ClientEvent::AgentSessionCompacted(resp) => {
+                self.status_notice = if resp.ok {
+                    format!(
+                        "会话已压缩（{}，收回 {} 字符）",
+                        resp.mode, resp.saved_chars
+                    )
+                } else {
+                    resp.message
+                };
+                if resp.ok
+                    && !resp.session_id.is_empty()
+                    && let Some(client) = &self.client
+                {
+                    client.request_agent_session_get(self.workspace_root_str(), resp.session_id);
+                }
+            }
+            ClientEvent::AgentSessionSearchResult(resp) => {
+                self.session_search_hits = resp.hits;
+                if !resp.ok && !resp.message.is_empty() {
+                    self.status_notice = resp.message;
+                }
+            }
+            ClientEvent::AgentSessionBranched(resp) => {
+                self.status_notice = resp.message.clone();
+                if resp.ok {
+                    if !resp.session_json.is_empty() {
+                        self.apply_loaded_session_json(&resp.session_json);
+                    }
+                    self.trigger_agent_refresh();
+                    if !resp.restored_snapshot_id.is_empty() {
+                        self.trigger_git_status();
+                    }
+                }
             }
             ClientEvent::AgentCancelled(resp) => {
                 self.agent_running = false;
@@ -2571,6 +2743,46 @@ fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm:
                 .child(text("+ 新建会话").font(style_sm).color(p.fg_secondary)),
         );
 
+    let search_q_active = !s.session_search_input.text.trim().is_empty();
+    let sess_search_bar = row()
+        .key("left-session-search-row")
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            el().key("left-session-search-box")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(8.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.canvas)
+                .border(1.0, p.border_subtle)
+                .center_y()
+                .child(
+                    text_input(&s.session_search_input, style_xs)
+                        .key("left-session-search-input")
+                        .label("检索会话/代码关键词…")
+                        .color(p.fg_primary)
+                        .on_edit(|s: &mut DesktopState| &mut s.session_search_input),
+                ),
+        )
+        .child(
+            el().key("left-session-search-btn")
+                .px(6.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.elevated)
+                .border(1.0, p.border_subtle)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.trigger_session_search();
+                })
+                .child(text("搜").font(style_xs).color(p.fg_primary)),
+        );
+
     let mut sess_col = col()
         .key("agent-sessions-list")
         .w_full()
@@ -2583,7 +2795,57 @@ fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm:
         })
         .gap(2.0);
 
-    if s.agent_sessions.is_empty() {
+    if search_q_active {
+        if s.session_search_hits.is_empty() {
+            sess_col = sess_col.child(
+                el().px(8.0).py(6.0).child(
+                    text("按 Enter 或点「搜」检索全部会话原文")
+                        .font(style_xs)
+                        .color(p.fg_muted),
+                ),
+            );
+        } else {
+            for (idx, hit) in s.session_search_hits.iter().take(30).enumerate() {
+                let is_active = s.agent_active_session_id == hit.session_id;
+                let sid_open = hit.session_id.clone();
+                let title = if hit.title.is_empty() {
+                    hit.session_id.clone()
+                } else {
+                    hit.title.clone()
+                };
+                sess_col = sess_col.child(
+                    col()
+                        .key(format!("sess-hit-{idx}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(2.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if is_active { p.elevated } else { p.panel })
+                        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.select_session(sid_open.clone());
+                        })
+                        .child(
+                            text(title)
+                                .font(style_sm)
+                                .color(if is_active {
+                                    p.fg_primary
+                                } else {
+                                    p.fg_secondary
+                                })
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("[{}] {}", hit.matched_in, hit.matched_snippet))
+                                .font(style_xs)
+                                .color(p.accent)
+                                .truncate(),
+                        ),
+                );
+            }
+        }
+    } else if s.agent_sessions.is_empty() {
         sess_col = sess_col.child(
             el().px(8.0).py(6.0).child(
                 text("暂无历史会话，在右侧发送指令开始")
@@ -2694,6 +2956,7 @@ fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm:
                 .py(4.0)
                 .child(text("会话").font(style_xs).color(p.fg_muted)),
         )
+        .child(sess_search_bar)
         .child(sess_col)
         .child(rail_footer)
 }
@@ -4467,19 +4730,83 @@ fn build_center_agent(
     for (idx, item) in s.agent_timeline.iter().enumerate() {
         let is_user = item.role_tag == "user";
         if is_user {
-            let bubble = row()
+            let mut bubble_col = col()
                 .key(format!("agent-msg-{idx}"))
                 .w_full()
-                .child(el().grow(1.0))
+                .gap(4.0)
                 .child(
-                    col()
-                        .px(13.0)
-                        .py(9.0)
-                        .radius(p.tokens.layout.radius_md)
-                        .fill(p.elevated)
-                        .child(text(item.body.clone()).font(style_base).color(p.fg_primary)),
+                    row().w_full().child(el().grow(1.0)).child(
+                        col()
+                            .px(13.0)
+                            .py(9.0)
+                            .radius(p.tokens.layout.radius_md)
+                            .fill(p.elevated)
+                            .child(text(item.body.clone()).font(style_base).color(p.fg_primary)),
+                    ),
                 );
-            timeline = timeline.child(bubble);
+            if let Some(msg_idx) = item.message_index
+                && !s.agent_active_session_id.is_empty()
+            {
+                let mut action_row = row().w_full().gap(6.0).child(el().grow(1.0));
+                action_row = action_row
+                    .child(
+                        el().key(format!("msg-fork-{idx}"))
+                            .px(7.0)
+                            .py(2.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.panel)
+                            .border(1.0, p.border_subtle)
+                            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                s.blur_text_inputs(Some(tx));
+                                s.trigger_session_branch(msg_idx, "fork");
+                            })
+                            .child(text("分叉").font(style_xs).color(p.fg_secondary)),
+                    )
+                    .child(
+                        el().key(format!("msg-rewind-chat-{idx}"))
+                            .px(7.0)
+                            .py(2.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.panel)
+                            .border(1.0, p.border_subtle)
+                            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                s.blur_text_inputs(Some(tx));
+                                s.trigger_session_branch(msg_idx, "rewind_conversation");
+                            })
+                            .child(text("仅回退对话").font(style_xs).color(p.fg_secondary)),
+                    );
+                if item.checkpoint_snapshot_id.is_some() {
+                    action_row = action_row
+                        .child(
+                            el().key(format!("msg-restore-code-{idx}"))
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.panel)
+                                .border(1.0, p.border_subtle)
+                                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                    s.blur_text_inputs(Some(tx));
+                                    s.trigger_session_branch(msg_idx, "restore_code_only");
+                                })
+                                .child(text("仅恢复代码").font(style_xs).color(p.advisor)),
+                        )
+                        .child(
+                            el().key(format!("msg-rewind-both-{idx}"))
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.panel)
+                                .border(1.0, p.border_subtle)
+                                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                    s.blur_text_inputs(Some(tx));
+                                    s.trigger_session_branch(msg_idx, "rewind_both");
+                                })
+                                .child(text("回退并恢复文件").font(style_xs).color(p.danger)),
+                        );
+                }
+                bubble_col = bubble_col.child(action_row);
+            }
+            timeline = timeline.child(bubble_col);
             continue;
         }
 
@@ -8229,6 +8556,9 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             } else if s.agent_prompt_input.focused {
                 s.trigger_agent_run();
                 return true;
+            } else if s.session_search_input.focused {
+                s.trigger_session_search();
+                return true;
             } else if s.git_commit_input.focused {
                 let msg = s.git_commit_input.text.clone();
                 let act = if s.git_signoff {
@@ -8577,6 +8907,7 @@ fn slash_command_suggestions(input: &str) -> Vec<(&'static str, &'static str)> {
     const COMMANDS: &[(&str, &str)] = &[
         ("/clear", "新建空白会话"),
         ("/new", "新建空白会话"),
+        ("/compact", "压缩早先对话"),
         ("/mode", "切换顾问/执行模式"),
         ("/role", "切换角色"),
         ("/diff", "打开待审 Diff"),
@@ -8887,6 +9218,8 @@ mod tests {
             reasoning: String::new(),
             meta: String::new(),
             tool_cards: Vec::new(),
+            message_index: Some(1),
+            checkpoint_snapshot_id: Some("snap-0001".to_string()),
         });
         rt.state.agent_timeline.push(AgentTimelineEntry {
             role_tag: "implementer".to_string(),
@@ -8898,14 +9231,19 @@ mod tests {
                 detail: "--- a/src/lib.rs\n+++ b/src/lib.rs".to_string(),
                 expanded: true,
             }],
+            message_index: None,
+            checkpoint_snapshot_id: None,
         });
         rt.state
             .toggle_tool_card(rt.state.agent_timeline.len() - 1, 0);
         rt.frame(1.0 / 60.0);
 
-        // 验证 M4b-2b `/` 斜杠命令调度与 `@` 工作区文件补全候选
+        // 验证 M4b-2b `/` 斜杠命令调度（含 `/compact`）与 `@` 工作区文件补全候选
         let slash_hits = slash_command_suggestions("/mo");
         assert_eq!(slash_hits, vec![("/mode", "切换顾问/执行模式")]);
+        let compact_hits = slash_command_suggestions("/com");
+        assert_eq!(compact_hits, vec![("/compact", "压缩早先对话")]);
+        assert!(rt.state.try_handle_slash_command("/compact 保留报错"));
         assert!(rt.state.try_handle_slash_command("/mode execute"));
         assert_eq!(rt.state.agent_exec_mode, "execute");
         assert!(rt.state.try_handle_slash_command("/role reviewer"));
@@ -8917,8 +9255,26 @@ mod tests {
             rt.state
                 .agent_timeline
                 .last()
-                .is_some_and(|e| e.body.contains("/clear"))
+                .is_some_and(|e| e.body.contains("/compact"))
         );
+
+        // 验证 M4b-2c 会话检索命中渲染与节点四动作按钮渲染
+        rt.state.agent_active_session_id = "sess-ui-test".to_string();
+        rt.state.session_search_input = TextEdit::new("ALFA");
+        rt.state.session_search_hits = vec![AgentSessionSearchHitProto {
+            session_id: "sess-ui-test".to_string(),
+            title: "测试检索会话".to_string(),
+            mode: "execute".to_string(),
+            role: "implementer".to_string(),
+            provider: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            status: "completed".to_string(),
+            message_count: 2,
+            updated_ms: 100,
+            matched_snippet: "…ALFA…".to_string(),
+            matched_in: "content".to_string(),
+        }];
+        rt.frame(1.0 / 60.0);
 
         let tree_root = std::env::temp_dir().join(format!("hx_at_tree_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tree_root);

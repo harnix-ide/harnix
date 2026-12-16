@@ -16,15 +16,17 @@ use harnix_protocol::{
     AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp,
     AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp,
     AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp,
-    AgentRunReq, AgentRunResp, AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq,
-    AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp, AgentSessionTurnReq,
-    AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, AgentStreamEvent, ConfigInspectReq,
-    ConfigInspectResp, ControlEnvelope, EndpointKind, EventPollReq, EventPollResp, FsEntry,
-    FsListReq, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp,
-    GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq,
-    LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream,
-    PingReq, PortForwardReq, PortForwardResp, PtyFrame, PtyKillReq, PtyListReq, PtyListResp,
-    PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp,
+    AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,
+    AgentSessionCompactReq, AgentSessionCompactResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
+    AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
+    AgentSessionSearchReq, AgentSessionSearchResp, AgentSessionTurnReq, AgentSessionTurnResp,
+    AgentStatusReq, AgentStatusResp, AgentStreamEvent, ConfigInspectReq, ConfigInspectResp,
+    ControlEnvelope, EndpointKind, EventPollReq, EventPollResp, FsEntry, FsListReq, FsReadReq,
+    FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp,
+    GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp,
+    LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream, PingReq,
+    PortForwardReq, PortForwardResp, PtyFrame, PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq,
+    PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp,
     ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir, pty_frame,
     read_frame, read_runtime_info, write_frame,
 };
@@ -170,6 +172,9 @@ pub enum ClientEvent {
     AgentMcpUpserted(AgentMcpUpsertResp),
     AgentMcpTrusted(AgentMcpTrustResp),
     AgentMcpDeleted(AgentMcpDeleteResp),
+    AgentSessionCompacted(AgentSessionCompactResp),
+    AgentSessionSearchResult(AgentSessionSearchResp),
+    AgentSessionBranched(AgentSessionBranchResp),
     BackendError(String),
 }
 
@@ -226,6 +231,9 @@ enum ClientCommand {
     AgentMcpUpsert(AgentMcpUpsertReq),
     AgentMcpTrust(AgentMcpTrustReq),
     AgentMcpDelete(AgentMcpDeleteReq),
+    AgentSessionCompact(AgentSessionCompactReq),
+    AgentSessionSearch(AgentSessionSearchReq),
+    AgentSessionBranch(AgentSessionBranchReq),
     SftpList {
         target: RemoteTarget,
         remote_dir: String,
@@ -566,6 +574,34 @@ impl DaemonClientHandle {
                 scope,
                 name,
             }));
+    }
+
+    pub fn request_agent_session_compact(
+        &self,
+        workspace_root: String,
+        session_id: String,
+        focus_hint: String,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentSessionCompact(AgentSessionCompactReq {
+                workspace_root,
+                session_id,
+                focus_hint,
+            }));
+    }
+
+    pub fn request_agent_session_search(&self, workspace_root: String, query: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentSessionSearch(AgentSessionSearchReq {
+                workspace_root,
+                query,
+            }));
+    }
+
+    pub fn request_agent_session_branch(&self, req: AgentSessionBranchReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentSessionBranch(req));
     }
 
     pub fn request_sftp_list(&self, target: RemoteTarget, remote_dir: String) {
@@ -1808,6 +1844,57 @@ async fn dispatch_connected_command(
                     let _ = ev_tx.send(ClientEvent::AgentMcpDeleted(r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpDelete", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSessionCompact(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSessionCompactReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSessionCompactResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionCompacted(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionCompact", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSessionSearch(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSessionSearchReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSessionSearchResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionSearchResult(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionSearch", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSessionBranch(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSessionBranchReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSessionBranchResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionBranched(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionBranch", other),
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }

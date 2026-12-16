@@ -1609,12 +1609,110 @@ pub struct AgentMcpDeleteResp {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionCompactReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+    #[prost(string, tag = "3")]
+    pub focus_hint: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionCompactResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+    #[prost(string, tag = "3")]
+    pub mode: String,
+    #[prost(uint64, tag = "4")]
+    pub saved_chars: u64,
+    #[prost(string, tag = "5")]
+    pub summary: String,
+    #[prost(string, tag = "6")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionSearchReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub query: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionSearchHitProto {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    #[prost(string, tag = "2")]
+    pub title: String,
+    #[prost(string, tag = "3")]
+    pub mode: String,
+    #[prost(string, tag = "4")]
+    pub role: String,
+    #[prost(string, tag = "5")]
+    pub provider: String,
+    #[prost(string, tag = "6")]
+    pub model: String,
+    #[prost(string, tag = "7")]
+    pub status: String,
+    #[prost(uint32, tag = "8")]
+    pub message_count: u32,
+    #[prost(uint64, tag = "9")]
+    pub updated_ms: u64,
+    #[prost(string, tag = "10")]
+    pub matched_snippet: String,
+    #[prost(string, tag = "11")]
+    pub matched_in: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionSearchResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(message, repeated, tag = "2")]
+    pub hits: Vec<AgentSessionSearchHitProto>,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionBranchReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+    #[prost(uint32, tag = "3")]
+    pub target_message_index: u32,
+    #[prost(string, tag = "4")]
+    pub action: String,
+    #[prost(bool, tag = "5")]
+    pub is_trusted_input: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentSessionBranchResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+    #[prost(string, tag = "3")]
+    pub restored_snapshot_id: String,
+    #[prost(string, tag = "4")]
+    pub session_json: String,
+    #[prost(string, tag = "5")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct ControlEnvelope {
     #[prost(uint64, tag = "1")]
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -1627,14 +1725,16 @@ pub mod control_envelope {
         AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp, AgentPatchDecisionReq,
         AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp, AgentProviderConfigReq,
         AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
-        AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq, AgentSessionGetResp,
-        AgentSessionListReq, AgentSessionListResp, AgentSessionTurnReq, AgentSessionTurnResp,
-        AgentStatusReq, AgentStatusResp, CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp,
-        EventPollReq, EventPollResp, FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq,
-        FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq,
-        GitStatusResp, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq,
-        LspQueryResp, PingReq, PongResp, PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp,
-        PtyListReq, PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
+        AgentSessionBranchReq, AgentSessionBranchResp, AgentSessionCompactReq,
+        AgentSessionCompactResp, AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq,
+        AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp, AgentSessionSearchReq,
+        AgentSessionSearchResp, AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq,
+        AgentStatusResp, CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq,
+        EventPollResp, FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
+        GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp,
+        LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp,
+        PingReq, PongResp, PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq,
+        PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -1783,6 +1883,18 @@ pub mod control_envelope {
         AgentMcpDeleteReq(AgentMcpDeleteReq),
         #[prost(message, tag = "85")]
         AgentMcpDeleteResp(AgentMcpDeleteResp),
+        #[prost(message, tag = "86")]
+        AgentSessionCompactReq(AgentSessionCompactReq),
+        #[prost(message, tag = "87")]
+        AgentSessionCompactResp(AgentSessionCompactResp),
+        #[prost(message, tag = "88")]
+        AgentSessionSearchReq(AgentSessionSearchReq),
+        #[prost(message, tag = "89")]
+        AgentSessionSearchResp(AgentSessionSearchResp),
+        #[prost(message, tag = "90")]
+        AgentSessionBranchReq(AgentSessionBranchReq),
+        #[prost(message, tag = "91")]
+        AgentSessionBranchResp(AgentSessionBranchResp),
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use harnix_agent::crypto::sha256_hex;
 use harnix_agent::{
     AgentLspBridge, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, BoxFuture, DataEgressMode,
-    DegradePolicy, McpServerConfig, McpServerSnapshot,
+    DegradePolicy, McpServerConfig, McpServerSnapshot, SessionBranchAction,
 };
 use harnix_protocol::{
     AgentActiveGrant, AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq,
@@ -990,6 +990,147 @@ impl AgentManager {
             }
             Err(err) => Ok(harnix_protocol::AgentMcpDeleteResp {
                 ok: false,
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_session_compact(
+        &self,
+        req: &harnix_protocol::AgentSessionCompactReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentSessionCompactResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let hint = (!req.focus_hint.trim().is_empty()).then_some(req.focus_hint.as_str());
+        match rt.compact_session(&req.session_id, hint).await {
+            Ok((_sess, state)) => {
+                events.record(
+                    "agent_session_compact",
+                    &req.workspace_root,
+                    format!(
+                        "压缩会话 {} (mode={}, saved={}B)",
+                        req.session_id, state.mode, state.saved_chars
+                    ),
+                );
+                Ok(harnix_protocol::AgentSessionCompactResp {
+                    ok: true,
+                    session_id: req.session_id.clone(),
+                    mode: state.mode,
+                    saved_chars: state.saved_chars as u64,
+                    summary: state.summary,
+                    message: "已完成结构化压缩".to_string(),
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentSessionCompactResp {
+                ok: false,
+                session_id: req.session_id.clone(),
+                mode: String::new(),
+                saved_chars: 0,
+                summary: String::new(),
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_session_search(
+        &self,
+        req: &harnix_protocol::AgentSessionSearchReq,
+    ) -> Result<harnix_protocol::AgentSessionSearchResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt.search_sessions(&req.query) {
+            Ok(hits) => {
+                let proto_hits = hits
+                    .into_iter()
+                    .map(|h| harnix_protocol::AgentSessionSearchHitProto {
+                        session_id: h.session_id,
+                        title: h.title,
+                        mode: h.mode.as_str().to_string(),
+                        role: h.role,
+                        provider: h.provider,
+                        model: h.model,
+                        status: h.status,
+                        message_count: h.message_count as u32,
+                        updated_ms: h.updated_ms,
+                        matched_snippet: h.matched_snippet,
+                        matched_in: h.matched_in,
+                    })
+                    .collect::<Vec<_>>();
+                Ok(harnix_protocol::AgentSessionSearchResp {
+                    ok: true,
+                    message: format!("共命中 {} 条会话", proto_hits.len()),
+                    hits: proto_hits,
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentSessionSearchResp {
+                ok: false,
+                hits: Vec::new(),
+                message: format!("检索会话失败: {err}"),
+            }),
+        }
+    }
+
+    pub async fn handle_session_branch(
+        &self,
+        req: &harnix_protocol::AgentSessionBranchReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentSessionBranchResp, String> {
+        let Some(action) = SessionBranchAction::parse_str(&req.action) else {
+            return Ok(harnix_protocol::AgentSessionBranchResp {
+                ok: false,
+                session_id: req.session_id.clone(),
+                restored_snapshot_id: String::new(),
+                session_json: String::new(),
+                message: format!("未知会话操作 `{}`", req.action),
+            });
+        };
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt
+            .branch_session(
+                &req.session_id,
+                req.target_message_index as usize,
+                action,
+                req.is_trusted_input,
+            )
+            .await
+        {
+            Ok((sess, restored_snap)) => {
+                let snap_str = restored_snap.unwrap_or_default();
+                let sess_json = serde_json::to_string(&sess).unwrap_or_default();
+                events.record(
+                    "agent_session_branch",
+                    &req.workspace_root,
+                    format!(
+                        "会话 {} 执行 {} -> {} (snap={})",
+                        req.session_id,
+                        action.as_str(),
+                        sess.session_id,
+                        snap_str
+                    ),
+                );
+                Ok(harnix_protocol::AgentSessionBranchResp {
+                    ok: true,
+                    session_id: sess.session_id,
+                    restored_snapshot_id: snap_str,
+                    session_json: sess_json,
+                    message: match action {
+                        SessionBranchAction::Fork => "已从该节点分叉创建新会话".to_string(),
+                        SessionBranchAction::RewindConversation => {
+                            "已将对话回退至该节点".to_string()
+                        }
+                        SessionBranchAction::RestoreCodeOnly => {
+                            "已恢复至该节点写前代码快照（原上下文保留）".to_string()
+                        }
+                        SessionBranchAction::RewindBoth => {
+                            "已同时回退对话与工作区文件快照".to_string()
+                        }
+                    },
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentSessionBranchResp {
+                ok: false,
+                session_id: req.session_id.clone(),
+                restored_snapshot_id: String::new(),
+                session_json: String::new(),
                 message: err,
             }),
         }

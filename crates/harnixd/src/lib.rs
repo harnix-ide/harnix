@@ -626,6 +626,24 @@ async fn dispatch_control_payload(
                 Err(msg) => error_payload("AGENT_MCP_DELETE_FAILED", msg),
             }
         }
+        Some(control_envelope::Payload::AgentSessionCompactReq(req)) => {
+            match st.agent.handle_session_compact(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentSessionCompactResp(resp),
+                Err(msg) => error_payload("AGENT_SESSION_COMPACT_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentSessionSearchReq(req)) => {
+            match st.agent.handle_session_search(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentSessionSearchResp(resp),
+                Err(msg) => error_payload("AGENT_SESSION_SEARCH_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentSessionBranchReq(req)) => {
+            match st.agent.handle_session_branch(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentSessionBranchResp(resp),
+                Err(msg) => error_payload("AGENT_SESSION_BRANCH_FAILED", msg),
+            }
+        }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
     };
     DispatchReply::Send(Box::new(reply))

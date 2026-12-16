@@ -82,6 +82,88 @@ pub struct SessionTurnRequest {
     pub proxy_offline_only: bool,
 }
 
+/// 会话级两阶段无损压缩状态（原始 `messages` 仍完整留存磁盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionState {
+    pub anchor_message_index: usize,
+    pub pruned_before_index: usize,
+    pub summary: String,
+    pub mode: String,
+    pub compacted_at_ms: u64,
+    pub saved_chars: usize,
+}
+
+/// 按轮记录的检查点（绑定用户消息下标与首次写盘前外部快照）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpoint {
+    pub turn_index: usize,
+    pub message_index: usize,
+    pub prompt_preview: String,
+    pub pre_edit_snapshot_id: Option<String>,
+    pub created_ms: u64,
+}
+
+/// 会话检索命中条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub title: String,
+    pub mode: ExecutionMode,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub message_count: usize,
+    pub updated_ms: u64,
+    pub matched_snippet: String,
+    pub matched_in: String,
+}
+
+/// 历史节点分叉与回退动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionBranchAction {
+    Fork,
+    RewindConversation,
+    RestoreCodeOnly,
+    RewindBoth,
+}
+
+impl SessionBranchAction {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fork" => Some(Self::Fork),
+            "rewind_conversation" | "rewind_chat" => Some(Self::RewindConversation),
+            "restore_code" | "restore_code_only" => Some(Self::RestoreCodeOnly),
+            "rewind_both" | "rewind" => Some(Self::RewindBoth),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fork => "fork",
+            Self::RewindConversation => "rewind_conversation",
+            Self::RestoreCodeOnly => "restore_code_only",
+            Self::RewindBoth => "rewind_both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionIndexEntry {
+    pub session_id: String,
+    pub title: String,
+    pub mode: ExecutionMode,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub message_count: usize,
+    pub updated_ms: u64,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+}
+
 /// 持久化多轮会话状态（`<state_dir>/sessions/<session_id>.json`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSession {
@@ -102,6 +184,14 @@ pub struct AgentSession {
     pub error: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
+    #[serde(default)]
+    pub compaction: Option<CompactionState>,
+    #[serde(default)]
+    pub turn_checkpoints: Vec<TurnCheckpoint>,
+    #[serde(default)]
+    pub forked_from: Option<String>,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
 }
 
 /// 左侧栏会话列表摘要条目。
@@ -583,14 +673,65 @@ impl AgentRuntime {
         fs::rename(&tmp, &path)
     }
 
-    pub fn save_session(&self, session: &AgentSession) -> io::Result<()> {
-        let safe_id = session.session_id.replace(['/', '\\', '.'], "_");
-        let path = self.sessions_dir.join(format!("{safe_id}.json"));
-        let bytes = serde_json::to_vec_pretty(session)
+    fn session_index_path(&self) -> PathBuf {
+        self.sessions_dir.join("index.json")
+    }
+
+    fn load_session_index(&self) -> Option<Vec<SessionIndexEntry>> {
+        let raw = fs::read(self.session_index_path()).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn save_session_index(&self, entries: &[SessionIndexEntry]) -> io::Result<()> {
+        let path = self.session_index_path();
+        let bytes = serde_json::to_vec(entries)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, &path)
+    }
+
+    fn rebuild_session_index(&self) -> io::Result<Vec<SessionIndexEntry>> {
+        let mut out = Vec::new();
+        if !self.sessions_dir.is_dir() {
+            return Ok(out);
+        }
+        for entry in fs::read_dir(&self.sessions_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "index.json") {
+                continue;
+            }
+            if path.extension().is_some_and(|e| e == "json")
+                && path.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                && let Ok(sess) = serde_json::from_slice::<AgentSession>(&bytes)
+            {
+                out.push(session_to_index_entry(&sess));
+            }
+        }
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+        let _ = self.save_session_index(&out);
+        Ok(out)
+    }
+
+    pub fn save_session(&self, session: &AgentSession) -> io::Result<()> {
+        let safe_id = session.session_id.replace(['/', '\\', '.'], "_");
+        let path = self.sessions_dir.join(format!("{safe_id}.json"));
+        let bytes = serde_json::to_vec(session)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
+
+        let mut entries = self
+            .load_session_index()
+            .unwrap_or_else(|| self.rebuild_session_index().unwrap_or_default());
+        entries.retain(|e| e.session_id != session.session_id);
+        entries.push(session_to_index_entry(session));
+        entries.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+        let _ = self.save_session_index(&entries);
+        Ok(())
     }
 
     pub fn load_session(&self, session_id: &str) -> io::Result<AgentSession> {
@@ -601,38 +742,25 @@ impl AgentRuntime {
     }
 
     pub fn list_sessions(&self) -> io::Result<Vec<AgentSessionSummary>> {
-        let mut out = Vec::new();
-        if !self.sessions_dir.is_dir() {
-            return Ok(out);
-        }
-        for entry in fs::read_dir(&self.sessions_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "json")
-                && path.is_file()
-                && let Ok(bytes) = fs::read(&path)
-                && let Ok(sess) = serde_json::from_slice::<AgentSession>(&bytes)
-            {
-                let msg_count = sess
-                    .messages
-                    .iter()
-                    .filter(|m| m.role != ChatRole::System)
-                    .count();
-                out.push(AgentSessionSummary {
-                    session_id: sess.session_id,
-                    title: sess.title,
-                    mode: sess.mode,
-                    role: sess.role,
-                    provider: sess.provider,
-                    model: sess.model,
-                    status: sess.status,
-                    message_count: msg_count,
-                    updated_ms: sess.updated_ms,
-                });
-            }
-        }
-        out.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
-        Ok(out)
+        let mut entries = match self.load_session_index() {
+            Some(list) => list,
+            None => self.rebuild_session_index()?,
+        };
+        entries.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+        Ok(entries
+            .into_iter()
+            .map(|e| AgentSessionSummary {
+                session_id: e.session_id,
+                title: e.title,
+                mode: e.mode,
+                role: e.role,
+                provider: e.provider,
+                model: e.model,
+                status: e.status,
+                message_count: e.message_count,
+                updated_ms: e.updated_ms,
+            })
+            .collect())
     }
 
     pub fn delete_session(&self, session_id: &str) -> io::Result<bool> {
@@ -640,9 +768,343 @@ impl AgentRuntime {
         let path = self.sessions_dir.join(format!("{safe_id}.json"));
         if path.is_file() {
             fs::remove_file(path)?;
+            if let Some(mut entries) = self.load_session_index() {
+                entries.retain(|e| e.session_id != session_id);
+                let _ = self.save_session_index(&entries);
+            }
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// 检索工作区历史会话：优先查 `index.json` 标题与触及文件，未命中再倒序扫描原始 `messages`。
+    pub fn search_sessions(&self, query: &str) -> io::Result<Vec<SessionSearchHit>> {
+        let mut entries = match self.load_session_index() {
+            Some(list) => list,
+            None => self.rebuild_session_index()?,
+        };
+        entries.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(entries
+                .into_iter()
+                .take(50)
+                .map(|e| SessionSearchHit {
+                    session_id: e.session_id,
+                    title: e.title.clone(),
+                    mode: e.mode,
+                    role: e.role,
+                    provider: e.provider,
+                    model: e.model,
+                    status: e.status,
+                    message_count: e.message_count,
+                    updated_ms: e.updated_ms,
+                    matched_snippet: e.title,
+                    matched_in: "title".to_string(),
+                })
+                .collect());
+        }
+
+        let q_lower = q.to_ascii_lowercase();
+        let mut hits = Vec::new();
+        for e in entries {
+            if let Some(pos) = e.title.to_ascii_lowercase().find(&q_lower) {
+                hits.push(SessionSearchHit {
+                    session_id: e.session_id,
+                    title: e.title.clone(),
+                    mode: e.mode,
+                    role: e.role,
+                    provider: e.provider,
+                    model: e.model,
+                    status: e.status,
+                    message_count: e.message_count,
+                    updated_ms: e.updated_ms,
+                    matched_snippet: extract_snippet(&e.title, pos, q.len()),
+                    matched_in: "title".to_string(),
+                });
+            } else if let Some(file) = e
+                .touched_files
+                .iter()
+                .find(|f| f.to_ascii_lowercase().contains(&q_lower))
+            {
+                hits.push(SessionSearchHit {
+                    session_id: e.session_id,
+                    title: e.title,
+                    mode: e.mode,
+                    role: e.role,
+                    provider: e.provider,
+                    model: e.model,
+                    status: e.status,
+                    message_count: e.message_count,
+                    updated_ms: e.updated_ms,
+                    matched_snippet: format!("文件: {file}"),
+                    matched_in: "file".to_string(),
+                });
+            } else if let Ok(sess) = self.load_session(&e.session_id)
+                && let Some(snippet) = find_query_in_messages(&sess.messages, &q_lower, q.len())
+            {
+                hits.push(SessionSearchHit {
+                    session_id: e.session_id,
+                    title: e.title,
+                    mode: e.mode,
+                    role: e.role,
+                    provider: e.provider,
+                    model: e.model,
+                    status: e.status,
+                    message_count: e.message_count,
+                    updated_ms: e.updated_ms,
+                    matched_snippet: snippet,
+                    matched_in: "content".to_string(),
+                });
+            }
+            if hits.len() >= 30 {
+                break;
+            }
+        }
+        Ok(hits)
+    }
+
+    /// 手动触发结构化压缩：保留最近对话尾部，对早期消息调模型或走本地确定性兜底摘要。
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        focus_hint: Option<&str>,
+    ) -> Result<(AgentSession, CompactionState), String> {
+        let mut session = self
+            .load_session(session_id)
+            .map_err(|e| format!("读取会话 `{session_id}` 失败: {e}"))?;
+        let cfg = self.config.lock().await.clone();
+
+        let prepared = self.prepare_turn_context(
+            &cfg,
+            &session.role,
+            None,
+            (!session.provider.trim().is_empty()).then_some(session.provider.as_str()),
+            (!session.model.trim().is_empty()).then_some(session.model.as_str()),
+            None,
+            None,
+            None,
+            &[],
+            None,
+        );
+        let context_char_budget =
+            (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
+        let prev_anchor = session
+            .compaction
+            .as_ref()
+            .map_or(0, |c| c.anchor_message_index);
+        let sys_offset = usize::from(
+            session
+                .messages
+                .first()
+                .is_some_and(|m| m.role == ChatRole::System),
+        );
+        let slice_start = prev_anchor.max(sys_offset);
+
+        let mut tail_start =
+            find_safe_tail_start(&session.messages, 4, (context_char_budget / 4).max(1024));
+        if tail_start <= slice_start {
+            tail_start =
+                find_safe_tail_start(&session.messages, 1, (context_char_budget / 4).max(1024));
+        }
+        if tail_start <= slice_start {
+            return Err("当前对话轮次较短，尚无需压缩上下文".to_string());
+        }
+
+        let mut resilient = ResilientProvider::new(prepared.provider_cfg);
+        let prev_summary = session
+            .compaction
+            .as_ref()
+            .map(|c| c.summary.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let saved_chars = estimate_messages_chars(&session.messages[slice_start..tail_start]);
+
+        let (summary, mode) = summarize_slice_or_fallback(
+            &mut resilient,
+            &session.messages[slice_start..tail_start],
+            &session.touched_files,
+            prev_summary,
+            focus_hint,
+        )
+        .await;
+
+        let state = CompactionState {
+            anchor_message_index: tail_start,
+            pruned_before_index: tail_start,
+            summary,
+            mode: mode.to_string(),
+            compacted_at_ms: now_unix_ms(),
+            saved_chars,
+        };
+        session.compaction = Some(state.clone());
+        session.updated_ms = now_unix_ms();
+        self.save_session(&session)
+            .map_err(|e| format!("保存压缩后会话失败: {e}"))?;
+
+        let _ = self.audit.lock().await.append(
+            "context_compacted",
+            &session.session_id,
+            json!({
+                "session_id": session.session_id,
+                "mode": state.mode,
+                "anchor_message_index": state.anchor_message_index,
+                "saved_chars": state.saved_chars,
+            }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        self.emit_event(
+            &session.session_id,
+            "context_compacted",
+            &format!(
+                "已结构化压缩历史对话（方式: {}，收回约 {} 字符）",
+                state.mode, state.saved_chars
+            ),
+            &json!({
+                "session_id": session.session_id,
+                "mode": state.mode,
+                "anchor_message_index": state.anchor_message_index,
+                "saved_chars": state.saved_chars,
+                "summary": state.summary,
+            }),
+        );
+        Ok((session, state))
+    }
+
+    /// 对指定历史用户消息节点执行分叉（Fork）或回退（仅回退对话 / 仅恢复代码 / 对话与代码一起回退）。
+    pub async fn branch_session(
+        &self,
+        session_id: &str,
+        target_message_index: usize,
+        action: SessionBranchAction,
+        is_trusted_input: bool,
+    ) -> Result<(AgentSession, Option<String>), String> {
+        let mut session = self
+            .load_session(session_id)
+            .map_err(|e| format!("读取会话 `{session_id}` 失败: {e}"))?;
+        if target_message_index >= session.messages.len() {
+            return Err(format!(
+                "目标消息下标 {target_message_index} 超出当前会话长度 {}",
+                session.messages.len()
+            ));
+        }
+        if session.messages[target_message_index].role != ChatRole::User {
+            return Err("只能从用户消息节点执行分叉或回退".to_string());
+        }
+
+        let now = now_unix_ms();
+        match action {
+            SessionBranchAction::Fork => {
+                let mut end_exclusive = target_message_index + 1;
+                while end_exclusive < session.messages.len() {
+                    if session.messages[end_exclusive].role == ChatRole::User {
+                        break;
+                    }
+                    end_exclusive += 1;
+                }
+                let mut forked = session.clone();
+                forked.session_id = format!("sess-fork-{now}");
+                if !forked.title.starts_with("[分支]") {
+                    forked.title = format!("[分支] {}", forked.title);
+                }
+                forked.forked_from = Some(session.session_id);
+                // 避免 OpenCode #31032 双重计费：分叉会话自身用量从 0 重新累计
+                forked.total_input_tokens = 0;
+                forked.total_output_tokens = 0;
+                forked.messages.truncate(end_exclusive);
+                forked
+                    .turn_checkpoints
+                    .retain(|cp| cp.message_index < forked.messages.len());
+                if let Some(comp) = forked.compaction.as_mut() {
+                    if comp.anchor_message_index >= forked.messages.len() {
+                        forked.compaction = None;
+                    } else if comp.pruned_before_index > forked.messages.len() {
+                        comp.pruned_before_index = forked.messages.len();
+                    }
+                }
+                forked.status = "completed".to_string();
+                forked.error = None;
+                forked.created_ms = now;
+                forked.updated_ms = now;
+                self.save_session(&forked)
+                    .map_err(|e| format!("保存分叉会话失败: {e}"))?;
+
+                let _ = self.audit.lock().await.append(
+                    "session_forked",
+                    &forked.session_id,
+                    json!({
+                        "source_session_id": forked.forked_from,
+                        "forked_session_id": forked.session_id,
+                        "target_message_index": target_message_index,
+                    }),
+                );
+                let _ = self.audit.lock().await.flush_checkpoint();
+                Ok((forked, None))
+            }
+            SessionBranchAction::RewindConversation => {
+                rewind_session_messages(&mut session, target_message_index, now);
+                self.save_session(&session)
+                    .map_err(|e| format!("保存回退会话失败: {e}"))?;
+                let _ = self.audit.lock().await.append(
+                    "session_rewound",
+                    &session.session_id,
+                    json!({
+                        "session_id": session.session_id,
+                        "action": action.as_str(),
+                        "target_message_index": target_message_index,
+                    }),
+                );
+                let _ = self.audit.lock().await.flush_checkpoint();
+                Ok((session, None))
+            }
+            SessionBranchAction::RestoreCodeOnly | SessionBranchAction::RewindBoth => {
+                if !is_trusted_input {
+                    return Err(
+                        "安全拦截：恢复代码快照必须由真实人工界面点击触发（is_trusted_input=true）"
+                            .to_string(),
+                    );
+                }
+                let snap_id = session
+                    .turn_checkpoints
+                    .iter()
+                    .find(|cp| cp.message_index == target_message_index)
+                    .and_then(|cp| cp.pre_edit_snapshot_id.clone())
+                    .ok_or_else(|| {
+                        "该节点尚未记录写前代码快照，请改用「仅回退对话」".to_string()
+                    })?;
+
+                // 回退磁盘前先自动拍一份保底快照，允许随时撤回误操作
+                let safety = self
+                    .snapshots
+                    .capture(&format!("pre-rewind-{now}"))
+                    .map_err(|e| format!("回退前创建保底快照失败: {e}"))?;
+                self.snapshots
+                    .restore(&snap_id)
+                    .map_err(|e| format!("恢复外部快照 `{snap_id}` 失败: {e}"))?;
+                session.snapshot_ids.push(safety.id.clone());
+
+                if action == SessionBranchAction::RewindBoth {
+                    rewind_session_messages(&mut session, target_message_index, now);
+                } else {
+                    session.updated_ms = now;
+                }
+                self.save_session(&session)
+                    .map_err(|e| format!("保存回退会话失败: {e}"))?;
+                let _ = self.audit.lock().await.append(
+                    "session_rewound",
+                    &session.session_id,
+                    json!({
+                        "session_id": session.session_id,
+                        "action": action.as_str(),
+                        "target_message_index": target_message_index,
+                        "restored_snapshot_id": snap_id,
+                        "pre_rewind_snapshot_id": safety.id,
+                    }),
+                );
+                let _ = self.audit.lock().await.flush_checkpoint();
+                Ok((session, Some(snap_id)))
+            }
+        }
     }
 
     /// 取消正在执行的任务（同步触发阻塞或模型等待中的协程立刻退出）。
@@ -694,6 +1156,10 @@ impl AgentRuntime {
                         error: None,
                         created_ms: now,
                         updated_ms: now,
+                        compaction: None,
+                        turn_checkpoints: Vec::new(),
+                        forked_from: None,
+                        touched_files: Vec::new(),
                     },
                     true,
                 ),
@@ -717,6 +1183,10 @@ impl AgentRuntime {
                     error: None,
                     created_ms: now,
                     updated_ms: now,
+                    compaction: None,
+                    turn_checkpoints: Vec::new(),
+                    forked_from: None,
+                    touched_files: Vec::new(),
                 },
                 true,
             ),
@@ -764,9 +1234,18 @@ impl AgentRuntime {
         {
             *first = ChatMessage::text(ChatRole::System, prepared.system_prompt.clone());
         }
+        let user_msg_index = session.messages.len();
         session
             .messages
             .push(ChatMessage::text(ChatRole::User, sanitized_prompt.clone()));
+        let turn_index = session.turn_checkpoints.len();
+        session.turn_checkpoints.push(TurnCheckpoint {
+            turn_index,
+            message_index: user_msg_index,
+            prompt_preview: derive_session_title(&req.prompt),
+            pre_edit_snapshot_id: None,
+            created_ms: now,
+        });
         let _ = self.save_session(&session);
 
         let session_id = session.session_id.clone();
@@ -1076,6 +1555,7 @@ impl AgentRuntime {
         let mut resilient = ResilientProvider::new(prepared.provider_cfg.clone());
         let context_char_budget =
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
+        let mut local_compaction = session_opt.as_deref().and_then(|s| s.compaction.clone());
 
         for _step in 0..max_steps {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -1086,17 +1566,33 @@ impl AgentRuntime {
                 return Err("任务已被用户取消".to_string());
             }
 
-            if trim_messages_if_needed(&mut prov.messages, context_char_budget) {
-                let _ = self.audit.lock().await.append(
-                    "context_trimmed",
+            let touched_snapshot: Vec<String> = session_opt
+                .as_deref()
+                .map(|s| s.touched_files.clone())
+                .unwrap_or_default();
+            if self
+                .maybe_compact_before_step(
                     task_id,
-                    json!({ "remaining_messages": prov.messages.len() }),
-                );
+                    session_id,
+                    &prov.messages,
+                    &touched_snapshot,
+                    context_char_budget,
+                    &mut local_compaction,
+                    &mut resilient,
+                )
+                .await
+                && let Some(sess) = session_opt.as_deref_mut()
+            {
+                sess.compaction = local_compaction.clone();
+                sess.updated_ms = now_unix_ms();
+                let _ = self.save_session(sess);
             }
+            let active_messages =
+                build_active_context_messages(&prov.messages, local_compaction.as_ref());
 
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<StreamDelta>();
             let chat_req = ChatRequest {
-                messages: prov.messages.clone(),
+                messages: active_messages,
                 tools: tools.clone(),
                 max_tokens: 4096,
                 temperature: Some(0.1),
@@ -1257,6 +1753,7 @@ impl AgentRuntime {
 
             let mut tool_results = Vec::new();
             for (call_id, tool_name, arguments) in calls {
+                let prev_snap_count = prov.snapshot_ids.len();
                 let rec = self
                     .execute_agent_tool(
                         task_id,
@@ -1286,8 +1783,33 @@ impl AgentRuntime {
                 );
                 if let Some(sess) = session_opt.as_deref_mut() {
                     sess.tool_records.push(rec.clone());
-                    sess.patch_ids = prov.patch_ids.clone();
-                    sess.snapshot_ids = prov.snapshot_ids.clone();
+                    for pid in &prov.patch_ids {
+                        if !sess.patch_ids.contains(pid) {
+                            sess.patch_ids.push(pid.clone());
+                        }
+                    }
+                    for sid in prov.snapshot_ids.iter().skip(prev_snap_count) {
+                        if !sess.snapshot_ids.contains(sid) {
+                            sess.snapshot_ids.push(sid.clone());
+                        }
+                        if let Some(cp) = sess.turn_checkpoints.last_mut()
+                            && cp.pre_edit_snapshot_id.is_none()
+                        {
+                            cp.pre_edit_snapshot_id = Some(sid.clone());
+                        }
+                    }
+                    if !rec.is_error
+                        && matches!(
+                            rec.tool_name.as_str(),
+                            "fs_edit" | "fs_propose_patch" | "fs_delete"
+                        )
+                        && let Some(path_str) = rec.arguments.get("path").and_then(Value::as_str)
+                    {
+                        let rel = path_str.trim().replace('\\', "/");
+                        if !rel.is_empty() && !sess.touched_files.contains(&rel) {
+                            sess.touched_files.push(rel);
+                        }
+                    }
                 }
                 tool_results.push(ContentBlock::ToolResult {
                     tool_call_id: rec.call_id.clone(),
@@ -2732,6 +3254,150 @@ impl AgentRuntime {
         Ok(snap)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_compact_before_step(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        all_messages: &[ChatMessage],
+        touched_files: &[String],
+        context_char_budget: usize,
+        compaction: &mut Option<CompactionState>,
+        resilient: &mut ResilientProvider,
+    ) -> bool {
+        if context_char_budget < 500 || all_messages.len() < 4 {
+            return false;
+        }
+        let mut changed = false;
+        let active = build_active_context_messages(all_messages, compaction.as_ref());
+        let active_chars = estimate_messages_chars(&active);
+
+        // 第一阶段（批处理固化裁剪点，保护 Prompt Cache）：超过 65% 时尝试折叠老旧大工具输出
+        if active_chars > (context_char_budget * 65) / 100 {
+            let tail_start =
+                find_safe_tail_start(all_messages, 4, (context_char_budget / 4).max(1024));
+            let sys_offset = usize::from(
+                all_messages
+                    .first()
+                    .is_some_and(|m| m.role == ChatRole::System),
+            );
+            let prev_anchor = compaction
+                .as_ref()
+                .map_or(sys_offset, |c| c.anchor_message_index);
+            let prev_pruned = compaction
+                .as_ref()
+                .map_or(sys_offset, |c| c.pruned_before_index)
+                .max(prev_anchor);
+            if tail_start > prev_pruned {
+                let reclaimable =
+                    estimate_prunable_tool_chars(&all_messages[prev_pruned..tail_start]);
+                let min_batch = 20_000.min((context_char_budget / 5).max(200));
+                if reclaimable >= min_batch {
+                    let next_state = match compaction.take() {
+                        Some(mut prev) => {
+                            prev.pruned_before_index = tail_start;
+                            prev.saved_chars = prev.saved_chars.saturating_add(reclaimable);
+                            prev.compacted_at_ms = now_unix_ms();
+                            if prev.summary.is_empty() {
+                                prev.mode = "prune_only".to_string();
+                            }
+                            prev
+                        }
+                        None => CompactionState {
+                            anchor_message_index: sys_offset,
+                            pruned_before_index: tail_start,
+                            summary: String::new(),
+                            mode: "prune_only".to_string(),
+                            compacted_at_ms: now_unix_ms(),
+                            saved_chars: reclaimable,
+                        },
+                    };
+                    *compaction = Some(next_state);
+                    changed = true;
+                    let _ = self.audit.lock().await.append(
+                        "context_compacted",
+                        task_id,
+                        json!({
+                            "session_id": session_id.unwrap_or(""),
+                            "mode": "prune_only",
+                            "pruned_before_index": tail_start,
+                            "saved_chars": reclaimable,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // 第二阶段：裁剪后仍超 75%，调用模型生成结构化摘要（失败自动走本地确定性兜底）
+        let active_after = build_active_context_messages(all_messages, compaction.as_ref());
+        let after_chars = estimate_messages_chars(&active_after);
+        if after_chars > (context_char_budget * 75) / 100 {
+            let sys_offset = usize::from(
+                all_messages
+                    .first()
+                    .is_some_and(|m| m.role == ChatRole::System),
+            );
+            let prev_anchor = compaction
+                .as_ref()
+                .map_or(sys_offset, |c| c.anchor_message_index);
+            let mut tail_start =
+                find_safe_tail_start(all_messages, 4, (context_char_budget / 4).max(1024));
+            if tail_start <= prev_anchor {
+                tail_start =
+                    find_safe_tail_start(all_messages, 1, (context_char_budget / 4).max(1024));
+            }
+            if tail_start > prev_anchor {
+                let slice = &all_messages[prev_anchor..tail_start];
+                let prev_summary = compaction
+                    .as_ref()
+                    .map(|c| c.summary.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let saved_chars = estimate_messages_chars(slice);
+                let (summary, mode) = summarize_slice_or_fallback(
+                    resilient,
+                    slice,
+                    touched_files,
+                    prev_summary,
+                    None,
+                )
+                .await;
+                let state = CompactionState {
+                    anchor_message_index: tail_start,
+                    pruned_before_index: tail_start,
+                    summary: summary.clone(),
+                    mode: mode.to_string(),
+                    compacted_at_ms: now_unix_ms(),
+                    saved_chars,
+                };
+                *compaction = Some(state);
+                changed = true;
+                let _ = self.audit.lock().await.append(
+                    "context_compacted",
+                    task_id,
+                    json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "mode": mode,
+                        "anchor_message_index": tail_start,
+                        "saved_chars": saved_chars,
+                    }),
+                );
+                self.emit_event(
+                    task_id,
+                    "context_compacted",
+                    &format!("已自动压缩早期上下文（方式: {mode}，收回约 {saved_chars} 字符）"),
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "mode": mode,
+                        "anchor_message_index": tail_start,
+                        "saved_chars": saved_chars,
+                        "summary": summary,
+                    }),
+                );
+            }
+        }
+        changed
+    }
+
     pub async fn shutdown(&self) {
         self.mcp.shutdown_all().await;
         if let Some(p) = self.proxy.lock().await.take() {
@@ -3307,56 +3973,377 @@ fn build_simple_unified_diff(rel_path: &str, old: &str, new: &str) -> String {
     out
 }
 
-fn trim_messages_if_needed(messages: &mut [ChatMessage], char_budget: usize) -> bool {
-    let total_chars = |msgs: &[ChatMessage]| -> usize {
-        msgs.iter()
-            .map(|m| {
-                m.content
-                    .iter()
-                    .map(|b| match b {
-                        ContentBlock::Text { text } | ContentBlock::Reasoning { text } => {
-                            text.len()
-                        }
-                        ContentBlock::ToolResult { content, .. } => content.len(),
-                        ContentBlock::ToolCall { name, .. } => name.len() + 32,
-                        ContentBlock::ImageRef { .. } => 64,
-                    })
-                    .sum::<usize>()
-            })
-            .sum()
-    };
-
-    if total_chars(messages) <= char_budget {
-        return false;
+fn session_to_index_entry(sess: &AgentSession) -> SessionIndexEntry {
+    let msg_count = sess
+        .messages
+        .iter()
+        .filter(|m| m.role != ChatRole::System)
+        .count();
+    SessionIndexEntry {
+        session_id: sess.session_id.clone(),
+        title: sess.title.clone(),
+        mode: sess.mode,
+        role: sess.role.clone(),
+        provider: sess.provider.clone(),
+        model: sess.model.clone(),
+        status: sess.status.clone(),
+        message_count: msg_count,
+        updated_ms: sess.updated_ms,
+        touched_files: sess.touched_files.clone(),
     }
+}
 
-    let mut trimmed = false;
-    for msg in messages.iter_mut().skip(2) {
-        if total_chars_slice_check(&msg.content) <= 200 {
+fn extract_snippet(text: &str, byte_pos: usize, match_len: usize) -> String {
+    let start = text.floor_char_boundary(byte_pos.saturating_sub(48));
+    let end = text.ceil_char_boundary((byte_pos + match_len + 64).min(text.len()));
+    let slice = text[start..end].replace(['\n', '\r'], " ");
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < text.len() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", slice.trim())
+}
+
+fn find_query_in_messages(
+    messages: &[ChatMessage],
+    query_lower: &str,
+    query_len: usize,
+) -> Option<String> {
+    for msg in messages {
+        if msg.role == ChatRole::System {
             continue;
         }
-        if msg.role == ChatRole::Tool {
-            for b in &mut msg.content {
-                if let ContentBlock::ToolResult { content, .. } = b
-                    && content.len() > 240
-                {
-                    *content = format!("{}...\n[历史工具输出已按预算裁剪]", &content[..200]);
-                    trimmed = true;
-                }
+        for block in &msg.content {
+            let txt = match block {
+                ContentBlock::Text { text } | ContentBlock::Reasoning { text } => text.as_str(),
+                ContentBlock::ToolResult { content, .. } => content.as_str(),
+                ContentBlock::ToolCall { name, .. } => name.as_str(),
+                ContentBlock::ImageRef { .. } => continue,
+            };
+            if let Some(pos) = txt.to_ascii_lowercase().find(query_lower) {
+                return Some(extract_snippet(txt, pos, query_len));
             }
         }
     }
-    trimmed
+    None
 }
 
-fn total_chars_slice_check(blocks: &[ContentBlock]) -> usize {
-    blocks
+fn rewind_session_messages(session: &mut AgentSession, target_message_index: usize, now_ms: u64) {
+    session.messages.truncate(target_message_index);
+    session
+        .turn_checkpoints
+        .retain(|cp| cp.message_index < session.messages.len());
+    if let Some(comp) = session.compaction.as_mut() {
+        if comp.anchor_message_index >= session.messages.len() {
+            session.compaction = None;
+        } else if comp.pruned_before_index > session.messages.len() {
+            comp.pruned_before_index = session.messages.len();
+        }
+    }
+    session.status = "completed".to_string();
+    session.error = None;
+    session.updated_ms = now_ms;
+}
+
+fn estimate_message_chars(msg: &ChatMessage) -> usize {
+    msg.content
         .iter()
         .map(|b| match b {
+            ContentBlock::Text { text } | ContentBlock::Reasoning { text } => text.len(),
             ContentBlock::ToolResult { content, .. } => content.len(),
-            _ => 0,
+            ContentBlock::ToolCall {
+                name, arguments, ..
+            } => name.len() + arguments.to_string().len() + 24,
+            ContentBlock::ImageRef { .. } => 64,
         })
         .sum()
+}
+
+fn estimate_messages_chars(msgs: &[ChatMessage]) -> usize {
+    msgs.iter().map(estimate_message_chars).sum()
+}
+
+fn estimate_prunable_tool_chars(slice: &[ChatMessage]) -> usize {
+    slice
+        .iter()
+        .filter(|m| m.role == ChatRole::Tool)
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } if content.len() > 512 => {
+                Some(content.len().saturating_sub(48))
+            }
+            _ => None,
+        })
+        .sum()
+}
+
+/// 从后往前对齐到 `ChatRole::User` 消息边界，受限于最多 `max_turns` 轮且总字符不超过 `max_tail_chars`（至少保留最近 1 轮）。
+pub fn find_safe_tail_start(
+    messages: &[ChatMessage],
+    max_turns: usize,
+    max_tail_chars: usize,
+) -> usize {
+    let sys_offset = usize::from(messages.first().is_some_and(|m| m.role == ChatRole::System));
+    let user_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .skip(sys_offset)
+        .filter_map(|(idx, m)| (m.role == ChatRole::User).then_some(idx))
+        .collect();
+    let Some(&last_user) = user_positions.last() else {
+        return sys_offset;
+    };
+
+    let mut chosen = last_user;
+    let mut tail_chars = 0usize;
+    for (turns_kept, win_idx) in (0..user_positions.len()).rev().enumerate() {
+        let start = user_positions[win_idx];
+        let end = if win_idx + 1 < user_positions.len() {
+            user_positions[win_idx + 1]
+        } else {
+            messages.len()
+        };
+        let turn_chars = estimate_messages_chars(&messages[start..end]);
+        if turns_kept > 0 && (turns_kept >= max_turns || tail_chars + turn_chars > max_tail_chars) {
+            break;
+        }
+        chosen = start;
+        tail_chars += turn_chars;
+    }
+    chosen
+}
+
+/// 按独立 `CompactionState` 拼装发往模型的活跃上下文，绝不修改磁盘原始 `all_messages`。
+pub fn build_active_context_messages(
+    all_messages: &[ChatMessage],
+    compaction: Option<&CompactionState>,
+) -> Vec<ChatMessage> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    if all_messages
+        .first()
+        .is_some_and(|m| m.role == ChatRole::System)
+    {
+        out.push(all_messages[0].clone());
+        start = 1;
+    }
+
+    if let Some(comp) = compaction {
+        let anchor = comp.anchor_message_index.clamp(start, all_messages.len());
+        if !comp.summary.trim().is_empty() && anchor > start {
+            out.push(ChatMessage::text(
+                ChatRole::User,
+                format!(
+                    "【历史对话摘要（已压缩前 {} 条消息）】\n{}",
+                    anchor - start,
+                    comp.summary
+                ),
+            ));
+            start = anchor;
+        }
+        for (idx, msg) in all_messages.iter().enumerate().skip(start) {
+            if idx < comp.pruned_before_index && msg.role == ChatRole::Tool {
+                let mut cloned = msg.clone();
+                for block in &mut cloned.content {
+                    if let ContentBlock::ToolResult { content, .. } = block
+                        && content.len() > 512
+                    {
+                        *content = format!("[已折叠旧工具输出: {} 字节]", content.len());
+                    }
+                }
+                out.push(cloned);
+            } else {
+                out.push(msg.clone());
+            }
+        }
+    } else {
+        out.extend(all_messages[start..].iter().cloned());
+    }
+    out
+}
+
+/// 模型压缩失败或超时时的本地确定性摘要兜底，保证五段结构不丢失目标、文件与报错线索。
+pub fn build_local_fallback_summary(
+    slice: &[ChatMessage],
+    touched_files: &[String],
+    prev_summary: Option<&str>,
+    focus_hint: Option<&str>,
+) -> String {
+    let mut user_goals = Vec::new();
+    let mut assistant_notes = Vec::new();
+    let mut error_clues = Vec::new();
+
+    for msg in slice {
+        for block in &msg.content {
+            match (msg.role, block) {
+                (ChatRole::User, ContentBlock::Text { text }) => {
+                    let first_line = text.lines().next().unwrap_or("").trim();
+                    if !first_line.is_empty() && user_goals.len() < 5 {
+                        let clipped: String = first_line.chars().take(120).collect();
+                        user_goals.push(clipped);
+                    }
+                }
+                (ChatRole::Assistant, ContentBlock::Text { text }) => {
+                    let first_line = text.lines().next().unwrap_or("").trim();
+                    if !first_line.is_empty() && assistant_notes.len() < 5 {
+                        let clipped: String = first_line.chars().take(120).collect();
+                        assistant_notes.push(clipped);
+                    }
+                }
+                (
+                    ChatRole::Tool,
+                    ContentBlock::ToolResult {
+                        content, is_error, ..
+                    },
+                ) if *is_error && error_clues.len() < 5 => {
+                    let first_line = content.lines().next().unwrap_or("").trim();
+                    if !first_line.is_empty() {
+                        let clipped: String = first_line.chars().take(120).collect();
+                        error_clues.push(clipped);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if let Some(prev) = prev_summary.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("【继承前序摘要】\n{}\n\n", prev.trim()));
+    }
+    if let Some(hint) = focus_hint.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("【用户指定重点】{}\n\n", hint.trim()));
+    }
+    out.push_str(&format!(
+        "1. 当前目标：{}\n",
+        if user_goals.is_empty() {
+            "继续当前会话任务".to_string()
+        } else {
+            user_goals.join("；")
+        }
+    ));
+    out.push_str(&format!(
+        "2. 已改文件与结论：文件 [{}]；结论 [{}]\n",
+        if touched_files.is_empty() {
+            "无直接写盘".to_string()
+        } else {
+            touched_files.join(", ")
+        },
+        if assistant_notes.is_empty() {
+            "见上下文".to_string()
+        } else {
+            assistant_notes.join("；")
+        }
+    ));
+    out.push_str("3. 已定约束与决策：遵守 Harnix 工作区沙箱与审批策略\n");
+    out.push_str(&format!(
+        "4. 未解决报错与线索：{}\n",
+        if error_clues.is_empty() {
+            "暂无未解决报错".to_string()
+        } else {
+            error_clues.join("；")
+        }
+    ));
+    out.push_str("5. 下一步待办：依据最近轮次对话继续执行与验证");
+    out
+}
+
+async fn summarize_slice_or_fallback(
+    resilient: &mut ResilientProvider,
+    slice: &[ChatMessage],
+    touched_files: &[String],
+    prev_summary: Option<&str>,
+    focus_hint: Option<&str>,
+) -> (String, &'static str) {
+    let mut transcript = String::new();
+    if let Some(prev) = prev_summary.filter(|s| !s.trim().is_empty()) {
+        transcript.push_str(&format!("前序摘要：\n{prev}\n\n"));
+    }
+    for msg in slice {
+        let role_name = match msg.role {
+            ChatRole::System => "system",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
+        };
+        for b in &msg.content {
+            let line = match b {
+                ContentBlock::Text { text } => text.chars().take(600).collect::<String>(),
+                ContentBlock::ToolCall {
+                    name, arguments, ..
+                } => {
+                    format!(
+                        "[call {name} {}]",
+                        arguments.to_string().chars().take(160).collect::<String>()
+                    )
+                }
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    format!(
+                        "[result err={is_error} {}]",
+                        content.chars().take(240).collect::<String>()
+                    )
+                }
+                ContentBlock::Reasoning { .. } | ContentBlock::ImageRef { .. } => String::new(),
+            };
+            if !line.trim().is_empty() {
+                transcript.push_str(&format!("{role_name}: {line}\n"));
+            }
+            if transcript.len() > 24_000 {
+                break;
+            }
+        }
+        if transcript.len() > 24_000 {
+            break;
+        }
+    }
+
+    let hint_note = focus_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|h| format!("\n重点保留要求：{h}"))
+        .unwrap_or_default();
+
+    let prompt = format!(
+        "请把以下早期编程对话压缩为简明中文摘要，严格按这 5 项输出（保留具体文件路径、函数名、报错原文和已确认决策，不要臆造）：\n\
+        1. 当前目标\n2. 已改文件与结论\n3. 已定约束与决策\n4. 未解决报错与线索\n5. 下一步待办{hint_note}\n\n\
+        已触及文件：{}\n\n对话片段：\n{transcript}",
+        if touched_files.is_empty() {
+            "暂无".to_string()
+        } else {
+            touched_files.join(", ")
+        }
+    );
+
+    let req = ChatRequest {
+        messages: vec![
+            ChatMessage::text(
+                ChatRole::System,
+                "你是精准的代码会话压缩助手，只输出精炼结构化事实。",
+            ),
+            ChatMessage::text(ChatRole::User, prompt),
+        ],
+        tools: Vec::new(),
+        max_tokens: 1024,
+        temperature: Some(0.0),
+        stream: false,
+    };
+
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        resilient.complete(&req, None),
+    )
+    .await
+    {
+        let txt = resp.text_concat().trim().to_string();
+        if !txt.is_empty() {
+            return (txt, "llm");
+        }
+    }
+
+    (
+        build_local_fallback_summary(slice, touched_files, prev_summary, focus_hint),
+        "local_fallback",
+    )
 }
 
 #[cfg(test)]
@@ -3486,6 +4473,10 @@ mod tests {
                 error: None,
                 created_ms: 100,
                 updated_ms: 200,
+                compaction: None,
+                turn_checkpoints: Vec::new(),
+                forked_from: None,
+                touched_files: Vec::new(),
             };
             runtime.save_session(&session).expect("save session");
             assert_eq!(runtime.list_sessions().expect("list").len(), 1);
@@ -3608,6 +4599,162 @@ mod tests {
             assert!(exec_del.contains("已删除 `src/sample.rs`"));
             assert!(!ws.join("src/sample.rs").exists());
             assert!(!prov.snapshot_ids.is_empty());
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn compaction_search_fork_and_rewind_invariants() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        rt.block_on(async {
+            let root = temp_test_dir("m4b2c");
+            let ws = root.join("ws");
+            let state = root.join("state");
+            fs::create_dir_all(ws.join("src")).expect("mkdir");
+            fs::write(ws.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").expect("write a");
+
+            let runtime = AgentRuntime::open(
+                ws.clone(),
+                state.clone(),
+                state.join("checkpoint.json"),
+                AgentRuntimeConfig::default(),
+            )
+            .expect("open runtime");
+
+            // 拍下第 1 轮与第 2 轮前快照，其中第 2 轮修改 a.rs 并新建 b.rs
+            let snap_turn1 = runtime.snapshots.capture("turn-0").expect("snap0");
+            fs::write(ws.join("src/a.rs"), "pub fn a() -> i32 { 2 }\n").expect("mod a");
+            let snap_turn2 = runtime.snapshots.capture("turn-1").expect("snap1");
+            fs::write(ws.join("src/a.rs"), "pub fn a() -> i32 { 3 }\n").expect("mod a2");
+            fs::write(ws.join("src/b.rs"), "pub fn b() -> i32 { 9 }\n").expect("new b");
+
+            let huge_tool = "X".repeat(2000);
+            let session = AgentSession {
+                session_id: "sess-c".to_string(),
+                title: "重构计算模块".to_string(),
+                workspace_root: ws.display().to_string(),
+                mode: ExecutionMode::Execute,
+                role: "implementer".to_string(),
+                provider: "ollama".to_string(),
+                model: "qwen2.5-coder:7b".to_string(),
+                messages: vec![
+                    ChatMessage::text(ChatRole::System, "SYS"),
+                    ChatMessage::text(ChatRole::User, "第一轮：记住早期密钥词 ALFA_KEY_99"),
+                    ChatMessage::text(ChatRole::Assistant, "已收到"),
+                    ChatMessage::text(ChatRole::User, "第二轮：读取大文件"),
+                    ChatMessage {
+                        role: ChatRole::Tool,
+                        content: vec![ContentBlock::ToolResult {
+                            tool_call_id: "tc1".to_string(),
+                            content: huge_tool,
+                            is_error: false,
+                        }],
+                    },
+                    ChatMessage::text(ChatRole::Assistant, "读完了"),
+                    ChatMessage::text(ChatRole::User, "第三轮：修改 a.rs 并新增 b.rs"),
+                    ChatMessage::text(ChatRole::Assistant, "已完成修改"),
+                ],
+                tool_records: Vec::new(),
+                patch_ids: Vec::new(),
+                snapshot_ids: vec![snap_turn1.id.clone(), snap_turn2.id.clone()],
+                total_input_tokens: 500,
+                total_output_tokens: 200,
+                status: "completed".to_string(),
+                error: None,
+                created_ms: 100,
+                updated_ms: 200,
+                compaction: None,
+                turn_checkpoints: vec![
+                    TurnCheckpoint {
+                        turn_index: 0,
+                        message_index: 1,
+                        prompt_preview: "第一轮".to_string(),
+                        pre_edit_snapshot_id: Some(snap_turn1.id.clone()),
+                        created_ms: 100,
+                    },
+                    TurnCheckpoint {
+                        turn_index: 1,
+                        message_index: 3,
+                        prompt_preview: "第二轮".to_string(),
+                        pre_edit_snapshot_id: None,
+                        created_ms: 150,
+                    },
+                    TurnCheckpoint {
+                        turn_index: 2,
+                        message_index: 6,
+                        prompt_preview: "第三轮".to_string(),
+                        pre_edit_snapshot_id: Some(snap_turn2.id.clone()),
+                        created_ms: 200,
+                    },
+                ],
+                forked_from: None,
+                touched_files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+            };
+            runtime.save_session(&session).expect("save session");
+
+            // 1. 手动压缩：因为无本地 ollama 运行，自动走本地兜底摘要；原始磁盘 messages 保持完整
+            let (compacted, comp_state) = runtime
+                .compact_session("sess-c", Some("关注 ALFA_KEY_99"))
+                .await
+                .expect("compact");
+            assert_eq!(comp_state.mode, "local_fallback");
+            assert!(comp_state.summary.contains("关注 ALFA_KEY_99"));
+            assert_eq!(compacted.messages.len(), 8);
+
+            let active =
+                build_active_context_messages(&compacted.messages, compacted.compaction.as_ref());
+            assert!(active.len() < compacted.messages.len());
+            assert!(matches!(
+                active[1].content.first(),
+                Some(ContentBlock::Text { text }) if text.contains("【历史对话摘要")
+            ));
+
+            // 2. 会话搜索：即使已压缩，仍能命中压缩前早期原文 ALFA_KEY_99
+            let hits = runtime
+                .search_sessions("ALFA_KEY_99")
+                .expect("search sessions");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].matched_in, "content");
+            assert!(hits[0].matched_snippet.contains("ALFA_KEY_99"));
+
+            // 3. 分叉（Fork）：从第 1 轮（index=1）复制新会话，token 归零，原会话不受影响
+            let (forked, _) = runtime
+                .branch_session("sess-c", 1, SessionBranchAction::Fork, true)
+                .await
+                .expect("fork");
+            assert!(forked.title.starts_with("[分支]"));
+            assert_eq!(forked.forked_from.as_deref(), Some("sess-c"));
+            assert_eq!(forked.total_input_tokens, 0);
+            assert_eq!(forked.total_output_tokens, 0);
+            assert_eq!(forked.messages.len(), 3); // System + User1 + Asst1
+            assert!(forked.compaction.is_none());
+
+            // 4. 回退并恢复文件（RewindBoth）到第 3 轮（index=6）前：
+            //    需要 is_trusted_input=true，恢复 a.rs=2，删除之后新建的 b.rs，并创建 pre-rewind 快照
+            let untrusted_err = runtime
+                .branch_session("sess-c", 6, SessionBranchAction::RewindBoth, false)
+                .await
+                .unwrap_err();
+            assert!(untrusted_err.contains("安全拦截"));
+
+            let (rewound, restored_snap) = runtime
+                .branch_session("sess-c", 6, SessionBranchAction::RewindBoth, true)
+                .await
+                .expect("rewind both");
+            assert_eq!(restored_snap.as_deref(), Some(snap_turn2.id.as_str()));
+            assert_eq!(rewound.messages.len(), 6);
+            // 回退到 anchor_message_index=6 之前时，自动失效 compaction
+            assert!(rewound.compaction.is_none());
+            assert_eq!(
+                fs::read_to_string(ws.join("src/a.rs")).unwrap(),
+                "pub fn a() -> i32 { 2 }\n"
+            );
+            assert!(!ws.join("src/b.rs").exists());
+            assert!(rewound.snapshot_ids.len() > 2);
 
             let _ = fs::remove_dir_all(&root);
         });
