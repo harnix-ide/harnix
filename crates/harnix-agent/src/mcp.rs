@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::crypto::sha256_hex;
 use crate::permissions::now_unix_ms;
 use crate::provider::ToolSpec;
-use crate::sandbox::{SandboxPolicy, build_scrubbed_env};
+use crate::sandbox::{DegradePolicy, SandboxPolicy, build_scrubbed_env};
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const MIN_TIMEOUT_MS: u64 = 1_000;
@@ -215,6 +215,7 @@ impl McpStdioClient {
         cfg: &McpServerConfig,
         workspace_root: &Path,
         state_dir: &Path,
+        degrade_policy: DegradePolicy,
     ) -> Result<(Self, Vec<McpDiscoveredTool>), String> {
         let cmd_str = cfg.command.trim();
         if cmd_str.is_empty() {
@@ -232,6 +233,7 @@ impl McpStdioClient {
         let scratch_dir = state_dir
             .join("mcp-scratch")
             .join(sanitize_ident(&cfg.name));
+        let _ = fs::create_dir_all(&scratch_dir);
         let policy =
             SandboxPolicy::default_for_workspace(workspace_root.to_path_buf(), scratch_dir);
         let mut scrubbed = build_scrubbed_env(&policy);
@@ -240,9 +242,15 @@ impl McpStdioClient {
             scrubbed.push((k.clone(), v.clone()));
         }
 
-        let mut cmd = Command::new(&program);
-        cmd.args(&cfg.args)
-            .current_dir(workspace_root)
+        let mut cmd = build_sandboxed_mcp_command(
+            &policy,
+            cfg.allow_network,
+            degrade_policy,
+            workspace_root,
+            &program,
+            &cfg.args,
+        )?;
+        cmd.current_dir(workspace_root)
             .env_clear()
             .envs(scrubbed)
             .stdin(Stdio::piped())
@@ -508,6 +516,7 @@ pub struct McpManager {
     workspace_root: PathBuf,
     state_dir: PathBuf,
     user_config_dir: Option<PathBuf>,
+    degrade_policy: DegradePolicy,
     inner: Mutex<McpInner>,
 }
 
@@ -521,8 +530,14 @@ impl McpManager {
             workspace_root,
             state_dir,
             user_config_dir,
+            degrade_policy: DegradePolicy::FailClosed,
             inner: Mutex::new(McpInner::default()),
         }
+    }
+
+    pub fn with_degrade_policy(mut self, policy: DegradePolicy) -> Self {
+        self.degrade_policy = policy;
+        self
     }
 
     fn user_mcp_path(&self) -> Option<PathBuf> {
@@ -683,8 +698,13 @@ impl McpManager {
         };
 
         for (name, cfg, fp) in candidates {
-            let spawn_res =
-                McpStdioClient::spawn(&cfg, &self.workspace_root, &self.state_dir).await;
+            let spawn_res = McpStdioClient::spawn(
+                &cfg,
+                &self.workspace_root,
+                &self.state_dir,
+                self.degrade_policy,
+            )
+            .await;
             let mut inner = self.inner.lock().await;
             let Some(st) = inner.servers.get_mut(&name) else {
                 if let Ok((client, _)) = spawn_res {
@@ -1021,7 +1041,149 @@ fn write_mcp_file_schema(path: &Path, schema: &McpFileSchema) -> io::Result<()> 
     }
     let body = serde_json::to_string_pretty(schema)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(path, body)
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, path)
+}
+
+fn check_degrade_for_mcp(
+    degrade_policy: DegradePolicy,
+    reason: &str,
+    program: &str,
+    args: &[String],
+) -> Result<Command, String> {
+    match degrade_policy {
+        DegradePolicy::FailClosed => Err(format!(
+            "MCP 子进程沙箱不可用已默认拒绝（FR-F31 / FailClosed）：{reason}"
+        )),
+        DegradePolicy::OuterIsolationExplicitAccept {
+            outer_isolation_verified,
+            user_approved,
+        } => {
+            if !outer_isolation_verified || !user_approved {
+                return Err(format!(
+                    "MCP 沙箱不可用，且未满足外层隔离显式放行条件：{reason}"
+                ));
+            }
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            Ok(cmd)
+        }
+    }
+}
+
+fn build_sandboxed_mcp_command(
+    policy: &SandboxPolicy,
+    allow_network: bool,
+    degrade_policy: DegradePolicy,
+    _workspace_root: &Path,
+    program: &str,
+    args: &[String],
+) -> Result<Command, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::sandbox::macos_seatbelt::MacosSeatbeltBackend;
+        let can_seatbelt = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !can_seatbelt {
+            return check_degrade_for_mcp(
+                degrade_policy,
+                "macOS sandbox-exec 在当前嵌套/受限环境不可用",
+                program,
+                args,
+            );
+        }
+        let (sbpl, params) = MacosSeatbeltBackend::build_mcp_profile(policy, allow_network)
+            .map_err(|e| format!("生成 MCP Seatbelt 策略失败: {e}"))?;
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p").arg(&sbpl);
+        for (key, value) in params {
+            cmd.arg(format!("-D{key}={}", value.to_string_lossy()));
+        }
+        cmd.arg("--").arg(program).args(args);
+        Ok(cmd)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let can_bwrap = std::process::Command::new("/usr/bin/bwrap")
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--unshare-net",
+                "--",
+                "/bin/true",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !can_bwrap {
+            return check_degrade_for_mcp(
+                degrade_policy,
+                "Linux bwrap 在当前环境不可用",
+                program,
+                args,
+            );
+        }
+        let mut bwrap_args = vec![
+            "--new-session".to_string(),
+            "--die-with-parent".to_string(),
+            "--ro-bind".to_string(),
+            "/".to_string(),
+            "/".to_string(),
+            "--dev".to_string(),
+            "/dev".to_string(),
+            "--proc".to_string(),
+            "/proc".to_string(),
+            "--tmpfs".to_string(),
+            "/tmp".to_string(),
+            "--bind".to_string(),
+            policy.workspace_root.to_string_lossy().into_owned(),
+            policy.workspace_root.to_string_lossy().into_owned(),
+            "--bind".to_string(),
+            policy.scratch_dir.to_string_lossy().into_owned(),
+            policy.scratch_dir.to_string_lossy().into_owned(),
+        ];
+        if !allow_network {
+            bwrap_args.push("--unshare-net".to_string());
+        }
+        for ro in &policy.readonly_subpaths {
+            if ro.exists() {
+                let s = ro.to_string_lossy().into_owned();
+                bwrap_args.push("--ro-bind".to_string());
+                bwrap_args.push(s.clone());
+                bwrap_args.push(s);
+            }
+        }
+        for deny in &policy.deny_read_paths {
+            if deny.is_dir() {
+                bwrap_args.push("--tmpfs".to_string());
+                bwrap_args.push(deny.to_string_lossy().into_owned());
+            } else if deny.exists() {
+                bwrap_args.push("--ro-bind".to_string());
+                bwrap_args.push("/dev/null".to_string());
+                bwrap_args.push(deny.to_string_lossy().into_owned());
+            }
+        }
+        let mut cmd = Command::new("/usr/bin/bwrap");
+        cmd.args(bwrap_args).arg("--").arg(program).args(args);
+        Ok(cmd)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (policy, allow_network);
+        check_degrade_for_mcp(degrade_policy, "当前平台未配置 MCP OS 沙箱", program, args)
+    }
 }
 
 fn is_trust_valid(record: Option<&McpTrustRecord>, current_fp: &str) -> bool {
@@ -1186,7 +1348,12 @@ done
         )
         .expect("write user mcp");
 
-        let mgr = McpManager::open(ws.clone(), state.clone(), Some(user_dir));
+        let mgr = McpManager::open(ws.clone(), state.clone(), Some(user_dir)).with_degrade_policy(
+            DegradePolicy::OuterIsolationExplicitAccept {
+                outer_isolation_verified: true,
+                user_approved: true,
+            },
+        );
         let added = mgr
             .upsert_server(McpServerConfig {
                 name: "demo".to_string(),
@@ -1265,7 +1432,12 @@ done
         fs::create_dir_all(&ws).expect("ws");
 
         let script = write_mock_mcp_script(&ws, true);
-        let mgr = McpManager::open(ws.clone(), state, None);
+        let mgr = McpManager::open(ws.clone(), state, None).with_degrade_policy(
+            DegradePolicy::OuterIsolationExplicitAccept {
+                outer_isolation_verified: true,
+                user_approved: true,
+            },
+        );
         mgr.upsert_server(McpServerConfig {
             name: "slow".to_string(),
             scope: "project".to_string(),

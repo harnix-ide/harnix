@@ -1001,8 +1001,26 @@ impl AgentManager {
         events: &EventLog,
     ) -> Result<harnix_protocol::AgentSessionCompactResp, String> {
         let rt = self.get_or_open(&req.workspace_root).await?;
+        let user_dir = self.runtime_dir.parent().map(std::path::Path::to_path_buf);
+        let cred_path = user_dir.as_ref().map(|d| d.join("credentials.json"));
+        let session_provider = rt
+            .load_session(&req.session_id)
+            .ok()
+            .map(|s| s.provider)
+            .filter(|p| !p.trim().is_empty());
+        let active_provider = match session_provider {
+            Some(p) => p,
+            None => rt.config.lock().await.default_provider.clone(),
+        };
+        let resolved_key =
+            harnix_agent::resolve_api_key(&active_provider, "", cred_path.as_deref());
+        let api_key_override = (!resolved_key.api_key.is_empty()).then_some(resolved_key.api_key);
+
         let hint = (!req.focus_hint.trim().is_empty()).then_some(req.focus_hint.as_str());
-        match rt.compact_session(&req.session_id, hint).await {
+        match rt
+            .compact_session(&req.session_id, hint, api_key_override.as_deref())
+            .await
+        {
             Ok((_sess, state)) => {
                 events.record(
                     "agent_session_compact",
@@ -1090,6 +1108,7 @@ impl AgentManager {
                 req.target_message_index as usize,
                 action,
                 req.is_trusted_input,
+                &req.dirty_files,
             )
             .await
         {

@@ -404,6 +404,20 @@ pub struct AgentRuntime {
     lsp_bridge: Mutex<Option<Arc<dyn AgentLspBridge>>>,
     events_tx: broadcast::Sender<AgentEvent>,
     sandbox_override: Option<Arc<dyn SandboxBackend>>,
+    running_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
+    session_io_lock: std::sync::Mutex<()>,
+}
+
+struct SessionRunGuard {
+    running: Arc<std::sync::Mutex<HashSet<String>>>,
+    session_id: String,
+}
+
+impl Drop for SessionRunGuard {
+    fn drop(&mut self) {
+        let mut set = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.session_id);
+    }
 }
 
 impl AgentRuntime {
@@ -436,11 +450,15 @@ impl AgentRuntime {
         )?;
         let snapshots =
             ShadowSnapshotManager::new(workspace_canon.clone(), state_dir.join("shadow"))?;
-        let mcp = Arc::new(McpManager::open(
-            workspace_canon.clone(),
-            state_dir.clone(),
-            config.user_config_dir.clone(),
-        ));
+        let degrade_policy = config.degrade_policy;
+        let mcp = Arc::new(
+            McpManager::open(
+                workspace_canon.clone(),
+                state_dir.clone(),
+                config.user_config_dir.clone(),
+            )
+            .with_degrade_policy(degrade_policy),
+        );
 
         let (events_tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
@@ -464,7 +482,25 @@ impl AgentRuntime {
             lsp_bridge: Mutex::new(None),
             events_tx,
             sandbox_override: None,
+            running_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            session_io_lock: std::sync::Mutex::new(()),
         }))
+    }
+
+    fn try_lock_session_run(&self, session_id: &str) -> Result<SessionRunGuard, String> {
+        let mut set = self
+            .running_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !set.insert(session_id.to_string()) {
+            return Err(format!(
+                "会话 `{session_id}` 正在执行任务或压缩/回退操作，请等待当前操作完成后重试"
+            ));
+        }
+        Ok(SessionRunGuard {
+            running: Arc::clone(&self.running_sessions),
+            session_id: session_id.to_string(),
+        })
     }
 
     pub fn with_sandbox_override(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
@@ -716,6 +752,10 @@ impl AgentRuntime {
     }
 
     pub fn save_session(&self, session: &AgentSession) -> io::Result<()> {
+        let _io_guard = self
+            .session_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let safe_id = session.session_id.replace(['/', '\\', '.'], "_");
         let path = self.sessions_dir.join(format!("{safe_id}.json"));
         let bytes = serde_json::to_vec(session)
@@ -742,9 +782,15 @@ impl AgentRuntime {
     }
 
     pub fn list_sessions(&self) -> io::Result<Vec<AgentSessionSummary>> {
-        let mut entries = match self.load_session_index() {
-            Some(list) => list,
-            None => self.rebuild_session_index()?,
+        let mut entries = {
+            let _io_guard = self
+                .session_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match self.load_session_index() {
+                Some(list) => list,
+                None => self.rebuild_session_index()?,
+            }
         };
         entries.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
         Ok(entries
@@ -764,6 +810,10 @@ impl AgentRuntime {
     }
 
     pub fn delete_session(&self, session_id: &str) -> io::Result<bool> {
+        let _io_guard = self
+            .session_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let safe_id = session_id.replace(['/', '\\', '.'], "_");
         let path = self.sessions_dir.join(format!("{safe_id}.json"));
         if path.is_file() {
@@ -779,9 +829,15 @@ impl AgentRuntime {
 
     /// 检索工作区历史会话：优先查 `index.json` 标题与触及文件，未命中再倒序扫描原始 `messages`。
     pub fn search_sessions(&self, query: &str) -> io::Result<Vec<SessionSearchHit>> {
-        let mut entries = match self.load_session_index() {
-            Some(list) => list,
-            None => self.rebuild_session_index()?,
+        let mut entries = {
+            let _io_guard = self
+                .session_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match self.load_session_index() {
+                Some(list) => list,
+                None => self.rebuild_session_index()?,
+            }
         };
         entries.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
 
@@ -870,7 +926,9 @@ impl AgentRuntime {
         &self,
         session_id: &str,
         focus_hint: Option<&str>,
+        api_key_override: Option<&str>,
     ) -> Result<(AgentSession, CompactionState), String> {
+        let _run_guard = self.try_lock_session_run(session_id)?;
         let mut session = self
             .load_session(session_id)
             .map_err(|e| format!("读取会话 `{session_id}` 失败: {e}"))?;
@@ -883,7 +941,7 @@ impl AgentRuntime {
             (!session.provider.trim().is_empty()).then_some(session.provider.as_str()),
             (!session.model.trim().is_empty()).then_some(session.model.as_str()),
             None,
-            None,
+            api_key_override,
             None,
             &[],
             None,
@@ -978,7 +1036,13 @@ impl AgentRuntime {
         target_message_index: usize,
         action: SessionBranchAction,
         is_trusted_input: bool,
+        dirty_files: &[String],
     ) -> Result<(AgentSession, Option<String>), String> {
+        let _run_guard = if action != SessionBranchAction::Fork {
+            Some(self.try_lock_session_run(session_id)?)
+        } else {
+            None
+        };
         let mut session = self
             .load_session(session_id)
             .map_err(|e| format!("读取会话 `{session_id}` 失败: {e}"))?;
@@ -1063,6 +1127,12 @@ impl AgentRuntime {
                         "安全拦截：恢复代码快照必须由真实人工界面点击触发（is_trusted_input=true）"
                             .to_string(),
                     );
+                }
+                if !dirty_files.is_empty() {
+                    return Err(format!(
+                        "当前有未保存的编辑器修改，请先保存或关闭后再恢复代码：{}",
+                        dirty_files.join(", ")
+                    ));
                 }
                 let snap_id = session
                     .turn_checkpoints
@@ -1192,6 +1262,8 @@ impl AgentRuntime {
             ),
         };
 
+        let run_guard = self.try_lock_session_run(&session.session_id)?;
+
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         self.cancel_flags.lock().await.insert(
@@ -1259,6 +1331,7 @@ impl AgentRuntime {
         let mode = req.mode;
 
         tokio::spawn(async move {
+            let _run_guard = run_guard;
             let mut prov = TaskProvenance {
                 task_id: task_id.clone(),
                 workspace_root: rt.workspace_root.display().to_string(),
@@ -2643,10 +2716,26 @@ impl AgentRuntime {
 
     async fn run_readonly_git(&self, args: &[&str]) -> Result<String, String> {
         let mut cmd = tokio::process::Command::new("git");
-        cmd.arg("--no-optional-locks")
-            .args(args)
-            .current_dir(&self.workspace_canon)
-            .stdin(Stdio::null())
+        cmd.args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "pager.diff=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(&self.workspace_canon)
+        .env_clear();
+        for (k, v) in std::env::vars() {
+            if !crate::sandbox::is_sensitive_env_key(&k) && !is_dangerous_git_env_key(&k) {
+                cmd.env(k, v);
+            }
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let out = cmd
@@ -4137,6 +4226,16 @@ pub fn build_active_context_messages(
                     comp.summary
                 ),
             ));
+            // 满足 Anthropic 等接口严格要求 User/Assistant 交替的消息序列约束
+            if all_messages
+                .get(anchor)
+                .is_some_and(|m| m.role == ChatRole::User)
+            {
+                out.push(ChatMessage::text(
+                    ChatRole::Assistant,
+                    "已了解以上历史摘要，继续当前任务。",
+                ));
+            }
             start = anchor;
         }
         for (idx, msg) in all_messages.iter().enumerate().skip(start) {
@@ -4158,6 +4257,27 @@ pub fn build_active_context_messages(
         out.extend(all_messages[start..].iter().cloned());
     }
     out
+}
+
+fn is_dangerous_git_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "GIT_EXTERNAL_DIFF"
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_PAGER"
+            | "PAGER"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "GIT_CONFIG_PARAMETERS"
+            | "GIT_CONFIG_COUNT"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_SYSTEM"
+            | "GIT_EXEC_PATH"
+            | "GIT_TEMPLATE_DIR"
+            | "GIT_EDITOR"
+            | "EDITOR"
+    )
 }
 
 /// 模型压缩失败或超时时的本地确定性摘要兜底，保证五段结构不丢失目标、文件与报错线索。
@@ -4698,7 +4818,7 @@ mod tests {
 
             // 1. 手动压缩：因为无本地 ollama 运行，自动走本地兜底摘要；原始磁盘 messages 保持完整
             let (compacted, comp_state) = runtime
-                .compact_session("sess-c", Some("关注 ALFA_KEY_99"))
+                .compact_session("sess-c", Some("关注 ALFA_KEY_99"), None)
                 .await
                 .expect("compact");
             assert_eq!(comp_state.mode, "local_fallback");
@@ -4712,6 +4832,20 @@ mod tests {
                 active[1].content.first(),
                 Some(ContentBlock::Text { text }) if text.contains("【历史对话摘要")
             ));
+            assert_eq!(active[1].role, ChatRole::User);
+            assert_eq!(active[2].role, ChatRole::Assistant);
+            assert_eq!(active[3].role, ChatRole::User);
+
+            // 并发锁检查：同一会话在运行期间拒绝重复压缩/覆盖
+            let held_guard = runtime
+                .try_lock_session_run("sess-c")
+                .expect("acquire lock");
+            let lock_err = runtime
+                .compact_session("sess-c", None, None)
+                .await
+                .unwrap_err();
+            assert!(lock_err.contains("正在执行"));
+            drop(held_guard);
 
             // 2. 会话搜索：即使已压缩，仍能命中压缩前早期原文 ALFA_KEY_99
             let hits = runtime
@@ -4723,7 +4857,7 @@ mod tests {
 
             // 3. 分叉（Fork）：从第 1 轮（index=1）复制新会话，token 归零，原会话不受影响
             let (forked, _) = runtime
-                .branch_session("sess-c", 1, SessionBranchAction::Fork, true)
+                .branch_session("sess-c", 1, SessionBranchAction::Fork, true, &[])
                 .await
                 .expect("fork");
             assert!(forked.title.starts_with("[分支]"));
@@ -4734,15 +4868,27 @@ mod tests {
             assert!(forked.compaction.is_none());
 
             // 4. 回退并恢复文件（RewindBoth）到第 3 轮（index=6）前：
-            //    需要 is_trusted_input=true，恢复 a.rs=2，删除之后新建的 b.rs，并创建 pre-rewind 快照
+            //    需要 is_trusted_input=true，且不能有未保存脏缓冲，恢复 a.rs=2，删除之后新建的 b.rs，并创建 pre-rewind 快照
             let untrusted_err = runtime
-                .branch_session("sess-c", 6, SessionBranchAction::RewindBoth, false)
+                .branch_session("sess-c", 6, SessionBranchAction::RewindBoth, false, &[])
                 .await
                 .unwrap_err();
             assert!(untrusted_err.contains("安全拦截"));
 
+            let dirty_err = runtime
+                .branch_session(
+                    "sess-c",
+                    6,
+                    SessionBranchAction::RewindBoth,
+                    true,
+                    &["src/a.rs".to_string()],
+                )
+                .await
+                .unwrap_err();
+            assert!(dirty_err.contains("未保存"));
+
             let (rewound, restored_snap) = runtime
-                .branch_session("sess-c", 6, SessionBranchAction::RewindBoth, true)
+                .branch_session("sess-c", 6, SessionBranchAction::RewindBoth, true, &[])
                 .await
                 .expect("rewind both");
             assert_eq!(restored_snap.as_deref(), Some(snap_turn2.id.as_str()));

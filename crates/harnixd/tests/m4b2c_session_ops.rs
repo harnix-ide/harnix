@@ -384,7 +384,16 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
     assert!(compact_resp.ok, "compact failed: {}", compact_resp.message);
     assert_eq!(compact_resp.mode, "llm");
     assert!(compact_resp.summary.contains("COMPACT_SEED_42"));
-    assert_eq!(captured_reqs.lock().await.len(), 6);
+    let reqs = captured_reqs.lock().await;
+    assert_eq!(reqs.len(), 6);
+    assert!(
+        reqs[5]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-m4b2c-key"),
+        "compaction HTTP request must include resolved API key Bearer header, got:\n{}",
+        reqs[5]
+    );
+    drop(reqs);
 
     // 验证磁盘仍保留完整未压缩消息
     let get_resp = match rpc(
@@ -440,6 +449,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             target_message_index: turn1_msg_idx,
             action: "fork".to_string(),
             is_trusted_input: true,
+            dirty_files: Vec::new(),
         }),
     )
     .await
@@ -453,7 +463,28 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
     assert_eq!(fork_val["total_input_tokens"].as_u64().unwrap(), 0);
     assert_eq!(fork_val["forked_from"].as_str(), Some(session_id.as_str()));
 
-    // 5. 在第 3 轮节点执行 rewind_both：回退对话、恢复 src/a.rs=2、清理第 3 轮新建的 src/b.rs
+    // 5a. 存在未保存脏缓冲时拒绝 rewind_both
+    let dirty_rewind = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentSessionBranchReq(AgentSessionBranchReq {
+            workspace_root: ws.display().to_string(),
+            session_id: session_id.clone(),
+            target_message_index: turn3_msg_idx,
+            action: "rewind_both".to_string(),
+            is_trusted_input: true,
+            dirty_files: vec!["src/a.rs".to_string()],
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentSessionBranchResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(!dirty_rewind.ok);
+    assert!(dirty_rewind.message.contains("未保存"));
+
+    // 5b. 在第 3 轮节点执行 rewind_both：回退对话、恢复 src/a.rs=2、清理第 3 轮新建的 src/b.rs
     let rewind_resp = match rpc(
         &mut ctrl,
         &mut id,
@@ -463,6 +494,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             target_message_index: turn3_msg_idx,
             action: "rewind_both".to_string(),
             is_trusted_input: true,
+            dirty_files: Vec::new(),
         }),
     )
     .await

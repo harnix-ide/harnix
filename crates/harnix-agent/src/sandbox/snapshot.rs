@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,7 @@ pub struct ShadowSnapshotManager {
     workspace_root: PathBuf,
     git_dir: PathBuf,
     manifest_path: PathBuf,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl ShadowSnapshotManager {
@@ -35,10 +37,16 @@ impl ShadowSnapshotManager {
             workspace_root,
             git_dir,
             manifest_path,
+            io_lock: Arc::new(Mutex::new(())),
         })
     }
 
     pub fn list(&self) -> io::Result<Vec<ShadowSnapshot>> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.list_unlocked()
+    }
+
+    fn list_unlocked(&self) -> io::Result<Vec<ShadowSnapshot>> {
         if !self.manifest_path.is_file() {
             return Ok(Vec::new());
         }
@@ -48,12 +56,13 @@ impl ShadowSnapshotManager {
 
     /// 写入操作前对当前工作区拍一份外部 `GIT_DIR` 快照。
     pub fn capture(&self, label: &str) -> io::Result<ShadowSnapshot> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let commit = capture_git_shadow(&self.workspace_root, &self.git_dir)?;
         let created_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut items = self.list()?;
+        let mut items = self.list_unlocked()?;
         let id = format!("snap-{:04}", items.len() + 1);
         let snap = ShadowSnapshot {
             id,
@@ -72,7 +81,8 @@ impl ShadowSnapshotManager {
 
     /// 按快照编号从外部 `GIT_DIR` 精确回滚工作区文件。
     pub fn restore(&self, snapshot_id: &str) -> io::Result<ShadowSnapshot> {
-        let items = self.list()?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let items = self.list_unlocked()?;
         let snap = items
             .into_iter()
             .find(|s| s.id == snapshot_id)

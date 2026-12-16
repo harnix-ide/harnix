@@ -1690,6 +1690,8 @@ pub struct AgentSessionBranchReq {
     pub action: String,
     #[prost(bool, tag = "5")]
     pub is_trusted_input: bool,
+    #[prost(string, repeated, tag = "6")]
+    pub dirty_files: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]

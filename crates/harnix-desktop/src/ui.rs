@@ -1608,6 +1608,7 @@ impl DesktopState {
                 target_message_index: target_message_index as u32,
                 action: action.to_string(),
                 is_trusted_input: true,
+                dirty_files: self.dirty_tab_paths(),
             });
         }
     }

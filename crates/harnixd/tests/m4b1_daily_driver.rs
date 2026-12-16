@@ -123,6 +123,43 @@ async fn rpc(
     resp.payload.expect("payload")
 }
 
+async fn read_full_http_request(sock: &mut TcpStream) -> String {
+    let mut raw = Vec::with_capacity(65536);
+    let mut chunk = [0u8; 8192];
+    let mut target_len: Option<usize> = None;
+
+    loop {
+        if let Some(total) = target_len
+            && raw.len() >= total
+        {
+            break;
+        }
+        let n = sock.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if target_len.is_none()
+            && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+            let content_len = hdr_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            target_len = Some(hdr_end + 4 + content_len);
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
 async fn spawn_mock_llm_capture(
     responses: Vec<(String, String)>,
 ) -> (
@@ -141,12 +178,8 @@ async fn spawn_mock_llm_capture(
         for (status_headers, body) in responses {
             if let Ok((mut sock, _)) = listener.accept().await {
                 hits_clone.fetch_add(1, Ordering::SeqCst);
-                let mut buf = vec![0u8; 65536];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                reqs_clone
-                    .lock()
-                    .await
-                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let req_str = read_full_http_request(&mut sock).await;
+                reqs_clone.lock().await.push(req_str);
                 let resp = format!(
                     "{status_headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

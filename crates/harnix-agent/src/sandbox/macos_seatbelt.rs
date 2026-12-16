@@ -130,6 +130,18 @@ impl MacosSeatbeltBackend {
 
         Ok((sbpl, params))
     }
+
+    /// 为 MCP stdio 子进程构建 Seatbelt 策略：按 `allow_network` 开关出网能力，强制保持 `deny_read_paths`。
+    pub fn build_mcp_profile(
+        policy: &SandboxPolicy,
+        allow_network: bool,
+    ) -> Result<(String, Vec<(String, PathBuf)>), SandboxError> {
+        let (mut sbpl, params) = Self::build_profile(policy)?;
+        if allow_network {
+            sbpl.push_str("(allow network-outbound)\n(allow network-inbound)\n");
+        }
+        Ok((sbpl, params))
+    }
 }
 
 impl SandboxBackend for MacosSeatbeltBackend {
@@ -180,4 +192,29 @@ fn normalize_for_seatbelt(path: &Path) -> PathBuf {
         return canon_parent.join(name);
     }
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_profile_toggles_network_and_keeps_deny_read() {
+        let ws = std::env::temp_dir().join("hx_mcp_sb_ws");
+        let scratch = std::env::temp_dir().join("hx_mcp_sb_scratch");
+        let policy = SandboxPolicy::default_for_workspace(ws, scratch);
+
+        let (no_net_sbpl, no_net_params) =
+            MacosSeatbeltBackend::build_mcp_profile(&policy, false).expect("no-net sbpl");
+        assert!(!no_net_sbpl.contains("network-outbound"));
+        assert!(
+            no_net_params
+                .iter()
+                .any(|(k, _)| k.starts_with("DENY_READ_"))
+        );
+
+        let (net_sbpl, _) =
+            MacosSeatbeltBackend::build_mcp_profile(&policy, true).expect("net sbpl");
+        assert!(net_sbpl.contains("(allow network-outbound)"));
+    }
 }

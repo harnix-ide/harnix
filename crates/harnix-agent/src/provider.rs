@@ -1281,6 +1281,20 @@ impl OpenAiStreamAccumulator {
 
 // ---------------- Anthropic 原生载荷编解码 ----------------
 
+fn push_anthropic_message(messages: &mut Vec<Value>, role: &str, mut content: Vec<Value>) {
+    if content.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some(role)
+        && let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        arr.append(&mut content);
+        return;
+    }
+    messages.push(json!({ "role": role, "content": content }));
+}
+
 fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
     let mut system_blocks = Vec::new();
     let mut messages = Vec::new();
@@ -1322,9 +1336,7 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    messages.push(json!({ "role": "user", "content": content }));
-                }
+                push_anthropic_message(&mut messages, "user", content);
             }
             ChatRole::Assistant => {
                 let mut content = Vec::new();
@@ -1348,9 +1360,7 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                         _ => {}
                     }
                 }
-                if !content.is_empty() {
-                    messages.push(json!({ "role": "assistant", "content": content }));
-                }
+                push_anthropic_message(&mut messages, "assistant", content);
             }
             ChatRole::Tool => {
                 let mut content = Vec::new();
@@ -1369,9 +1379,7 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                         }));
                     }
                 }
-                if !content.is_empty() {
-                    messages.push(json!({ "role": "user", "content": content }));
-                }
+                push_anthropic_message(&mut messages, "user", content);
             }
         }
     }
@@ -2500,5 +2508,34 @@ mod tests {
         assert_eq!(exp.source, "explicit");
         assert_eq!(exp.api_key, "sk-explicit-456");
         let _ = fs::remove_file(&cred_path);
+    }
+
+    #[test]
+    fn anthropic_payload_merges_consecutive_same_role_messages() {
+        let cfg = ProviderConfig::from_preset_or_default(
+            "anthropic",
+            None,
+            None,
+            "sk-ant-test".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "sys"),
+                ChatMessage::text(ChatRole::User, "summary"),
+                ChatMessage::text(ChatRole::User, "next question"),
+                ChatMessage::text(ChatRole::Assistant, "ok"),
+            ],
+            tools: Vec::new(),
+            max_tokens: 256,
+            temperature: None,
+            stream: false,
+        };
+        let body = build_anthropic_payload(&cfg, &req);
+        let msgs = body["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[1]["role"], "assistant");
     }
 }
