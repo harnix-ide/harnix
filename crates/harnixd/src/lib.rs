@@ -73,7 +73,7 @@ struct ServerState {
     exit_with_clients: bool,
     exit_notify: Notify,
     pty: PtyManager,
-    lsp: LspManager,
+    lsp: Arc<LspManager>,
     events: EventLog,
     forwards: Arc<PortForwardManager>,
     priority_gate: Arc<PriorityGate>,
@@ -155,6 +155,7 @@ pub async fn run_daemon_until(
     let info_path = config.runtime_dir.join(RUNTIME_INFO_FILENAME);
     let token = generate_and_write_token(&token_path)?;
 
+    let lsp = Arc::new(LspManager::new());
     let state = Arc::new(ServerState {
         token,
         started_at: Instant::now(),
@@ -164,11 +165,11 @@ pub async fn run_daemon_until(
         exit_with_clients: config.exit_with_clients,
         exit_notify: Notify::new(),
         pty: PtyManager::new(),
-        lsp: LspManager::new(),
+        lsp: Arc::clone(&lsp),
         events: EventLog::new(),
         forwards: Arc::new(PortForwardManager::new()),
         priority_gate: PriorityGate::new(),
-        agent: Arc::new(AgentManager::new(config.runtime_dir.clone())),
+        agent: Arc::new(AgentManager::new(config.runtime_dir.clone(), lsp)),
     });
 
     #[cfg(unix)]

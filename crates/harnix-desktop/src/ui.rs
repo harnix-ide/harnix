@@ -1561,10 +1561,105 @@ impl DesktopState {
         self.status_notice = "正在中止当前任务…".to_string();
     }
 
+    fn try_handle_slash_command(&mut self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('/') {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("").trim();
+
+        match cmd {
+            "/clear" | "/new" => {
+                self.start_new_session();
+                self.status_notice = "已新建空白会话".to_string();
+            }
+            "/mode" => {
+                if arg.eq_ignore_ascii_case("advisor") {
+                    self.agent_exec_mode = "advisor".to_string();
+                    self.status_notice = "已切换为顾问模式".to_string();
+                } else if arg.eq_ignore_ascii_case("execute") || arg.eq_ignore_ascii_case("exec") {
+                    self.agent_exec_mode = "execute".to_string();
+                    self.status_notice = "已切换为执行模式".to_string();
+                } else {
+                    self.toggle_exec_mode();
+                }
+            }
+            "/role" => {
+                const ROLES: &[&str] =
+                    &["implementer", "designer", "diagnoser", "fixer", "reviewer"];
+                if ROLES.contains(&arg) {
+                    self.agent_role = arg.to_string();
+                    self.status_notice = format!("已切换 Agent 角色：{arg}");
+                } else {
+                    self.status_notice =
+                        "可用角色：implementer / designer / diagnoser / fixer / reviewer"
+                            .to_string();
+                }
+            }
+            "/diff" => {
+                self.drawer_open = true;
+                self.drawer_tab = DrawerTab::Review;
+                self.status_notice = "已打开待审补丁与 Diff 视图".to_string();
+            }
+            "/undo" => {
+                if let Some(snap_id) = self
+                    .agent_status
+                    .as_ref()
+                    .and_then(|st| st.snapshots.first())
+                    .map(|s| s.id.clone())
+                {
+                    if let Some(client) = &self.client {
+                        client.request_agent_rollback(AgentRollbackReq {
+                            workspace_root: self.workspace_root_str(),
+                            snapshot_id: snap_id.clone(),
+                            is_trusted_input: true,
+                        });
+                    }
+                    self.status_notice = format!("正在回滚至快照 {snap_id}…");
+                } else {
+                    self.status_notice = "当前暂无可回滚的外部快照".to_string();
+                }
+            }
+            "/mcp" => {
+                self.open_settings(SettingsSection::Extensions);
+            }
+            "/help" => {
+                self.agent_timeline.push(AgentTimelineEntry {
+                    role_tag: "system".to_string(),
+                    body: concat!(
+                        "可用斜杠命令与引用语法：\n",
+                        "- `/clear` 或 `/new`：新建空白会话\n",
+                        "- `/mode [advisor|execute]`：切换顾问 / 执行模式\n",
+                        "- `/role <implementer|designer|diagnoser|fixer|reviewer>`：切换角色\n",
+                        "- `/diff`：打开右侧待审补丁与 Diff 视图\n",
+                        "- `/undo`：回滚至最近一次写前外部快照\n",
+                        "- `/mcp`：打开扩展与 MCP 服务设置页\n",
+                        "- `@path` 或 `@path:10-40`：在消息中附加工作区文件或行号区间上下文"
+                    )
+                    .to_string(),
+                    reasoning: String::new(),
+                    meta: "本地命令帮助".to_string(),
+                    tool_cards: Vec::new(),
+                });
+            }
+            other => {
+                self.status_notice = format!("未知命令 `{other}`，输入 /help 查看可用命令");
+            }
+        }
+        true
+    }
+
     fn trigger_agent_run(&mut self) {
         let prompt = self.agent_prompt_input.text.trim().to_string();
         if prompt.is_empty() {
             self.status_notice = "请先输入给 Agent 的指令".to_string();
+            return;
+        }
+        if prompt.starts_with('/') {
+            self.agent_prompt_input = TextEdit::new("");
+            self.try_handle_slash_command(&prompt);
             return;
         }
         let edited_model = self.agent_model_input.text.trim().to_string();
@@ -4568,6 +4663,86 @@ fn build_center_agent(
         );
     }
 
+    let slash_sugg = slash_command_suggestions(&s.agent_prompt_input.text);
+    if !slash_sugg.is_empty() {
+        let mut sugg_row = row()
+            .key("agent-slash-suggestions")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .radius(p.tokens.layout.radius_sm)
+            .fill(p.panel)
+            .border(1.0, p.border_subtle);
+        for (cmd, desc) in slash_sugg {
+            let cmd_owned = cmd.to_string();
+            sugg_row = sugg_row.child(
+                el().key(format!("slash-opt-{cmd}"))
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.elevated)
+                    .border(1.0, p.border_subtle)
+                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                        if cmd_owned == "/role" {
+                            s.agent_prompt_input = TextEdit::new("/role ");
+                            s.agent_prompt_input.focused = true;
+                        } else {
+                            s.agent_prompt_input = TextEdit::new("");
+                            s.try_handle_slash_command(&cmd_owned);
+                        }
+                    })
+                    .child(
+                        text(format!("{cmd} {desc}"))
+                            .font(style_xs)
+                            .color(p.fg_primary),
+                    ),
+            );
+        }
+        composer_dock = composer_dock.child(sugg_row);
+    } else {
+        let at_sugg = at_mention_suggestions(&s.agent_prompt_input.text, s.workspace_tree.as_ref());
+        if !at_sugg.is_empty() {
+            let mut sugg_row = row()
+                .key("agent-at-suggestions")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle);
+            for (prefix, rel_path) in at_sugg {
+                let pfx = prefix.clone();
+                let target = rel_path.clone();
+                sugg_row = sugg_row.child(
+                    el().key(format!("at-opt-{rel_path}"))
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .border(1.0, p.border_subtle)
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            let cur = s.agent_prompt_input.text.clone();
+                            let needle = format!("@{pfx}");
+                            if let Some(pos) = cur.rfind(&needle) {
+                                let mut next = String::with_capacity(cur.len() + target.len() + 2);
+                                next.push_str(&cur[..pos]);
+                                next.push('@');
+                                next.push_str(&target);
+                                next.push(' ');
+                                next.push_str(&cur[pos + needle.len()..]);
+                                s.agent_prompt_input = TextEdit::new(&next);
+                                s.agent_prompt_input.focused = true;
+                            }
+                        })
+                        .child(text(format!("@{rel_path}")).font(style_xs).color(p.accent)),
+                );
+            }
+            composer_dock = composer_dock.child(sugg_row);
+        }
+    }
+
     let composer_card =
         col()
             .w_full()
@@ -4656,9 +4831,9 @@ fn build_center_agent(
                         text_input(&s.agent_prompt_input, style_base)
                             .key("agent-prompt-input")
                             .label(if is_execute {
-                                "以执行模式输入指令，Enter 发送…"
+                                "执行模式：输入指令，@ 引用文件，/ 执行快捷动作，Enter 发送…"
                             } else {
-                                "输入任何指令，Enter 发送…"
+                                "输入指令，@ 引用文件，/ 执行快捷动作，Enter 发送…"
                             })
                             .color(p.fg_primary)
                             .on_edit(|s: &mut DesktopState| &mut s.agent_prompt_input),
@@ -8398,6 +8573,65 @@ pub fn run_window(state: DesktopState) {
     }
 }
 
+fn slash_command_suggestions(input: &str) -> Vec<(&'static str, &'static str)> {
+    const COMMANDS: &[(&str, &str)] = &[
+        ("/clear", "新建空白会话"),
+        ("/new", "新建空白会话"),
+        ("/mode", "切换顾问/执行模式"),
+        ("/role", "切换角色"),
+        ("/diff", "打开待审 Diff"),
+        ("/undo", "回滚最近快照"),
+        ("/mcp", "扩展与 MCP 设置"),
+        ("/help", "查看命令帮助"),
+    ];
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(' ') {
+        return Vec::new();
+    }
+    let q = trimmed.to_ascii_lowercase();
+    COMMANDS
+        .iter()
+        .copied()
+        .filter(|(cmd, _)| cmd.starts_with(&q))
+        .take(6)
+        .collect()
+}
+
+fn at_mention_suggestions(input: &str, tree: Option<&WorkspaceTree>) -> Vec<(String, String)> {
+    let Some(tree) = tree else {
+        return Vec::new();
+    };
+    let last_token = input.split_whitespace().last().unwrap_or("");
+    let Some(prefix_raw) = last_token.strip_prefix('@') else {
+        return Vec::new();
+    };
+    // 跳过邮箱等已带非引用语境或空树
+    if prefix_raw.contains(':') {
+        return Vec::new();
+    }
+    let needle = prefix_raw.to_ascii_lowercase();
+    let root = tree.root();
+    let mut out = Vec::new();
+    for row in tree.visible_rows() {
+        if row.is_dir {
+            continue;
+        }
+        let rel = row
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&row.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if needle.is_empty() || rel.to_ascii_lowercase().contains(&needle) {
+            out.push((prefix_raw.to_string(), rel));
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8668,5 +8902,32 @@ mod tests {
         rt.state
             .toggle_tool_card(rt.state.agent_timeline.len() - 1, 0);
         rt.frame(1.0 / 60.0);
+
+        // 验证 M4b-2b `/` 斜杠命令调度与 `@` 工作区文件补全候选
+        let slash_hits = slash_command_suggestions("/mo");
+        assert_eq!(slash_hits, vec![("/mode", "切换顾问/执行模式")]);
+        assert!(rt.state.try_handle_slash_command("/mode execute"));
+        assert_eq!(rt.state.agent_exec_mode, "execute");
+        assert!(rt.state.try_handle_slash_command("/role reviewer"));
+        assert_eq!(rt.state.agent_role, "reviewer");
+        assert!(rt.state.try_handle_slash_command("/diff"));
+        assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
+        assert!(rt.state.try_handle_slash_command("/help"));
+        assert!(
+            rt.state
+                .agent_timeline
+                .last()
+                .is_some_and(|e| e.body.contains("/clear"))
+        );
+
+        let tree_root = std::env::temp_dir().join(format!("hx_at_tree_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tree_root);
+        let _ = std::fs::write(tree_root.join("alpha.rs"), "fn main() {}\n");
+        let _ = std::fs::write(tree_root.join("beta.md"), "# doc\n");
+        if let Ok(tree) = WorkspaceTree::open(tree_root.clone()) {
+            let at_hits = at_mention_suggestions("请检查 @alp", Some(&tree));
+            assert_eq!(at_hits, vec![("alp".to_string(), "alpha.rs".to_string())]);
+        }
+        let _ = std::fs::remove_dir_all(&tree_root);
     }
 }

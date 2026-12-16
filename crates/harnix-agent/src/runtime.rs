@@ -1,9 +1,11 @@
 //! 单 Agent 顾问模式运行时：工具调度、沙箱命令、待审补丁队列、授权审批与任务溯源。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -272,6 +274,24 @@ pub struct AgentStatusSnapshot {
 
 type CancelSignal = (Arc<AtomicBool>, Arc<Notify>);
 
+/// 异步 future 别名，供外部 LSP 桥接 trait 使用。
+pub type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// 将工作区隔离 LSP 能力桥接给 Agent 工具（由 `harnixd` 注入）。
+pub trait AgentLspBridge: Send + Sync {
+    fn query_diagnostics<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        rel_path: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
+    fn query_symbols<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        query: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>>;
+}
+
 /// 工作区级 Agent 运行时容器。
 pub struct AgentRuntime {
     workspace_root: PathBuf,
@@ -291,6 +311,7 @@ pub struct AgentRuntime {
     active_task_id: Mutex<Option<String>>,
     proxy: Mutex<Option<Arc<PackageCacheProxy>>>,
     mcp: Arc<McpManager>,
+    lsp_bridge: Mutex<Option<Arc<dyn AgentLspBridge>>>,
     events_tx: broadcast::Sender<AgentEvent>,
     sandbox_override: Option<Arc<dyn SandboxBackend>>,
 }
@@ -350,6 +371,7 @@ impl AgentRuntime {
             active_task_id: Mutex::new(None),
             proxy: Mutex::new(None),
             mcp,
+            lsp_bridge: Mutex::new(None),
             events_tx,
             sandbox_override: None,
         }))
@@ -358,6 +380,10 @@ impl AgentRuntime {
     pub fn with_sandbox_override(mut self, backend: Arc<dyn SandboxBackend>) -> Self {
         self.sandbox_override = Some(backend);
         self
+    }
+
+    pub async fn set_lsp_bridge(&self, bridge: Arc<dyn AgentLspBridge>) {
+        *self.lsp_bridge.lock().await = Some(bridge);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -704,7 +730,9 @@ impl AgentRuntime {
         );
         *self.active_task_id.lock().await = Some(task_id.clone());
 
-        let (sanitized_prompt, _) = sanitize_instruction_text(&req.prompt, 64 * 1024);
+        let (expanded_prompt, referenced_paths) =
+            expand_at_mentions(&self.workspace_canon, &req.prompt);
+        let (sanitized_prompt, _) = sanitize_instruction_text(&expanded_prompt, 96 * 1024);
         let prepared = self.prepare_turn_context(
             &cfg,
             &req.role,
@@ -782,6 +810,7 @@ impl AgentRuntime {
                     &cfg,
                     &prepared,
                     &dirty_files,
+                    &referenced_paths,
                     max_steps,
                     enable_proxy,
                     proxy_offline,
@@ -842,7 +871,9 @@ impl AgentRuntime {
             &req.extra_instruction_files,
             req.implementer_model.as_deref(),
         );
-        let (sanitized_prompt, _) = sanitize_instruction_text(&req.prompt, 64 * 1024);
+        let (expanded_prompt, referenced_paths) =
+            expand_at_mentions(&self.workspace_canon, &req.prompt);
+        let (sanitized_prompt, _) = sanitize_instruction_text(&expanded_prompt, 96 * 1024);
         let messages = vec![
             ChatMessage::text(ChatRole::System, prepared.system_prompt.clone()),
             ChatMessage::text(ChatRole::User, sanitized_prompt.clone()),
@@ -876,6 +907,7 @@ impl AgentRuntime {
             &cfg,
             &prepared,
             &[],
+            &referenced_paths,
             max_steps,
             req.enable_package_proxy,
             req.proxy_offline_only,
@@ -985,6 +1017,7 @@ impl AgentRuntime {
         cfg: &AgentRuntimeConfig,
         prepared: &PreparedTurnContext,
         dirty_files: &[String],
+        referenced_paths: &[String],
         max_steps: u32,
         enable_package_proxy: bool,
         proxy_offline_only: bool,
@@ -1010,6 +1043,7 @@ impl AgentRuntime {
                 "role": prepared.role_profile.name,
                 "binding": prepared.model_binding,
                 "instructions": prepared.loaded_instruction_paths,
+                "referenced_paths": referenced_paths,
             }),
         );
         let _ = self.audit.lock().await.append(
@@ -1024,6 +1058,7 @@ impl AgentRuntime {
                 "egress_mode": prepared.egress_mode.as_str(),
                 "api_key": prepared.provider_cfg.api_key,
                 "instructions": prepared.loaded_instruction_paths,
+                "referenced_paths": referenced_paths,
             }),
         );
 
@@ -1340,7 +1375,15 @@ impl AgentRuntime {
             }
             "fs_read" => {
                 let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
-                match self.tool_fs_read(rel) {
+                let start_line = args
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let end_line = args
+                    .get("end_line")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                match self.tool_fs_read_range(rel, start_line, end_line) {
                     Ok(content) => ToolExecutionRecord {
                         call_id: call_id.to_string(),
                         tool_name: tool_name.to_string(),
@@ -1363,7 +1406,21 @@ impl AgentRuntime {
             }
             "fs_search" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-                match self.tool_fs_search(query) {
+                let regex = args.get("regex").and_then(Value::as_bool).unwrap_or(false);
+                let glob = args.get("glob").and_then(Value::as_str).unwrap_or("");
+                let case_sensitive = args
+                    .get("case_sensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let max_results = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100)
+                    .clamp(1, 300) as usize;
+                match self
+                    .tool_fs_search_advanced(query, regex, glob, case_sensitive, max_results)
+                    .await
+                {
                     Ok(hits) => ToolExecutionRecord {
                         call_id: call_id.to_string(),
                         tool_name: tool_name.to_string(),
@@ -1380,6 +1437,162 @@ impl AgentRuntime {
                         output: err,
                         is_error: true,
                         sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            "fs_delete" => {
+                let rel_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("删除文件");
+                match self
+                    .tool_fs_delete(
+                        task_id,
+                        session_id,
+                        mode,
+                        rel_path,
+                        summary,
+                        dirty_files,
+                        prov,
+                    )
+                    .await
+                {
+                    Ok(msg) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: msg,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            "git_status" => match self.tool_git_status().await {
+                Ok(out) => ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: args.clone(),
+                    output: out,
+                    is_error: false,
+                    sandbox_backend: None,
+                    exit_code: Some(0),
+                },
+                Err(err) => ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: args.clone(),
+                    output: err,
+                    is_error: true,
+                    sandbox_backend: None,
+                    exit_code: None,
+                },
+            },
+            "git_diff" => {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
+                match self.tool_git_diff(path, staged).await {
+                    Ok(out) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: out,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: Some(0),
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            "git_log" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15)
+                    .clamp(1, 50) as usize;
+                let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                match self.tool_git_log(limit, path).await {
+                    Ok(out) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: out,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: Some(0),
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            "lsp_diagnostics" => {
+                let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
+                match self.tool_lsp_diagnostics(rel).await {
+                    Ok(out) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: out,
+                        is_error: false,
+                        sandbox_backend: Some("lsp-bridge".to_string()),
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: Some("lsp-bridge".to_string()),
+                        exit_code: None,
+                    },
+                }
+            }
+            "lsp_symbols" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                match self.tool_lsp_symbols(query).await {
+                    Ok(out) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: out,
+                        is_error: false,
+                        sandbox_backend: Some("lsp-bridge".to_string()),
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: Some("lsp-bridge".to_string()),
                         exit_code: None,
                     },
                 }
@@ -1721,34 +1934,101 @@ impl AgentRuntime {
         ))
     }
 
-    fn tool_fs_read(&self, rel_path: &str) -> Result<String, String> {
-        let trimmed = rel_path.trim();
-        if trimmed.is_empty() {
-            return Err("文件路径不能为空".to_string());
+    fn tool_fs_read_range(
+        &self,
+        rel_path: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> Result<String, String> {
+        let trimmed = rel_path.trim().replace('\\', "/");
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
+            return Err(format!("非法相对路径: `{trimmed}`"));
         }
-        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(trimmed))
+        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&trimmed))
             .ok_or_else(|| format!("权限拒绝：路径 `{trimmed}` 越出当前工作区或不存在"))?;
+        if target.is_dir() {
+            return Err(format!("`{trimmed}` 是目录，请改用 fs_list 查看"));
+        }
         let bytes = fs::read(&target).map_err(|e| format!("读取失败: {e}"))?;
         let text = String::from_utf8_lossy(&bytes);
-        if text.len() > 64 * 1024 {
-            Ok(format!(
-                "{}...\n[已截断：仅显示前 64KiB]",
-                &text[..64 * 1024]
-            ))
-        } else {
-            Ok(text.into_owned())
-        }
+        Ok(format_numbered_lines(
+            &trimmed,
+            &text,
+            start_line,
+            end_line,
+            400,
+            64 * 1024,
+        ))
     }
 
-    fn tool_fs_search(&self, query: &str) -> Result<String, String> {
-        if query.trim().is_empty() {
+    async fn tool_fs_search_advanced(
+        &self,
+        query: &str,
+        regex: bool,
+        glob: &str,
+        case_sensitive: bool,
+        max_results: usize,
+    ) -> Result<String, String> {
+        let q = query.trim();
+        if q.is_empty() {
             return Err("检索关键字不能为空".to_string());
         }
+        let cap = max_results.clamp(1, 300);
+
+        let mut cmd = tokio::process::Command::new("rg");
+        cmd.arg("--no-heading")
+            .arg("--line-number")
+            .arg("--column")
+            .arg("--color=never");
+        if !regex {
+            cmd.arg("--fixed-strings");
+        }
+        if !case_sensitive {
+            cmd.arg("-i");
+        }
+        let trimmed_glob = glob.trim();
+        if !trimmed_glob.is_empty() {
+            cmd.arg("-g").arg(trimmed_glob);
+        }
+        cmd.arg("--").arg(q).arg(".");
+        cmd.current_dir(&self.workspace_canon)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Ok(out) = cmd.output().await {
+            let code = out.status.code().unwrap_or(-1);
+            if code == 1 {
+                return Ok("未找到匹配文本".to_string());
+            }
+            if code == 0 {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let lines: Vec<&str> = raw.lines().take(cap).collect();
+                if lines.is_empty() {
+                    return Ok("未找到匹配文本".to_string());
+                }
+                let truncated = raw.lines().nth(cap).is_some();
+                let mut text = lines.join("\n");
+                if truncated {
+                    text.push_str(&format!("\n... [已达上限 {cap} 条命中]"));
+                }
+                if text.len() > 64 * 1024 {
+                    text.truncate(text.floor_char_boundary(64 * 1024));
+                    text.push_str("\n... [输出已截断至 64KiB]");
+                }
+                return Ok(text);
+            }
+        }
+
+        // 回退：无 rg 时使用内置递归检索（支持大小写与简易 glob）
         let mut hits = Vec::new();
-        collect_search_hits(
+        collect_search_hits_filtered(
             &self.workspace_canon,
             &self.workspace_canon,
-            query,
+            q,
+            trimmed_glob,
+            case_sensitive,
+            cap,
             &mut hits,
         );
         if hits.is_empty() {
@@ -1756,6 +2036,181 @@ impl AgentRuntime {
         } else {
             Ok(hits.join("\n"))
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn tool_fs_delete(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        mode: ExecutionMode,
+        rel_path: &str,
+        summary: &str,
+        dirty_files: &[String],
+        prov: &mut TaskProvenance,
+    ) -> Result<String, String> {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            return Err(format!("非法相对路径: `{rel}`"));
+        }
+        if rel == ".git" || rel.starts_with(".git/") {
+            return Err("安全拒绝：禁止通过 fs_delete 修改 .git 目录".to_string());
+        }
+        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&rel))
+            .ok_or_else(|| format!("文件不存在或越界: `{rel}`"))?;
+        if target.is_dir() {
+            return Err(format!("`{rel}` 是目录，fs_delete 仅支持删除单个文件"));
+        }
+
+        let trigger = detect_human_exec_trigger(&rel);
+        let is_dirty = dirty_files.iter().any(|d| {
+            let dn = d.replace('\\', "/");
+            dn == rel || dn.ends_with(&format!("/{rel}"))
+        });
+
+        if mode == ExecutionMode::Advisor || trigger.is_some() || is_dirty {
+            let patch = self
+                .tool_propose_patch(task_id, &rel, "", &format!("[删除请求] {summary}"))
+                .await?;
+            prov.patch_ids.push(patch.patch_id.clone());
+            let mut note = serde_json::to_string_pretty(&patch).unwrap_or_default();
+            if mode == ExecutionMode::Execute {
+                let reason = if let Some(warn) = trigger {
+                    format!("命中人类执行触发器（{warn}）")
+                } else {
+                    "文件存在未保存的编辑器脏修改（FR-F7）".to_string()
+                };
+                note = format!("执行模式安全降级：因{reason}，已改为生成待审删除提案。\n{note}");
+            }
+            return Ok(note);
+        }
+
+        let snap = self
+            .snapshots
+            .capture(&format!("auto-delete-{task_id}"))
+            .map_err(|e| format!("删前创建外部影子快照失败: {e}"))?;
+        fs::remove_file(&target).map_err(|e| format!("删除文件失败: {e}"))?;
+        prov.snapshot_ids.push(snap.id.clone());
+
+        let _ = self.audit.lock().await.append(
+            "file_deleted",
+            task_id,
+            json!({
+                "session_id": session_id.unwrap_or(""),
+                "rel_path": rel,
+                "snapshot_id": snap.id,
+                "summary": summary,
+            }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        self.emit_event(
+            task_id,
+            "file_deleted",
+            &format!("已删除 {rel} (回滚快照 {})", snap.id),
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "rel_path": rel,
+                "snapshot_id": snap.id,
+            }),
+        );
+        Ok(format!(
+            "已删除 `{rel}`（已保存删前外部快照 {} 供随时回滚）",
+            snap.id
+        ))
+    }
+
+    async fn run_readonly_git(&self, args: &[&str]) -> Result<String, String> {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("--no-optional-locks")
+            .args(args)
+            .current_dir(&self.workspace_canon)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| format!("启动 git 失败: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("git 命令失败 (exit={:?})", out.status.code())
+            } else {
+                format!("git 命令失败: {err}")
+            });
+        }
+        let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if stdout.trim().is_empty() {
+            return Ok("(无输出)".to_string());
+        }
+        if stdout.len() > 64 * 1024 {
+            stdout.truncate(stdout.floor_char_boundary(64 * 1024));
+            stdout.push_str("\n... [输出已截断至 64KiB]");
+        }
+        Ok(stdout)
+    }
+
+    async fn tool_git_status(&self) -> Result<String, String> {
+        self.run_readonly_git(&["status", "--porcelain=v1", "-b"])
+            .await
+    }
+
+    async fn tool_git_diff(&self, path: &str, staged: bool) -> Result<String, String> {
+        let mut args = vec!["diff"];
+        if staged {
+            args.push("--cached");
+        }
+        let rel = path.trim().replace('\\', "/");
+        if !rel.is_empty() {
+            if rel.starts_with('/') || rel.contains("..") {
+                return Err(format!("非法相对路径: `{rel}`"));
+            }
+            if ensure_inside_workspace(&self.workspace_canon, Path::new(&rel)).is_none() {
+                return Err(format!("路径越界或不存在: `{rel}`"));
+            }
+            args.push("--");
+            args.push(&rel);
+            return self.run_readonly_git(&args).await;
+        }
+        self.run_readonly_git(&args).await
+    }
+
+    async fn tool_git_log(&self, limit: usize, path: &str) -> Result<String, String> {
+        let limit_flag = format!("-n{}", limit.clamp(1, 50));
+        let mut args = vec!["log", &limit_flag, "--oneline", "--decorate"];
+        let rel = path.trim().replace('\\', "/");
+        if !rel.is_empty() {
+            if rel.starts_with('/') || rel.contains("..") {
+                return Err(format!("非法相对路径: `{rel}`"));
+            }
+            if ensure_inside_workspace(&self.workspace_canon, Path::new(&rel)).is_none() {
+                return Err(format!("路径越界或不存在: `{rel}`"));
+            }
+            args.push("--");
+            args.push(&rel);
+            return self.run_readonly_git(&args).await;
+        }
+        self.run_readonly_git(&args).await
+    }
+
+    async fn tool_lsp_diagnostics(&self, rel_path: &str) -> Result<String, String> {
+        let bridge = self.lsp_bridge.lock().await.clone();
+        let Some(bridge) = bridge else {
+            return Err("当前运行时未挂载 LSP 桥接，请改用 proc_exec 运行编译器检查".to_string());
+        };
+        bridge
+            .query_diagnostics(&self.workspace_canon, rel_path.trim())
+            .await
+    }
+
+    async fn tool_lsp_symbols(&self, query: &str) -> Result<String, String> {
+        let bridge = self.lsp_bridge.lock().await.clone();
+        let Some(bridge) = bridge else {
+            return Err("当前运行时未挂载 LSP 桥接，请改用 fs_search 检索符号".to_string());
+        };
+        bridge
+            .query_symbols(&self.workspace_canon, query.trim())
+            .await
     }
 
     async fn tool_proc_exec(
@@ -2351,22 +2806,30 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "fs_read".to_string(),
-            description: "只读读取工作区内指定文件的内容".to_string(),
+            description: "读取工作区内指定文件，支持按行号分段读取（返回带行号文本）".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "相对工作区的路径" }
+                    "path": { "type": "string", "description": "相对工作区的路径" },
+                    "start_line": { "type": "integer", "description": "起始行号（1-based，可选）" },
+                    "end_line": { "type": "integer", "description": "结束行号（1-based，单次最多 400 行，可选）" }
                 },
                 "required": ["path"]
             }),
         },
         ToolSpec {
             name: "fs_search".to_string(),
-            description: "在工作区文本文件中检索关键字".to_string(),
+            description:
+                "基于 ripgrep 在工作区内检索代码或文本，支持正则、glob 文件过滤与大小写选项"
+                    .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "要搜索的文本" }
+                    "query": { "type": "string", "description": "要搜索的文本或正则表达式" },
+                    "regex": { "type": "boolean", "description": "是否按正则匹配，默认 false" },
+                    "glob": { "type": "string", "description": "文件过滤 glob（如 *.rs），可选" },
+                    "case_sensitive": { "type": "boolean", "description": "是否区分大小写，默认 false" },
+                    "max_results": { "type": "integer", "description": "最大命中行数（1..300），默认 100" }
                 },
                 "required": ["query"]
             }),
@@ -2383,6 +2846,69 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                     "summary": { "type": "string", "description": "本次修改说明" }
                 },
                 "required": ["path", "old_text", "new_text"]
+            }),
+        },
+        ToolSpec {
+            name: "fs_delete".to_string(),
+            description: format!("删除工作区单个文件（{write_desc}）"),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "目标文件相对路径" },
+                    "summary": { "type": "string", "description": "删除原因说明" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "git_status".to_string(),
+            description: "只读查看当前工作区 Git 分支与变更状态".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        ToolSpec {
+            name: "git_diff".to_string(),
+            description: "只读查看未暂存或已暂存的 Git 差异（支持指定单个相对路径）".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "可选目标文件相对路径" },
+                    "staged": { "type": "boolean", "description": "是否查看已暂存区差异，默认 false" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "git_log".to_string(),
+            description: "只读查看近期 Git 提交历史".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "返回提交条数（1..50），默认 15" },
+                    "path": { "type": "string", "description": "可选限定文件相对路径" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "lsp_diagnostics".to_string(),
+            description: "查询工作区隔离 LSP 的当前编译诊断/错误列表".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "目标文件相对路径（用于推断语言与优先过滤）" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "lsp_symbols".to_string(),
+            description: "查询工作区隔离 LSP 的工作区符号（函数、结构体、类型等）".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "符号名称或前缀关键字" }
+                },
+                "required": ["query"]
             }),
         },
         ToolSpec {
@@ -2447,8 +2973,74 @@ fn collect_dir_tree(
     }
 }
 
-fn collect_search_hits(root: &Path, dir: &Path, query: &str, out: &mut Vec<String>) {
-    if out.len() >= 100 {
+fn format_numbered_lines(
+    rel_path: &str,
+    content: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    max_lines: usize,
+    max_bytes: usize,
+) -> String {
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total = all_lines.len();
+    if total == 0 {
+        return format!("// {rel_path} (0 lines, empty file)");
+    }
+    let start = start_line.unwrap_or(1).max(1).min(total);
+    let default_end = start.saturating_add(max_lines.saturating_sub(1)).min(total);
+    let requested_end = end_line.unwrap_or(default_end).max(start).min(total);
+    let actual_end = requested_end
+        .min(start.saturating_add(max_lines.saturating_sub(1)))
+        .min(total);
+
+    let mut out = format!("// {rel_path} (lines {start}-{actual_end} of {total})\n");
+    for (idx, line) in all_lines[(start - 1)..actual_end].iter().enumerate() {
+        let line_no = start + idx;
+        let formatted = format!("{line_no:>4} | {line}\n");
+        if out.len() + formatted.len() > max_bytes {
+            out.push_str(&format!(
+                "... [达到 {max_bytes}B 输出上限，已停止于第 {} 行]\n",
+                line_no.saturating_sub(1)
+            ));
+            break;
+        }
+        out.push_str(&formatted);
+    }
+    if actual_end < requested_end {
+        out.push_str(&format!(
+            "... [单次最多返回 {max_lines} 行，如需后续请继续传 start_line={}]\n",
+            actual_end + 1
+        ));
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+fn match_simple_glob(rel: &str, glob: &str) -> bool {
+    if glob.is_empty() {
+        return true;
+    }
+    if let Some(ext) = glob.strip_prefix("*.") {
+        return rel.ends_with(&format!(".{ext}"));
+    }
+    if let Some(suffix) = glob.strip_prefix('*') {
+        return rel.ends_with(suffix);
+    }
+    if let Some(prefix) = glob.strip_suffix('*') {
+        return rel.starts_with(prefix);
+    }
+    rel.contains(glob)
+}
+
+fn collect_search_hits_filtered(
+    root: &Path,
+    dir: &Path,
+    query: &str,
+    glob: &str,
+    case_sensitive: bool,
+    max_results: usize,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= max_results {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -2456,26 +3048,224 @@ fn collect_search_hits(root: &Path, dir: &Path, query: &str, out: &mut Vec<Strin
     };
     let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     paths.sort();
+    let needle_lower = if case_sensitive {
+        String::new()
+    } else {
+        query.to_ascii_lowercase()
+    };
     for path in paths {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name == ".git" || name == "target" || name == "node_modules" {
             continue;
         }
         if path.is_dir() {
-            collect_search_hits(root, &path, query, out);
-        } else if path.is_file()
-            && let Ok(text) = fs::read_to_string(&path)
-        {
-            let rel = path.strip_prefix(root).unwrap_or(&path).display();
-            for (idx, line) in text.lines().enumerate() {
-                if line.contains(query) {
-                    out.push(format!("{rel}:{}: {line}", idx + 1));
-                    if out.len() >= 100 {
-                        return;
+            collect_search_hits_filtered(
+                root,
+                &path,
+                query,
+                glob,
+                case_sensitive,
+                max_results,
+                out,
+            );
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            if !match_simple_glob(&rel, glob) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                for (idx, line) in text.lines().enumerate() {
+                    let matched = if case_sensitive {
+                        line.contains(query)
+                    } else {
+                        line.to_ascii_lowercase().contains(&needle_lower)
+                    };
+                    if matched {
+                        out.push(format!("{rel}:{}: {line}", idx + 1));
+                        if out.len() >= max_results {
+                            return;
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+fn parse_mention_spec(raw: &str) -> (&str, Option<(usize, usize)>) {
+    if let Some((path_part, range_part)) = raw.rsplit_once(':')
+        && !path_part.is_empty()
+    {
+        if let Some((s, e)) = range_part.split_once('-')
+            && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+            && start >= 1
+            && end >= start
+        {
+            return (path_part, Some((start, end)));
+        }
+        if let Ok(line) = range_part.parse::<usize>()
+            && line >= 1
+        {
+            return (path_part, Some((line, line)));
+        }
+    }
+    (raw, None)
+}
+
+fn is_sensitive_mention_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let file_name = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    lower == ".git"
+        || lower.starts_with(".git/")
+        || file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".pem")
+        || lower == "credentials.json"
+        || lower.ends_with("/credentials.json")
+}
+
+/// 展开 prompt 中的 `@path` / `@path:start-end` 工作区文件与目录引用，自动跳过邮箱与越界路径。
+pub fn expand_at_mentions(workspace_canon: &Path, prompt: &str) -> (String, Vec<String>) {
+    let mut blocks = Vec::new();
+    let mut referenced_paths = Vec::new();
+    let mut seen: HashSet<(String, Option<(usize, usize)>)> = HashSet::new();
+    let mut total_bytes = 0usize;
+    const TOTAL_BUDGET_BYTES: usize = 24 * 1024;
+
+    let chars: Vec<(usize, char)> = prompt.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_pos, ch) = chars[i];
+        if ch != '@' {
+            i += 1;
+            continue;
+        }
+        // 前导字符必须为空白或常见标点，避免把 user@example.com 误认为文件引用
+        let prev_ok = if i == 0 {
+            true
+        } else {
+            let prev = chars[i - 1].1;
+            prev.is_whitespace()
+                || matches!(
+                    prev,
+                    '(' | '[' | '{' | '"' | '\'' | '，' | '。' | '：' | '；' | '、' | '（' | '【'
+                )
+        };
+        if !prev_ok {
+            i += 1;
+            continue;
+        }
+        let start_byte = byte_pos + ch.len_utf8();
+        let mut j = i + 1;
+        while j < chars.len() {
+            let c = chars[j].1;
+            if c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';'
+                        | '!'
+                        | '?'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | '，'
+                        | '。'
+                        | '；'
+                        | '：'
+                        | '、'
+                        | '！'
+                        | '？'
+                        | '）'
+                        | '】'
+                )
+            {
+                break;
+            }
+            j += 1;
+        }
+        let end_byte = if j < chars.len() {
+            chars[j].0
+        } else {
+            prompt.len()
+        };
+        let raw_token = prompt[start_byte..end_byte].trim_end_matches(['.', ':']);
+        i = j;
+
+        if raw_token.is_empty() {
+            continue;
+        }
+        let (path_raw, line_range) = parse_mention_spec(raw_token);
+        let rel = path_raw.trim().replace('\\', "/");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains("..")
+            || is_sensitive_mention_path(&rel)
+        {
+            continue;
+        }
+        let dedup_key = (rel.clone(), line_range);
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let Some(target) = ensure_inside_workspace(workspace_canon, Path::new(&rel)) else {
+            continue;
+        };
+        if total_bytes >= TOTAL_BUDGET_BYTES {
+            break;
+        }
+
+        let remaining = TOTAL_BUDGET_BYTES.saturating_sub(total_bytes);
+        let snippet = if target.is_file() {
+            let Ok(bytes) = fs::read(&target) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let (s, e) = match line_range {
+                Some((a, b)) => (Some(a), Some(b)),
+                None => (Some(1), Some(200)),
+            };
+            format_numbered_lines(&rel, &text, s, e, 200, remaining.min(8192))
+        } else if target.is_dir() {
+            let mut tree = Vec::new();
+            collect_dir_tree(workspace_canon, &target, 0, 2, &mut tree);
+            if tree.is_empty() {
+                format!("// {rel}/ (空目录)")
+            } else {
+                format!("// {rel}/ (目录树)\n{}", tree.join("\n"))
+            }
+        } else {
+            continue;
+        };
+
+        total_bytes = total_bytes.saturating_add(snippet.len());
+        referenced_paths.push(if let Some((a, b)) = line_range {
+            format!("{rel}:{a}-{b}")
+        } else {
+            rel
+        });
+        blocks.push(snippet);
+    }
+
+    if blocks.is_empty() {
+        (prompt.to_string(), referenced_paths)
+    } else {
+        let joined = format!(
+            "{prompt}\n\n<referenced_context>\n{}\n</referenced_context>",
+            blocks.join("\n\n")
+        );
+        (joined, referenced_paths)
     }
 }
 
@@ -2703,6 +3493,121 @@ mod tests {
             assert_eq!(loaded.title, "测试会话");
             assert!(runtime.delete_session("sess-1").expect("delete"));
             assert!(runtime.list_sessions().expect("list empty").is_empty());
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn fs_read_range_search_delete_and_at_mentions() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        rt.block_on(async {
+            let root = temp_test_dir("tools-b");
+            let ws = root.join("ws");
+            let state = root.join("state");
+            fs::create_dir_all(ws.join("src")).expect("mkdir");
+            fs::write(
+                ws.join("src/sample.rs"),
+                "line one\nline two NEEDLE\nline three\nline four\n",
+            )
+            .expect("write sample");
+            fs::write(ws.join(".env"), "SECRET=123456\n").expect("write env");
+
+            let runtime = AgentRuntime::open(
+                ws.clone(),
+                state.clone(),
+                state.join("checkpoint.json"),
+                AgentRuntimeConfig::default(),
+            )
+            .expect("open runtime");
+
+            // 1. 分段带行号读取
+            let ranged = runtime
+                .tool_fs_read_range("src/sample.rs", Some(2), Some(3))
+                .expect("read range");
+            assert!(ranged.contains("lines 2-3 of 4"));
+            assert!(ranged.contains("   2 | line two NEEDLE"));
+            assert!(ranged.contains("   3 | line three"));
+            assert!(!ranged.contains("line four"));
+
+            // 2. 高级搜索（带 glob 与大小写/回退）
+            let hits = runtime
+                .tool_fs_search_advanced("needle", false, "*.rs", false, 10)
+                .await
+                .expect("search");
+            assert!(hits.contains("src/sample.rs:2"));
+
+            // 3. @ 引用展开（含行号、跳过邮箱与敏感文件 .env）
+            let (expanded, refs) = expand_at_mentions(
+                &runtime.workspace_canon,
+                "请看 @src/sample.rs:2-3，跳过 user@example.com 与 @.env 与 @../etc/passwd",
+            );
+            assert_eq!(refs, vec!["src/sample.rs:2-3".to_string()]);
+            assert!(expanded.contains("<referenced_context>"));
+            assert!(expanded.contains("   2 | line two NEEDLE"));
+            assert!(!expanded.contains("SECRET=123456"));
+
+            // 4. fs_delete 在 Advisor 模式下入待审队列，在 Execute 模式下拍快照直删
+            let mut prov = TaskProvenance {
+                task_id: "task-del-1".to_string(),
+                workspace_root: ws.display().to_string(),
+                role: "implementer".to_string(),
+                prompt: "delete".to_string(),
+                model_binding: ModelBinding {
+                    provider: "deepseek".to_string(),
+                    model: "deepseek-chat".to_string(),
+                    source_layer: "test".to_string(),
+                    fallbacks: Vec::new(),
+                    warnings: Vec::new(),
+                },
+                egress_mode: DataEgressMode::CloudDirect,
+                loaded_instructions: Vec::new(),
+                degradations: Vec::new(),
+                messages: Vec::new(),
+                tool_records: Vec::new(),
+                patch_ids: Vec::new(),
+                snapshot_ids: Vec::new(),
+                assistant_summary: String::new(),
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                status: "running".to_string(),
+                error: None,
+                created_ms: now_unix_ms(),
+                finished_ms: None,
+            };
+            let adv_del = runtime
+                .tool_fs_delete(
+                    "task-del-1",
+                    None,
+                    ExecutionMode::Advisor,
+                    "src/sample.rs",
+                    "清理临时文件",
+                    &[],
+                    &mut prov,
+                )
+                .await
+                .expect("advisor delete");
+            assert!(adv_del.contains("[删除请求]"));
+            assert!(ws.join("src/sample.rs").exists());
+
+            let exec_del = runtime
+                .tool_fs_delete(
+                    "task-del-1",
+                    None,
+                    ExecutionMode::Execute,
+                    "src/sample.rs",
+                    "确认删除",
+                    &[],
+                    &mut prov,
+                )
+                .await
+                .expect("execute delete");
+            assert!(exec_del.contains("已删除 `src/sample.rs`"));
+            assert!(!ws.join("src/sample.rs").exists());
+            assert!(!prov.snapshot_ids.is_empty());
 
             let _ = fs::remove_dir_all(&root);
         });

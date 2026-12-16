@@ -30,9 +30,9 @@ pub use provider::{
 };
 pub use roles::{ModelBinding, RoleProfile, load_roles, preset_roles, resolve_model_binding};
 pub use runtime::{
-    AgentEvent, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, AgentSession,
-    AgentSessionSummary, AgentStatusSnapshot, ExecutionMode, PendingGrantRequest, PendingPatch,
-    SessionTurnRequest, TaskProvenance, ToolExecutionRecord,
+    AgentEvent, AgentLspBridge, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, AgentSession,
+    AgentSessionSummary, AgentStatusSnapshot, BoxFuture, ExecutionMode, PendingGrantRequest,
+    PendingPatch, SessionTurnRequest, TaskProvenance, ToolExecutionRecord, expand_at_mentions,
 };
 pub use sandbox::{
     ALLOWED_PACKAGE_DOMAINS, CommandOutput, DegradePolicy, PackageCacheProxy, SandboxBackend,

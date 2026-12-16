@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use harnix_agent::crypto::sha256_hex;
 use harnix_agent::{
-    AgentRunRequest, AgentRuntime, AgentRuntimeConfig, DataEgressMode, DegradePolicy,
-    McpServerConfig, McpServerSnapshot,
+    AgentLspBridge, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, BoxFuture, DataEgressMode,
+    DegradePolicy, McpServerConfig, McpServerSnapshot,
 };
 use harnix_protocol::{
     AgentActiveGrant, AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq,
@@ -16,23 +16,203 @@ use harnix_protocol::{
     AgentPendingGrant, AgentPendingPatch, AgentProvenanceReq, AgentProvenanceResp,
     AgentProvenanceSummary, AgentRoleInfo, AgentRollbackReq, AgentRollbackResp, AgentRunReq,
     AgentRunResp, AgentShadowSnapshot, AgentStatusReq, AgentStatusResp, AgentStreamEvent,
-    MuxStream, read_frame, write_frame,
+    LspEnsureReq, LspQueryReq, MuxStream, read_frame, write_frame,
 };
 use harnix_workspace::{AgentConfig, load_resolved_config};
 use tokio::sync::Mutex;
 
 use crate::events::EventLog;
+use crate::lsp::LspManager;
+
+struct DaemonLspBridge(Arc<LspManager>);
+
+fn infer_language_from_path(rel_path: &str) -> Option<&'static str> {
+    let lower = rel_path.trim().to_ascii_lowercase();
+    if lower.ends_with(".rs") {
+        Some("rust")
+    } else if lower.ends_with(".go") {
+        Some("go")
+    } else if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+    {
+        Some("typescript")
+    } else if lower.ends_with(".py") {
+        Some("python")
+    } else {
+        None
+    }
+}
+
+fn detect_workspace_languages(workspace_root: &Path) -> Vec<&'static str> {
+    let mut langs = Vec::new();
+    if workspace_root.join("Cargo.toml").is_file() {
+        langs.push("rust");
+    }
+    if workspace_root.join("go.mod").is_file() {
+        langs.push("go");
+    }
+    if workspace_root.join("package.json").is_file()
+        || workspace_root.join("tsconfig.json").is_file()
+    {
+        langs.push("typescript");
+    }
+    if workspace_root.join("pyproject.toml").is_file()
+        || workspace_root.join("requirements.txt").is_file()
+    {
+        langs.push("python");
+    }
+    if langs.is_empty() {
+        langs.push("rust");
+    }
+    langs
+}
+
+impl AgentLspBridge for DaemonLspBridge {
+    fn query_diagnostics<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        rel_path: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let ws_str = workspace_root.display().to_string();
+            let langs: Vec<&'static str> = if let Some(lang) = infer_language_from_path(rel_path) {
+                vec![lang]
+            } else {
+                detect_workspace_languages(workspace_root)
+            };
+
+            let mut lines = Vec::new();
+            let mut last_note = None;
+            for lang in langs {
+                let ensure_res = self
+                    .0
+                    .ensure(&LspEnsureReq {
+                        workspace_root: ws_str.clone(),
+                        language: lang.to_string(),
+                    })
+                    .await;
+                if let Err(err) = ensure_res {
+                    last_note = Some(format!("{lang}: {err}"));
+                    continue;
+                }
+                match self
+                    .0
+                    .query(&LspQueryReq {
+                        workspace_root: ws_str.clone(),
+                        language: lang.to_string(),
+                        kind: "diagnostics".to_string(),
+                        file_path: rel_path.to_string(),
+                        line: 0,
+                        col_utf16: 0,
+                        query: String::new(),
+                    })
+                    .await
+                {
+                    Ok(resp) => {
+                        for d in resp.diagnostics {
+                            if !rel_path.is_empty()
+                                && !d.file_path.ends_with(rel_path)
+                                && !d.file_path.contains(rel_path)
+                            {
+                                continue;
+                            }
+                            lines.push(format!(
+                                "[{}] {}:{}:{} {}",
+                                d.severity,
+                                d.file_path,
+                                d.line + 1,
+                                d.col_utf16 + 1,
+                                d.message
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        last_note = Some(format!("{lang}: {err}"));
+                    }
+                }
+            }
+
+            if !lines.is_empty() {
+                Ok(lines.into_iter().take(80).collect::<Vec<_>>().join("\n"))
+            } else if let Some(note) = last_note {
+                Ok(format!("LSP 暂未就绪或无诊断（{note}）"))
+            } else {
+                Ok("当前工作区无 LSP 诊断告警".to_string())
+            }
+        })
+    }
+
+    fn query_symbols<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        query: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let ws_str = workspace_root.display().to_string();
+            let langs = detect_workspace_languages(workspace_root);
+            let mut lines = Vec::new();
+            let mut last_note = None;
+
+            for lang in langs {
+                match self
+                    .0
+                    .query(&LspQueryReq {
+                        workspace_root: ws_str.clone(),
+                        language: lang.to_string(),
+                        kind: "workspace_symbol".to_string(),
+                        file_path: String::new(),
+                        line: 0,
+                        col_utf16: 0,
+                        query: query.to_string(),
+                    })
+                    .await
+                {
+                    Ok(resp) => {
+                        for sym in resp.symbols {
+                            let loc = sym
+                                .location
+                                .as_ref()
+                                .map(|l| format!("{}:{}", l.file_path, l.line + 1))
+                                .unwrap_or_default();
+                            let container = if sym.container.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", sym.container)
+                            };
+                            lines.push(format!("[{}]{container} {} -> {loc}", sym.kind, sym.name));
+                        }
+                    }
+                    Err(err) => {
+                        last_note = Some(format!("{lang}: {err}"));
+                    }
+                }
+            }
+
+            if !lines.is_empty() {
+                Ok(lines.into_iter().take(60).collect::<Vec<_>>().join("\n"))
+            } else if let Some(note) = last_note {
+                Ok(format!("LSP 暂未就绪或未找到符号（{note}）"))
+            } else {
+                Ok(format!("未找到匹配 `{query}` 的工作区符号"))
+            }
+        })
+    }
+}
 
 /// 按工作区路径隔离管理的 Agent 运行时表。
 pub struct AgentManager {
     runtime_dir: PathBuf,
+    lsp_bridge: Arc<dyn AgentLspBridge>,
     workspaces: Mutex<HashMap<PathBuf, Arc<AgentRuntime>>>,
 }
 
 impl AgentManager {
-    pub fn new(runtime_dir: PathBuf) -> Self {
+    pub fn new(runtime_dir: PathBuf, lsp: Arc<LspManager>) -> Self {
         Self {
             runtime_dir,
+            lsp_bridge: Arc::new(DaemonLspBridge(lsp)),
             workspaces: Mutex::new(HashMap::new()),
         }
     }
@@ -65,6 +245,7 @@ impl AgentManager {
 
         let rt = AgentRuntime::open(canon.clone(), state_dir, ckpt_path, runtime_cfg)
             .map_err(|e| format!("初始化 Agent 运行时失败: {e}"))?;
+        rt.set_lsp_bridge(Arc::clone(&self.lsp_bridge)).await;
         guard.insert(canon, Arc::clone(&rt));
         Ok(rt)
     }
