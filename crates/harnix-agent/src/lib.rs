@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod crypto;
 pub mod instructions;
+pub mod mcp;
 pub mod permissions;
 pub mod provider;
 pub mod roles;
@@ -11,6 +12,10 @@ pub mod sandbox;
 
 pub use audit::{
     AuditVerificationReport, DecryptedAuditRecord, SecretRedactor, TamperEvidentAuditLog,
+};
+pub use mcp::{
+    McpFileSchema, McpManager, McpServerConfig, McpServerEntry, McpServerSnapshot, McpToolInfo,
+    McpTrustRecord, compute_server_fingerprint,
 };
 pub use permissions::{
     ActiveGrant, ApprovalTokenManager, CommandDecision, GrantProfile, PermissionRules,

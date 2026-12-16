@@ -14,12 +14,13 @@ use harnix_editor::{
 };
 use harnix_protocol::{
     AgentAuditExportReq, AgentAuditVerifyResp, AgentCancelReq, AgentGrantDecisionReq,
-    AgentPatchDecisionReq, AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq,
-    AgentProviderPresetProto, AgentRollbackReq, AgentSessionSummaryProto, AgentSessionTurnReq,
-    AgentStatusResp, ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq,
-    FsWriteReq, GitActionReq, GitCommitSummary, GitDiffResp, GitStatusResp, LspDiagnostic,
-    LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PortForwardReq, PortForwardSpec,
-    PtyOpenReq, PtySessionInfo, SearchMatch, SearchReq, SessionEvent,
+    AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq, AgentPatchDecisionReq,
+    AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
+    AgentRollbackReq, AgentSessionSummaryProto, AgentSessionTurnReq, AgentStatusResp,
+    ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq, FsWriteReq, GitActionReq,
+    GitCommitSummary, GitDiffResp, GitStatusResp, LspDiagnostic, LspDocSyncReq, LspEnsureResp,
+    LspQueryReq, LspSymbol, PortForwardReq, PortForwardSpec, PtyOpenReq, PtySessionInfo,
+    SearchMatch, SearchReq, SessionEvent,
 };
 use harnix_theme::{Rgba, ThemeKind, ThemeTokens};
 use harnix_workspace::{
@@ -164,6 +165,7 @@ pub enum SettingsSection {
     Shortcuts,
     Providers,
     Models,
+    Extensions,
     Security,
     Server,
     About,
@@ -177,6 +179,7 @@ impl SettingsSection {
         Self::Shortcuts,
         Self::Providers,
         Self::Models,
+        Self::Extensions,
         Self::Security,
         Self::Server,
         Self::About,
@@ -189,6 +192,7 @@ impl SettingsSection {
             Self::Shortcuts => "快捷键",
             Self::Providers => "服务商与密钥",
             Self::Models => "模型与出境",
+            Self::Extensions => "扩展与 MCP",
             Self::Security => "工作区与安全",
             Self::Server => "服务端与远程",
             Self::About => "关于 Harnix",
@@ -202,6 +206,7 @@ impl SettingsSection {
             Self::Shortcuts => "查看核心键盘快捷键与命令面板动作",
             Self::Providers => "配置云端服务商端点与 0600 本地加密凭据",
             Self::Models => "配置默认模型、推荐模型与 D60 数据出境策略",
+            Self::Extensions => "托管外部 MCP 工具服务，按指纹锁定与显式信任启停",
             Self::Security => "管理 Agent 写盘策略、D65 工作区信任与防篡改审计链",
             Self::Server => "检查 harnixd 连接延时并管理 SSH 单隧道",
             Self::About => "版本、有线协议与安全架构说明",
@@ -372,6 +377,12 @@ pub struct DesktopState {
     pub agent_audit_report: Option<AgentAuditVerifyResp>,
     pub agent_provenance: Vec<AgentProvenanceSummary>,
     pub agent_last_warnings: Vec<String>,
+    pub mcp_servers: Vec<AgentMcpServerInfo>,
+    pub mcp_draft_name: TextEdit,
+    pub mcp_draft_command: TextEdit,
+    pub mcp_draft_args: TextEdit,
+    pub mcp_draft_scope: String,
+    pub mcp_draft_capabilities: TextEdit,
     pub client: Option<DaemonClientHandle>,
     pub measure_startup: bool,
     pub startup_armed: bool,
@@ -527,6 +538,12 @@ impl DesktopState {
             agent_audit_report: None,
             agent_provenance: Vec::new(),
             agent_last_warnings: Vec::new(),
+            mcp_servers: Vec::new(),
+            mcp_draft_name: TextEdit::new(""),
+            mcp_draft_command: TextEdit::new(""),
+            mcp_draft_args: TextEdit::new(""),
+            mcp_draft_scope: "project".to_string(),
+            mcp_draft_capabilities: TextEdit::new("tools.read"),
             client,
             measure_startup,
             startup_armed: false,
@@ -564,6 +581,10 @@ impl DesktopState {
             || self.agent_api_key_input.focused
             || self.tree_filter_input.focused
             || self.settings_search_input.focused
+            || self.mcp_draft_name.focused
+            || self.mcp_draft_command.focused
+            || self.mcp_draft_args.focused
+            || self.mcp_draft_capabilities.focused
     }
 
     fn blur_text_inputs(&mut self, tx: Option<&mut Tx>) {
@@ -587,6 +608,10 @@ impl DesktopState {
         self.agent_api_key_input.focused = false;
         self.tree_filter_input.focused = false;
         self.settings_search_input.focused = false;
+        self.mcp_draft_name.focused = false;
+        self.mcp_draft_command.focused = false;
+        self.mcp_draft_args.focused = false;
+        self.mcp_draft_capabilities.focused = false;
         if let Some(tx) = tx {
             tx.blur();
         }
@@ -1446,6 +1471,49 @@ impl DesktopState {
         self.settings_open = true;
         self.trigger_agent_provider_config(false);
         self.trigger_config_inspect(None);
+        self.trigger_agent_mcp_list();
+    }
+
+    fn trigger_agent_mcp_list(&self) {
+        if let Some(client) = &self.client {
+            client.request_agent_mcp_list(self.workspace_root_str());
+        }
+    }
+
+    fn trigger_agent_mcp_upsert(&mut self) {
+        let name = self.mcp_draft_name.text.trim().to_string();
+        let command = self.mcp_draft_command.text.trim().to_string();
+        if name.is_empty() || command.is_empty() {
+            self.status_notice = "MCP 名称与启动命令不能为空".to_string();
+            return;
+        }
+        let args = self
+            .mcp_draft_args
+            .text
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        let capabilities = self
+            .mcp_draft_capabilities
+            .text
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(client) = &self.client {
+            client.request_agent_mcp_upsert(AgentMcpUpsertReq {
+                workspace_root: self.workspace_root_str(),
+                name,
+                scope: self.mcp_draft_scope.clone(),
+                command,
+                args,
+                env_pairs: Vec::new(),
+                capabilities,
+                allow_network: false,
+                enabled: true,
+                timeout_ms: 15_000,
+            });
+        }
     }
 
     fn toggle_drawer_width(&mut self) {
@@ -2021,6 +2089,29 @@ impl DesktopState {
             ClientEvent::AgentSessionDeleted(resp) => {
                 self.status_notice = resp.message;
                 self.trigger_agent_refresh();
+            }
+            ClientEvent::AgentMcpList(resp) => {
+                self.mcp_servers = resp.servers;
+                if !resp.ok && !resp.message.is_empty() {
+                    self.status_notice = resp.message;
+                }
+            }
+            ClientEvent::AgentMcpUpserted(resp) => {
+                self.status_notice = resp.message;
+                if resp.ok {
+                    self.mcp_draft_name = TextEdit::new("");
+                    self.mcp_draft_command = TextEdit::new("");
+                    self.mcp_draft_args = TextEdit::new("");
+                }
+                self.trigger_agent_mcp_list();
+            }
+            ClientEvent::AgentMcpTrusted(resp) => {
+                self.status_notice = resp.message;
+                self.trigger_agent_mcp_list();
+            }
+            ClientEvent::AgentMcpDeleted(resp) => {
+                self.status_notice = resp.message;
+                self.trigger_agent_mcp_list();
             }
             ClientEvent::AgentCancelled(resp) => {
                 self.agent_running = false;
@@ -2621,6 +2712,7 @@ fn build_settings_page(
             &[
                 SettingsSection::Providers,
                 SettingsSection::Models,
+                SettingsSection::Extensions,
                 SettingsSection::Security,
                 SettingsSection::Server,
             ],
@@ -2700,6 +2792,9 @@ fn build_settings_page(
                     .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                         s.blur_text_inputs(Some(tx));
                         s.settings_section = sec;
+                        if sec == SettingsSection::Extensions {
+                            s.trigger_agent_mcp_list();
+                        }
                     })
                     .child(text(title).font(style_sm).color(if active {
                         p.fg_primary
@@ -3382,6 +3477,453 @@ fn build_settings_page(
                         .color(p.fg_primary),
                 )
                 .child(card);
+        }
+        SettingsSection::Extensions => {
+            let header_row = row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!("已配置 {} 个 MCP 服务", s.mcp_servers.len()))
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
+                .child(
+                    el().key("mcp-refresh-btn")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .border(1.0, p.border_subtle)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_agent_mcp_list();
+                        })
+                        .child(text("刷新列表").font(style_xs).color(p.fg_primary)),
+                );
+            content = content.child(header_row);
+
+            if s.mcp_servers.is_empty() {
+                content = content.child(
+                    el().key("mcp-empty-card")
+                        .w_full()
+                        .px(18.0)
+                        .py(16.0)
+                        .radius(p.tokens.layout.radius_md)
+                        .fill(p.panel)
+                        .border(1.0, p.border_subtle)
+                        .child(
+                            text("尚未配置 MCP 服务。可在下方新增，或编辑工作区 `.harnix/mcp.json` / 用户级 `mcp.json`。")
+                                .font(style_xs)
+                                .color(p.fg_secondary),
+                        ),
+                );
+            } else {
+                for srv in &s.mcp_servers {
+                    let badge_color = match srv.status.as_str() {
+                        "running" => p.safe,
+                        "untrusted" | "fingerprint_changed" => p.advisor,
+                        "circuit_open" | "error" => p.danger,
+                        _ => p.fg_muted,
+                    };
+                    let fp_short: String = srv.fingerprint.chars().take(12).collect();
+                    let srv_name_trust = srv.name.clone();
+                    let srv_name_toggle = srv.name.clone();
+                    let srv_name_revoke = srv.name.clone();
+                    let srv_name_del = srv.name.clone();
+                    let srv_scope_del = srv.scope.clone();
+                    let next_enabled = !srv.enabled;
+
+                    let mut actions = row().gap(8.0);
+                    if !srv.trusted
+                        || srv.status == "fingerprint_changed"
+                        || srv.status == "circuit_open"
+                    {
+                        actions = actions.child(
+                            el().key(format!("mcp-trust-{}", srv.name))
+                                .px(10.0)
+                                .py(6.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.safe)
+                                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                    s.blur_text_inputs(Some(tx));
+                                    if let Some(client) = &s.client {
+                                        client.request_agent_mcp_trust(AgentMcpTrustReq {
+                                            workspace_root: s.workspace_root_str(),
+                                            name: srv_name_trust.clone(),
+                                            trusted: true,
+                                            enabled: true,
+                                            is_trusted_input: true,
+                                        });
+                                    }
+                                })
+                                .child(text("信任并启用").font(style_xs).color(p.canvas)),
+                        );
+                    } else {
+                        actions = actions
+                            .child(
+                                el().key(format!("mcp-toggle-{}", srv.name))
+                                    .px(10.0)
+                                    .py(6.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .fill(p.elevated)
+                                    .border(1.0, p.border_subtle)
+                                    .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                        s.blur_text_inputs(Some(tx));
+                                        if let Some(client) = &s.client {
+                                            client.request_agent_mcp_trust(AgentMcpTrustReq {
+                                                workspace_root: s.workspace_root_str(),
+                                                name: srv_name_toggle.clone(),
+                                                trusted: true,
+                                                enabled: next_enabled,
+                                                is_trusted_input: true,
+                                            });
+                                        }
+                                    })
+                                    .child(
+                                        text(if srv.enabled { "停用" } else { "启用" })
+                                            .font(style_xs)
+                                            .color(p.fg_primary),
+                                    ),
+                            )
+                            .child(
+                                el().key(format!("mcp-revoke-{}", srv.name))
+                                    .px(10.0)
+                                    .py(6.0)
+                                    .radius(p.tokens.layout.radius_sm)
+                                    .fill(p.elevated)
+                                    .border(1.0, p.border_subtle)
+                                    .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                        s.blur_text_inputs(Some(tx));
+                                        if let Some(client) = &s.client {
+                                            client.request_agent_mcp_trust(AgentMcpTrustReq {
+                                                workspace_root: s.workspace_root_str(),
+                                                name: srv_name_revoke.clone(),
+                                                trusted: false,
+                                                enabled: false,
+                                                is_trusted_input: true,
+                                            });
+                                        }
+                                    })
+                                    .child(text("撤销信任").font(style_xs).color(p.advisor)),
+                            );
+                    }
+                    actions = actions.child(
+                        el().key(format!("mcp-del-{}", srv.name))
+                            .px(10.0)
+                            .py(6.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.elevated)
+                            .border(1.0, p.border_subtle)
+                            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                s.blur_text_inputs(Some(tx));
+                                if let Some(client) = &s.client {
+                                    client.request_agent_mcp_delete(
+                                        s.workspace_root_str(),
+                                        srv_scope_del.clone(),
+                                        srv_name_del.clone(),
+                                    );
+                                }
+                            })
+                            .child(text("删除").font(style_xs).color(p.danger)),
+                    );
+
+                    let mut card = col()
+                        .key(format!("mcp-card-{}", srv.name))
+                        .w_full()
+                        .px(18.0)
+                        .py(14.0)
+                        .gap(8.0)
+                        .radius(p.tokens.layout.radius_md)
+                        .fill(p.panel)
+                        .border(1.0, p.border_subtle)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .center_y()
+                                        .child(
+                                            text(srv.name.clone())
+                                                .font(style_sm_med)
+                                                .color(p.fg_primary),
+                                        )
+                                        .child(
+                                            el().px(8.0)
+                                                .py(3.0)
+                                                .radius(p.tokens.layout.radius_sm)
+                                                .fill(p.elevated)
+                                                .child(
+                                                    text(srv.scope.clone())
+                                                        .font(style_xs)
+                                                        .color(p.fg_secondary),
+                                                ),
+                                        )
+                                        .child(
+                                            el().px(8.0)
+                                                .py(3.0)
+                                                .radius(p.tokens.layout.radius_sm)
+                                                .fill(p.elevated)
+                                                .child(
+                                                    text(srv.status.clone())
+                                                        .font(style_xs)
+                                                        .color(badge_color),
+                                                ),
+                                        ),
+                                )
+                                .child(actions),
+                        )
+                        .child(
+                            text(format!("命令: {}", srv.command_preview))
+                                .font(style_xs)
+                                .color(p.fg_secondary),
+                        )
+                        .child(
+                            text(format!(
+                                "指纹: {fp_short} · 网络: {} · 能力: {} · 工具: {}",
+                                if srv.allow_network {
+                                    "声明允许"
+                                } else {
+                                    "默认无网"
+                                },
+                                if srv.capabilities.is_empty() {
+                                    "未声明".to_string()
+                                } else {
+                                    srv.capabilities.join(", ")
+                                },
+                                srv.tools.len()
+                            ))
+                            .font(style_xs)
+                            .color(p.fg_muted),
+                        );
+
+                    if !srv.last_error.is_empty() {
+                        card = card.child(
+                            text(format!("最近异常: {}", srv.last_error))
+                                .font(style_xs)
+                                .color(p.danger),
+                        );
+                    }
+                    if !srv.tools.is_empty() {
+                        let tool_summary = srv
+                            .tools
+                            .iter()
+                            .map(|t| t.namespaced_name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        card = card.child(
+                            el().w_full()
+                                .px(10.0)
+                                .py(8.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .child(
+                                    text(format!("暴露工具: {tool_summary}"))
+                                        .font(style_xs)
+                                        .color(p.fg_primary),
+                                ),
+                        );
+                    }
+                    content = content.child(card);
+                }
+            }
+
+            let scope_row = row()
+                .gap(8.0)
+                .child(
+                    el().key("mcp-scope-project")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if s.mcp_draft_scope == "project" {
+                            p.elevated
+                        } else {
+                            p.canvas
+                        })
+                        .border(
+                            1.0,
+                            if s.mcp_draft_scope == "project" {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            },
+                        )
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.mcp_draft_scope = "project".to_string();
+                        })
+                        .child(
+                            text("项目级 (.harnix/mcp.json)")
+                                .font(style_xs)
+                                .color(p.fg_primary),
+                        ),
+                )
+                .child(
+                    el().key("mcp-scope-user")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if s.mcp_draft_scope == "user" {
+                            p.elevated
+                        } else {
+                            p.canvas
+                        })
+                        .border(
+                            1.0,
+                            if s.mcp_draft_scope == "user" {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            },
+                        )
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.mcp_draft_scope = "user".to_string();
+                        })
+                        .child(text("用户级 (mcp.json)").font(style_xs).color(p.fg_primary)),
+                );
+
+            let add_card = col()
+                .key("mcp-add-card")
+                .w_full()
+                .px(18.0)
+                .py(4.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(setting_row(
+                    "mcp-draft-scope",
+                    "配置作用域",
+                    "项目级仅对当前工作区生效并覆盖同名用户级配置",
+                    scope_row,
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mcp-draft-name-row",
+                    "服务名称",
+                    "用于生成工具前缀 mcp__<name>__<tool>",
+                    el().w(240.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.mcp_draft_name, style_sm)
+                                .key("mcp-draft-name-input")
+                                .label("demo")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_name),
+                        ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mcp-draft-cmd-row",
+                    "启动命令",
+                    "stdio 可执行程序路径或命令名（默认脱敏环境变量）",
+                    el().w(280.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.mcp_draft_command, style_sm)
+                                .key("mcp-draft-cmd-input")
+                                .label("npx / uvx / /bin/sh")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_command),
+                        ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mcp-draft-args-row",
+                    "启动参数",
+                    "空格分隔的参数列表",
+                    el().w(280.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.mcp_draft_args, style_sm)
+                                .key("mcp-draft-args-input")
+                                .label("-y @modelcontextprotocol/server-...")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_args),
+                        ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mcp-draft-caps-row",
+                    "能力声明",
+                    "逗号分隔（供首次授信前核对，新增后需点击「信任并启用」）",
+                    el().w(240.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .center_y()
+                        .child(
+                            text_input(&s.mcp_draft_capabilities, style_sm)
+                                .key("mcp-draft-caps-input")
+                                .label("tools.read")
+                                .color(p.fg_primary)
+                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_capabilities),
+                        ),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mcp-draft-save-row",
+                    "添加并锁定指纹",
+                    "写入对应 mcp.json；未点击信任前不会自动拉起子进程",
+                    el().key("mcp-draft-save-btn")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_agent_mcp_upsert();
+                        })
+                        .child(text("保存服务配置").font(style_xs).color(p.canvas)),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
+            content = content
+                .child(
+                    text("新增 / 更新 MCP 服务")
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
+                .child(add_card);
         }
         SettingsSection::Security => {
             let (trusted, bs, pm, src_summary) = if let Some(cfg) = &s.config_inspect {

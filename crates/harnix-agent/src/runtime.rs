@@ -17,6 +17,7 @@ use crate::instructions::{
     InstructionBundle, ensure_inside_workspace, load_project_instructions,
     sanitize_instruction_text,
 };
+use crate::mcp::{McpManager, McpServerConfig, McpServerSnapshot};
 use crate::permissions::{
     ActiveGrant, ApprovalTokenManager, CommandDecision, GrantProfile, GrantStore, PermissionRules,
     detect_human_exec_trigger, evaluate_command, now_unix_ms,
@@ -152,6 +153,7 @@ pub struct AgentRuntimeConfig {
     pub checkpoint_interval: u64,
     pub permission_rules: PermissionRules,
     pub degrade_policy: DegradePolicy,
+    pub user_config_dir: Option<PathBuf>,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -171,6 +173,7 @@ impl Default for AgentRuntimeConfig {
             checkpoint_interval: 1000,
             permission_rules: PermissionRules::default(),
             degrade_policy: DegradePolicy::FailClosed,
+            user_config_dir: None,
         }
     }
 }
@@ -287,6 +290,7 @@ pub struct AgentRuntime {
     cancel_flags: Mutex<HashMap<String, CancelSignal>>,
     active_task_id: Mutex<Option<String>>,
     proxy: Mutex<Option<Arc<PackageCacheProxy>>>,
+    mcp: Arc<McpManager>,
     events_tx: broadcast::Sender<AgentEvent>,
     sandbox_override: Option<Arc<dyn SandboxBackend>>,
 }
@@ -321,6 +325,11 @@ impl AgentRuntime {
         )?;
         let snapshots =
             ShadowSnapshotManager::new(workspace_canon.clone(), state_dir.join("shadow"))?;
+        let mcp = Arc::new(McpManager::open(
+            workspace_canon.clone(),
+            state_dir.clone(),
+            config.user_config_dir.clone(),
+        ));
 
         let (events_tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
@@ -340,6 +349,7 @@ impl AgentRuntime {
             cancel_flags: Mutex::new(HashMap::new()),
             active_task_id: Mutex::new(None),
             proxy: Mutex::new(None),
+            mcp,
             events_tx,
             sandbox_override: None,
         }))
@@ -394,6 +404,67 @@ impl AgentRuntime {
 
     pub async fn verify_audit(&self) -> AuditVerificationReport {
         self.audit.lock().await.verify()
+    }
+
+    pub async fn mcp_list_servers(&self) -> Vec<McpServerSnapshot> {
+        self.mcp.list_servers().await
+    }
+
+    pub async fn mcp_upsert_server(
+        &self,
+        cfg: McpServerConfig,
+    ) -> Result<McpServerSnapshot, String> {
+        let res = self.mcp.upsert_server(cfg).await?;
+        let _ = self.audit.lock().await.append(
+            "mcp_server_upserted",
+            "system",
+            json!({
+                "name": res.name,
+                "scope": res.scope,
+                "fingerprint": res.fingerprint,
+                "trusted": res.trusted,
+                "status": res.status,
+            }),
+        );
+        Ok(res)
+    }
+
+    pub async fn mcp_set_trust(
+        &self,
+        name: &str,
+        trusted: bool,
+        enabled: bool,
+        is_trusted_input: bool,
+    ) -> Result<McpServerSnapshot, String> {
+        let res = self
+            .mcp
+            .set_trust_and_enabled(name, trusted, enabled, is_trusted_input)
+            .await?;
+        let _ = self.audit.lock().await.append(
+            "mcp_trust_updated",
+            "system",
+            json!({
+                "name": res.name,
+                "trusted": res.trusted,
+                "enabled": res.enabled,
+                "status": res.status,
+                "fingerprint": res.fingerprint,
+                "is_trusted_input": is_trusted_input,
+            }),
+        );
+        Ok(res)
+    }
+
+    pub async fn mcp_delete_server(&self, scope: &str, name: &str) -> Result<bool, String> {
+        let removed = self.mcp.delete_server(scope, name).await?;
+        if removed {
+            let _ = self.audit.lock().await.append(
+                "mcp_server_deleted",
+                "system",
+                json!({ "name": name, "scope": scope }),
+            );
+        }
+        Ok(removed)
     }
 
     pub async fn export_audit_jsonl(
@@ -965,7 +1036,8 @@ impl AgentRuntime {
             None
         };
 
-        let tools = agent_tool_specs(mode);
+        let mut tools = agent_tool_specs(mode);
+        tools.extend(self.mcp.list_active_tool_specs().await);
         let mut resilient = ResilientProvider::new(prepared.provider_cfg.clone());
         let context_char_budget =
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
@@ -1422,6 +1494,59 @@ impl AgentRuntime {
                         sandbox_backend: None,
                         exit_code: None,
                     },
+                }
+            }
+            name if name.starts_with("mcp__") => {
+                let _ = self.audit.lock().await.append(
+                    "mcp_tool_call",
+                    task_id,
+                    json!({
+                        "tool_name": name,
+                        "arguments": args,
+                    }),
+                );
+                let res = self.mcp.call_namespaced_tool(name, args).await;
+                match res {
+                    Ok((output, is_error)) => {
+                        let _ = self.audit.lock().await.append(
+                            "mcp_tool_result",
+                            task_id,
+                            json!({
+                                "tool_name": name,
+                                "is_error": is_error,
+                                "output_len": output.len(),
+                            }),
+                        );
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                            arguments: args.clone(),
+                            output,
+                            is_error,
+                            sandbox_backend: Some("mcp-stdio".to_string()),
+                            exit_code: None,
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.audit.lock().await.append(
+                            "mcp_tool_result",
+                            task_id,
+                            json!({
+                                "tool_name": name,
+                                "is_error": true,
+                                "output_len": err.len(),
+                            }),
+                        );
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                            arguments: args.clone(),
+                            output: err,
+                            is_error: true,
+                            sandbox_backend: Some("mcp-stdio".to_string()),
+                            exit_code: None,
+                        }
+                    }
                 }
             }
             other => ToolExecutionRecord {
@@ -2153,6 +2278,7 @@ impl AgentRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.mcp.shutdown_all().await;
         if let Some(p) = self.proxy.lock().await.take() {
             p.shutdown();
         }

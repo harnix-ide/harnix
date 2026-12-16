@@ -601,6 +601,30 @@ async fn dispatch_control_payload(
                 Err(msg) => error_payload("AGENT_SESSION_DELETE_FAILED", msg),
             }
         }
+        Some(control_envelope::Payload::AgentMcpListReq(req)) => {
+            match st.agent.handle_mcp_list(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentMcpListResp(resp),
+                Err(msg) => error_payload("AGENT_MCP_LIST_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentMcpUpsertReq(req)) => {
+            match st.agent.handle_mcp_upsert(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentMcpUpsertResp(resp),
+                Err(msg) => error_payload("AGENT_MCP_UPSERT_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentMcpTrustReq(req)) => {
+            match st.agent.handle_mcp_trust(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentMcpTrustResp(resp),
+                Err(msg) => error_payload("AGENT_MCP_TRUST_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentMcpDeleteReq(req)) => {
+            match st.agent.handle_mcp_delete(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentMcpDeleteResp(resp),
+                Err(msg) => error_payload("AGENT_MCP_DELETE_FAILED", msg),
+            }
+        }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
     };
     DispatchReply::Send(Box::new(reply))

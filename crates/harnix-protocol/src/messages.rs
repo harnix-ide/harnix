@@ -1475,12 +1475,146 @@ pub struct AgentSessionDeleteResp {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpToolInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub namespaced_name: String,
+    #[prost(string, tag = "3")]
+    pub description: String,
+    #[prost(string, tag = "4")]
+    pub input_schema_json: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpServerInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub scope: String,
+    #[prost(string, tag = "3")]
+    pub command_preview: String,
+    #[prost(string, repeated, tag = "4")]
+    pub env_keys: Vec<String>,
+    #[prost(string, repeated, tag = "5")]
+    pub capabilities: Vec<String>,
+    #[prost(bool, tag = "6")]
+    pub allow_network: bool,
+    #[prost(bool, tag = "7")]
+    pub enabled: bool,
+    #[prost(bool, tag = "8")]
+    pub trusted: bool,
+    #[prost(string, tag = "9")]
+    pub status: String,
+    #[prost(string, tag = "10")]
+    pub fingerprint: String,
+    #[prost(uint32, tag = "11")]
+    pub consecutive_failures: u32,
+    #[prost(string, tag = "12")]
+    pub last_error: String,
+    #[prost(message, repeated, tag = "13")]
+    pub tools: Vec<AgentMcpToolInfo>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpListReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpListResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(message, repeated, tag = "2")]
+    pub servers: Vec<AgentMcpServerInfo>,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpUpsertReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub scope: String,
+    #[prost(string, tag = "4")]
+    pub command: String,
+    #[prost(string, repeated, tag = "5")]
+    pub args: Vec<String>,
+    #[prost(string, repeated, tag = "6")]
+    pub env_pairs: Vec<String>,
+    #[prost(string, repeated, tag = "7")]
+    pub capabilities: Vec<String>,
+    #[prost(bool, tag = "8")]
+    pub allow_network: bool,
+    #[prost(bool, tag = "9")]
+    pub enabled: bool,
+    #[prost(uint64, tag = "10")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpUpsertResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(message, optional, tag = "2")]
+    pub server: Option<AgentMcpServerInfo>,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpTrustReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(bool, tag = "3")]
+    pub trusted: bool,
+    #[prost(bool, tag = "4")]
+    pub enabled: bool,
+    #[prost(bool, tag = "5")]
+    pub is_trusted_input: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpTrustResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(message, optional, tag = "2")]
+    pub server: Option<AgentMcpServerInfo>,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpDeleteReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub scope: String,
+    #[prost(string, tag = "3")]
+    pub name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpDeleteResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct ControlEnvelope {
     #[prost(uint64, tag = "1")]
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -1489,17 +1623,18 @@ pub mod control_envelope {
     use super::{
         AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
         AgentCancelReq, AgentCancelResp, AgentGrantDecisionReq, AgentGrantDecisionResp,
-        AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp,
-        AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp,
-        AgentRunReq, AgentRunResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
-        AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
-        AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, CancelReq,
-        ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp, FsListReq,
-        FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp,
-        GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq, LspDocSyncResp,
-        LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp, PortForwardReq,
-        PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, SearchReq, SearchResp,
-        ServerInfoReq, ServerInfoResp,
+        AgentMcpDeleteReq, AgentMcpDeleteResp, AgentMcpListReq, AgentMcpListResp, AgentMcpTrustReq,
+        AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp, AgentPatchDecisionReq,
+        AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp, AgentProviderConfigReq,
+        AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
+        AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq, AgentSessionGetResp,
+        AgentSessionListReq, AgentSessionListResp, AgentSessionTurnReq, AgentSessionTurnResp,
+        AgentStatusReq, AgentStatusResp, CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp,
+        EventPollReq, EventPollResp, FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq,
+        FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq,
+        GitStatusResp, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq,
+        LspQueryResp, PingReq, PongResp, PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp,
+        PtyListReq, PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -1632,6 +1767,22 @@ pub mod control_envelope {
         AgentSessionDeleteReq(AgentSessionDeleteReq),
         #[prost(message, tag = "77")]
         AgentSessionDeleteResp(AgentSessionDeleteResp),
+        #[prost(message, tag = "78")]
+        AgentMcpListReq(AgentMcpListReq),
+        #[prost(message, tag = "79")]
+        AgentMcpListResp(AgentMcpListResp),
+        #[prost(message, tag = "80")]
+        AgentMcpUpsertReq(AgentMcpUpsertReq),
+        #[prost(message, tag = "81")]
+        AgentMcpUpsertResp(AgentMcpUpsertResp),
+        #[prost(message, tag = "82")]
+        AgentMcpTrustReq(AgentMcpTrustReq),
+        #[prost(message, tag = "83")]
+        AgentMcpTrustResp(AgentMcpTrustResp),
+        #[prost(message, tag = "84")]
+        AgentMcpDeleteReq(AgentMcpDeleteReq),
+        #[prost(message, tag = "85")]
+        AgentMcpDeleteResp(AgentMcpDeleteResp),
     }
 }
 

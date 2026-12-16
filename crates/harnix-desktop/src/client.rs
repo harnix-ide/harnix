@@ -12,19 +12,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use harnix_protocol::{
     AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
     AgentCancelReq, AgentCancelResp, AgentEventsSubReq, AgentGrantDecisionReq,
-    AgentGrantDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq,
-    AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq,
-    AgentRollbackResp, AgentRunReq, AgentRunResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
-    AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
-    AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, AgentStreamEvent,
-    ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind, EventPollReq,
-    EventPollResp, FsEntry, FsListReq, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
-    GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, HelloResp,
-    LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq,
-    LspQueryResp, MuxClient, MuxStream, PingReq, PortForwardReq, PortForwardResp, PtyFrame,
-    PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME,
-    RuntimeInfo, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp, StreamKind,
-    control_envelope, ensure_secure_dir, pty_frame, read_frame, read_runtime_info, write_frame,
+    AgentGrantDecisionResp, AgentMcpDeleteReq, AgentMcpDeleteResp, AgentMcpListReq,
+    AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp,
+    AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp,
+    AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp,
+    AgentRunReq, AgentRunResp, AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq,
+    AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp, AgentSessionTurnReq,
+    AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, AgentStreamEvent, ConfigInspectReq,
+    ConfigInspectResp, ControlEnvelope, EndpointKind, EventPollReq, EventPollResp, FsEntry,
+    FsListReq, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp,
+    GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq,
+    LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream,
+    PingReq, PortForwardReq, PortForwardResp, PtyFrame, PtyKillReq, PtyListReq, PtyListResp,
+    PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp,
+    ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir, pty_frame,
+    read_frame, read_runtime_info, write_frame,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinHandle;
@@ -164,6 +166,10 @@ pub enum ClientEvent {
     AgentSessionTurnStarted(AgentSessionTurnResp),
     AgentProviderConfig(AgentProviderConfigResp),
     AgentSessionDeleted(AgentSessionDeleteResp),
+    AgentMcpList(AgentMcpListResp),
+    AgentMcpUpserted(AgentMcpUpsertResp),
+    AgentMcpTrusted(AgentMcpTrustResp),
+    AgentMcpDeleted(AgentMcpDeleteResp),
     BackendError(String),
 }
 
@@ -216,6 +222,10 @@ enum ClientCommand {
     AgentSessionTurn(AgentSessionTurnReq),
     AgentProviderConfig(AgentProviderConfigReq),
     AgentSessionDelete(AgentSessionDeleteReq),
+    AgentMcpList(AgentMcpListReq),
+    AgentMcpUpsert(AgentMcpUpsertReq),
+    AgentMcpTrust(AgentMcpTrustReq),
+    AgentMcpDelete(AgentMcpDeleteReq),
     SftpList {
         target: RemoteTarget,
         remote_dir: String,
@@ -529,6 +539,32 @@ impl DaemonClientHandle {
             .send(ClientCommand::AgentSessionDelete(AgentSessionDeleteReq {
                 workspace_root,
                 session_id,
+            }));
+    }
+
+    pub fn request_agent_mcp_list(&self, workspace_root: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentMcpList(AgentMcpListReq {
+                workspace_root,
+            }));
+    }
+
+    pub fn request_agent_mcp_upsert(&self, req: AgentMcpUpsertReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentMcpUpsert(req));
+    }
+
+    pub fn request_agent_mcp_trust(&self, req: AgentMcpTrustReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentMcpTrust(req));
+    }
+
+    pub fn request_agent_mcp_delete(&self, workspace_root: String, scope: String, name: String) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentMcpDelete(AgentMcpDeleteReq {
+                workspace_root,
+                scope,
+                name,
             }));
     }
 
@@ -1704,6 +1740,74 @@ async fn dispatch_connected_command(
                     let _ = ev_tx.send(ClientEvent::AgentSessionDeleted(r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionDelete", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentMcpList(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentMcpListReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentMcpListResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentMcpList(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpList", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentMcpUpsert(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentMcpUpsertReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentMcpUpsertResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentMcpUpserted(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpUpsert", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentMcpTrust(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentMcpTrustReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentMcpTrustResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentMcpTrusted(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpTrust", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentMcpDelete(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentMcpDeleteReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentMcpDeleteResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentMcpDeleted(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpDelete", other),
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }

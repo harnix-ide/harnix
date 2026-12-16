@@ -1,12 +1,13 @@
 //! `harnixd` 侧 Agent 运行时托管与控制/事件流分发。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harnix_agent::crypto::sha256_hex;
 use harnix_agent::{
     AgentRunRequest, AgentRuntime, AgentRuntimeConfig, DataEgressMode, DegradePolicy,
+    McpServerConfig, McpServerSnapshot,
 };
 use harnix_protocol::{
     AgentActiveGrant, AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq,
@@ -45,7 +46,8 @@ impl AgentManager {
 
         let user_dir = self.runtime_dir.parent().map(Path::to_path_buf);
         let resolved = load_resolved_config(user_dir.as_deref(), &canon);
-        let runtime_cfg = map_agent_config(&resolved.effective.agent);
+        let mut runtime_cfg = map_agent_config(&resolved.effective.agent);
+        runtime_cfg.user_config_dir = user_dir;
 
         let mut guard = self.workspaces.lock().await;
         if let Some(rt) = guard.get(&canon) {
@@ -678,6 +680,140 @@ impl AgentManager {
         }
     }
 
+    pub async fn handle_mcp_list(
+        &self,
+        req: &harnix_protocol::AgentMcpListReq,
+    ) -> Result<harnix_protocol::AgentMcpListResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let servers = rt
+            .mcp_list_servers()
+            .await
+            .into_iter()
+            .map(map_mcp_snapshot_to_proto)
+            .collect::<Vec<_>>();
+        Ok(harnix_protocol::AgentMcpListResp {
+            ok: true,
+            message: format!("共发现 {} 个 MCP 服务配置", servers.len()),
+            servers,
+        })
+    }
+
+    pub async fn handle_mcp_upsert(
+        &self,
+        req: &harnix_protocol::AgentMcpUpsertReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentMcpUpsertResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let mut env = BTreeMap::new();
+        for pair in &req.env_pairs {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    env.insert(key.to_string(), v.to_string());
+                }
+            }
+        }
+        let cfg = McpServerConfig {
+            name: req.name.clone(),
+            scope: req.scope.clone(),
+            command: req.command.clone(),
+            args: req.args.clone(),
+            env,
+            capabilities: req.capabilities.clone(),
+            allow_network: req.allow_network,
+            enabled: req.enabled,
+            timeout_ms: req.timeout_ms,
+        };
+        match rt.mcp_upsert_server(cfg).await {
+            Ok(snap) => {
+                events.record(
+                    "agent_mcp_upsert",
+                    &req.workspace_root,
+                    format!("保存 MCP 服务 `{}` (status={})", snap.name, snap.status),
+                );
+                Ok(harnix_protocol::AgentMcpUpsertResp {
+                    ok: true,
+                    message: format!("已保存 MCP 服务 `{}`（状态: {}）", snap.name, snap.status),
+                    server: Some(map_mcp_snapshot_to_proto(snap)),
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentMcpUpsertResp {
+                ok: false,
+                server: None,
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_mcp_trust(
+        &self,
+        req: &harnix_protocol::AgentMcpTrustReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentMcpTrustResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt
+            .mcp_set_trust(&req.name, req.trusted, req.enabled, req.is_trusted_input)
+            .await
+        {
+            Ok(snap) => {
+                events.record(
+                    "agent_mcp_trust",
+                    &req.workspace_root,
+                    format!(
+                        "更新 MCP `{}` trusted={} enabled={} status={}",
+                        snap.name, snap.trusted, snap.enabled, snap.status
+                    ),
+                );
+                Ok(harnix_protocol::AgentMcpTrustResp {
+                    ok: true,
+                    message: format!(
+                        "MCP `{}` 已更新为 {}（工具数 {}）",
+                        snap.name,
+                        snap.status,
+                        snap.tools.len()
+                    ),
+                    server: Some(map_mcp_snapshot_to_proto(snap)),
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentMcpTrustResp {
+                ok: false,
+                server: None,
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_mcp_delete(
+        &self,
+        req: &harnix_protocol::AgentMcpDeleteReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentMcpDeleteResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt.mcp_delete_server(&req.scope, &req.name).await {
+            Ok(deleted) => {
+                if deleted {
+                    events.record(
+                        "agent_mcp_delete",
+                        &req.workspace_root,
+                        format!("删除 MCP 服务 `{}` (scope={})", req.name, req.scope),
+                    );
+                }
+                Ok(harnix_protocol::AgentMcpDeleteResp {
+                    ok: deleted,
+                    message: if deleted {
+                        format!("已删除 MCP 服务 `{}`", req.name)
+                    } else {
+                        format!("未找到 MCP 服务 `{}`", req.name)
+                    },
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentMcpDeleteResp {
+                ok: false,
+                message: err,
+            }),
+        }
+    }
+
     pub async fn shutdown_all(&self) {
         let runtimes: Vec<Arc<AgentRuntime>> =
             self.workspaces.lock().await.values().cloned().collect();
@@ -753,6 +889,33 @@ pub async fn handle_agent_events_stream(
                 }
             }
         }
+    }
+}
+
+fn map_mcp_snapshot_to_proto(snap: McpServerSnapshot) -> harnix_protocol::AgentMcpServerInfo {
+    harnix_protocol::AgentMcpServerInfo {
+        name: snap.name,
+        scope: snap.scope,
+        command_preview: snap.command_preview,
+        env_keys: snap.env_keys,
+        capabilities: snap.capabilities,
+        allow_network: snap.allow_network,
+        enabled: snap.enabled,
+        trusted: snap.trusted,
+        status: snap.status,
+        fingerprint: snap.fingerprint,
+        consecutive_failures: snap.consecutive_failures,
+        last_error: snap.last_error.unwrap_or_default(),
+        tools: snap
+            .tools
+            .into_iter()
+            .map(|t| harnix_protocol::AgentMcpToolInfo {
+                name: t.name,
+                namespaced_name: t.namespaced_name,
+                description: t.description,
+                input_schema_json: t.input_schema_json,
+            })
+            .collect(),
     }
 }
 
