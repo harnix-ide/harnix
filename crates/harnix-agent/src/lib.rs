@@ -19,7 +19,7 @@ pub use mcp::{
 };
 pub use permissions::{
     ActiveGrant, ApprovalTokenManager, CommandDecision, GrantProfile, PermissionRules,
-    detect_human_exec_trigger, evaluate_command,
+    SandboxDenialDiagnosis, detect_human_exec_trigger, diagnose_sandbox_denial, evaluate_command,
 };
 pub use provider::{
     AnthropicNativeAdapter, ChatMessage, ChatRequest, ChatResponse, ChatRole, ContentBlock,

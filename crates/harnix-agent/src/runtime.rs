@@ -22,7 +22,7 @@ use crate::instructions::{
 use crate::mcp::{McpManager, McpServerConfig, McpServerSnapshot};
 use crate::permissions::{
     ActiveGrant, ApprovalTokenManager, CommandDecision, GrantProfile, GrantStore, PermissionRules,
-    detect_human_exec_trigger, evaluate_command, now_unix_ms,
+    detect_human_exec_trigger, diagnose_sandbox_denial, evaluate_command, now_unix_ms,
 };
 use crate::provider::{
     ChatMessage, ChatRequest, ChatRole, ContentBlock, DataEgressMode, DegradationNotice,
@@ -3187,12 +3187,50 @@ impl AgentRuntime {
                 }
             }
             CommandDecision::AllowDefault { .. } | CommandDecision::AllowByGrant { .. } => {
+                let now_ms = now_unix_ms();
+                let (has_test_scratch, has_build_network) = {
+                    let grants = self.grants.lock().await;
+                    (
+                        grants
+                            .active
+                            .iter()
+                            .any(|g| g.is_valid_at(&ws_str, GrantProfile::TestScratch, now_ms)),
+                        grants
+                            .active
+                            .iter()
+                            .any(|g| g.is_valid_at(&ws_str, GrantProfile::BuildNetwork, now_ms)),
+                    )
+                };
+
+                let mut effective_proxy_port = proxy_port;
+                if has_build_network && effective_proxy_port.is_none() {
+                    effective_proxy_port = self.ensure_proxy(true).await.ok().map(|p| p.tcp_port());
+                }
+
                 let mut policy = SandboxPolicy::default_for_workspace(
                     self.workspace_canon.clone(),
                     self.scratch_dir.clone(),
                 );
-                policy.proxy_port = proxy_port;
-                if let Some(p) = proxy_port {
+                if has_test_scratch {
+                    let test_tmp = self.scratch_dir.join("test-tmp");
+                    let _ = fs::create_dir_all(&test_tmp);
+                    policy.extra_env.push((
+                        "HARNIX_TEST_SCRATCH".to_string(),
+                        test_tmp.to_string_lossy().into_owned(),
+                    ));
+                    policy.extra_env.push((
+                        "HARNIX_GRANT_PROFILE".to_string(),
+                        GrantProfile::TestScratch.as_str().to_string(),
+                    ));
+                }
+                if has_build_network {
+                    policy.extra_env.push((
+                        "HARNIX_GRANT_PROFILE".to_string(),
+                        GrantProfile::BuildNetwork.as_str().to_string(),
+                    ));
+                }
+                policy.proxy_port = effective_proxy_port;
+                if let Some(p) = effective_proxy_port {
                     let proxy_url = format!("http://127.0.0.1:{p}");
                     policy
                         .extra_env
@@ -3251,10 +3289,25 @@ impl AgentRuntime {
 
                 match res {
                     Ok(out) => {
-                        let combined = format!(
+                        let mut combined = format!(
                             "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
                             out.exit_code, out.stdout, out.stderr
                         );
+                        if out.exit_code != 0
+                            && let Some(guidance) = self
+                                .maybe_record_sandbox_denial_upgrade(
+                                    task_id,
+                                    &ws_str,
+                                    program,
+                                    &arg_refs,
+                                    out.exit_code,
+                                    &out.stderr,
+                                    cfg.max_grants_per_task,
+                                )
+                                .await
+                        {
+                            combined.push_str(&guidance);
+                        }
                         ToolExecutionRecord {
                             call_id: call_id.to_string(),
                             tool_name: "proc_exec".to_string(),
@@ -3532,6 +3585,16 @@ impl AgentRuntime {
                 &updated.task_id,
                 json!({ "request_id": updated.request_id, "profile": updated.profile.as_str() }),
             );
+            self.emit_event(
+                &updated.task_id,
+                "grant_decided",
+                &format!("已拒绝权限画像申请 `{}`", updated.profile.as_str()),
+                &json!({
+                    "request_id": updated.request_id,
+                    "approved": false,
+                    "profile": updated.profile.as_str(),
+                }),
+            );
             return Ok((updated, None));
         }
 
@@ -3556,7 +3619,136 @@ impl AgentRuntime {
             }),
         );
         let _ = self.audit.lock().await.flush_checkpoint();
+        self.emit_event(
+            &updated.task_id,
+            "grant_decided",
+            &format!(
+                "已批准权限画像 `{}`（有效期 60 分钟，同类命令自动放行）",
+                grant.profile.as_str()
+            ),
+            &json!({
+                "request_id": updated.request_id,
+                "approved": true,
+                "profile": grant.profile.as_str(),
+                "grant_id": grant.grant_id,
+            }),
+        );
         Ok((updated, Some(grant)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_record_sandbox_denial_upgrade(
+        &self,
+        task_id: &str,
+        ws_str: &str,
+        program: &str,
+        arg_refs: &[&str],
+        exit_code: i32,
+        stderr: &str,
+        max_grants_per_task: u32,
+    ) -> Option<String> {
+        let diag = diagnose_sandbox_denial(program, arg_refs, exit_code, stderr)?;
+        let now_ms = now_unix_ms();
+        let exhausted = {
+            let mut grants = self.grants.lock().await;
+            if grants
+                .active
+                .iter()
+                .any(|g| g.is_valid_at(ws_str, diag.suggested_profile, now_ms))
+            {
+                return None;
+            }
+            let req_count = grants.requested_count(task_id);
+            if req_count >= max_grants_per_task {
+                true
+            } else {
+                grants.record_request(task_id);
+                false
+            }
+        };
+
+        if exhausted {
+            self.emit_event(
+                task_id,
+                "grant_budget_exhausted",
+                &format!(
+                    "已达到单任务授权申请上限（{} 次），请人工决定是否放行 `{}`",
+                    max_grants_per_task,
+                    diag.suggested_profile.as_str()
+                ),
+                &json!({
+                    "missing_channel": diag.missing_channel,
+                    "suggested_profile": diag.suggested_profile.as_str(),
+                    "max_grants_per_task": max_grants_per_task,
+                }),
+            );
+            return Some(format!(
+                "\n[沙箱拒绝诊断 FR-F32] 缺失通路: {} | 已达到单任务画像升级申请上限（{} 次），无法继续自动申请 `{}`：{}",
+                diag.missing_channel,
+                max_grants_per_task,
+                diag.suggested_profile.as_str(),
+                diag.readable_reason
+            ));
+        }
+
+        let seq = self.pending_grants.lock().await.len() + 1;
+        let req_id = format!("grantreq-{now_ms}-{seq}");
+        let cmd_preview = if arg_refs.is_empty() {
+            program.to_string()
+        } else {
+            format!("{program} {}", arg_refs.join(" "))
+        };
+        let payload = format!(
+            "grant|{}|{}|{}",
+            req_id,
+            diag.suggested_profile.as_str(),
+            cmd_preview
+        );
+        let (token, exp) =
+            self.token_mgr
+                .lock()
+                .await
+                .issue(task_id, &req_id, payload.as_bytes(), 300_000);
+        let pending = PendingGrantRequest {
+            request_id: req_id.clone(),
+            task_id: task_id.to_string(),
+            profile: diag.suggested_profile,
+            reason: diag.readable_reason.clone(),
+            command_preview: cmd_preview,
+            approval_token: token,
+            expires_at_ms: exp,
+            status: "pending".to_string(),
+        };
+        self.pending_grants.lock().await.push(pending.clone());
+        let _ = self.audit.lock().await.append(
+            "sandbox_denial_diagnosed",
+            task_id,
+            json!({
+                "request_id": req_id,
+                "missing_channel": diag.missing_channel,
+                "suggested_profile": diag.suggested_profile.as_str(),
+                "reason": diag.readable_reason,
+            }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        self.emit_event(
+            task_id,
+            "grant_requested",
+            &format!(
+                "沙箱拦截（{}），建议升级画像 {}：{}",
+                diag.missing_channel,
+                diag.suggested_profile.display_title(),
+                diag.readable_reason
+            ),
+            &serde_json::to_value(&pending).unwrap_or_default(),
+        );
+        Some(format!(
+            "\n[沙箱拒绝诊断 FR-F32] 缺失通路: {} | 原因: {} | 建议画像: {} | 申请单: {}（批准后同类后续命令在有效期内自动放行，可直接重试）",
+            diag.missing_channel,
+            diag.readable_reason,
+            diag.suggested_profile.as_str(),
+            pending.request_id
+        ))
     }
 
     /// 撤销已生效授权画像。

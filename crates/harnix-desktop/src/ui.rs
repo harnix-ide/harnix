@@ -391,6 +391,7 @@ pub struct DesktopState {
     pub agent_audit_report: Option<AgentAuditVerifyResp>,
     pub agent_provenance: Vec<AgentProvenanceSummary>,
     pub agent_last_warnings: Vec<String>,
+    pub expanded_review_patches: HashSet<String>,
     pub mcp_servers: Vec<AgentMcpServerInfo>,
     pub mcp_draft_name: TextEdit,
     pub mcp_draft_command: TextEdit,
@@ -565,6 +566,7 @@ impl DesktopState {
             agent_audit_report: None,
             agent_provenance: Vec::new(),
             agent_last_warnings: Vec::new(),
+            expanded_review_patches: HashSet::new(),
             mcp_servers: Vec::new(),
             mcp_draft_name: TextEdit::new(""),
             mcp_draft_command: TextEdit::new(""),
@@ -2269,6 +2271,11 @@ impl DesktopState {
                     "patch_proposed" | "grant_requested" => {
                         self.drawer_open = true;
                         self.drawer_tab = DrawerTab::Review;
+                        self.status_notice = ev.delta;
+                        self.trigger_agent_refresh();
+                    }
+                    "grant_decided" | "grant_budget_exhausted" => {
+                        self.status_notice = ev.delta;
                         self.trigger_agent_refresh();
                     }
                     "tool_call" => {
@@ -5033,6 +5040,12 @@ fn build_center_agent(
             .find(|x| x.status == "pending")
             .cloned()
     });
+    let first_pending_grant = s.agent_status.as_ref().and_then(|st| {
+        st.pending_grants
+            .iter()
+            .find(|g| g.status == "pending")
+            .cloned()
+    });
 
     let ws_name = s
         .workspace_root
@@ -5307,31 +5320,81 @@ fn build_center_agent(
     if s.agent_running
         || !s.agent_streaming_text.is_empty()
         || !s.agent_streaming_reasoning.is_empty()
+        || !s.agent_pending_tool_cards.is_empty()
     {
-        timeline = timeline.child(
-            col()
-                .key("agent-streaming-card")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text(if s.agent_running {
-                        "正在执行中…"
-                    } else {
-                        "流式输出"
-                    })
-                    .font(style_xs)
-                    .color(p.accent),
+        let status_label = if s.agent_running {
+            if s.agent_pending_tool_cards.is_empty() {
+                "正在执行中…".to_string()
+            } else {
+                format!(
+                    "正在执行中 · 已执行 {} 个工具",
+                    s.agent_pending_tool_cards.len()
                 )
-                .child(
-                    text(if s.agent_streaming_text.is_empty() {
-                        s.agent_streaming_reasoning.clone()
-                    } else {
-                        s.agent_streaming_text.clone()
-                    })
+            }
+        } else {
+            "流式输出".to_string()
+        };
+        let mut streaming_card = col()
+            .key("agent-streaming-card")
+            .w_full()
+            .gap(8.0)
+            .child(text(status_label).font(style_xs).color(p.accent));
+
+        if !s.agent_streaming_reasoning.is_empty() {
+            streaming_card = streaming_card.child(
+                col()
+                    .key("agent-streaming-thinking")
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.panel)
+                    .border(1.0, p.border_subtle)
+                    .child(text("思考过程").font(style_xs).color(p.fg_muted))
+                    .child(
+                        text(s.agent_streaming_reasoning.clone())
+                            .font(style_xs)
+                            .color(p.fg_secondary),
+                    ),
+            );
+        }
+
+        if !s.agent_pending_tool_cards.is_empty() {
+            let mut tools_col = col().key("agent-streaming-tools").w_full().gap(4.0);
+            for (t_idx, tc) in s.agent_pending_tool_cards.iter().enumerate() {
+                tools_col = tools_col.child(
+                    row()
+                        .key(format!("stream-tool-{t_idx}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .border(1.0, p.border_subtle)
+                        .child(text("⚙").font(style_xs).color(p.accent))
+                        .child(
+                            text(tc.title.clone())
+                                .font(style_xs)
+                                .color(p.fg_secondary)
+                                .truncate(),
+                        ),
+                );
+            }
+            streaming_card = streaming_card.child(tools_col);
+        }
+
+        if !s.agent_streaming_text.is_empty() {
+            streaming_card = streaming_card.child(
+                text(s.agent_streaming_text.clone())
                     .font(style_sm)
                     .color(p.fg_primary),
-                ),
-        );
+            );
+        }
+
+        timeline = timeline.child(streaming_card);
     }
 
     let is_execute = s.agent_exec_mode == "execute";
@@ -5407,6 +5470,66 @@ fn build_center_agent(
                             s.execute_command("agent.review_drawer", None);
                         })
                         .child(text("核查 Diff").font(style_xs).color(p.fg_primary)),
+                ),
+        );
+    } else if let Some(grant) = first_pending_grant {
+        let rid = grant.request_id.clone();
+        let tok = grant.approval_token.clone();
+        composer_dock = composer_dock.child(
+            row()
+                .key("agent-grant-strip")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.advisor.alpha(0.14))
+                .border(1.0, p.advisor.alpha(0.5))
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!("沙箱升级 [{}] · {}", grant.profile, grant.reason))
+                        .font(style_xs)
+                        .color(p.advisor)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            el().key("strip-grant-approve-btn")
+                                .px(8.0)
+                                .py(3.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.accent)
+                                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                    if let Some(client) = &s.client {
+                                        client.request_agent_grant_decision(
+                                            AgentGrantDecisionReq {
+                                                workspace_root: s.workspace_root_str(),
+                                                request_id: rid.clone(),
+                                                approved: true,
+                                                is_trusted_input: true,
+                                                approval_token: tok.clone(),
+                                            },
+                                        );
+                                    }
+                                })
+                                .child(text("批准画像").font(style_xs).color(p.canvas)),
+                        )
+                        .child(
+                            el().key("strip-grant-review-btn")
+                                .px(8.0)
+                                .py(3.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_strong)
+                                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                    s.execute_command("agent.review_drawer", None);
+                                })
+                                .child(text("详情").font(style_xs).color(p.fg_primary)),
+                        ),
                 ),
         );
     }
@@ -6653,13 +6776,20 @@ fn build_right_drawer(
                 style_base,
                 code_style,
             ),
-            DrawerTab::Review => el()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(12.0)
-                .py(12.0)
-                .child(build_drawer_review(s, p, style_xs, style_sm_med)),
+            DrawerTab::Review => {
+                el().w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .px(12.0)
+                    .py(12.0)
+                    .child(build_drawer_review(
+                        s,
+                        p,
+                        style_xs,
+                        style_sm_med,
+                        code_style,
+                    ))
+            }
             DrawerTab::Search => el()
                 .w_full()
                 .grow(1.0)
@@ -7060,11 +7190,93 @@ fn build_drawer_files(
     )
 }
 
+fn render_highlighted_diff(
+    key_prefix: &str,
+    patch_id: &str,
+    unified_diff: &str,
+    expanded: bool,
+    p: &Palette,
+    code_style: TextStyle,
+    style_xs: TextStyle,
+) -> (El, usize, usize) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let all_lines: Vec<&str> = unified_diff.lines().collect();
+    for &line in &all_lines {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+
+    let limit = if expanded { 160 } else { 16 };
+    let mut diff_col = col()
+        .key(format!("{key_prefix}-diff-box"))
+        .w_full()
+        .px(6.0)
+        .py(5.0)
+        .gap(1.0)
+        .radius(p.tokens.layout.radius_sm)
+        .fill(p.canvas)
+        .border(1.0, p.border_subtle);
+
+    for (l_idx, &line) in all_lines.iter().take(limit).enumerate() {
+        let (fg, bg_opt) = if line.starts_with("+++") || line.starts_with("---") {
+            (p.fg_muted, None)
+        } else if line.starts_with("@@") {
+            (p.accent, Some(p.accent.alpha(0.10)))
+        } else if line.starts_with('+') {
+            (p.safe, Some(p.safe.alpha(0.14)))
+        } else if line.starts_with('-') {
+            (p.danger, Some(p.danger.alpha(0.14)))
+        } else {
+            (p.fg_secondary, None)
+        };
+        let mut line_el = el()
+            .key(format!("{key_prefix}-dl-{l_idx}"))
+            .w_full()
+            .px(4.0)
+            .py(1.0);
+        if let Some(bg) = bg_opt {
+            line_el = line_el.fill(bg);
+        }
+        line_el = line_el.child(text(line.to_string()).font(code_style).color(fg));
+        diff_col = diff_col.child(line_el);
+    }
+
+    if all_lines.len() > 16 {
+        let pid_toggle = patch_id.to_string();
+        let total = all_lines.len();
+        diff_col = diff_col.child(
+            el().key(format!("{key_prefix}-diff-toggle"))
+                .pt(4.0)
+                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                    if !s.expanded_review_patches.remove(&pid_toggle) {
+                        s.expanded_review_patches.insert(pid_toggle.clone());
+                    }
+                })
+                .child(
+                    text(if expanded {
+                        "收起 Diff".to_string()
+                    } else {
+                        format!("展开完整 Diff (共 {total} 行)")
+                    })
+                    .font(style_xs)
+                    .color(p.accent),
+                ),
+        );
+    }
+
+    (diff_col, added, removed)
+}
+
 fn build_drawer_review(
     s: &DesktopState,
     p: &Palette,
     style_xs: TextStyle,
     style_sm_med: TextStyle,
+    code_style: TextStyle,
 ) -> El {
     let mut panel = col()
         .key("drawer-review")
@@ -7109,6 +7321,16 @@ fn build_drawer_review(
             let tok = patch.approval_token.clone();
             let tok_rej = patch.approval_token.clone();
             let is_pending = patch.status == "pending";
+            let expanded = s.expanded_review_patches.contains(&patch.patch_id);
+            let (diff_el, added, removed) = render_highlighted_diff(
+                &format!("patch-{idx}"),
+                &patch.patch_id,
+                &patch.unified_diff,
+                expanded,
+                p,
+                code_style,
+                style_xs,
+            );
 
             let mut card = col()
                 .key(format!("review-patch-{idx}"))
@@ -7131,12 +7353,23 @@ fn build_drawer_review(
                     },
                 )
                 .child(
-                    row().w_full().justify_between().child(
-                        text(format!("{} [{}]", patch.rel_path, patch.status))
-                            .font(style_xs)
-                            .color(if has_trigger { p.danger } else { p.fg_primary })
-                            .truncate(),
-                    ),
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(format!("{} [{}]", patch.rel_path, patch.status))
+                                .font(style_xs)
+                                .color(if has_trigger { p.danger } else { p.fg_primary })
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .gap(4.0)
+                                .child(text(format!("+{added}")).font(style_xs).color(p.safe))
+                                .child(text(format!("-{removed}")).font(style_xs).color(p.danger)),
+                        ),
                 );
             if has_trigger {
                 card = card.child(
@@ -7148,13 +7381,7 @@ fn build_drawer_review(
                     .color(p.danger),
                 );
             }
-            let diff_preview: String = patch
-                .unified_diff
-                .lines()
-                .take(6)
-                .collect::<Vec<_>>()
-                .join("\n");
-            card = card.child(text(diff_preview).font(style_xs).color(p.fg_secondary));
+            card = card.child(diff_el);
             if is_pending {
                 card = card.child(
                     row()
@@ -7280,6 +7507,35 @@ fn build_drawer_review(
                             ),
                     ),
             );
+        }
+
+        let active_grants: Vec<_> = st.active_grants.iter().filter(|g| !g.revoked).collect();
+        if !active_grants.is_empty() {
+            panel = panel.child(
+                text(format!("生效中授权画像 ({})", active_grants.len()))
+                    .font(style_xs)
+                    .color(p.safe),
+            );
+            for (g_idx, ag) in active_grants.iter().enumerate() {
+                panel = panel.child(
+                    row()
+                        .key(format!("review-active-grant-{g_idx}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(5.0)
+                        .justify_between()
+                        .center_y()
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.safe.alpha(0.10))
+                        .border(1.0, p.safe.alpha(0.35))
+                        .child(
+                            text(format!("✓ {} · {}", ag.profile, ag.scope))
+                                .font(style_xs)
+                                .color(p.safe)
+                                .truncate(),
+                        ),
+                );
+            }
         }
 
         if !st.snapshots.is_empty() {
@@ -9770,6 +10026,45 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.state.left_rail_open = false;
         rt.frame(1.0 / 60.0);
+
+        // 验证 M4b-2e 补丁 Diff 高亮折叠/展开、待审与生效授权渲染、流式思考与工具进度同步渲染
+        rt.state.expanded_review_patches.insert("p1".to_string());
+        if let Some(st) = rt.state.agent_status.as_mut() {
+            st.pending_patches[0].unified_diff = (1..=20)
+                .map(|i| format!("+line_{i}\n-old_{i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            st.pending_grants.push(harnix_protocol::AgentPendingGrant {
+                request_id: "greq-1".to_string(),
+                task_id: "task-1".to_string(),
+                profile: "test_scratch".to_string(),
+                reason: "需要临时测试目录".to_string(),
+                command_preview: "sh -c test".to_string(),
+                approval_token: "tok".to_string(),
+                status: "pending".to_string(),
+            });
+            st.active_grants.push(harnix_protocol::AgentActiveGrant {
+                grant_id: "grant-1".to_string(),
+                profile: "build_network".to_string(),
+                scope: "cargo fetch".to_string(),
+                revoked: false,
+            });
+        }
+        rt.state.agent_running = true;
+        rt.state.agent_streaming_reasoning = "先核对沙箱目录边界…".to_string();
+        rt.state.agent_streaming_text = "正在生成修复补丁…".to_string();
+        rt.state.agent_pending_tool_cards.push(AgentToolCard {
+            title: "proc_exec sh -c check".to_string(),
+            detail: "exit_code=0".to_string(),
+            expanded: false,
+        });
+        rt.state.drawer_open = true;
+        rt.state.drawer_tab = DrawerTab::Review;
+        rt.frame(1.0 / 60.0);
+        rt.state.agent_running = false;
+        rt.state.agent_streaming_reasoning.clear();
+        rt.state.agent_streaming_text.clear();
+        rt.state.agent_pending_tool_cards.clear();
 
         let tree_root = std::env::temp_dir().join(format!("hx_at_tree_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tree_root);

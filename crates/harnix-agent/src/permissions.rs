@@ -356,6 +356,96 @@ fn is_sandbox_default_safe(bin: &str, args: &[&str]) -> bool {
     false
 }
 
+/// 沙箱拒绝原因与建议升级画像诊断结论（FR-F32）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxDenialDiagnosis {
+    pub missing_channel: &'static str,
+    pub suggested_profile: GrantProfile,
+    pub readable_reason: String,
+}
+
+/// 分析命令在 OS 沙箱内的失败输出，识别缺失通路并给出可读原因与建议升级画像（FR-F32）。
+pub fn diagnose_sandbox_denial(
+    program: &str,
+    args: &[&str],
+    exit_code: i32,
+    stderr: &str,
+) -> Option<SandboxDenialDiagnosis> {
+    if exit_code == 0 {
+        return None;
+    }
+    let lower_err = stderr.to_ascii_lowercase();
+    let lower_bin = Path::new(program.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program.trim())
+        .to_ascii_lowercase();
+    let lower_cmd = if args.is_empty() {
+        lower_bin.clone()
+    } else {
+        format!("{lower_bin} {}", args.join(" ").to_ascii_lowercase())
+    };
+
+    let is_network_err = lower_err.contains("network is unreachable")
+        || lower_err.contains("could not resolve host")
+        || lower_err.contains("failed to resolve")
+        || lower_err.contains("name or service not known")
+        || lower_err.contains("temporary failure in name resolution")
+        || lower_err.contains("connection refused")
+        || (lower_err.contains("sandbox_apply") && lower_err.contains("network"))
+        || (lower_err.contains("operation not permitted")
+            && (matches!(
+                lower_bin.as_str(),
+                "curl" | "wget" | "npm" | "pnpm" | "yarn" | "pip" | "pip3"
+            ) || (lower_bin == "cargo"
+                && (lower_cmd.contains("fetch")
+                    || lower_cmd.contains("update")
+                    || lower_cmd.contains("install")))
+                || lower_err.contains("registry")
+                || lower_err.contains("connect")));
+    if is_network_err {
+        return Some(SandboxDenialDiagnosis {
+            missing_channel: "network",
+            suggested_profile: GrantProfile::BuildNetwork,
+            readable_reason: format!(
+                "沙箱默认禁止直接联网访问，命令 `{lower_cmd}` 访问外部网络受阻；可申请 `build_network` 画像（受只读包缓存代理约束）后重试。"
+            ),
+        });
+    }
+
+    let is_credential_err = lower_err.contains("permission denied (publickey)")
+        || lower_err.contains("authentication failed")
+        || lower_err.contains("could not read username")
+        || lower_err.contains("gpg failed");
+    if is_credential_err {
+        return Some(SandboxDenialDiagnosis {
+            missing_channel: "credential_op",
+            suggested_profile: GrantProfile::CredentialOp,
+            readable_reason: format!(
+                "命令 `{lower_cmd}` 需要访问外部凭据或身份认证，当前默认环境未开放该通路；如需放行请人工批准 `credential_op` 画像。"
+            ),
+        });
+    }
+
+    let is_fs_write_err = lower_err.contains("read-only file system")
+        || lower_err.contains("permission denied")
+        || lower_err.contains("operation not permitted")
+        || lower_err.contains("eacces")
+        || lower_err.contains("eperm")
+        || lower_err.contains("sandbox_apply");
+    if is_fs_write_err {
+        return Some(SandboxDenialDiagnosis {
+            missing_channel: "scratch_write",
+            suggested_profile: GrantProfile::TestScratch,
+            readable_reason: format!(
+                "沙箱仅允许写入当前工作区与受控 scratch 目录，命令 `{lower_cmd}` 写操作被拦截；可申请 `test_scratch` 临时测试目录画像后重试。"
+            ),
+        });
+    }
+
+    None
+}
+
 /// 识别可能被人类后续构建/Git 操作自动执行的敏感文件（FR-F9 / `docs/design/agent.md`）。
 pub fn detect_human_exec_trigger(rel_path: &str) -> Option<&'static str> {
     let norm = rel_path.replace('\\', "/");
@@ -639,5 +729,49 @@ mod tests {
             mgr.verify_and_consume(true, "task-1", "patch-1", payload, &token)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sandbox_denial_diagnosis_identifies_channels_and_ignores_normal_failures() {
+        assert!(diagnose_sandbox_denial("cargo", &["test"], 0, "").is_none());
+        assert!(
+            diagnose_sandbox_denial(
+                "cargo",
+                &["test"],
+                101,
+                "thread 'main' panicked: assertion failed"
+            )
+            .is_none()
+        );
+
+        let net = diagnose_sandbox_denial(
+            "curl",
+            &["https://crates.io"],
+            6,
+            "curl: (6) Could not resolve host: crates.io",
+        )
+        .expect("network denial");
+        assert_eq!(net.missing_channel, "network");
+        assert_eq!(net.suggested_profile, GrantProfile::BuildNetwork);
+
+        let cred = diagnose_sandbox_denial(
+            "git",
+            &["push"],
+            128,
+            "Permission denied (publickey).\nfatal: Could not read from remote repository.",
+        )
+        .expect("credential denial");
+        assert_eq!(cred.missing_channel, "credential_op");
+        assert_eq!(cred.suggested_profile, GrantProfile::CredentialOp);
+
+        let scratch = diagnose_sandbox_denial(
+            "sh",
+            &["-c", "mkdir /tmp/outside"],
+            1,
+            "mkdir: /tmp/outside: Operation not permitted",
+        )
+        .expect("scratch write denial");
+        assert_eq!(scratch.missing_channel, "scratch_write");
+        assert_eq!(scratch.suggested_profile, GrantProfile::TestScratch);
     }
 }
