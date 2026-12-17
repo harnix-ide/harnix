@@ -1423,6 +1423,42 @@ pub struct AgentProviderPresetProto {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct AgentRoleBindingProto {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub title: String,
+    #[prost(string, tag = "3")]
+    pub description: String,
+    #[prost(string, tag = "4")]
+    pub source: String,
+    #[prost(string, tag = "5")]
+    pub template_model: String,
+    #[prost(string, tag = "6")]
+    pub configured_binding: String,
+    #[prost(string, repeated, tag = "7")]
+    pub configured_fallbacks: Vec<String>,
+    #[prost(string, tag = "8")]
+    pub effective_provider: String,
+    #[prost(string, tag = "9")]
+    pub effective_model: String,
+    #[prost(string, tag = "10")]
+    pub source_layer: String,
+    #[prost(string, repeated, tag = "11")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentRoleBindingUpdateProto {
+    #[prost(string, tag = "1")]
+    pub role: String,
+    #[prost(string, tag = "2")]
+    pub binding: String,
+    #[prost(string, repeated, tag = "3")]
+    pub fallbacks: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct AgentProviderConfigReq {
     #[prost(string, tag = "1")]
     pub workspace_root: String,
@@ -1438,6 +1474,16 @@ pub struct AgentProviderConfigReq {
     pub egress_mode: String,
     #[prost(string, tag = "7")]
     pub api_key: String,
+    #[prost(bool, tag = "8")]
+    pub save_roles: bool,
+    #[prost(message, repeated, tag = "9")]
+    pub role_updates: Vec<AgentRoleBindingUpdateProto>,
+    #[prost(uint32, tag = "10")]
+    pub task_max_steps: u32,
+    #[prost(uint64, tag = "11")]
+    pub task_token_budget: u64,
+    #[prost(bool, tag = "12")]
+    pub ignore_same_model_review_warning: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1456,6 +1502,14 @@ pub struct AgentProviderConfigResp {
     pub presets: Vec<AgentProviderPresetProto>,
     #[prost(string, tag = "7")]
     pub message: String,
+    #[prost(message, repeated, tag = "8")]
+    pub roles: Vec<AgentRoleBindingProto>,
+    #[prost(uint32, tag = "9")]
+    pub task_max_steps: u32,
+    #[prost(uint64, tag = "10")]
+    pub task_token_budget: u64,
+    #[prost(bool, tag = "11")]
+    pub ignore_same_model_review_warning: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

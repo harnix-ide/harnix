@@ -16,11 +16,12 @@ use harnix_protocol::{
     AgentAuditExportReq, AgentAuditVerifyResp, AgentCancelReq, AgentGrantDecisionReq,
     AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq, AgentPatchDecisionReq,
     AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
-    AgentRollbackReq, AgentSessionBranchReq, AgentSessionSearchHitProto, AgentSessionSummaryProto,
-    AgentSessionTurnReq, AgentStatusResp, ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq,
-    FsReadReq, FsWriteReq, GitActionReq, GitCommitSummary, GitDiffResp, GitStatusResp,
-    LspDiagnostic, LspDocSyncReq, LspEnsureResp, LspQueryReq, LspSymbol, PortForwardReq,
-    PortForwardSpec, PtyOpenReq, PtySessionInfo, SearchMatch, SearchReq, SessionEvent,
+    AgentRoleBindingProto, AgentRoleBindingUpdateProto, AgentRollbackReq, AgentSessionBranchReq,
+    AgentSessionSearchHitProto, AgentSessionSummaryProto, AgentSessionTurnReq, AgentStatusResp,
+    ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq, FsWriteReq, GitActionReq,
+    GitCommitSummary, GitDiffResp, GitStatusResp, LspDiagnostic, LspDocSyncReq, LspEnsureResp,
+    LspQueryReq, LspSymbol, PortForwardReq, PortForwardSpec, PtyOpenReq, PtySessionInfo,
+    SearchMatch, SearchReq, SessionEvent,
 };
 use harnix_theme::{Rgba, ThemeKind, ThemeTokens};
 use harnix_workspace::{
@@ -360,9 +361,18 @@ pub struct DesktopState {
     pub agent_role: String,
     pub agent_provider: String,
     pub agent_model: String,
+    pub agent_global_default_provider: String,
+    pub agent_global_default_model: String,
     pub agent_exec_mode: String,
     pub agent_egress_mode: String,
     pub agent_presets: Vec<AgentProviderPresetProto>,
+    pub agent_roles: Vec<AgentRoleBindingProto>,
+    pub agent_role_binding_inputs: HashMap<String, TextEdit>,
+    pub agent_role_fallback_inputs: HashMap<String, TextEdit>,
+    pub agent_role_empty_input: TextEdit,
+    pub agent_task_max_steps_input: TextEdit,
+    pub agent_task_token_budget_input: TextEdit,
+    pub agent_ignore_same_model_warning: bool,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
     pub session_search_input: TextEdit,
     pub session_search_hits: Vec<AgentSessionSearchHitProto>,
@@ -517,9 +527,18 @@ impl DesktopState {
             agent_role: "implementer".to_string(),
             agent_provider: "deepseek".to_string(),
             agent_model: "deepseek-chat".to_string(),
+            agent_global_default_provider: "deepseek".to_string(),
+            agent_global_default_model: "deepseek-chat".to_string(),
             agent_exec_mode: "advisor".to_string(),
             agent_egress_mode: "cloud_direct".to_string(),
             agent_presets: Vec::new(),
+            agent_roles: Vec::new(),
+            agent_role_binding_inputs: HashMap::new(),
+            agent_role_fallback_inputs: HashMap::new(),
+            agent_role_empty_input: TextEdit::new(""),
+            agent_task_max_steps_input: TextEdit::new("16"),
+            agent_task_token_budget_input: TextEdit::new("500000"),
+            agent_ignore_same_model_warning: false,
             agent_sessions: Vec::new(),
             session_search_input: TextEdit::new(""),
             session_search_hits: Vec::new(),
@@ -594,6 +613,10 @@ impl DesktopState {
             || self.mcp_draft_command.focused
             || self.mcp_draft_args.focused
             || self.mcp_draft_capabilities.focused
+            || self.agent_task_max_steps_input.focused
+            || self.agent_task_token_budget_input.focused
+            || self.agent_role_binding_inputs.values().any(|t| t.focused)
+            || self.agent_role_fallback_inputs.values().any(|t| t.focused)
     }
 
     fn blur_text_inputs(&mut self, tx: Option<&mut Tx>) {
@@ -622,6 +645,14 @@ impl DesktopState {
         self.mcp_draft_command.focused = false;
         self.mcp_draft_args.focused = false;
         self.mcp_draft_capabilities.focused = false;
+        self.agent_task_max_steps_input.focused = false;
+        self.agent_task_token_budget_input.focused = false;
+        for te in self.agent_role_binding_inputs.values_mut() {
+            te.focused = false;
+        }
+        for te in self.agent_role_fallback_inputs.values_mut() {
+            te.focused = false;
+        }
         if let Some(tx) = tx {
             tx.blur();
         }
@@ -1472,6 +1503,67 @@ impl DesktopState {
                 } else {
                     String::new()
                 },
+                save_roles: false,
+                role_updates: Vec::new(),
+                task_max_steps: 0,
+                task_token_budget: 0,
+                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
+            });
+        }
+    }
+
+    fn trigger_agent_role_routing_save(&mut self) {
+        let mut updates = Vec::with_capacity(self.agent_roles.len());
+        for role in &self.agent_roles {
+            let binding = self
+                .agent_role_binding_inputs
+                .get(&role.name)
+                .map(|t| t.text.trim().to_string())
+                .unwrap_or_else(|| role.configured_binding.clone());
+            let fb_raw = self
+                .agent_role_fallback_inputs
+                .get(&role.name)
+                .map(|t| t.text.as_str())
+                .unwrap_or("");
+            let fallbacks: Vec<String> = fb_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            updates.push(AgentRoleBindingUpdateProto {
+                role: role.name.clone(),
+                binding,
+                fallbacks,
+            });
+        }
+        let max_steps = self
+            .agent_task_max_steps_input
+            .text
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(16)
+            .clamp(1, 100);
+        let token_budget = self
+            .agent_task_token_budget_input
+            .text
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(500_000)
+            .clamp(1_000, 10_000_000);
+        if let Some(client) = &self.client {
+            client.request_agent_provider_config(AgentProviderConfigReq {
+                workspace_root: self.workspace_root_str(),
+                save: false,
+                default_provider: String::new(),
+                default_model: String::new(),
+                base_url: String::new(),
+                egress_mode: String::new(),
+                api_key: String::new(),
+                save_roles: true,
+                role_updates: updates,
+                task_max_steps: max_steps,
+                task_token_budget: token_budget,
+                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
             });
         }
     }
@@ -1881,6 +1973,14 @@ impl DesktopState {
             .active_tab_ref()
             .map(|t| t.path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let use_role_routing = self.agent_provider == self.agent_global_default_provider
+            && self.agent_model == self.agent_global_default_model
+            && self.agent_roles.iter().any(|r| r.name == self.agent_role);
+        let (provider_override, model_override) = if use_role_routing {
+            (String::new(), String::new())
+        } else {
+            (self.agent_provider.clone(), self.agent_model.clone())
+        };
         if let Some(client) = &self.client {
             client.request_agent_session_turn(AgentSessionTurnReq {
                 workspace_root: self.workspace_root_str(),
@@ -1889,9 +1989,13 @@ impl DesktopState {
                 mode: self.agent_exec_mode.clone(),
                 role: self.agent_role.clone(),
                 active_file,
-                provider_override: self.agent_provider.clone(),
-                model_override: self.agent_model.clone(),
-                base_url_override: self.agent_base_url_input.text.trim().to_string(),
+                provider_override,
+                model_override,
+                base_url_override: if use_role_routing {
+                    String::new()
+                } else {
+                    self.agent_base_url_input.text.trim().to_string()
+                },
                 api_key_override: self.agent_api_key_input.text.trim().to_string(),
                 egress_mode_override: self.agent_egress_mode.clone(),
                 dirty_files: self.dirty_tab_paths(),
@@ -1903,12 +2007,31 @@ impl DesktopState {
     }
 
     fn cycle_agent_role(&mut self) {
+        if !self.agent_roles.is_empty() {
+            let idx = self
+                .agent_roles
+                .iter()
+                .position(|r| r.name == self.agent_role)
+                .map_or(0, |i| (i + 1) % self.agent_roles.len());
+            self.agent_role = self.agent_roles[idx].name.clone();
+            return;
+        }
         const ROLES: &[&str] = &["implementer", "designer", "diagnoser", "fixer", "reviewer"];
         let idx = ROLES
             .iter()
             .position(|&r| r == self.agent_role)
             .map_or(0, |i| (i + 1) % ROLES.len());
         self.agent_role = ROLES[idx].to_string();
+    }
+
+    fn active_role_display_model(&self) -> String {
+        if self.agent_provider == self.agent_global_default_provider
+            && self.agent_model == self.agent_global_default_model
+            && let Some(r) = self.agent_roles.iter().find(|r| r.name == self.agent_role)
+        {
+            return format!("{}/{}", r.effective_provider, r.effective_model);
+        }
+        self.agent_model.clone()
     }
 
     fn trigger_port_forward_add(&mut self) {
@@ -2199,6 +2322,26 @@ impl DesktopState {
                         });
                         self.status_notice = ev.delta;
                     }
+                    "model_fallback" | "role_warning" | "budget_warning" => {
+                        let meta_tag = match ev.kind.as_str() {
+                            "model_fallback" => "备用模型自动回退 (FR-F25)",
+                            "budget_warning" => "预算阈值提示 (FR-F24)",
+                            _ => "角色绑定与能力校验 (D26/FR-F20)",
+                        };
+                        if !self.agent_last_warnings.contains(&ev.delta) {
+                            self.agent_last_warnings.push(ev.delta.clone());
+                        }
+                        self.agent_timeline.push(AgentTimelineEntry {
+                            role_tag: "system".to_string(),
+                            body: ev.delta.clone(),
+                            reasoning: String::new(),
+                            meta: meta_tag.to_string(),
+                            tool_cards: Vec::new(),
+                            message_index: None,
+                            checkpoint_snapshot_id: None,
+                        });
+                        self.status_notice = ev.delta;
+                    }
                     "task_completed" | "task_failed" | "task_cancelled" => {
                         let was_running = self.agent_running;
                         self.agent_running = false;
@@ -2302,10 +2445,12 @@ impl DesktopState {
             }
             ClientEvent::AgentProviderConfig(resp) => {
                 if !resp.default_provider.is_empty() {
-                    self.agent_provider = resp.default_provider;
+                    self.agent_provider = resp.default_provider.clone();
+                    self.agent_global_default_provider = resp.default_provider;
                 }
                 if !resp.default_model.is_empty() {
                     self.agent_model = resp.default_model.clone();
+                    self.agent_global_default_model = resp.default_model.clone();
                     self.agent_model_input = TextEdit::new(&resp.default_model);
                 }
                 if !resp.base_url.is_empty() {
@@ -2314,6 +2459,26 @@ impl DesktopState {
                 if !resp.egress_mode.is_empty() {
                     self.agent_egress_mode = resp.egress_mode;
                 }
+                if resp.task_max_steps > 0 {
+                    self.agent_task_max_steps_input =
+                        TextEdit::new(resp.task_max_steps.to_string());
+                }
+                if resp.task_token_budget > 0 {
+                    self.agent_task_token_budget_input =
+                        TextEdit::new(resp.task_token_budget.to_string());
+                }
+                self.agent_ignore_same_model_warning = resp.ignore_same_model_review_warning;
+                self.agent_role_binding_inputs.clear();
+                self.agent_role_fallback_inputs.clear();
+                for role in &resp.roles {
+                    self.agent_role_binding_inputs
+                        .insert(role.name.clone(), TextEdit::new(&role.configured_binding));
+                    self.agent_role_fallback_inputs.insert(
+                        role.name.clone(),
+                        TextEdit::new(role.configured_fallbacks.join(", ")),
+                    );
+                }
+                self.agent_roles = resp.roles;
                 self.agent_presets = resp.presets;
                 self.agent_api_key_input = TextEdit::new("");
                 if !resp.message.is_empty() {
@@ -3829,13 +3994,245 @@ fn build_settings_page(
                     style_sm_med,
                 ));
 
+            let mut role_card = col()
+                .key("settings-role-routing-card")
+                .w_full()
+                .px(18.0)
+                .py(8.0)
+                .gap(10.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle);
+
+            if s.agent_roles.is_empty() {
+                role_card = role_card.child(
+                    text("角色模型路由将在连接 harnixd 并加载设置后显示（支持 .harnix/agents/*.md 自定义角色）。")
+                        .font(style_xs)
+                        .color(p.fg_muted),
+                );
+            } else {
+                for role in &s.agent_roles {
+                    let r_name = role.name.clone();
+                    let r_name_bind = r_name.clone();
+                    let r_name_fb = r_name.clone();
+                    let bind_te = s
+                        .agent_role_binding_inputs
+                        .get(&r_name)
+                        .unwrap_or(&s.agent_role_empty_input);
+                    let fb_te = s
+                        .agent_role_fallback_inputs
+                        .get(&r_name)
+                        .unwrap_or(&s.agent_role_empty_input);
+                    let source_tag = if role.source == "builtin" {
+                        "内建角色".to_string()
+                    } else {
+                        format!("模板: {}", role.source)
+                    };
+                    let mut role_block = col()
+                        .key(format!("role-route-row-{r_name}"))
+                        .w_full()
+                        .py(8.0)
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(
+                                    col()
+                                        .gap(2.0)
+                                        .child(
+                                            text(format!("{}  [{}]", role.title, source_tag))
+                                                .font(style_sm_med)
+                                                .color(p.fg_primary),
+                                        )
+                                        .child(
+                                            text(role.description.clone())
+                                                .font(style_xs)
+                                                .color(p.fg_muted),
+                                        ),
+                                )
+                                .child(
+                                    el().px(8.0)
+                                        .py(3.0)
+                                        .radius(p.tokens.layout.radius_sm)
+                                        .fill(p.canvas)
+                                        .border(1.0, p.border_subtle)
+                                        .child(
+                                            text(format!(
+                                                "{}/{} · {}",
+                                                role.effective_provider,
+                                                role.effective_model,
+                                                role.source_layer
+                                            ))
+                                            .font(style_xs)
+                                            .color(p.accent),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(10.0)
+                                .center_y()
+                                .child(
+                                    el().key(format!("role-bind-box-{r_name}"))
+                                        .grow(1.0)
+                                        .h(28.0)
+                                        .px(8.0)
+                                        .radius(p.tokens.layout.radius_sm)
+                                        .fill(p.canvas)
+                                        .border(1.0, p.border_subtle)
+                                        .center_y()
+                                        .child(
+                                            text_input(bind_te, style_xs)
+                                                .key(format!("role-bind-input-{r_name}"))
+                                                .label("绑定模型 (provider::model，留空回退)")
+                                                .color(p.fg_primary)
+                                                .on_edit(move |s: &mut DesktopState| {
+                                                    s.agent_role_binding_inputs
+                                                        .entry(r_name_bind.clone())
+                                                        .or_insert_with(|| TextEdit::new(""))
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    el().key(format!("role-fb-box-{r_name}"))
+                                        .grow(1.0)
+                                        .h(28.0)
+                                        .px(8.0)
+                                        .radius(p.tokens.layout.radius_sm)
+                                        .fill(p.canvas)
+                                        .border(1.0, p.border_subtle)
+                                        .center_y()
+                                        .child(
+                                            text_input(fb_te, style_xs)
+                                                .key(format!("role-fb-input-{r_name}"))
+                                                .label("备用模型链 (逗号分隔 provider::model)")
+                                                .color(p.fg_primary)
+                                                .on_edit(move |s: &mut DesktopState| {
+                                                    s.agent_role_fallback_inputs
+                                                        .entry(r_name_fb.clone())
+                                                        .or_insert_with(|| TextEdit::new(""))
+                                                }),
+                                        ),
+                                ),
+                        );
+                    if !role.warnings.is_empty() {
+                        role_block = role_block.child(
+                            text(role.warnings.join("；"))
+                                .font(style_xs)
+                                .color(p.advisor),
+                        );
+                    }
+                    role_block = role_block.child(el().w_full().h(1.0).fill(p.border_subtle));
+                    role_card = role_card.child(role_block);
+                }
+            }
+
+            role_card = role_card
+                .child(setting_row(
+                    "mod-role-budget",
+                    "单任务步数与 Token 预算上限（FR-F24）",
+                    "达到 80% 触发温和预算提示，超限触发单任务熔断",
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            el().key("settings-max-steps-box")
+                                .w(76.0)
+                                .h(28.0)
+                                .px(8.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .center_y()
+                                .child(
+                                    text_input(&s.agent_task_max_steps_input, style_xs)
+                                        .key("settings-max-steps-input")
+                                        .label("16")
+                                        .color(p.fg_primary)
+                                        .on_edit(|s: &mut DesktopState| {
+                                            &mut s.agent_task_max_steps_input
+                                        }),
+                                ),
+                        )
+                        .child(text("步 /").font(style_xs).color(p.fg_muted))
+                        .child(
+                            el().key("settings-token-budget-box")
+                                .w(110.0)
+                                .h(28.0)
+                                .px(8.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .center_y()
+                                .child(
+                                    text_input(&s.agent_task_token_budget_input, style_xs)
+                                        .key("settings-token-budget-input")
+                                        .label("500000")
+                                        .color(p.fg_primary)
+                                        .on_edit(|s: &mut DesktopState| {
+                                            &mut s.agent_task_token_budget_input
+                                        }),
+                                ),
+                        )
+                        .child(text("tokens").font(style_xs).color(p.fg_muted)),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mod-same-model-warn",
+                    "隐藏 reviewer 与 implementer 同模型提示（FR-F26）",
+                    "关闭后保留软提示但不阻断同模型交叉审查",
+                    setting_toggle(
+                        "settings-ignore-same-model-warn",
+                        s.agent_ignore_same_model_warning,
+                        p,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.agent_ignore_same_model_warning = !s.agent_ignore_same_model_warning;
+                        },
+                    ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mod-save-roles",
+                    "保存角色模型路由与预算配置",
+                    "写入用户目录 config.toml，支持跨模型备用链（FR-F25）与同模型提醒",
+                    el().key("settings-save-roles-btn")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_agent_role_routing_save();
+                        })
+                        .child(text("保存角色路由").font(style_xs).color(p.canvas)),
+                    true,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ));
+
             content = content
                 .child(
                     text("模型与网络策略")
                         .font(style_sm_med)
                         .color(p.fg_primary),
                 )
-                .child(card);
+                .child(card)
+                .child(
+                    text("角色模型路由（D26 / .harnix/agents/*.md）")
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
+                .child(role_card);
         }
         SettingsSection::Extensions => {
             let header_row = row()
@@ -5217,9 +5614,13 @@ fn build_center_agent(
                                         s.cycle_agent_role();
                                     })
                                     .child(
-                                        text(format!("{} · {} ▾", s.agent_role, s.agent_model))
-                                            .font(style_xs)
-                                            .color(p.fg_secondary),
+                                        text(format!(
+                                            "{} · {} ▾",
+                                            s.agent_role,
+                                            s.active_role_display_model()
+                                        ))
+                                        .font(style_xs)
+                                        .color(p.fg_secondary),
                                     ),
                             ),
                     )
@@ -9275,6 +9676,49 @@ mod tests {
             matched_snippet: "…ALFA…".to_string(),
             matched_in: "content".to_string(),
         }];
+        rt.frame(1.0 / 60.0);
+
+        // 验证 M4b-2d 角色模型路由设置渲染、自定义角色切换与展示模型解析
+        rt.state.agent_provider = "deepseek".to_string();
+        rt.state.agent_model = "deepseek-chat".to_string();
+        rt.state.agent_global_default_provider = "deepseek".to_string();
+        rt.state.agent_global_default_model = "deepseek-chat".to_string();
+        rt.state.agent_roles = vec![
+            AgentRoleBindingProto {
+                name: "implementer".to_string(),
+                title: "代码实现 (implementer)".to_string(),
+                description: "实现".to_string(),
+                source: "builtin".to_string(),
+                template_model: String::new(),
+                configured_binding: "deepseek::deepseek-chat".to_string(),
+                configured_fallbacks: vec!["openai::gpt-4.1".to_string()],
+                effective_provider: "deepseek".to_string(),
+                effective_model: "deepseek-chat".to_string(),
+                source_layer: "role_config(implementer)".to_string(),
+                warnings: Vec::new(),
+            },
+            AgentRoleBindingProto {
+                name: "auditor".to_string(),
+                title: "审计员 (auditor)".to_string(),
+                description: "自定义安全审计".to_string(),
+                source: ".harnix/agents/auditor.md".to_string(),
+                template_model: "anthropic::claude-sonnet-4-20250514".to_string(),
+                configured_binding: String::new(),
+                configured_fallbacks: Vec::new(),
+                effective_provider: "anthropic".to_string(),
+                effective_model: "claude-sonnet-4-20250514".to_string(),
+                source_layer: "role_template(auditor)".to_string(),
+                warnings: vec!["提示（FR-F26）：测试告警渲染".to_string()],
+            },
+        ];
+        rt.state.agent_role = "implementer".to_string();
+        rt.state.cycle_agent_role();
+        assert_eq!(rt.state.agent_role, "auditor");
+        assert_eq!(
+            rt.state.active_role_display_model(),
+            "anthropic/claude-sonnet-4-20250514"
+        );
+        rt.state.open_settings(SettingsSection::Models);
         rt.frame(1.0 / 60.0);
 
         let tree_root = std::env::temp_dir().join(format!("hx_at_tree_{}", std::process::id()));

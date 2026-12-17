@@ -24,6 +24,10 @@ pub struct RoleProfile {
     pub description: String,
     pub system_prompt: String,
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub fallbacks: Vec<String>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
     pub source: String,
 }
 
@@ -36,6 +40,8 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             description: "分析需求与技术方案，给出清晰接口边界与实施计划。".to_string(),
             system_prompt: "你是 Harnix 的架构设计顾问（designer）。先阅读相关源码与规格文档，分析边界与风险，再给出清晰结论和可验证步骤。所有输出必须完全基于实际观测到的文件与命令输出。".to_string(),
             default_model: None,
+            fallbacks: Vec::new(),
+            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -44,6 +50,8 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             description: "在工作区中检索上下文、构造验证命令并生成待审代码补丁。".to_string(),
             system_prompt: "你是 Harnix 的实现工程师（implementer）。当前工作在顾问模式（Advisor）：你可以在沙箱内运行构建/测试命令验证想法，但禁止绕过审批直接落盘；所有代码修改都必须通过 propose_patch 提交补丁等待人工确认。".to_string(),
             default_model: None,
+            fallbacks: Vec::new(),
+            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -52,6 +60,8 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             description: "根据错误日志与现象定位根因，列出可复现的验证证据。".to_string(),
             system_prompt: "你是 Harnix 的故障诊断专家（diagnoser）。用只读检查与沙箱复现命令定位真实根因，不要凭猜测下结论，并明确指出受影响文件、行号与复现证据。".to_string(),
             default_model: None,
+            fallbacks: Vec::new(),
+            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -60,6 +70,8 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             description: "围绕已定位的缺陷做最小范围修复与回归验证补丁。".to_string(),
             system_prompt: "你是 Harnix 的缺陷修复工程师（fixer）。做最小化且可逆的补丁提议，同步说明如何在沙箱中验证修复生效，不修改无关逻辑。".to_string(),
             default_model: None,
+            fallbacks: Vec::new(),
+            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -68,6 +80,8 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             description: "独立审校变更、安全性、边界条件与文档一致性。".to_string(),
             system_prompt: "你是 Harnix 的独立代码审查员（reviewer）。优先审查越界风险、权限安全、未处理错误与规格偏差，按严重程度列出问题与具体改进建议。".to_string(),
             default_model: None,
+            fallbacks: Vec::new(),
+            max_steps: None,
             source: "builtin".to_string(),
         },
     ]
@@ -102,9 +116,11 @@ pub fn load_roles(workspace_root: &Path) -> Vec<RoleProfile> {
             if name.is_empty() {
                 continue;
             }
-            let (title_fm, desc_fm, model_fm, body) = parse_role_markdown(&raw);
-            let title = title_fm.unwrap_or_else(|| format!("{name} (custom)"));
-            let description = desc_fm.unwrap_or_else(|| "工作区自定义角色模板".to_string());
+            let (fm, body) = parse_role_markdown(&raw);
+            let title = fm.title.unwrap_or_else(|| format!("{name} (custom)"));
+            let description = fm
+                .description
+                .unwrap_or_else(|| "工作区自定义角色模板".to_string());
             let prompt = body.trim().to_string();
             if prompt.is_empty() {
                 continue;
@@ -116,7 +132,9 @@ pub fn load_roles(workspace_root: &Path) -> Vec<RoleProfile> {
                     title,
                     description,
                     system_prompt: prompt,
-                    default_model: model_fm,
+                    default_model: fm.model,
+                    fallbacks: fm.fallbacks,
+                    max_steps: fm.max_steps,
                     source: path.display().to_string(),
                 },
             );
@@ -126,16 +144,23 @@ pub fn load_roles(workspace_root: &Path) -> Vec<RoleProfile> {
     map.into_values().collect()
 }
 
-fn parse_role_markdown(raw: &str) -> (Option<String>, Option<String>, Option<String>, &str) {
+#[derive(Default)]
+struct ParsedRoleFrontmatter {
+    title: Option<String>,
+    description: Option<String>,
+    model: Option<String>,
+    fallbacks: Vec<String>,
+    max_steps: Option<u32>,
+}
+
+fn parse_role_markdown(raw: &str) -> (ParsedRoleFrontmatter, &str) {
     let trimmed = raw.trim_start_matches('\u{feff}');
     if let Some(after_start) = trimmed.strip_prefix("---\n")
         && let Some(end_idx) = after_start.find("\n---")
     {
         let fm = &after_start[..end_idx];
         let body = after_start[end_idx + 4..].trim_start_matches(['\r', '\n']);
-        let mut title = None;
-        let mut desc = None;
-        let mut model = None;
+        let mut parsed = ParsedRoleFrontmatter::default();
         for line in fm.lines() {
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
@@ -144,16 +169,62 @@ fn parse_role_markdown(raw: &str) -> (Option<String>, Option<String>, Option<Str
                     continue;
                 }
                 match key.as_str() {
-                    "title" => title = Some(val),
-                    "description" => desc = Some(val),
-                    "model" | "default_model" => model = Some(val),
+                    "title" => parsed.title = Some(val),
+                    "description" => parsed.description = Some(val),
+                    "model" | "default_model" => parsed.model = Some(val),
+                    "fallbacks" => {
+                        let inner = val.trim().trim_start_matches('[').trim_end_matches(']');
+                        for item in inner.split(',') {
+                            let cleaned = item
+                                .trim()
+                                .trim_matches('"')
+                                .trim_matches('\'')
+                                .trim()
+                                .to_string();
+                            if !cleaned.is_empty() {
+                                parsed.fallbacks.push(cleaned);
+                            }
+                        }
+                    }
+                    "max_steps" => {
+                        if let Ok(steps) = val.parse::<u32>()
+                            && (1..=100).contains(&steps)
+                        {
+                            parsed.max_steps = Some(steps);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
-        return (title, desc, model, body);
+        return (parsed, body);
     }
-    (None, None, None, trimmed)
+    (ParsedRoleFrontmatter::default(), trimmed)
+}
+
+/// 解析 `[provider::]model[@base_url]` 格式，未写 provider 时沿用 `default_provider`。
+pub fn parse_provider_model_target(
+    spec: &str,
+    default_provider: &str,
+) -> (String, String, Option<String>) {
+    let trimmed = spec.trim();
+    let (model_part, base_url) = match trimmed.rsplit_once('@') {
+        Some((left, url)) if url.starts_with("http://") || url.starts_with("https://") => (
+            left.trim(),
+            Some(url.trim().trim_end_matches('/').to_string()),
+        ),
+        _ => (trimmed, None),
+    };
+    let mut provider = default_provider.trim().to_string();
+    let mut model = String::new();
+    apply_provider_model_spec(model_part, &mut provider, &mut model);
+    (provider, model, base_url)
+}
+
+/// 解析 `[provider::]model` 格式（不含可选 `@base_url`）。
+pub fn parse_provider_model_spec(spec: &str, default_provider: &str) -> (String, String) {
+    let (provider, model, _) = parse_provider_model_target(spec, default_provider);
+    (provider, model)
 }
 
 /// D26 四层模型绑定覆盖链：全局默认 → 角色默认 → 项目级配置 → 单任务临时指定。
@@ -169,6 +240,7 @@ pub fn resolve_model_binding(
     task_model_override: Option<&str>,
     fallbacks: Vec<String>,
     implementer_model: Option<&str>,
+    ignore_same_model_warning: bool,
 ) -> ModelBinding {
     let mut provider = global_provider.to_string();
     let mut model = global_model.to_string();
@@ -199,14 +271,31 @@ pub fn resolve_model_binding(
         source_layer = "task".to_string();
     }
 
+    // 备用链去重并过滤掉与主绑定完全一致的项
+    let mut dedup_fallbacks = Vec::new();
+    let mut seen_targets = vec![(provider.clone(), model.clone())];
+    for raw_fb in fallbacks {
+        let trimmed = raw_fb.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (fb_p, fb_m, _) = parse_provider_model_target(trimmed, &provider);
+        if fb_m.is_empty() || seen_targets.iter().any(|(p, m)| p == &fb_p && m == &fb_m) {
+            continue;
+        }
+        seen_targets.push((fb_p, fb_m));
+        dedup_fallbacks.push(trimmed.to_string());
+    }
+
     let mut warnings = Vec::new();
-    // FR-F17: reviewer 与 implementer 使用同模型时给出温柔提示，允许保留但记录提醒。
-    if role_name == "reviewer"
+    // FR-F26: reviewer 与 implementer 使用同模型时给出一次性温柔提示，允许保留并支持永久忽略。
+    if !ignore_same_model_warning
+        && role_name == "reviewer"
         && let Some(impl_model) = implementer_model
         && impl_model == format!("{provider}/{model}")
     {
         warnings.push(format!(
-            "提示（FR-F17）：当前 reviewer 与 implementer 使用了相同模型（{impl_model}），交叉审查盲区风险较高，建议绑定不同模型或调整温度。"
+            "提示（FR-F26）：当前 reviewer 与 implementer 使用了相同模型（{impl_model}），交叉审查盲区风险较高，建议绑定不同模型或调整温度。"
         ));
     }
 
@@ -214,14 +303,40 @@ pub fn resolve_model_binding(
         provider,
         model,
         source_layer,
-        fallbacks,
+        fallbacks: dedup_fallbacks,
         warnings,
     }
 }
 
+/// 校验角色职责所需能力与模型声明是否匹配（FR-F20：仅告警不阻断）。
+pub fn check_role_model_capabilities(
+    role_name: &str,
+    caps: &crate::provider::ProviderCapabilities,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if matches!(role_name, "implementer" | "fixer" | "diagnoser") && !caps.supports_tools {
+        warnings.push(format!(
+            "提示（FR-F20）：角色 `{role_name}` 需要工具调用能力，但当前绑定模型未声明 supports_tools，建议改用支持 Tool Calling 的模型。"
+        ));
+    }
+    if matches!(role_name, "designer" | "reviewer") && caps.context_window < 32_768 {
+        warnings.push(format!(
+            "提示（FR-F20）：角色 `{role_name}` 建议搭配长上下文模型（>= 32k tokens），当前上下文窗口为 {}。",
+            caps.context_window
+        ));
+    }
+    warnings
+}
+
 fn apply_provider_model_spec(spec: &str, provider: &mut String, model: &mut String) {
     let trimmed = spec.trim();
-    if let Some((p, m)) = trimmed.split_once("::")
+    let model_part = match trimmed.rsplit_once('@') {
+        Some((left, url)) if url.starts_with("http://") || url.starts_with("https://") => {
+            left.trim()
+        }
+        _ => trimmed,
+    };
+    if let Some((p, m)) = model_part.split_once("::")
         && !p.trim().is_empty()
         && !m.trim().is_empty()
     {
@@ -229,12 +344,13 @@ fn apply_provider_model_spec(spec: &str, provider: &mut String, model: &mut Stri
         *model = m.trim().to_string();
         return;
     }
-    *model = trimmed.to_string();
+    *model = model_part.to_string();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::ProviderCapabilities;
 
     #[test]
     fn model_binding_four_layer_override_and_reviewer_warning() {
@@ -254,12 +370,18 @@ mod tests {
             None,
             None,
             None,
-            vec!["ollama::qwen2.5-coder:7b".to_string()],
+            vec![
+                "openai::gpt-5".to_string(),
+                "ollama::qwen2.5-coder:7b".to_string(),
+                "ollama::qwen2.5-coder:7b".to_string(),
+            ],
             None,
+            false,
         );
         assert_eq!(b1.provider, "openai");
         assert_eq!(b1.model, "gpt-5");
         assert_eq!(b1.source_layer, "role_config(implementer)");
+        assert_eq!(b1.fallbacks, vec!["ollama::qwen2.5-coder:7b".to_string()]);
 
         let b2 = resolve_model_binding(
             "reviewer",
@@ -272,8 +394,55 @@ mod tests {
             None,
             Vec::new(),
             Some("openai/gpt-5"),
+            false,
         );
         assert_eq!(b2.source_layer, "project");
         assert_eq!(b2.warnings.len(), 1);
+
+        let b3 = resolve_model_binding(
+            "reviewer",
+            "ollama",
+            "qwen2.5-coder:7b",
+            None,
+            &role_map,
+            Some("openai::gpt-5"),
+            None,
+            None,
+            Vec::new(),
+            Some("openai/gpt-5"),
+            true,
+        );
+        assert!(b3.warnings.is_empty());
+    }
+
+    #[test]
+    fn frontmatter_fallbacks_max_steps_and_capability_warnings() {
+        let raw = "---\ntitle: 审计员 (auditor)\ndescription: 安全审计\nmodel: anthropic::claude-sonnet-4-20250514\nfallbacks: [openai::gpt-4.1, deepseek::deepseek-chat]\nmax_steps: 24\n---\n只读审查安全边界。";
+        let (fm, body) = parse_role_markdown(raw);
+        assert_eq!(fm.title.as_deref(), Some("审计员 (auditor)"));
+        assert_eq!(
+            fm.model.as_deref(),
+            Some("anthropic::claude-sonnet-4-20250514")
+        );
+        assert_eq!(
+            fm.fallbacks,
+            vec![
+                "openai::gpt-4.1".to_string(),
+                "deepseek::deepseek-chat".to_string()
+            ]
+        );
+        assert_eq!(fm.max_steps, Some(24));
+        assert_eq!(body, "只读审查安全边界。");
+
+        let caps = ProviderCapabilities {
+            supports_tools: false,
+            context_window: 8192,
+            ..ProviderCapabilities::default()
+        };
+        assert_eq!(check_role_model_capabilities("implementer", &caps).len(), 1);
+        assert_eq!(check_role_model_capabilities("reviewer", &caps).len(), 1);
+        assert!(
+            check_role_model_capabilities("reviewer", &ProviderCapabilities::default()).is_empty()
+        );
     }
 }

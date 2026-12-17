@@ -313,6 +313,11 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             base_url: mock_url.clone(),
             egress_mode: "cloud_direct".to_string(),
             api_key: "sk-m4b2c-key".to_string(),
+            save_roles: false,
+            role_updates: Vec::new(),
+            task_max_steps: 0,
+            task_token_budget: 0,
+            ignore_same_model_review_warning: false,
         }),
     )
     .await

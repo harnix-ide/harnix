@@ -164,9 +164,12 @@ pub struct AgentConfig {
     pub base_url: Option<String>,
     pub project_model_override: Option<String>,
     pub role_bindings: BTreeMap<String, String>,
+    pub role_fallbacks: BTreeMap<String, Vec<String>>,
     pub extra_instruction_files: Vec<String>,
     pub max_grants_per_task: u32,
     pub task_max_steps: u32,
+    pub task_token_budget: u64,
+    pub ignore_same_model_review_warning: bool,
     pub checkpoint_interval: u64,
 }
 
@@ -180,9 +183,12 @@ impl Default for AgentConfig {
             base_url: None,
             project_model_override: None,
             role_bindings: BTreeMap::new(),
+            role_fallbacks: BTreeMap::new(),
             extra_instruction_files: vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()],
             max_grants_per_task: 5,
             task_max_steps: 16,
+            task_token_budget: 500_000,
+            ignore_same_model_review_warning: false,
             checkpoint_interval: 1000,
         }
     }
@@ -290,9 +296,15 @@ impl HarnixConfig {
                         "base_url": { "type": ["string", "null"] },
                         "project_model_override": { "type": ["string", "null"] },
                         "role_bindings": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "role_fallbacks": {
+                            "type": "object",
+                            "additionalProperties": { "type": "array", "items": { "type": "string" } }
+                        },
                         "extra_instruction_files": { "type": "array", "items": { "type": "string" } },
                         "max_grants_per_task": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
                         "task_max_steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 16 },
+                        "task_token_budget": { "type": "integer", "minimum": 1000, "maximum": 10000000, "default": 500000 },
+                        "ignore_same_model_review_warning": { "type": "boolean", "default": false },
                         "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 }
                     }
                 }
@@ -418,6 +430,17 @@ impl HarnixConfig {
                 ),
             });
         }
+        if !(1_000..=10_000_000).contains(&self.agent.task_token_budget) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "agent.task_token_budget".to_string(),
+                message: format!(
+                    "task_token_budget={} 超出允许范围 1000..=10000000",
+                    self.agent.task_token_budget
+                ),
+            });
+        }
         if !(1..=10_000).contains(&self.agent.checkpoint_interval) {
             diags.push(ConfigDiagnostic {
                 level: "error".to_string(),
@@ -527,6 +550,9 @@ pub fn load_resolved_config(user_dir: Option<&Path>, workspace_root: &Path) -> R
         }
         if !(1..=100).contains(&effective.agent.task_max_steps) {
             effective.agent.task_max_steps = def.agent.task_max_steps;
+        }
+        if !(1_000..=10_000_000).contains(&effective.agent.task_token_budget) {
+            effective.agent.task_token_budget = def.agent.task_token_budget;
         }
         if !(1..=10_000).contains(&effective.agent.checkpoint_interval) {
             effective.agent.checkpoint_interval = def.agent.checkpoint_interval;
@@ -784,11 +810,28 @@ mod tests {
         assert!(after.effective.remote.auto_reconnect);
 
         let user_dir = root.join("user_save");
+        let mut role_bindings = BTreeMap::new();
+        role_bindings.insert(
+            "reviewer".to_string(),
+            "anthropic::claude-sonnet-4-20250514".to_string(),
+        );
+        let mut role_fallbacks = BTreeMap::new();
+        role_fallbacks.insert(
+            "reviewer".to_string(),
+            vec![
+                "openai::gpt-4.1".to_string(),
+                "deepseek::deepseek-chat".to_string(),
+            ],
+        );
         let saved_agent = AgentConfig {
             default_provider: "deepseek".to_string(),
             default_model: "deepseek-chat".to_string(),
             egress_mode: "cloud_direct".to_string(),
             base_url: Some("https://api.deepseek.com/v1".to_string()),
+            role_bindings,
+            role_fallbacks,
+            task_token_budget: 250_000,
+            ignore_same_model_review_warning: true,
             ..AgentConfig::default()
         };
         let cfg_path = save_user_agent_config(&user_dir, &saved_agent).expect("save user agent");
@@ -797,6 +840,29 @@ mod tests {
         assert_eq!(reloaded.effective.agent.default_provider, "deepseek");
         assert_eq!(reloaded.effective.agent.default_model, "deepseek-chat");
         assert_eq!(reloaded.effective.agent.egress_mode, "cloud_direct");
+        assert_eq!(
+            reloaded
+                .effective
+                .agent
+                .role_bindings
+                .get("reviewer")
+                .map(String::as_str),
+            Some("anthropic::claude-sonnet-4-20250514")
+        );
+        assert_eq!(
+            reloaded
+                .effective
+                .agent
+                .role_fallbacks
+                .get("reviewer")
+                .cloned(),
+            Some(vec![
+                "openai::gpt-4.1".to_string(),
+                "deepseek::deepseek-chat".to_string()
+            ])
+        );
+        assert_eq!(reloaded.effective.agent.task_token_budget, 250_000);
+        assert!(reloaded.effective.agent.ignore_same_model_review_warning);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -28,12 +28,16 @@ pub use provider::{
     StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status, find_preset,
     preset_providers, resolve_api_key, save_provider_credential,
 };
-pub use roles::{ModelBinding, RoleProfile, load_roles, preset_roles, resolve_model_binding};
+pub use roles::{
+    ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,
+    parse_provider_model_spec, parse_provider_model_target, preset_roles, resolve_model_binding,
+};
 pub use runtime::{
     AgentEvent, AgentLspBridge, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, AgentSession,
     AgentSessionSummary, AgentStatusSnapshot, BoxFuture, CompactionState, ExecutionMode,
-    PendingGrantRequest, PendingPatch, SessionBranchAction, SessionSearchHit, SessionTurnRequest,
-    TaskProvenance, ToolExecutionRecord, TurnCheckpoint, expand_at_mentions,
+    PendingGrantRequest, PendingPatch, RoleRoutingEntry, SessionBranchAction, SessionSearchHit,
+    SessionTurnRequest, TaskProvenance, ToolExecutionRecord, TurnCheckpoint,
+    build_role_routing_snapshot, expand_at_mentions,
 };
 pub use sandbox::{
     ALLOWED_PACKAGE_DOMAINS, CommandOutput, DegradePolicy, PackageCacheProxy, SandboxBackend,

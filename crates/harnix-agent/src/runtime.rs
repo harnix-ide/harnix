@@ -26,9 +26,13 @@ use crate::permissions::{
 };
 use crate::provider::{
     ChatMessage, ChatRequest, ChatRole, ContentBlock, DataEgressMode, DegradationNotice,
-    ProviderConfig, ProviderKind, ResilientProvider, StreamDelta, ToolSpec, find_preset,
+    ProviderConfig, ProviderError, ProviderKind, ResilientProvider, StreamDelta, ToolSpec,
+    find_preset, resolve_api_key,
 };
-use crate::roles::{ModelBinding, RoleProfile, load_roles, resolve_model_binding};
+use crate::roles::{
+    ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,
+    parse_provider_model_target, resolve_model_binding,
+};
 use crate::sandbox::{
     DegradePolicy, PackageCacheProxy, SandboxBackend, SandboxPolicy, ShadowSnapshot,
     ShadowSnapshotManager, default_sandbox_backend, run_with_degrade_gate,
@@ -192,6 +196,8 @@ pub struct AgentSession {
     pub forked_from: Option<String>,
     #[serde(default)]
     pub touched_files: Vec<String>,
+    #[serde(default)]
+    pub last_implementer_model: Option<String>,
 }
 
 /// 左侧栏会话列表摘要条目。
@@ -238,10 +244,13 @@ pub struct AgentRuntimeConfig {
     pub api_key: String,
     pub egress_mode: DataEgressMode,
     pub role_bindings: BTreeMap<String, String>,
+    pub role_fallbacks: BTreeMap<String, Vec<String>>,
     pub project_model_override: Option<String>,
     pub extra_instruction_files: Vec<String>,
     pub max_grants_per_task: u32,
     pub task_max_steps: u32,
+    pub task_token_budget: u64,
+    pub ignore_same_model_review_warning: bool,
     pub checkpoint_interval: u64,
     pub permission_rules: PermissionRules,
     pub degrade_policy: DegradePolicy,
@@ -258,16 +267,28 @@ impl Default for AgentRuntimeConfig {
             api_key: String::new(),
             egress_mode: DataEgressMode::LocalOnly,
             role_bindings: BTreeMap::new(),
+            role_fallbacks: BTreeMap::new(),
             project_model_override: None,
             extra_instruction_files: vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()],
             max_grants_per_task: 5,
             task_max_steps: 16,
+            task_token_budget: 500_000,
+            ignore_same_model_review_warning: false,
             checkpoint_interval: 1000,
             permission_rules: PermissionRules::default(),
             degrade_policy: DegradePolicy::FailClosed,
             user_config_dir: None,
         }
     }
+}
+
+/// 单角色当前解析后的路由快照（供桌面端与配置查询使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRoutingEntry {
+    pub role: RoleProfile,
+    pub configured_binding: String,
+    pub configured_fallbacks: Vec<String>,
+    pub binding: ModelBinding,
 }
 
 /// 顾问模式待审补丁条目（FR-F6/F7/F9）。
@@ -1230,6 +1251,7 @@ impl AgentRuntime {
                         turn_checkpoints: Vec::new(),
                         forked_from: None,
                         touched_files: Vec::new(),
+                        last_implementer_model: None,
                     },
                     true,
                 ),
@@ -1257,6 +1279,7 @@ impl AgentRuntime {
                     turn_checkpoints: Vec::new(),
                     forked_from: None,
                     touched_files: Vec::new(),
+                    last_implementer_model: None,
                 },
                 true,
             ),
@@ -1275,6 +1298,13 @@ impl AgentRuntime {
         let (expanded_prompt, referenced_paths) =
             expand_at_mentions(&self.workspace_canon, &req.prompt);
         let (sanitized_prompt, _) = sanitize_instruction_text(&expanded_prompt, 96 * 1024);
+        let inferred_impl_model = if req.implementer_model.is_some() {
+            req.implementer_model.clone()
+        } else if req.role.trim().eq_ignore_ascii_case("reviewer") {
+            session.last_implementer_model.clone()
+        } else {
+            None
+        };
         let prepared = self.prepare_turn_context(
             &cfg,
             &req.role,
@@ -1285,13 +1315,17 @@ impl AgentRuntime {
             req.api_key_override.as_deref(),
             req.egress_mode_override,
             &req.extra_instruction_files,
-            req.implementer_model.as_deref(),
+            inferred_impl_model.as_deref(),
         );
 
         session.mode = req.mode;
         session.role = prepared.role_profile.name.clone();
         session.provider = prepared.model_binding.provider.clone();
         session.model = prepared.model_binding.model.clone();
+        if session.role == "implementer" {
+            session.last_implementer_model =
+                Some(format!("{}/{}", session.provider, session.model));
+        }
         session.status = "running".to_string();
         session.error = None;
         session.updated_ms = now;
@@ -1325,7 +1359,11 @@ impl AgentRuntime {
         let ret_task_id = task_id.clone();
         let rt = Arc::clone(self);
         let dirty_files = req.dirty_files;
-        let max_steps = req.max_steps.unwrap_or(cfg.task_max_steps).max(1);
+        let max_steps = req
+            .max_steps
+            .or(prepared.role_profile.max_steps)
+            .unwrap_or(cfg.task_max_steps)
+            .max(1);
         let enable_proxy = req.enable_package_proxy;
         let proxy_offline = req.proxy_offline_only;
         let mode = req.mode;
@@ -1451,7 +1489,11 @@ impl AgentRuntime {
             created_ms,
             finished_ms: None,
         };
-        let max_steps = req.max_steps.unwrap_or(cfg.task_max_steps).max(1);
+        let max_steps = req
+            .max_steps
+            .or(prepared.role_profile.max_steps)
+            .unwrap_or(cfg.task_max_steps)
+            .max(1);
         self.run_turn_core(
             &task_id,
             None,
@@ -1470,6 +1512,11 @@ impl AgentRuntime {
         )
         .await?;
         Ok(prov)
+    }
+
+    /// 返回当前工作区全部角色按 D26 四层覆盖链解析后的有效路由表。
+    pub fn role_routing_snapshot(&self, cfg: &AgentRuntimeConfig) -> Vec<RoleRoutingEntry> {
+        build_role_routing_snapshot(&self.workspace_canon, cfg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1497,7 +1544,8 @@ impl AgentRuntime {
             .find(|r| r.name == role_name)
             .unwrap_or_else(|| crate::roles::preset_roles().remove(1));
 
-        let model_binding = resolve_model_binding(
+        let fallbacks = collect_role_fallbacks(&role_profile, cfg);
+        let mut model_binding = resolve_model_binding(
             &role_profile.name,
             &cfg.default_provider,
             &cfg.default_model,
@@ -1506,18 +1554,28 @@ impl AgentRuntime {
             cfg.project_model_override.as_deref(),
             provider_override,
             model_override,
-            Vec::new(),
+            fallbacks,
             implementer_model,
+            cfg.ignore_same_model_review_warning,
         );
 
         let egress_mode = egress_mode_override.unwrap_or(cfg.egress_mode);
-        let api_key = api_key_override
+        let api_key = resolve_provider_api_key(cfg, &model_binding.provider, api_key_override);
+        let spec_base_url = winning_spec_base_url(&role_profile, cfg, model_override);
+        let base_url_eff = base_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| cfg.api_key.clone());
+            .or(spec_base_url)
+            .or_else(|| {
+                (model_binding.provider == cfg.default_provider)
+                    .then_some(cfg.base_url.clone())
+                    .flatten()
+            });
         let mut provider_cfg = ProviderConfig::from_preset_or_default(
             &model_binding.provider,
             Some(&model_binding.model),
-            base_url_override.or(cfg.base_url.as_deref()),
+            base_url_eff.as_deref(),
             api_key,
             egress_mode,
         );
@@ -1526,6 +1584,11 @@ impl AgentRuntime {
         {
             provider_cfg.kind = ProviderKind::AnthropicNative;
         }
+        provider_cfg.task_token_budget = cfg.task_token_budget.max(1_000);
+        model_binding.warnings.extend(check_role_model_capabilities(
+            &role_profile.name,
+            &provider_cfg.capabilities,
+        ));
 
         let mut extra_files = cfg.extra_instruction_files.clone();
         for f in extra_instruction_files {
@@ -1623,20 +1686,68 @@ impl AgentRuntime {
             None
         };
 
+        for warning in &prepared.model_binding.warnings {
+            let _ = self.audit.lock().await.append(
+                "role_warning",
+                task_id,
+                json!({
+                    "session_id": session_id.unwrap_or(""),
+                    "role": prepared.role_profile.name,
+                    "warning": warning,
+                }),
+            );
+            self.emit_event(
+                task_id,
+                "role_warning",
+                warning,
+                &json!({
+                    "session_id": session_id.unwrap_or(""),
+                    "role": prepared.role_profile.name,
+                    "warning": warning,
+                }),
+            );
+        }
+
         let mut tools = agent_tool_specs(mode);
         tools.extend(self.mcp.list_active_tool_specs().await);
-        let mut resilient = ResilientProvider::new(prepared.provider_cfg.clone());
+        let mut active_resilient = ResilientProvider::new(prepared.provider_cfg.clone());
+        let mut fallback_idx = 0usize;
+        let mut step_budget_warned = false;
+        let mut token_budget_warned = false;
         let context_char_budget =
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
         let mut local_compaction = session_opt.as_deref().and_then(|s| s.compaction.clone());
 
-        for _step in 0..max_steps {
+        for step in 0..max_steps {
             if cancel_flag.load(Ordering::SeqCst) {
                 prov.status = "cancelled".to_string();
                 prov.finished_ms = Some(now_unix_ms());
                 let _ = self.save_provenance(prov);
                 self.cancel_flags.lock().await.remove(task_id);
                 return Err("任务已被用户取消".to_string());
+            }
+
+            if !step_budget_warned
+                && max_steps >= 2
+                && (step as usize + 1) * 100 >= (max_steps as usize) * 80
+            {
+                step_budget_warned = true;
+                let msg = format!(
+                    "预算提示（FR-F24）：当前任务步数已达 {}/{}（>=80%），请注意步数预算上限。",
+                    step + 1,
+                    max_steps
+                );
+                self.emit_event(
+                    task_id,
+                    "budget_warning",
+                    &msg,
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "kind": "steps",
+                        "used": step + 1,
+                        "limit": max_steps,
+                    }),
+                );
             }
 
             let touched_snapshot: Vec<String> = session_opt
@@ -1651,7 +1762,7 @@ impl AgentRuntime {
                     &touched_snapshot,
                     context_char_budget,
                     &mut local_compaction,
-                    &mut resilient,
+                    &mut active_resilient,
                 )
                 .await
                 && let Some(sess) = session_opt.as_deref_mut()
@@ -1663,93 +1774,235 @@ impl AgentRuntime {
             let active_messages =
                 build_active_context_messages(&prov.messages, local_compaction.as_ref());
 
-            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<StreamDelta>();
-            let chat_req = ChatRequest {
-                messages: active_messages,
-                tools: tools.clone(),
-                max_tokens: 4096,
-                temperature: Some(0.1),
-                stream: true,
-            };
+            let mut failed_chain: Vec<String> = Vec::new();
+            let resp = loop {
+                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<StreamDelta>();
+                let chat_req = ChatRequest {
+                    messages: active_messages.clone(),
+                    tools: tools.clone(),
+                    max_tokens: 4096,
+                    temperature: Some(0.1),
+                    stream: true,
+                };
 
-            let events_tx = self.events_tx.clone();
-            let tid_for_stream = task_id.to_string();
-            let sid_for_stream = session_id.unwrap_or("").to_string();
-            let forwarder = tokio::spawn(async move {
-                while let Some(delta) = delta_rx.recv().await {
-                    match delta {
-                        StreamDelta::Text(t) => {
-                            let _ = events_tx.send(AgentEvent {
-                                task_id: tid_for_stream.clone(),
-                                kind: "text_delta".to_string(),
-                                delta: t,
-                                detail_json: json!({ "session_id": sid_for_stream }).to_string(),
-                                timestamp_ms: now_unix_ms(),
-                            });
+                let events_tx = self.events_tx.clone();
+                let tid_for_stream = task_id.to_string();
+                let sid_for_stream = session_id.unwrap_or("").to_string();
+                let forwarder = tokio::spawn(async move {
+                    while let Some(delta) = delta_rx.recv().await {
+                        match delta {
+                            StreamDelta::Text(t) => {
+                                let _ = events_tx.send(AgentEvent {
+                                    task_id: tid_for_stream.clone(),
+                                    kind: "text_delta".to_string(),
+                                    delta: t,
+                                    detail_json: json!({ "session_id": sid_for_stream })
+                                        .to_string(),
+                                    timestamp_ms: now_unix_ms(),
+                                });
+                            }
+                            StreamDelta::Reasoning(r) => {
+                                let _ = events_tx.send(AgentEvent {
+                                    task_id: tid_for_stream.clone(),
+                                    kind: "reasoning_delta".to_string(),
+                                    delta: r,
+                                    detail_json: json!({ "session_id": sid_for_stream })
+                                        .to_string(),
+                                    timestamp_ms: now_unix_ms(),
+                                });
+                            }
+                            StreamDelta::Usage(u) => {
+                                let _ = events_tx.send(AgentEvent {
+                                    task_id: tid_for_stream.clone(),
+                                    kind: "usage".to_string(),
+                                    delta: String::new(),
+                                    detail_json: serde_json::to_string(&u).unwrap_or_default(),
+                                    timestamp_ms: now_unix_ms(),
+                                });
+                            }
+                            StreamDelta::ToolCall { .. } | StreamDelta::Done => {}
                         }
-                        StreamDelta::Reasoning(r) => {
-                            let _ = events_tx.send(AgentEvent {
-                                task_id: tid_for_stream.clone(),
-                                kind: "reasoning_delta".to_string(),
-                                delta: r,
-                                detail_json: json!({ "session_id": sid_for_stream }).to_string(),
-                                timestamp_ms: now_unix_ms(),
+                    }
+                });
+
+                enum TurnAttemptOutcome {
+                    Cancelled,
+                    Finished(Result<crate::provider::ChatResponse, ProviderError>),
+                }
+
+                let attempt = tokio::select! {
+                    _ = cancel_notify.notified() => TurnAttemptOutcome::Cancelled,
+                    res = active_resilient.complete(&chat_req, Some(delta_tx)) => {
+                        TurnAttemptOutcome::Finished(res)
+                    }
+                };
+                let _ = forwarder.await;
+
+                match attempt {
+                    TurnAttemptOutcome::Cancelled => {
+                        let msg = "任务已被用户取消".to_string();
+                        prov.status = "cancelled".to_string();
+                        prov.error = Some(msg.clone());
+                        prov.finished_ms = Some(now_unix_ms());
+                        let _ = self.save_provenance(prov);
+                        self.cancel_flags.lock().await.remove(task_id);
+                        return Err(msg);
+                    }
+                    TurnAttemptOutcome::Finished(Ok(r)) => break r,
+                    TurnAttemptOutcome::Finished(Err(provider_err)) => {
+                        let current_label = format!(
+                            "{}/{}",
+                            active_resilient.config.id, active_resilient.config.model
+                        );
+                        let reason_str = provider_err.to_string();
+                        failed_chain.push(format!("{current_label}: {reason_str}"));
+
+                        let eligible_for_fallback = match &provider_err {
+                            ProviderError::ContextTooLong { .. } => false,
+                            ProviderError::Fatal { code, .. }
+                                if matches!(
+                                    code.as_str(),
+                                    "TASK_TOKEN_BUDGET_EXCEEDED"
+                                        | "TASK_CALL_LIMIT_EXCEEDED"
+                                        | "EGRESS_BLOCKED_LOCAL_ONLY"
+                                ) =>
+                            {
+                                false
+                            }
+                            _ => true,
+                        };
+
+                        if eligible_for_fallback
+                            && fallback_idx < prepared.model_binding.fallbacks.len()
+                        {
+                            let fb_spec = &prepared.model_binding.fallbacks[fallback_idx];
+                            fallback_idx += 1;
+                            let (fb_provider, fb_model, fb_base_url) =
+                                parse_provider_model_target(fb_spec, &cfg.default_provider);
+                            let fb_base_ref = fb_base_url.as_deref().or_else(|| {
+                                (fb_provider == cfg.default_provider)
+                                    .then_some(cfg.base_url.as_deref())
+                                    .flatten()
                             });
-                        }
-                        StreamDelta::Usage(u) => {
-                            let _ = events_tx.send(AgentEvent {
-                                task_id: tid_for_stream.clone(),
-                                kind: "usage".to_string(),
-                                delta: String::new(),
-                                detail_json: serde_json::to_string(&u).unwrap_or_default(),
-                                timestamp_ms: now_unix_ms(),
+                            let fb_key = resolve_provider_api_key(cfg, &fb_provider, None);
+                            let mut fb_cfg = ProviderConfig::from_preset_or_default(
+                                &fb_provider,
+                                Some(&fb_model),
+                                fb_base_ref,
+                                fb_key,
+                                prepared.egress_mode,
+                            );
+                            if find_preset(&fb_provider).is_none()
+                                && fb_provider.contains("anthropic")
+                            {
+                                fb_cfg.kind = ProviderKind::AnthropicNative;
+                            }
+                            fb_cfg.task_token_budget = cfg.task_token_budget.max(1_000);
+
+                            let from_label = current_label;
+                            let to_label = format!("{fb_provider}/{fb_model}");
+                            let notice_msg = format!(
+                                "模型 `{from_label}` 不可用（{reason_str}），已按 D26/FR-F25 回退至 `{to_label}`"
+                            );
+                            let _ = self.audit.lock().await.append(
+                                "model_fallback",
+                                task_id,
+                                json!({
+                                    "session_id": session_id.unwrap_or(""),
+                                    "from": from_label,
+                                    "to": to_label,
+                                    "reason": reason_str,
+                                }),
+                            );
+                            prov.degradations.push(DegradationNotice {
+                                capability: "model_fallback".to_string(),
+                                message: notice_msg.clone(),
                             });
+                            prov.model_binding.provider = fb_provider.clone();
+                            prov.model_binding.model = fb_model.clone();
+                            if let Some(sess) = session_opt.as_deref_mut() {
+                                sess.provider = fb_provider;
+                                sess.model = fb_model;
+                            }
+                            self.emit_event(
+                                task_id,
+                                "model_fallback",
+                                &notice_msg,
+                                &json!({
+                                    "session_id": session_id.unwrap_or(""),
+                                    "from": from_label,
+                                    "to": to_label,
+                                    "reason": reason_str,
+                                }),
+                            );
+
+                            let mut next_resilient = ResilientProvider::new(fb_cfg);
+                            next_resilient.calls_used = active_resilient.calls_used;
+                            next_resilient.tokens_used = active_resilient.tokens_used;
+                            active_resilient = next_resilient;
+                            continue;
                         }
-                        StreamDelta::ToolCall { .. } | StreamDelta::Done => {}
+
+                        let final_msg = if failed_chain.len() > 1 {
+                            format!(
+                                "主模型及全部备用模型均调用失败（{}）",
+                                failed_chain.join(" -> ")
+                            )
+                        } else {
+                            reason_str
+                        };
+                        let is_cancel =
+                            cancel_flag.load(Ordering::SeqCst) || final_msg.contains("取消");
+                        prov.status = if is_cancel {
+                            "cancelled".to_string()
+                        } else {
+                            "failed".to_string()
+                        };
+                        prov.error = Some(final_msg.clone());
+                        prov.finished_ms = Some(now_unix_ms());
+                        let _ = self.save_provenance(prov);
+                        if !is_cancel {
+                            let _ = self.audit.lock().await.append(
+                                "task_failed",
+                                task_id,
+                                json!({ "error": final_msg }),
+                            );
+                            let _ = self.audit.lock().await.flush_checkpoint();
+                            self.emit_event(
+                                task_id,
+                                "task_failed",
+                                &final_msg,
+                                &json!({ "session_id": session_id.unwrap_or("") }),
+                            );
+                        }
+                        self.cancel_flags.lock().await.remove(task_id);
+                        return Err(final_msg);
                     }
                 }
-            });
-
-            let complete_res = tokio::select! {
-                _ = cancel_notify.notified() => {
-                    Err("任务已被用户取消".to_string())
-                }
-                res = resilient.complete(&chat_req, Some(delta_tx)) => {
-                    res.map_err(|e| e.to_string())
-                }
             };
-            let _ = forwarder.await;
 
-            let resp = match complete_res {
-                Ok(r) => r,
-                Err(msg) => {
-                    let is_cancel = cancel_flag.load(Ordering::SeqCst) || msg.contains("取消");
-                    prov.status = if is_cancel {
-                        "cancelled".to_string()
-                    } else {
-                        "failed".to_string()
-                    };
-                    prov.error = Some(msg.clone());
-                    prov.finished_ms = Some(now_unix_ms());
-                    let _ = self.save_provenance(prov);
-                    if !is_cancel {
-                        let _ = self.audit.lock().await.append(
-                            "task_failed",
-                            task_id,
-                            json!({ "error": msg }),
-                        );
-                        let _ = self.audit.lock().await.flush_checkpoint();
-                        self.emit_event(
-                            task_id,
-                            "task_failed",
-                            &msg,
-                            &json!({ "session_id": session_id.unwrap_or("") }),
-                        );
-                    }
-                    self.cancel_flags.lock().await.remove(task_id);
-                    return Err(msg);
-                }
-            };
+            if !token_budget_warned
+                && active_resilient.config.task_token_budget > 0
+                && active_resilient.tokens_used.saturating_mul(100)
+                    >= active_resilient.config.task_token_budget.saturating_mul(80)
+            {
+                token_budget_warned = true;
+                let msg = format!(
+                    "预算提示（FR-F24）：本任务累计 Token 已达 {}/{}（>=80%），请注意 Token 预算上限。",
+                    active_resilient.tokens_used, active_resilient.config.task_token_budget
+                );
+                self.emit_event(
+                    task_id,
+                    "budget_warning",
+                    &msg,
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "kind": "tokens",
+                        "used": active_resilient.tokens_used,
+                        "limit": active_resilient.config.task_token_budget,
+                    }),
+                );
+            }
 
             prov.total_input_tokens = prov
                 .total_input_tokens
@@ -3525,6 +3778,140 @@ struct PreparedTurnContext {
     system_prompt: String,
 }
 
+fn collect_role_fallbacks(role: &RoleProfile, cfg: &AgentRuntimeConfig) -> Vec<String> {
+    let mut fallbacks = role.fallbacks.clone();
+    if let Some(cfg_fbs) = cfg.role_fallbacks.get(&role.name) {
+        for fb in cfg_fbs {
+            if !fb.trim().is_empty() {
+                fallbacks.push(fb.trim().to_string());
+            }
+        }
+    }
+    if !cfg.default_provider.trim().is_empty() && !cfg.default_model.trim().is_empty() {
+        fallbacks.push(format!("{}::{}", cfg.default_provider, cfg.default_model));
+    }
+    fallbacks
+}
+
+fn winning_spec_base_url(
+    role: &RoleProfile,
+    cfg: &AgentRuntimeConfig,
+    task_model_override: Option<&str>,
+) -> Option<String> {
+    let candidates = [
+        task_model_override.filter(|s| !s.trim().is_empty()),
+        cfg.project_model_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        cfg.role_bindings
+            .get(&role.name)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty()),
+        role.default_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+    ];
+    if let Some(spec) = candidates.into_iter().flatten().next() {
+        let (_, _, url) = parse_provider_model_target(spec, &cfg.default_provider);
+        return url;
+    }
+    None
+}
+
+fn resolve_provider_api_key(
+    cfg: &AgentRuntimeConfig,
+    provider_id: &str,
+    api_key_override: Option<&str>,
+) -> String {
+    if let Some(explicit) = api_key_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_string();
+    }
+    let cred_path = cfg
+        .user_config_dir
+        .as_ref()
+        .map(|d| d.join("credentials.json"));
+    let resolved = resolve_api_key(provider_id, "", cred_path.as_deref());
+    if !resolved.api_key.is_empty() {
+        return resolved.api_key;
+    }
+    if provider_id == cfg.default_provider {
+        return cfg.api_key.clone();
+    }
+    String::new()
+}
+
+/// 按工作区 `.harnix/agents/*.md` 与用户配置组装各角色生效模型路由视图。
+pub fn build_role_routing_snapshot(
+    workspace_root: &Path,
+    cfg: &AgentRuntimeConfig,
+) -> Vec<RoleRoutingEntry> {
+    let roles = load_roles(workspace_root);
+    let impl_binding = resolve_model_binding(
+        "implementer",
+        &cfg.default_provider,
+        &cfg.default_model,
+        roles
+            .iter()
+            .find(|r| r.name == "implementer")
+            .and_then(|r| r.default_model.as_deref()),
+        &cfg.role_bindings,
+        cfg.project_model_override.as_deref(),
+        None,
+        None,
+        Vec::new(),
+        None,
+        cfg.ignore_same_model_review_warning,
+    );
+    let impl_label = format!("{}/{}", impl_binding.provider, impl_binding.model);
+
+    roles
+        .into_iter()
+        .map(|role| {
+            let fallbacks = collect_role_fallbacks(&role, cfg);
+            let mut binding = resolve_model_binding(
+                &role.name,
+                &cfg.default_provider,
+                &cfg.default_model,
+                role.default_model.as_deref(),
+                &cfg.role_bindings,
+                cfg.project_model_override.as_deref(),
+                None,
+                None,
+                fallbacks,
+                (role.name == "reviewer").then_some(impl_label.as_str()),
+                cfg.ignore_same_model_review_warning,
+            );
+            let probe_cfg = ProviderConfig::from_preset_or_default(
+                &binding.provider,
+                Some(&binding.model),
+                None,
+                String::new(),
+                cfg.egress_mode,
+            );
+            binding.warnings.extend(check_role_model_capabilities(
+                &role.name,
+                &probe_cfg.capabilities,
+            ));
+            let configured_binding = cfg
+                .role_bindings
+                .get(&role.name)
+                .cloned()
+                .unwrap_or_default();
+            let configured_fallbacks = cfg
+                .role_fallbacks
+                .get(&role.name)
+                .cloned()
+                .unwrap_or_default();
+            RoleRoutingEntry {
+                role,
+                configured_binding,
+                configured_fallbacks,
+                binding,
+            }
+        })
+        .collect()
+}
+
 fn derive_session_title(prompt: &str) -> String {
     let first_line = prompt.lines().next().unwrap_or("").trim();
     if first_line.is_empty() {
@@ -4597,6 +4984,7 @@ mod tests {
                 turn_checkpoints: Vec::new(),
                 forked_from: None,
                 touched_files: Vec::new(),
+                last_implementer_model: None,
             };
             runtime.save_session(&session).expect("save session");
             assert_eq!(runtime.list_sessions().expect("list").len(), 1);
@@ -4813,6 +5201,7 @@ mod tests {
                 ],
                 forked_from: None,
                 touched_files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                last_implementer_model: None,
             };
             runtime.save_session(&session).expect("save session");
 

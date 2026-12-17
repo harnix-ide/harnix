@@ -580,6 +580,11 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             base_url: mock_url,
             egress_mode: "cloud_direct".to_string(),
             api_key: "sk-saved-secret-xyz".to_string(),
+            save_roles: false,
+            role_updates: Vec::new(),
+            task_max_steps: 0,
+            task_token_budget: 0,
+            ignore_same_model_review_warning: false,
         }),
     )
     .await

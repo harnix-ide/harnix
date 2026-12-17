@@ -660,20 +660,8 @@ impl AgentManager {
         events: &EventLog,
     ) -> Result<harnix_protocol::AgentSessionTurnResp, String> {
         let rt = self.get_or_open(&req.workspace_root).await?;
-        let user_dir = self.runtime_dir.parent().map(std::path::Path::to_path_buf);
-        let cred_path = user_dir.as_ref().map(|d| d.join("credentials.json"));
-
-        let active_provider = if req.provider_override.trim().is_empty() {
-            rt.config.lock().await.default_provider.clone()
-        } else {
-            req.provider_override.trim().to_string()
-        };
-        let resolved_key = harnix_agent::resolve_api_key(
-            &active_provider,
-            &req.api_key_override,
-            cred_path.as_deref(),
-        );
-        let api_key_override = (!resolved_key.api_key.is_empty()).then_some(resolved_key.api_key);
+        let api_key_override = (!req.api_key_override.trim().is_empty())
+            .then(|| req.api_key_override.trim().to_string());
 
         let mode = harnix_agent::ExecutionMode::parse_str(&req.mode)
             .unwrap_or(harnix_agent::ExecutionMode::Advisor);
@@ -755,9 +743,6 @@ impl AgentManager {
         let mut agent_cfg = resolved.effective.agent;
 
         if req.save {
-            let udir = user_dir
-                .as_ref()
-                .ok_or_else(|| "无法定位用户配置目录".to_string())?;
             if !req.default_provider.trim().is_empty() {
                 agent_cfg.default_provider = req.default_provider.trim().to_string();
             }
@@ -771,9 +756,48 @@ impl AgentManager {
                     .ok_or_else(|| format!("未知数据出境模式: {}", req.egress_mode))?;
                 agent_cfg.egress_mode = parsed.as_str().to_string();
             }
+        }
+        if req.save_roles {
+            for upd in &req.role_updates {
+                let role_key = upd.role.trim().to_ascii_lowercase();
+                if role_key.is_empty() {
+                    continue;
+                }
+                if upd.binding.trim().is_empty() {
+                    agent_cfg.role_bindings.remove(&role_key);
+                } else {
+                    agent_cfg
+                        .role_bindings
+                        .insert(role_key.clone(), upd.binding.trim().to_string());
+                }
+                let fbs: Vec<String> = upd
+                    .fallbacks
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if fbs.is_empty() {
+                    agent_cfg.role_fallbacks.remove(&role_key);
+                } else {
+                    agent_cfg.role_fallbacks.insert(role_key, fbs);
+                }
+            }
+            if req.task_max_steps > 0 {
+                agent_cfg.task_max_steps = req.task_max_steps.clamp(1, 100);
+            }
+            if req.task_token_budget > 0 {
+                agent_cfg.task_token_budget = req.task_token_budget.clamp(1_000, 10_000_000);
+            }
+            agent_cfg.ignore_same_model_review_warning = req.ignore_same_model_review_warning;
+        }
+        if req.save || req.save_roles {
+            let udir = user_dir
+                .as_ref()
+                .ok_or_else(|| "无法定位用户配置目录".to_string())?;
             harnix_workspace::save_user_agent_config(udir, &agent_cfg)
                 .map_err(|e| format!("保存用户级 Agent 配置失败: {e}"))?;
-            if !req.api_key.trim().is_empty()
+            if req.save
+                && !req.api_key.trim().is_empty()
                 && let Some(cpath) = cred_path.as_deref()
             {
                 harnix_agent::save_provider_credential(
@@ -795,8 +819,9 @@ impl AgentManager {
             for (open_ws, rt) in open_rts {
                 let refreshed =
                     harnix_workspace::load_resolved_config(user_dir.as_deref(), &open_ws);
-                rt.update_config(map_agent_config(&refreshed.effective.agent))
-                    .await;
+                let mut refreshed_cfg = map_agent_config(&refreshed.effective.agent);
+                refreshed_cfg.user_config_dir = user_dir.clone();
+                rt.update_config(refreshed_cfg).await;
             }
             let updated = harnix_workspace::load_resolved_config(user_dir.as_deref(), &ws_path);
             agent_cfg = updated.effective.agent;
@@ -825,6 +850,24 @@ impl AgentManager {
             })
             .collect();
 
+        let roles =
+            harnix_agent::build_role_routing_snapshot(&ws_path, &map_agent_config(&agent_cfg))
+                .into_iter()
+                .map(|entry| harnix_protocol::AgentRoleBindingProto {
+                    name: entry.role.name,
+                    title: entry.role.title,
+                    description: entry.role.description,
+                    source: entry.role.source,
+                    template_model: entry.role.default_model.unwrap_or_default(),
+                    configured_binding: entry.configured_binding,
+                    configured_fallbacks: entry.configured_fallbacks,
+                    effective_provider: entry.binding.provider,
+                    effective_model: entry.binding.model,
+                    source_layer: entry.binding.source_layer,
+                    warnings: entry.binding.warnings,
+                })
+                .collect();
+
         Ok(harnix_protocol::AgentProviderConfigResp {
             ok: true,
             default_provider: agent_cfg.default_provider,
@@ -832,11 +875,17 @@ impl AgentManager {
             base_url: agent_cfg.base_url.unwrap_or_default(),
             egress_mode: agent_cfg.egress_mode,
             presets,
-            message: if req.save {
+            message: if req.save_roles && !req.save {
+                "已保存角色模型路由与预算配置".to_string()
+            } else if req.save {
                 "已保存默认模型与凭据配置".to_string()
             } else {
                 "已加载当前模型配置".to_string()
             },
+            roles,
+            task_max_steps: agent_cfg.task_max_steps,
+            task_token_budget: agent_cfg.task_token_budget,
+            ignore_same_model_review_warning: agent_cfg.ignore_same_model_review_warning,
         })
     }
 
@@ -1268,10 +1317,13 @@ fn map_agent_config(cfg: &AgentConfig) -> AgentRuntimeConfig {
         base_url: cfg.base_url.clone(),
         egress_mode: DataEgressMode::parse_str(&cfg.egress_mode).unwrap_or_default(),
         role_bindings: cfg.role_bindings.clone(),
+        role_fallbacks: cfg.role_fallbacks.clone(),
         project_model_override: cfg.project_model_override.clone(),
         extra_instruction_files: cfg.extra_instruction_files.clone(),
         max_grants_per_task: cfg.max_grants_per_task,
         task_max_steps: cfg.task_max_steps,
+        task_token_budget: cfg.task_token_budget,
+        ignore_same_model_review_warning: cfg.ignore_same_model_review_warning,
         checkpoint_interval: cfg.checkpoint_interval,
         degrade_policy: DegradePolicy::FailClosed,
         ..Default::default()
