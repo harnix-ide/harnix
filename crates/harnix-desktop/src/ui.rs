@@ -2029,6 +2029,9 @@ impl DesktopState {
             && self.agent_model == self.agent_global_default_model
             && let Some(r) = self.agent_roles.iter().find(|r| r.name == self.agent_role)
         {
+            if r.effective_provider == self.agent_provider {
+                return r.effective_model.clone();
+            }
             return format!("{}/{}", r.effective_provider, r.effective_model);
         }
         self.agent_model.clone()
@@ -2809,15 +2812,22 @@ pub fn view_desktop(s: &DesktopState, _: &mut Cx<DesktopState>) -> El {
 }
 
 fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm: TextStyle) -> El {
-    let rail_top = row()
+    let mut rail_top = row()
         .key("rail-top")
         .w_full()
         .h(p.tokens.layout.topbar_height)
         .px(12.0)
+        .gap(6.0)
         .justify_between()
-        .center_y()
+        .center_y();
+    if MACOS_TRAFFIC_LIGHTS_INSET_X > 0.0 {
+        rail_top = rail_top.child(el().key("macos-rail-inset").w(MACOS_TRAFFIC_LIGHTS_INSET_X));
+    }
+    rail_top = rail_top
         .child(
             row()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -2829,7 +2839,7 @@ fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm:
                         .center()
                         .child(text("H").font(style_xs).color(p.canvas)),
                 )
-                .child(text("Harnix").font(style_sm).color(p.fg_primary)),
+                .child(text("Harnix").font(style_sm).color(p.fg_primary).truncate()),
         )
         .child(
             el().key("toggle-left-btn")
@@ -3251,7 +3261,14 @@ fn build_settings_page(
         .px(12.0)
         .py(14.0)
         .gap(10.0)
-        .fill(p.panel)
+        .fill(p.panel);
+    if MACOS_TRAFFIC_LIGHTS_INSET_Y > 0.0 {
+        sidebar = sidebar.child(
+            el().key("macos-settings-inset")
+                .h(MACOS_TRAFFIC_LIGHTS_INSET_Y),
+        );
+    }
+    sidebar = sidebar
         .child(
             el().key("settings-back-btn")
                 .w_full()
@@ -5031,8 +5048,14 @@ fn build_center_agent(
         .filter(|t| !t.is_empty())
         .unwrap_or("新会话");
 
-    let mut top_left = row().gap(8.0).center_y();
+    let mut top_left = row().grow(1.0).min_w(0.0).gap(8.0).center_y();
     if !s.left_rail_open {
+        if MACOS_TRAFFIC_LIGHTS_INSET_X > 0.0 {
+            top_left = top_left.child(
+                el().key("macos-stage-inset")
+                    .w(MACOS_TRAFFIC_LIGHTS_INSET_X),
+            );
+        }
         top_left = top_left.child(
             el().key("stage-show-left-btn")
                 .px(6.0)
@@ -5570,11 +5593,14 @@ fn build_center_agent(
                     .w_full()
                     .px(12.0)
                     .py(8.0)
+                    .gap(8.0)
                     .justify_between()
                     .center_y()
                     .child(
                         row()
-                            .gap(8.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
                             .center_y()
                             .child(
                                 el().key("composer-quick-plus")
@@ -5607,6 +5633,7 @@ fn build_center_agent(
                             )
                             .child(
                                 el().key("agent-role-cycle-btn")
+                                    .min_w(0.0)
                                     .px(6.0)
                                     .py(2.0)
                                     .radius(p.tokens.layout.radius_sm)
@@ -5620,17 +5647,18 @@ fn build_center_agent(
                                             s.active_role_display_model()
                                         ))
                                         .font(style_xs)
-                                        .color(p.fg_secondary),
+                                        .color(p.fg_secondary)
+                                        .truncate(),
                                     ),
                             ),
                     )
                     .child(
                         row()
-                            .gap(8.0)
+                            .gap(6.0)
                             .center_y()
                             .child(
                                 el().key("agent-open-model-settings-btn")
-                                    .px(7.0)
+                                    .px(6.0)
                                     .py(3.0)
                                     .radius(p.tokens.layout.radius_sm)
                                     .on_press(|s: &mut DesktopState, tx: &mut Tx| {
@@ -5638,10 +5666,11 @@ fn build_center_agent(
                                         s.open_settings(SettingsSection::Providers);
                                     })
                                     .child(
-                                        text(format!(
-                                            "🛡 {} · {}",
-                                            s.agent_provider, s.agent_egress_mode
-                                        ))
+                                        text(match s.agent_egress_mode.as_str() {
+                                            "cloud_direct" => "🛡 云端",
+                                            "client_proxy" => "🛡 代理",
+                                            _ => "🛡 本机",
+                                        })
                                         .font(style_xs)
                                         .color(p.safe),
                                     ),
@@ -5705,6 +5734,13 @@ fn build_center_editor(
         .center_y()
         .fill(p.panel)
         .border(1.0, p.border_subtle);
+
+    if s.mode == AppMode::LiteSingleFile && MACOS_TRAFFIC_LIGHTS_INSET_X > 0.0 {
+        tab_strip = tab_strip.child(
+            el().key("macos-lite-inset")
+                .w(MACOS_TRAFFIC_LIGHTS_INSET_X + 8.0),
+        );
+    }
 
     if s.mode == AppMode::FullWorkspace {
         tab_strip = tab_strip.child(
@@ -9286,6 +9322,10 @@ fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/harnix-icon.png");
 
+/// macOS 无边框融合标题栏左上角红黄绿系统按钮的安全留白（其它平台无需留白）。
+const MACOS_TRAFFIC_LIGHTS_INSET_X: f32 = if cfg!(target_os = "macos") { 68.0 } else { 0.0 };
+const MACOS_TRAFFIC_LIGHTS_INSET_Y: f32 = if cfg!(target_os = "macos") { 26.0 } else { 0.0 };
+
 /// 启动桌面窗口主循环。
 pub fn run_window(state: DesktopState) {
     let _ = rune::set_app_icon(APP_ICON_PNG);
@@ -9719,6 +9759,16 @@ mod tests {
             "anthropic/claude-sonnet-4-20250514"
         );
         rt.state.open_settings(SettingsSection::Models);
+        rt.frame(1.0 / 60.0);
+
+        // 验证三栏同时展开且左栏较窄/抽屉打开时，长模型名与 macOS 顶部留白下布局仍可正常渲染
+        rt.state.settings_open = false;
+        rt.state.left_rail_open = true;
+        rt.state.left_rail_width = 180.0;
+        rt.state.drawer_open = true;
+        rt.state.drawer_width = 320.0;
+        rt.frame(1.0 / 60.0);
+        rt.state.left_rail_open = false;
         rt.frame(1.0 / 60.0);
 
         let tree_root = std::env::temp_dir().join(format!("hx_at_tree_{}", std::process::id()));
