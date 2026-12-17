@@ -2943,14 +2943,14 @@ fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm:
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_subtle)
-                .center_y()
-                .child(
-                    text_input(&s.session_search_input, style_xs)
-                        .key("left-session-search-input")
-                        .label("检索会话/代码关键词…")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.session_search_input),
-                ),
+                .child(single_line_field(
+                    &s.session_search_input,
+                    style_xs,
+                    "left-session-search-input",
+                    "检索会话/代码关键词…",
+                    p,
+                    |s: &mut DesktopState| &mut s.session_search_input,
+                )),
         )
         .child(
             el().key("left-session-search-btn")
@@ -3144,6 +3144,28 @@ fn build_left_rail(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm:
         .child(rail_footer)
 }
 
+fn single_line_field(
+    edit: &TextEdit,
+    style: TextStyle,
+    key: impl Into<String>,
+    placeholder: impl Into<String>,
+    p: &Palette,
+    on_edit: impl for<'a> Fn(&'a mut DesktopState) -> &'a mut TextEdit + 'static,
+) -> El {
+    let hint: String = placeholder.into();
+    text_input(edit, style)
+        .single_line()
+        .w_full()
+        .h_full()
+        .py(4.0)
+        .key(key.into())
+        .label(hint.clone())
+        .placeholder(hint, p.fg_muted)
+        .color(p.fg_primary)
+        .caret_color(p.accent)
+        .on_edit(on_edit)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setting_row(
     key: &str,
@@ -3296,14 +3318,14 @@ fn build_settings_page(
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_subtle)
-                .center_y()
-                .child(
-                    text_input(&s.settings_search_input, style_sm)
-                        .key("settings-search-input")
-                        .label("🔍 搜索设置…")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.settings_search_input),
-                ),
+                .child(single_line_field(
+                    &s.settings_search_input,
+                    style_sm,
+                    "settings-search-input",
+                    "🔍 搜索设置…",
+                    p,
+                    |s: &mut DesktopState| &mut s.settings_search_input,
+                )),
         );
 
     let mut nav_scroll = col()
@@ -3317,7 +3339,10 @@ fn build_settings_page(
         });
 
     for (g_idx, &(_g_name, items)) in groups.iter().enumerate() {
-        let mut group_col = col().w_full().gap(2.0);
+        let mut group_col = col()
+            .key(format!("settings-nav-grp-{g_idx}"))
+            .w_full()
+            .gap(2.0);
         let mut any_shown = false;
         for &sec in items {
             let title = sec.title();
@@ -3353,7 +3378,12 @@ fn build_settings_page(
         }
         if any_shown {
             if g_idx > 0 {
-                nav_scroll = nav_scroll.child(el().w_full().h(1.0).fill(p.border_subtle));
+                nav_scroll = nav_scroll.child(
+                    el().key(format!("settings-nav-div-{g_idx}"))
+                        .w_full()
+                        .h(1.0)
+                        .fill(p.border_subtle),
+                );
             }
             nav_scroll = nav_scroll.child(group_col);
         }
@@ -3798,14 +3828,14 @@ fn build_settings_page(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.agent_base_url_input, style_sm)
-                                .key("agent-base-url-input")
-                                .label("https://api.deepseek.com")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.agent_base_url_input),
-                        ),
+                        .child(single_line_field(
+                            &s.agent_base_url_input,
+                            style_sm,
+                            "agent-base-url-input",
+                            "https://api.deepseek.com",
+                            p,
+                            |s: &mut DesktopState| &mut s.agent_base_url_input,
+                        )),
                     false,
                     p,
                     style_xs,
@@ -3826,14 +3856,14 @@ fn build_settings_page(
                                 .radius(p.tokens.layout.radius_sm)
                                 .fill(p.canvas)
                                 .border(1.0, p.border_subtle)
-                                .center_y()
-                                .child(
-                                    text_input(&s.agent_api_key_input, style_sm)
-                                        .key("agent-api-key-input")
-                                        .label("留空保留现有密钥")
-                                        .color(p.fg_primary)
-                                        .on_edit(|s: &mut DesktopState| &mut s.agent_api_key_input),
-                                ),
+                                .child(single_line_field(
+                                    &s.agent_api_key_input,
+                                    style_sm,
+                                    "agent-api-key-input",
+                                    "留空保留现有密钥",
+                                    p,
+                                    |s: &mut DesktopState| &mut s.agent_api_key_input,
+                                )),
                         )
                         .child(
                             el().key("settings-save-default-btn")
@@ -3965,14 +3995,14 @@ fn build_settings_page(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.agent_model_input, style_sm)
-                                .key("agent-model-input")
-                                .label("deepseek-chat")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.agent_model_input),
-                        ),
+                        .child(single_line_field(
+                            &s.agent_model_input,
+                            style_sm,
+                            "agent-model-input",
+                            "deepseek-chat",
+                            p,
+                            |s: &mut DesktopState| &mut s.agent_model_input,
+                        )),
                     false,
                     p,
                     style_xs,
@@ -4107,18 +4137,18 @@ fn build_settings_page(
                                         .radius(p.tokens.layout.radius_sm)
                                         .fill(p.canvas)
                                         .border(1.0, p.border_subtle)
-                                        .center_y()
-                                        .child(
-                                            text_input(bind_te, style_xs)
-                                                .key(format!("role-bind-input-{r_name}"))
-                                                .label("绑定模型 (provider::model，留空回退)")
-                                                .color(p.fg_primary)
-                                                .on_edit(move |s: &mut DesktopState| {
-                                                    s.agent_role_binding_inputs
-                                                        .entry(r_name_bind.clone())
-                                                        .or_insert_with(|| TextEdit::new(""))
-                                                }),
-                                        ),
+                                        .child(single_line_field(
+                                            bind_te,
+                                            style_xs,
+                                            format!("role-bind-input-{r_name}"),
+                                            "绑定模型 (provider::model，留空回退)",
+                                            p,
+                                            move |s: &mut DesktopState| {
+                                                s.agent_role_binding_inputs
+                                                    .entry(r_name_bind.clone())
+                                                    .or_insert_with(|| TextEdit::new(""))
+                                            },
+                                        )),
                                 )
                                 .child(
                                     el().key(format!("role-fb-box-{r_name}"))
@@ -4128,18 +4158,18 @@ fn build_settings_page(
                                         .radius(p.tokens.layout.radius_sm)
                                         .fill(p.canvas)
                                         .border(1.0, p.border_subtle)
-                                        .center_y()
-                                        .child(
-                                            text_input(fb_te, style_xs)
-                                                .key(format!("role-fb-input-{r_name}"))
-                                                .label("备用模型链 (逗号分隔 provider::model)")
-                                                .color(p.fg_primary)
-                                                .on_edit(move |s: &mut DesktopState| {
-                                                    s.agent_role_fallback_inputs
-                                                        .entry(r_name_fb.clone())
-                                                        .or_insert_with(|| TextEdit::new(""))
-                                                }),
-                                        ),
+                                        .child(single_line_field(
+                                            fb_te,
+                                            style_xs,
+                                            format!("role-fb-input-{r_name}"),
+                                            "备用模型链 (逗号分隔 provider::model)",
+                                            p,
+                                            move |s: &mut DesktopState| {
+                                                s.agent_role_fallback_inputs
+                                                    .entry(r_name_fb.clone())
+                                                    .or_insert_with(|| TextEdit::new(""))
+                                            },
+                                        )),
                                 ),
                         );
                     if !role.warnings.is_empty() {
@@ -4170,16 +4200,14 @@ fn build_settings_page(
                                 .radius(p.tokens.layout.radius_sm)
                                 .fill(p.canvas)
                                 .border(1.0, p.border_subtle)
-                                .center_y()
-                                .child(
-                                    text_input(&s.agent_task_max_steps_input, style_xs)
-                                        .key("settings-max-steps-input")
-                                        .label("16")
-                                        .color(p.fg_primary)
-                                        .on_edit(|s: &mut DesktopState| {
-                                            &mut s.agent_task_max_steps_input
-                                        }),
-                                ),
+                                .child(single_line_field(
+                                    &s.agent_task_max_steps_input,
+                                    style_xs,
+                                    "settings-max-steps-input",
+                                    "16",
+                                    p,
+                                    |s: &mut DesktopState| &mut s.agent_task_max_steps_input,
+                                )),
                         )
                         .child(text("步 /").font(style_xs).color(p.fg_muted))
                         .child(
@@ -4190,16 +4218,14 @@ fn build_settings_page(
                                 .radius(p.tokens.layout.radius_sm)
                                 .fill(p.canvas)
                                 .border(1.0, p.border_subtle)
-                                .center_y()
-                                .child(
-                                    text_input(&s.agent_task_token_budget_input, style_xs)
-                                        .key("settings-token-budget-input")
-                                        .label("500000")
-                                        .color(p.fg_primary)
-                                        .on_edit(|s: &mut DesktopState| {
-                                            &mut s.agent_task_token_budget_input
-                                        }),
-                                ),
+                                .child(single_line_field(
+                                    &s.agent_task_token_budget_input,
+                                    style_xs,
+                                    "settings-token-budget-input",
+                                    "500000",
+                                    p,
+                                    |s: &mut DesktopState| &mut s.agent_task_token_budget_input,
+                                )),
                         )
                         .child(text("tokens").font(style_xs).color(p.fg_muted)),
                     false,
@@ -4595,14 +4621,14 @@ fn build_settings_page(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.mcp_draft_name, style_sm)
-                                .key("mcp-draft-name-input")
-                                .label("demo")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_name),
-                        ),
+                        .child(single_line_field(
+                            &s.mcp_draft_name,
+                            style_sm,
+                            "mcp-draft-name-input",
+                            "demo",
+                            p,
+                            |s: &mut DesktopState| &mut s.mcp_draft_name,
+                        )),
                     true,
                     p,
                     style_xs,
@@ -4618,14 +4644,14 @@ fn build_settings_page(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.mcp_draft_command, style_sm)
-                                .key("mcp-draft-cmd-input")
-                                .label("npx / uvx / /bin/sh")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_command),
-                        ),
+                        .child(single_line_field(
+                            &s.mcp_draft_command,
+                            style_sm,
+                            "mcp-draft-cmd-input",
+                            "npx / uvx / /bin/sh",
+                            p,
+                            |s: &mut DesktopState| &mut s.mcp_draft_command,
+                        )),
                     true,
                     p,
                     style_xs,
@@ -4641,14 +4667,14 @@ fn build_settings_page(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.mcp_draft_args, style_sm)
-                                .key("mcp-draft-args-input")
-                                .label("-y @modelcontextprotocol/server-...")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_args),
-                        ),
+                        .child(single_line_field(
+                            &s.mcp_draft_args,
+                            style_sm,
+                            "mcp-draft-args-input",
+                            "-y @modelcontextprotocol/server-...",
+                            p,
+                            |s: &mut DesktopState| &mut s.mcp_draft_args,
+                        )),
                     true,
                     p,
                     style_xs,
@@ -4664,14 +4690,14 @@ fn build_settings_page(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.mcp_draft_capabilities, style_sm)
-                                .key("mcp-draft-caps-input")
-                                .label("tools.read")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.mcp_draft_capabilities),
-                        ),
+                        .child(single_line_field(
+                            &s.mcp_draft_capabilities,
+                            style_sm,
+                            "mcp-draft-caps-input",
+                            "tools.read",
+                            p,
+                            |s: &mut DesktopState| &mut s.mcp_draft_capabilities,
+                        )),
                     true,
                     p,
                     style_xs,
@@ -5116,23 +5142,24 @@ fn build_center_agent(
     }
     top_right = top_right.child(
         el().key("drawer-toggle-btn")
-            .px(9.0)
-            .py(4.0)
+            .label(if s.drawer_open {
+                "收起工作区"
+            } else {
+                "展开工作区"
+            })
+            .px(6.0)
+            .py(3.0)
             .radius(p.tokens.layout.radius_sm)
-            .fill(p.canvas)
-            .border(1.0, p.border_strong)
+            .fill(if s.drawer_open { p.elevated } else { p.panel })
+            .border(1.0, p.border_subtle)
             .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 s.execute_command("view.toggle_drawer", Some(tx));
             })
-            .child(
-                text(if s.drawer_open {
-                    "收起工作区"
-                } else {
-                    "工作区"
-                })
-                .font(style_xs)
-                .color(p.fg_primary),
-            ),
+            .child(text("◨").font(style_xs).color(if s.drawer_open {
+                p.fg_primary
+            } else {
+                p.fg_secondary
+            })),
     );
 
     let header = col()
@@ -5692,24 +5719,34 @@ fn build_center_agent(
                     ),
             )
             .child(el().w_full().h(1.0).fill(p.border_subtle))
-            .child(
-                el().key("agent-prompt-box")
-                    .w_full()
-                    .min_h(52.0)
-                    .px(14.0)
-                    .py(10.0)
-                    .child(
-                        text_input(&s.agent_prompt_input, style_base)
-                            .key("agent-prompt-input")
-                            .label(if is_execute {
-                                "执行模式：输入指令，@ 引用文件，/ 执行快捷动作，Enter 发送…"
-                            } else {
-                                "输入指令，@ 引用文件，/ 执行快捷动作，Enter 发送…"
-                            })
-                            .color(p.fg_primary)
-                            .on_edit(|s: &mut DesktopState| &mut s.agent_prompt_input),
-                    ),
-            )
+            .child({
+                let prompt_hint = if is_execute {
+                    "执行模式：输入指令，@ 引用文件，/ 执行快捷动作，Enter 发送…"
+                } else {
+                    "输入指令，@ 引用文件，/ 执行快捷动作，Enter 发送…"
+                };
+                el().key("agent-prompt-box").w_full().min_h(52.0).child(
+                    text_input(&s.agent_prompt_input, style_base)
+                        .key("agent-prompt-input")
+                        .w_full()
+                        .min_h(52.0)
+                        .px(14.0)
+                        .py(10.0)
+                        .label(prompt_hint)
+                        .placeholder(prompt_hint, p.fg_muted)
+                        .color(p.fg_primary)
+                        .caret_color(p.accent)
+                        .on_edit(|s: &mut DesktopState| &mut s.agent_prompt_input)
+                        .on_input_key(|s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx| {
+                            if matches!(ev.key, Key::Enter) && !ev.mods.shift {
+                                s.blur_text_inputs(Some(tx));
+                                s.trigger_agent_run();
+                                return true;
+                            }
+                            false
+                        }),
+                )
+            })
             .child(
                 row()
                     .key("composer-bottom-controls")
@@ -6118,14 +6155,14 @@ fn build_find_bar(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm: 
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_strong)
-                .center_y()
-                .child(
-                    text_input(&s.find_input, style_sm)
-                        .key("find-input")
-                        .label("查找输入框")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.find_input),
-                ),
+                .child(single_line_field(
+                    &s.find_input,
+                    style_sm,
+                    "find-input",
+                    "查找输入框",
+                    p,
+                    |s: &mut DesktopState| &mut s.find_input,
+                )),
         )
         .child(
             el().key("replace-box")
@@ -6135,14 +6172,14 @@ fn build_find_bar(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm: 
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_strong)
-                .center_y()
-                .child(
-                    text_input(&s.replace_input, style_sm)
-                        .key("replace-input")
-                        .label("替换输入框")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.replace_input),
-                ),
+                .child(single_line_field(
+                    &s.replace_input,
+                    style_sm,
+                    "replace-input",
+                    "替换输入框",
+                    p,
+                    |s: &mut DesktopState| &mut s.replace_input,
+                )),
         )
         .child(
             el().key("find-next-btn")
@@ -7155,14 +7192,14 @@ fn build_drawer_files(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.tree_filter_input, style_xs)
-                                .key("tree-filter-input")
-                                .label("Filter files...")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.tree_filter_input),
-                        ),
+                        .child(single_line_field(
+                            &s.tree_filter_input,
+                            style_xs,
+                            "tree-filter-input",
+                            "Filter files...",
+                            p,
+                            |s: &mut DesktopState| &mut s.tree_filter_input,
+                        )),
                 ),
             )
             .child(el().w_full().h(1.0).fill(p.border_subtle))
@@ -7689,14 +7726,14 @@ fn build_drawer_search(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_strong)
-                        .center_y()
-                        .child(
-                            text_input(&s.search_input, style_xs)
-                                .key("global-search-input")
-                                .label("全局搜索框")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.search_input),
-                        ),
+                        .child(single_line_field(
+                            &s.search_input,
+                            style_xs,
+                            "global-search-input",
+                            "全局搜索框",
+                            p,
+                            |s: &mut DesktopState| &mut s.search_input,
+                        )),
                 )
                 .child(
                     el().key("global-search-run-btn")
@@ -7885,14 +7922,14 @@ fn build_drawer_git(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_strong)
-                        .center_y()
-                        .child(
-                            text_input(&s.git_commit_input, style_xs)
-                                .key("git-commit-input")
-                                .label("Git 提交说明")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.git_commit_input),
-                        ),
+                        .child(single_line_field(
+                            &s.git_commit_input,
+                            style_xs,
+                            "git-commit-input",
+                            "Git 提交说明",
+                            p,
+                            |s: &mut DesktopState| &mut s.git_commit_input,
+                        )),
                 )
                 .child(
                     el().key("git-stage-all-btn")
@@ -8188,14 +8225,14 @@ fn build_drawer_terminal(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_strong)
-                        .center_y()
-                        .child(
-                            text_input(&s.pty_cmd_input, style_xs)
-                                .key("pty-cmd-input")
-                                .label("终端命令输入框")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.pty_cmd_input),
-                        ),
+                        .child(single_line_field(
+                            &s.pty_cmd_input,
+                            style_xs,
+                            "pty-cmd-input",
+                            "终端命令输入框",
+                            p,
+                            |s: &mut DesktopState| &mut s.pty_cmd_input,
+                        )),
                 )
                 .child(
                     el().key("pty-send-btn")
@@ -8498,14 +8535,14 @@ fn build_drawer_remote(
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_subtle)
-                .center_y()
-                .child(
-                    text_input(&s.remote_host_input, style_xs)
-                        .key("remote-host-input")
-                        .label("SSH 主机 / ~/.ssh/config 别名 (如 gpu-dev-01)")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.remote_host_input),
-                ),
+                .child(single_line_field(
+                    &s.remote_host_input,
+                    style_xs,
+                    "remote-host-input",
+                    "SSH 主机 / ~/.ssh/config 别名 (如 gpu-dev-01)",
+                    p,
+                    |s: &mut DesktopState| &mut s.remote_host_input,
+                )),
         )
         .child(
             el().key("remote-ws-box")
@@ -8515,14 +8552,14 @@ fn build_drawer_remote(
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_subtle)
-                .center_y()
-                .child(
-                    text_input(&s.remote_ws_input, style_xs)
-                        .key("remote-ws-input")
-                        .label("远端工作区路径 (默认 .)")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.remote_ws_input),
-                ),
+                .child(single_line_field(
+                    &s.remote_ws_input,
+                    style_xs,
+                    "remote-ws-input",
+                    "远端工作区路径 (默认 .)",
+                    p,
+                    |s: &mut DesktopState| &mut s.remote_ws_input,
+                )),
         )
         .child(
             el().key("remote-cfg-box")
@@ -8532,14 +8569,14 @@ fn build_drawer_remote(
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_subtle)
-                .center_y()
-                .child(
-                    text_input(&s.remote_ssh_cfg_input, style_xs)
-                        .key("remote-ssh-cfg-input")
-                        .label("可选 ssh_config 路径")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.remote_ssh_cfg_input),
-                ),
+                .child(single_line_field(
+                    &s.remote_ssh_cfg_input,
+                    style_xs,
+                    "remote-ssh-cfg-input",
+                    "可选 ssh_config 路径",
+                    p,
+                    |s: &mut DesktopState| &mut s.remote_ssh_cfg_input,
+                )),
         )
         .child(
             row()
@@ -8630,13 +8667,14 @@ fn build_drawer_remote(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.pf_bind_input, style_xs)
-                                .key("pf-bind-input")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.pf_bind_input),
-                        ),
+                        .child(single_line_field(
+                            &s.pf_bind_input,
+                            style_xs,
+                            "pf-bind-input",
+                            "18080",
+                            p,
+                            |s: &mut DesktopState| &mut s.pf_bind_input,
+                        )),
                 )
                 .child(
                     el().key("pf-target-box")
@@ -8646,13 +8684,14 @@ fn build_drawer_remote(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_subtle)
-                        .center_y()
-                        .child(
-                            text_input(&s.pf_target_input, style_xs)
-                                .key("pf-target-input")
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.pf_target_input),
-                        ),
+                        .child(single_line_field(
+                            &s.pf_target_input,
+                            style_xs,
+                            "pf-target-input",
+                            "127.0.0.1:8080",
+                            p,
+                            |s: &mut DesktopState| &mut s.pf_target_input,
+                        )),
                 )
                 .child(
                     el().key("pf-add-btn")
@@ -8805,14 +8844,14 @@ fn build_drawer_transfer(
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_subtle)
-                .center_y()
-                .child(
-                    text_input(&s.transfer_local_input, style_xs)
-                        .key("xfer-local-input")
-                        .label("本地文件路径 (上传源 / 下载落盘位置)")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.transfer_local_input),
-                ),
+                .child(single_line_field(
+                    &s.transfer_local_input,
+                    style_xs,
+                    "xfer-local-input",
+                    "本地文件路径 (上传源 / 下载落盘位置)",
+                    p,
+                    |s: &mut DesktopState| &mut s.transfer_local_input,
+                )),
         )
         .child(
             el().key("xfer-remote-box")
@@ -8822,14 +8861,14 @@ fn build_drawer_transfer(
                 .radius(p.tokens.layout.radius_sm)
                 .fill(p.canvas)
                 .border(1.0, p.border_subtle)
-                .center_y()
-                .child(
-                    text_input(&s.transfer_remote_input, style_xs)
-                        .key("xfer-remote-input")
-                        .label("远端相对路径 (或目录)")
-                        .color(p.fg_primary)
-                        .on_edit(|s: &mut DesktopState| &mut s.transfer_remote_input),
-                ),
+                .child(single_line_field(
+                    &s.transfer_remote_input,
+                    style_xs,
+                    "xfer-remote-input",
+                    "远端相对路径 (或目录)",
+                    p,
+                    |s: &mut DesktopState| &mut s.transfer_remote_input,
+                )),
         )
         .child(
             row()
@@ -9169,14 +9208,14 @@ fn build_command_palette(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.accent)
-                        .center_y()
-                        .child(
-                            text_input(&s.palette_input, style_sm)
-                                .key("palette-input")
-                                .label(t(s.locale, TextKey::CommandPalettePlaceholder))
-                                .color(p.fg_primary)
-                                .on_edit(|s: &mut DesktopState| &mut s.palette_input),
-                        ),
+                        .child(single_line_field(
+                            &s.palette_input,
+                            style_sm,
+                            "palette-input",
+                            t(s.locale, TextKey::CommandPalettePlaceholder),
+                            p,
+                            |s: &mut DesktopState| &mut s.palette_input,
+                        )),
                 )
                 .child(list_col),
         )
@@ -10075,5 +10114,86 @@ mod tests {
             assert_eq!(at_hits, vec![("alp".to_string(), "alpha.rs".to_string())]);
         }
         let _ = std::fs::remove_dir_all(&tree_root);
+    }
+
+    #[test]
+    fn text_inputs_accept_mouse_click_focus_and_typing() {
+        let state = DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now());
+        let mut rt = Runtime::new(state, view_desktop, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<DesktopState>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element `{key}`"))
+                .rect
+        };
+        let click_and_type = |rt: &mut Runtime<DesktopState>, box_key: &str, ch: &str| {
+            let r = rect_of(rt, box_key);
+            assert!(r[2] > 20.0 && r[3] > 16.0, "tiny box `{box_key}`: {r:?}");
+            let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+
+        // 1. 点击 Agent 对话输入框中心即可获取焦点并输入
+        click_and_type(&mut rt, "agent-prompt-box", "hi");
+        assert!(
+            rt.state.agent_prompt_input.focused,
+            "agent_prompt_input must gain focus on center click"
+        );
+        assert_eq!(rt.state.agent_prompt_input.text, "hi");
+
+        // 2. 点击左侧会话检索框中心也可获取焦点并输入
+        click_and_type(&mut rt, "left-session-search-box", "bug");
+        assert!(rt.state.session_search_input.focused);
+        assert_eq!(rt.state.session_search_input.text, "bug");
+
+        // 3. 通过界面按钮打开设置页面（Providers），测试各设置输入框均可鼠标点击聚焦与输入
+        let open_btn = rect_of(&rt, "agent-open-model-settings-btn");
+        rt.pointer_down(
+            open_btn[0] + open_btn[2] * 0.5,
+            open_btn[1] + open_btn[3] * 0.5,
+        );
+        rt.pointer_up(
+            open_btn[0] + open_btn[2] * 0.5,
+            open_btn[1] + open_btn[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings_open);
+
+        click_and_type(&mut rt, "settings-base-url-box", "/v1");
+        assert!(rt.state.agent_base_url_input.focused);
+        assert!(rt.state.agent_base_url_input.text.contains("/v1"));
+
+        click_and_type(&mut rt, "settings-api-key-box", "sk-123");
+        assert!(rt.state.agent_api_key_input.focused);
+        assert_eq!(rt.state.agent_api_key_input.text, "sk-123");
+
+        let models_nav = rect_of(&rt, "settings-nav-模型与出境");
+        rt.pointer_down(
+            models_nav[0] + models_nav[2] * 0.5,
+            models_nav[1] + models_nav[3] * 0.5,
+        );
+        rt.pointer_up(
+            models_nav[0] + models_nav[2] * 0.5,
+            models_nav[1] + models_nav[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
+
+        click_and_type(&mut rt, "settings-model-box", "-pro");
+        assert!(rt.state.agent_model_input.focused);
+        assert!(rt.state.agent_model_input.text.contains("-pro"));
+
+        click_and_type(&mut rt, "settings-search-box", "D60");
+        assert!(rt.state.settings_search_input.focused);
+        assert_eq!(rt.state.settings_search_input.text, "D60");
     }
 }
