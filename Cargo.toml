@@ -24,7 +24,8 @@ getrandom = "0.3"
 portable-pty = "0.9"
 prost = "0.13"
 proptest = "1"
-rune = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "gles", "metal-backend", "wayland-csd-frame", "wayland-csd-title", "wgpu-metal-fallback", "x11"] }
+# 带上 ICU4X 分词词典，避免排版中日文时反复报缺少分词模型。
+rune = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "gles", "metal-backend", "segmenter-dictionaries", "wayland-csd-frame", "wayland-csd-title", "wgpu-metal-fallback", "x11"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

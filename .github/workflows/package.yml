@@ -1,0 +1,45 @@
+name: Package desktop
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # rustup 按仓库里的 rust-toolchain.toml 选择工具链。
+      - name: 编译桌面端和服务端
+        run: cargo build --locked --release -p harnix-desktop -p harnixd --bins
+
+      - name: 打包并验证 macOS 应用
+        if: runner.os == 'macOS'
+        run: bash scripts/package-macos.sh
+
+      - name: 打包并验证 Windows 便携版
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = 'target/Harnix-windows-x64.zip'
+          Compress-Archive -Path target/release/harnix.exe, target/release/harnixd.exe, LICENSE, NOTICE -DestinationPath $zip
+          $check = Join-Path $env:RUNNER_TEMP 'Harnix Check'
+          Expand-Archive -LiteralPath $zip -DestinationPath $check
+          & "$check/harnix.exe" --check-connect --runtime-dir "$check/runtime"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: target/Harnix-*.zip
+          archive: false
+          if-no-files-found: error

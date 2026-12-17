@@ -338,7 +338,7 @@ impl SshTunnelGuard {
         self.local_sock.as_deref()
     }
 
-    /// 本地转发回环 TCP 地址（远端非 UDS 回退时使用）。
+    /// 本地转发回环 TCP 地址（Windows 客户端或远端使用 TCP 时）。
     pub fn local_tcp_addr(&self) -> Option<&str> {
         self.local_tcp_addr.as_deref()
     }
@@ -461,7 +461,9 @@ where
         })?;
 
     // 2. 启动单条系统 `ssh -N -T -L` 转发到远端 `harnixd`
-    let (forward_spec, local_sock, local_tcp) = if bootstrap.endpoint_kind == "unix_socket" {
+    // Windows 在本机监听回环端口，SSH 仍可转发到远端的 Unix socket。
+    let use_local_socket = cfg!(unix) && bootstrap.endpoint_kind == "unix_socket";
+    let (forward_spec, local_sock, local_tcp) = if use_local_socket {
         let sock = short_tunnel_socket_path()?;
         if sock.exists() {
             let _ = fs::remove_file(&sock);
@@ -527,13 +529,14 @@ where
             ));
         }
 
-        if let Some(ref sock) = local_sock {
-            if sock.exists()
-                && let Ok(stream) = tokio::net::UnixStream::connect(sock).await
-            {
-                break MuxClient::connect_with_inbound(stream, on_inbound);
-            }
-        } else if let Some(ref tcp_addr) = local_tcp
+        #[cfg(unix)]
+        if let Some(ref sock) = local_sock
+            && sock.exists()
+            && let Ok(stream) = tokio::net::UnixStream::connect(sock).await
+        {
+            break MuxClient::connect_with_inbound(stream, on_inbound);
+        }
+        if let Some(ref tcp_addr) = local_tcp
             && let Ok(stream) = TcpStream::connect(tcp_addr).await
         {
             break MuxClient::connect_with_inbound(stream, on_inbound);
@@ -543,7 +546,7 @@ where
             return Err(RemoteConnectError {
                 stage: RemoteStage::EstablishTunnel,
                 kind: RemoteErrorKind::ForwardFailed,
-                message: "等待本地转发 UDS 就绪超时".to_string(),
+                message: "等待本地 SSH 转发就绪超时".to_string(),
                 raw_stderr: String::new(),
             });
         }

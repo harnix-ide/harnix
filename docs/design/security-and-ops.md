@@ -141,6 +141,20 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 | test | `cargo test --workspace --all-features` |
 | 本地复现 | 三条命令与工作流完全一致，本地全绿才算基线成立；必需状态检查待按待办 4 在 `harnix-ide/harnix` 启用 |
 
+**桌面端测试包**
+
+把 [package.yml](../../.github/workflows/package.yml) 合入默认分支后，在 GitHub 的 **Actions → Package desktop → Run workflow** 选择分支并运行。推送 `v*` 标签也会触发。构建完成后，在这次运行的 **Artifacts** 中下载对应的 ZIP。
+
+| 平台 | 下载文件 | 解压后怎么用 |
+| --- | --- | --- |
+| macOS Apple Silicon | `Harnix-macos-arm64.zip` | 打开 `Harnix.app` |
+| macOS Intel | `Harnix-macos-x86_64.zip` | 打开 `Harnix.app` |
+| Windows x64 | `Harnix-windows-x64.zip` | 把 `harnix.exe` 和 `harnixd.exe` 放在同一目录，运行 `harnix.exe` |
+
+每个平台都会解压成品，运行 `harnix --check-connect`，确认客户端能拉起同包的服务端并完成握手。全文搜索需要本机装好 ripgrep，确保服务端能找到 `rg`。
+
+这些包只供测试。macOS 使用临时签名，未做 Apple 公证，Windows 未签名，系统可能拦截打开。工作流不会创建 GitHub Release，也不会推送更新。
+
 **待办**
 
 1. ~~**创建 GitHub 组织**~~ → **已完成（2026-12-13）**：`harnix-ide` 已创建，地址登记在本节与索引页现状段；`docs/history.md` 的核验表保持历史原样。
