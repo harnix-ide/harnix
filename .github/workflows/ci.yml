@@ -34,4 +34,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.1"
+      # harnixd 的全局检索直接调用外部 ripgrep，ubuntu-latest 镜像默认没装 rg
+      - name: 安装 ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
       - run: cargo test --workspace --all-features

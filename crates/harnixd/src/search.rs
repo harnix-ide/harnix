@@ -82,10 +82,13 @@ pub async fn run_ripgrep_search(req: &SearchReq) -> Result<SearchResp, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|err| format!("启动 ripgrep 失败: {err}"))?;
+    let output = cmd.output().await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("未找到 ripgrep (rg)，全局检索需要先安装 ripgrep 并让 rg 在 PATH 中可用: {err}")
+        } else {
+            format!("启动 ripgrep 失败: {err}")
+        }
+    })?;
 
     // rg 退出码：0=有命中，1=无命中，2=错误
     if let Some(code) = output.status.code()
