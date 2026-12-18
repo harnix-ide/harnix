@@ -9707,23 +9707,10 @@ mod tests {
 
     #[test]
     fn app_icon_png_is_valid_and_accepted_by_rune() {
-        assert!(APP_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(APP_ICON_PNG.len() > 24);
-        assert_eq!(&APP_ICON_PNG[12..16], b"IHDR");
-        let width = u32::from_be_bytes([
-            APP_ICON_PNG[16],
-            APP_ICON_PNG[17],
-            APP_ICON_PNG[18],
-            APP_ICON_PNG[19],
-        ]);
-        let height = u32::from_be_bytes([
-            APP_ICON_PNG[20],
-            APP_ICON_PNG[21],
-            APP_ICON_PNG[22],
-            APP_ICON_PNG[23],
-        ]);
-        assert_eq!((width, height), (512, 512));
-        assert!(rune::set_app_icon(APP_ICON_PNG).is_ok());
+        // macOS 设置图标时走 AppKit，这里也检查 Linux 和 Windows 用的 PNG 解码器。
+        let icon = rune::image::png_rgba8(APP_ICON_PNG).expect("Rune 无法解码应用图标");
+        assert_eq!(icon.dimensions(), (512, 512));
+        rune::set_app_icon(APP_ICON_PNG).expect("Rune 无法设置应用图标");
     }
 
     #[test]
