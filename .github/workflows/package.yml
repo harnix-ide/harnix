@@ -52,21 +52,24 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      # upload-artifact 用 archive: false 传的是原始文件，必须用 v8 + skip-decompress 才能原样拿回 zip。
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: Harnix-*
           merge-multiple: true
+          skip-decompress: true
 
       - name: 发布绿色压缩包到 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          files=(dist/Harnix-*.zip)
+          mapfile -t files < <(find dist -maxdepth 4 -type f -name 'Harnix-*.zip' | sort)
           if [ ${#files[@]} -eq 0 ]; then
-            echo "没有可发布的压缩包" >&2
+            echo "dist 里没有 Harnix-*.zip：" >&2
+            find dist -maxdepth 4 -type f -print >&2 || true
+            echo "::error::dist 里没有可发布的绿色压缩包"
             exit 1
           fi
           ls -lh "${files[@]}"
