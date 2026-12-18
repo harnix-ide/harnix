@@ -43,3 +43,36 @@ jobs:
           path: target/Harnix-*.zip
           archive: false
           if-no-files-found: error
+
+  release:
+    needs: package
+    # 标签推送时把各平台绿色压缩包挂到 GitHub Release；某个平台 runner 拿不到也不挡已成功的包。
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          pattern: Harnix-*
+          merge-multiple: true
+
+      - name: 发布绿色压缩包到 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/Harnix-*.zip)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "没有可发布的压缩包" >&2
+            exit 1
+          fi
+          ls -lh "${files[@]}"
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" --title "$tag" --generate-notes --repo "$GITHUB_REPOSITORY" "${files[@]}"
+          fi

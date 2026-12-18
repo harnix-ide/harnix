@@ -143,7 +143,7 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 
 **桌面端测试包**
 
-把 [package.yml](../../.github/workflows/package.yml) 合入默认分支后，在 GitHub 的 **Actions → Package desktop → Run workflow** 选择分支并运行。推送 `v*` 标签也会触发。构建完成后，在这次运行的 **Artifacts** 中下载对应的 ZIP。
+推送 `v*` 标签会触发 [package.yml](../../.github/workflows/package.yml)：三个平台各自编译并打出绿色压缩包，运行完成后创建对应的 GitHub Release，把 ZIP 挂成附件，可在仓库 **Releases** 页面直接下载。也可以在 GitHub 的 **Actions → Package desktop → Run workflow** 手动触发，那种方式只把 ZIP 传到该次运行的 **Artifacts**，不创建 Release。
 
 | 平台 | 下载文件 | 解压后怎么用 |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ GitHub 对 CODEOWNERS 的 owner 有硬性校验，缺一即在文件页显示 "T
 
 每个平台都会解压成品，运行 `harnix --check-connect`，确认客户端能拉起同包的服务端并完成握手。全文搜索需要本机装好 ripgrep，确保服务端能找到 `rg`。
 
-这些包只供测试。macOS 使用临时签名，未做 Apple 公证，Windows 未签名，系统可能拦截打开。工作流不会创建 GitHub Release，也不会推送更新。
+这些包只供测试。Windows 的 ZIP 是绿色包，解压后两个 exe 放在同一目录直接运行 `harnix.exe`，不需要安装。macOS 使用临时签名，未做 Apple 公证，Windows 未签名，系统可能拦截打开。工作流不会推送更新。
 
 **待办**
 
