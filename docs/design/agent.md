@@ -47,6 +47,9 @@ D16 修订为六层模型「默认沙箱+显式授予+不可逆硬阻断+分级�
 10. **构建通路与代理层 HTTP 缓存（v0.37 简化重构并复用 Codex 代理，D66）**：build/test/install 命令类在授予后仅经基于 **`codex-network-proxy`（Apache-2.0）** 摘录改造的本地**只读 HTTP 缓存代理**访问**纯包下载域名白名单**（如 `static.crates.io`、`index.crates.io`、`registry.npmjs.org`、`pypi.org`、`proxy.golang.org`）；**禁止把可写入外发的通用代码托管域名（如 `github.com`）整体放进出网白名单**，git 依赖由 `harnixd` 代理在沙箱外只读代拉归档。取消共享宿主可写 `$CARGO_HOME` 的方案，沙箱内工具使用每次隔离的临时缓存目录，包归档缓存在 `harnixd` 代理层按校验和复用，彻底消除 `$CARGO_HOME/config.toml` 被篡改导致宿主提权执行的投毒面；ssh-agent 套接字与 git 凭据操作仅在审批令牌校验后由 `harnixd` 凭据代理代为执行或按次挂载，私钥与令牌永不进沙箱。
 11. **授予流程（v0.24）**：预置授予模板（只读探索、构建联网、测试临时目录、凭据操作四画像）一次批准覆盖一类；单任务授予申请设预算上限（默认值入配置，超限即停下问人，不许 Agent 无限重试或把 EPERM 抛给用户）；拒绝必须翻译为可读原因 + 所需画像名（如「需访问 static.crates.io 下载依赖，建议批准构建联网画像」）。
 12. **人执行触发器（v0.24）**：执行面还包括「Agent 写入、人（或其 shell/构建工具）执行」一类——任何被构建系统/VCS/运行时读取的文件都是触发器（`.git/hooks/`、`.git/config` 执行类键如 core.fsmonitor/core.sshCommand、`core.hooksPath` 指向目录、`.gitattributes` filter/textconv 驱动、`.cargo/config.toml` 的 rustc-wrapper/runner、package.json scripts、Makefile、`.envrc`、`.github/workflows/` 等）。缓解三层：Agent 对 .git/hooks 与 .git/config 执行类键只读、harnixd 代跑 git 时显式覆盖危险配置键；diff 审查把触发器文件单独分组默认展开并警告；NFR-S 明文「沙箱不覆盖人执行路径」为接受的残余风险（沙箱 OS 强制对信任边界内的人无效，枚举清单不冒充全覆盖）。
+
+[工作台的审批条和 Diff 面板](ui-architecture.md#patch-review)共用当前会话勾选的文件。批准或拒绝只作用于勾选的待审文件。原型用 `pre-push` 展示风险提示，真实工作区仍按第 12 条限制 Agent 写入。
+
 ## 调试事件流与受控求值（原 4.5 约束）
 
 **约束**

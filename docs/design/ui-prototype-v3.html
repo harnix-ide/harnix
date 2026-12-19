@@ -147,37 +147,37 @@
   .demo-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 5px 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border-subtle);
-    font-size: 11.5px; flex-shrink: 0; min-height: 36px; flex-wrap: wrap;
+    font-size: 11.5px; flex-shrink: 0; min-height: 38px;
   }
-  .demo-left, .demo-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .demo-left, .demo-right { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .demo-right { flex: none; white-space: nowrap; }
   .demo-actions { display: flex; align-items: center; gap: 8px; }
   .demo-btn.demo-more-btn { display: none; }
   .demo-brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; white-space: nowrap; }
   .brand-mark {
-    width: 18px; height: 18px; border-radius: 5px; background: var(--action-primary-bg); color: #fff;
-    display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; flex-shrink: 0;
+    display: inline-grid; place-items: center; width: 24px; height: 24px; flex: none;
+    border-radius: 7px; color: #68afff; background: #101d31; border: 1px solid #29476e;
   }
-  .brand-mark-sm { width: 16px; height: 16px; font-size: 10px; border-radius: 4px; }
+  .brand-mark::before {
+    content: ""; width: 56%; height: 60%; background: currentColor;
+    clip-path: polygon(0 0, 24% 0, 24% 43%, 76% 33%, 76% 0, 100% 0, 100% 100%, 76% 100%, 76% 57%, 24% 67%, 24% 100%, 0 100%);
+  }
   .demo-ver { color: var(--fg-muted); font-weight: 500; font-size: 11px; border: 1px solid var(--border-subtle); border-radius: 4px; padding: 0 4px; }
-  .demo-scenes { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+  .demo-scenes { display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
   .demo-pill {
     padding: 3px 8px; border-radius: 5px; border: 1px solid transparent; color: var(--fg-secondary);
     font-size: 11.5px; line-height: 16px; white-space: nowrap; transition: background .12s ease, color .12s ease, border-color .12s ease;
   }
   .demo-pill:hover { background: var(--hover); color: var(--fg-primary); }
   .demo-pill.active { border-color: var(--border-accent); background: var(--accent-soft); color: var(--fg-primary); font-weight: 600; }
-  .demo-hint { color: var(--fg-muted); white-space: nowrap; }
   .demo-btn {
     height: 24px; padding: 0 8px; border: 1px solid var(--border-subtle); background: var(--bg-canvas);
     color: var(--fg-secondary); border-radius: 5px; font-size: 11.5px; display: inline-flex; align-items: center; gap: 4px;
   }
   .demo-btn:hover { border-color: var(--border-strong); color: var(--fg-primary); background: var(--bg-elevated); }
   .demo-hide { color: var(--fg-muted); }
-  .demo-restore {
-    position: fixed; top: 6px; right: 12px; z-index: 60; height: 24px; padding: 0 10px;
-    border: 1px solid var(--border-strong); background: var(--bg-overlay); color: var(--fg-primary);
-    border-radius: 6px; font-size: 11px; box-shadow: var(--shadow-overlay);
-  }
+  .demo-restore { flex: none; padding: 0 6px; color: var(--accent-text); font-size: inherit; }
+  .demo-restore:hover { background: var(--hover); }
 
   /* ═══════════ Workbench & resizers ═══════════ */
   .workbench { flex: 1; min-height: 0; display: flex; background: var(--bg-canvas); overflow: hidden; }
@@ -204,17 +204,20 @@
     display: flex; flex-direction: column; min-height: 0;
   }
   .left-rail.collapsed { display: none; }
-  .rail-top { height: 42px; padding: 0 8px 0 12px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
-  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 12.5px; letter-spacing: 0.01em; }
+  .rail-top { height: 46px; padding: 0 8px 0 12px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; letter-spacing: -0.02em; }
   .rail-nav { padding: 2px 8px; display: flex; flex-direction: column; gap: 1px; flex-shrink: 0; }
   .nav-btn {
     width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 6px 8px; border-radius: 6px; color: var(--fg-secondary); font-size: 12px; text-align: left;
+    padding: 7px 8px; border-radius: 6px; color: var(--fg-secondary); font-size: 13px; text-align: left;
   }
   .nav-btn:hover { background: var(--hover); color: var(--fg-primary); }
   .nav-btn.active { background: var(--bg-elevated); color: var(--fg-primary); font-weight: 600; }
+  #navNew { color: var(--accent-text); font-weight: 600; background: var(--accent-soft); margin: 5px 0; }
+  #navNew:hover { background: var(--action-primary-bg); color: white; }
   .nav-label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .rail-search { position: relative; padding: 6px 10px 4px; flex-shrink: 0; }
+  .rail-search .filter-input { height: 30px; font-size: 12px; }
   .rail-search .search-ico { position: absolute; left: 19px; top: 50%; transform: translateY(-42%); color: var(--fg-muted); pointer-events: none; }
   .filter-input {
     width: 100%; height: 26px; padding: 0 8px 0 26px; border-radius: 6px; border: 1px solid var(--border-subtle);
@@ -222,23 +225,24 @@
   }
   .filter-input::placeholder { color: var(--fg-muted); }
   .filter-input:focus { border-color: var(--accent-primary); }
-  .rail-section-label { padding: 10px 14px 4px; font-size: 11.5px; font-weight: 600; color: var(--fg-secondary); }
   .session-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 8px; }
   .session-group-label {
-    display: flex; align-items: center; justify-content: space-between; padding: 8px 6px 3px;
-    font-size: 11px; font-weight: 600; color: var(--fg-secondary);
+    display: flex; align-items: center; justify-content: space-between; padding: 12px 8px 6px;
+    font-size: 12px; font-weight: 600; color: var(--fg-secondary);
   }
+  .session-group-label > span { display: inline-flex; align-items: center; gap: 6px; }
   .session-group-label .count { color: var(--fg-muted); font-weight: 500; }
   .session-item {
-    width: 100%; text-align: left; padding: 6px 8px; border-radius: 6px; display: flex; flex-direction: column;
+    width: 100%; text-align: left; padding: 8px 9px; border-radius: 6px; display: flex; flex-direction: column;
     gap: 2px; color: var(--fg-secondary); border: 1px solid transparent; position: relative;
   }
   .session-item:hover { background: var(--hover); color: var(--fg-primary); }
-  .session-item.active { background: var(--bg-elevated); color: var(--fg-primary); border-color: var(--border-subtle); }
+  .session-item.active { background: var(--accent-soft); color: var(--fg-primary); }
+  .session-item.active .session-title { font-weight: 600; }
   .session-item.active::before {
     content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px; border-radius: 2px; background: var(--accent-primary);
   }
-  .session-title { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-title { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .session-meta { font-size: 11.5px; color: var(--fg-secondary); display: flex; align-items: center; gap: 5px; min-width: 0; }
   .session-meta .host { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .session-meta .ro { color: var(--signal-advisor-text); display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
@@ -247,15 +251,15 @@
   .session-empty { padding: 14px 8px; color: var(--fg-secondary); font-size: 11.5px; text-align: center; }
 
   /* ═══════════ Agent stage ═══════════ */
-  .agent-stage { flex: 1; min-width: 300px; min-height: 0; display: flex; flex-direction: column; background: var(--bg-canvas); }
+  .agent-stage { container: stage / inline-size; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg-canvas); }
   .stage-topbar {
-    height: 42px; display: flex; align-items: center; justify-content: space-between;
+    height: 46px; display: flex; align-items: center; justify-content: space-between;
     padding-left: max(var(--stage-gutter), calc((100% - 720px) / 2));
     padding-right: max(var(--stage-gutter), calc((100% - 720px) / 2));
     gap: 10px; border-bottom: 1px solid var(--border-subtle); flex-shrink: 0; position: relative;
   }
   .stage-title-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .stage-crumb { font-weight: 500; font-size: 12.5px; color: var(--fg-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stage-crumb { font-weight: 600; font-size: 13px; color: var(--fg-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .stage-crumb .muted { color: var(--fg-secondary); font-weight: 400; }
   .stage-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .budget-pill {
@@ -281,13 +285,14 @@
   .thread-scroll { flex: 1; min-height: 0; overflow: auto; padding: 20px var(--stage-gutter) 10px; }
   .thread-inner { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
   .user-bubble {
-    align-self: flex-end; max-width: 84%; background: var(--bg-elevated); border: 1px solid var(--border-subtle);
-    border-radius: 12px 12px 4px 12px; padding: 9px 13px; font-size: 13.5px; line-height: 22px; color: var(--fg-primary);
+    align-self: flex-end; max-width: 88%; background: var(--accent-soft); border: 1px solid var(--border-accent);
+    border-radius: 12px 12px 4px 12px; padding: 9px 13px; font-size: 14px; line-height: 23px; overflow-wrap: anywhere; color: var(--fg-primary);
     text-wrap: pretty;
   }
   .user-bubble p { margin: 0; }
-  .assistant-turn { display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; line-height: 22px; color: var(--fg-primary); text-wrap: pretty; }
+  .assistant-turn { display: flex; flex-direction: column; gap: 8px; font-size: 14px; line-height: 23px; overflow-wrap: anywhere; color: var(--fg-primary); text-wrap: pretty; }
   .assistant-turn p { margin: 0; }
+  .assistant-turn :not(pre) > code, .user-bubble :not(pre) > code { display: inline-block; max-width: 100%; }
   .assistant-turn ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
   .assistant-turn li::marker { color: var(--fg-muted); }
   .assistant-turn strong { font-weight: 600; }
@@ -297,7 +302,9 @@
     border: 1px solid var(--border-subtle); font-size: 12px; line-height: 19px; overflow-x: auto; white-space: pre;
   }
   .inline-code { font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); color: var(--fg-primary); }
-  .turn-reasoning { font-size: 11.5px; color: var(--fg-secondary); }
+  .assistant-byline { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
+  .assistant-byline .brand-mark { width: 22px; height: 22px; border-radius: 6px; }
+  .turn-reasoning { font-size: 12px; color: var(--fg-secondary); }
   .turn-reasoning summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 5px; padding: 1px 4px; border-radius: 4px; user-select: none; }
   .turn-reasoning summary::-webkit-details-marker { display: none; }
   .turn-reasoning summary:hover { background: var(--hover); color: var(--fg-primary); }
@@ -306,24 +313,30 @@
   .reasoning-body { margin: 4px 0 0 4px; padding-left: 10px; border-left: 2px solid var(--border-subtle); color: var(--fg-secondary); line-height: 19px; }
   .tool-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; font-size: 11.5px; color: var(--fg-secondary); }
   .tool-link {
-    display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 4px; color: var(--fg-secondary); font-size: 11.5px;
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 4px; color: var(--fg-secondary); font-size: 12px;
   }
   .tool-link:hover { background: var(--hover); color: var(--fg-primary); }
-  .tool-sep { color: var(--fg-muted); font-size: 11px; }
   .patch-card {
     border: 1px solid var(--border-subtle); background: var(--bg-panel); border-radius: 8px; overflow: hidden;
     display: flex; flex-direction: column;
   }
-  .patch-head { display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-bottom: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--fg-secondary); }
+  .patch-head { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); font-size: 12.5px; color: var(--fg-secondary); }
   .patch-head strong { color: var(--fg-primary); font-weight: 600; }
   .patch-head .spacer { flex: 1; }
   .patch-file-row {
-    width: 100%; display: flex; align-items: center; gap: 7px; padding: 6px 10px; text-align: left;
+    width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 12px; text-align: left;
     border: none; border-radius: 0; color: var(--fg-secondary); font-size: 12px; background: transparent;
   }
   .patch-file-row + .patch-file-row { border-top: 1px solid var(--border-subtle); }
   .patch-file-row:hover { background: var(--hover); color: var(--fg-primary); }
-  .patch-file-row .file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-label { display: flex; flex: 1; min-width: 0; align-items: baseline; gap: 9px; }
+  .file-label > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .file-label .name { color: var(--fg-primary); font-weight: 500; flex: 0 0 auto; max-width: 100%; }
+  .file-label .dir { color: var(--fg-muted); font-size: 11.5px; }
+  .change-bar { display: flex; width: 44px; height: 5px; gap: 2px; border-radius: 1px; overflow: hidden; }
+  .change-bar .add { background: var(--signal-safe); }
+  .change-bar .del { background: var(--signal-danger); }
+  .trigger-icon { color: var(--signal-danger-text); }
   .diffstat { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-family: "JetBrains Mono", Consolas, monospace; flex-shrink: 0; }
   .diffstat .add { color: var(--signal-safe-text); }
   .diffstat .del { color: var(--signal-danger-text); }
@@ -390,7 +403,15 @@
   .onboarding-hint { margin-top: 10px; font-size: 11.5px; color: var(--fg-secondary); display: flex; align-items: center; gap: 6px; }
 
   /* Notice strip (approval / grant / resolved) */
-  .notice-slot { display: flex; flex-direction: column; gap: 6px; }
+  .notice-slot { display: flex; flex-direction: column; gap: 6px; max-height: min(30dvh, 240px); overflow-y: auto; }
+  .notice-slot > * { flex: none; }
+  .notice-strip.patch-notice { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; padding: 10px 12px; }
+  .patch-notice .notice-title { grid-column: 1 / -1; font-size: 13px; }
+  .patch-notice .fingerprint { margin-left: auto; color: var(--fg-secondary); font-size: 11px; font-weight: 400; }
+  .patch-notice .notice-desc { font-size: 12px; overflow-wrap: anywhere; }
+  .patch-notice .notice-desc .mono { display: block; color: var(--fg-secondary); }
+  .patch-notice .btn-sm, .diff-footer .btn-sm { min-height: 30px; font-size: 12px; }
+  .patch-notice.high-risk .notice-title > svg { color: var(--signal-danger-text); }
   .notice-strip {
     display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 10px; border-radius: 8px;
     border: 1px solid var(--border-subtle); background: var(--bg-panel); font-size: 12px; line-height: 17px; flex-wrap: wrap;
@@ -497,7 +518,7 @@
   .composer-bottom {
     display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; padding: 5px 10px 9px; flex-wrap: nowrap;
   }
-  .composer-bottom > .ctrl-group:first-child { flex: 1 1 auto; min-width: 0; align-items: center; row-gap: 4px; }
+  .composer-bottom > .ctrl-group:first-child { flex-wrap: nowrap; flex: 1 1 auto; min-width: 0; align-items: center; row-gap: 4px; }
   .composer-bottom > .ctrl-group:last-child { flex-shrink: 0; margin-left: auto; align-items: center; }
   .segmented {
     display: inline-flex; align-items: center; gap: 1px; padding: 2px; border-radius: 6px; background: var(--bg-canvas);
@@ -535,7 +556,7 @@
     padding: 0 12px; background: var(--bg-panel); border-top: 1px solid var(--border-subtle);
     font-size: 11.5px; color: var(--fg-secondary); overflow: hidden;
   }
-  .status-group { display: flex; align-items: center; gap: 12px; white-space: nowrap; min-width: 0; }
+  .status-group { display: flex; align-items: center; gap: 12px; white-space: nowrap; min-width: 0; overflow: hidden; }
   .status-item { display: inline-flex; align-items: center; gap: 4px; }
   .status-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
   .status-item.remote { color: var(--signal-remote-text); }
@@ -586,12 +607,13 @@
 
   /* ═══════════ Right drawer ═══════════ */
   .work-drawer {
+    container: drawer / inline-size;
     width: 40%; min-width: 320px; flex-shrink: 0; background: var(--bg-canvas);
     display: flex; flex-direction: column; min-height: 0;
   }
   .work-drawer.collapsed { display: none; }
   .drawer-header {
-    height: 42px; display: flex; align-items: center; justify-content: space-between; gap: 4px;
+    height: 46px; display: flex; align-items: center; justify-content: space-between; gap: 4px;
     padding: 0 6px 0 0; background: var(--bg-panel); border-bottom: 1px solid var(--border-subtle); flex-shrink: 0;
   }
   .drawer-tabs {
@@ -622,41 +644,36 @@
   .dtab-close:hover { background: var(--hover); color: var(--fg-primary); }
   .dtab-badge {
     display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 4px;
-    border-radius: 8px; background: var(--signal-danger-soft); color: var(--signal-danger-text); font-size: 11px; font-weight: 600;
+    border-radius: 8px; background: var(--signal-advisor-soft); color: var(--signal-advisor-text); font-size: 11px; font-weight: 600;
   }
   .dtab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--signal-advisor); flex-shrink: 0; }
   .drawer-actions { display: flex; align-items: center; gap: 1px; flex-shrink: 0; }
   .drawer-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
 
   /* ═══════════ Launcher（次要支撑：扁平分组列表，不与主舞台抢重心） ═══════════ */
-  .launcher-view { flex: 1; overflow: auto; padding: 16px 16px 18px; display: flex; flex-direction: column; gap: 12px; }
-  .launcher-head h2 { margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; }
-  .launcher-head p { margin: 3px 0 0; font-size: 11.5px; line-height: 18px; color: var(--fg-secondary); }
-  .launcher-groups { display: flex; flex-direction: column; gap: 10px; }
-  .launcher-group-title { font-size: 11px; font-weight: 600; color: var(--fg-secondary); margin: 0 2px 4px; }
-  .launcher-list { display: flex; flex-direction: column; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-panel); overflow: hidden; }
-  .launcher-row {
-    display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; min-height: 42px;
-    text-align: left; color: var(--fg-secondary); border-radius: 0; border-bottom: 1px solid var(--border-subtle);
+  .launcher-view { flex: 1; min-height: 0; overflow: auto; padding: 24px clamp(16px, 5cqw, 40px); }
+  .launcher-inner { max-width: 610px; margin: auto; }
+  .launcher-head { display: flex; align-items: center; gap: 12px; margin: 0 6px 20px; }
+  .launcher-head h2 { margin: 0; font-size: 18px; line-height: 26px; font-weight: 600; overflow-wrap: anywhere; }
+  .launcher-head p { display: flex; gap: 6px; align-items: center; color: var(--fg-secondary); margin: 3px 0 0; flex-wrap: wrap; }
+  .launcher-head .project-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 10px; flex: none; background: var(--accent-soft); color: var(--accent-text); }
+  .project-icon svg.ico { width: 23px; height: 23px; }
+  .launcher-search, .launcher-row, .recent-row { width: 100%; display: flex; align-items: center; gap: 12px; padding: 0 10px; min-height: 40px; text-align: left; font-size: 13px; }
+  .launcher-search { border: 1px solid var(--border-strong); color: var(--fg-secondary); background: var(--bg-panel); }
+  .launcher-search span:first-of-type { flex: 1; }
+  .launcher-search:hover { border-color: var(--accent-primary); }
+  .launcher-section-title { margin: 24px 10px 6px; font-size: 12px; font-weight: 600; color: var(--fg-secondary); }
+  .launcher-row > svg.ico, .recent-row > svg.ico { width: 16px; height: 16px; color: var(--fg-secondary); }
+  .launcher-row:hover, .recent-row:hover { background: var(--hover); }
+  .launcher-row:hover > svg.ico, .recent-row:hover > svg.ico { color: var(--accent-text); }
+  .launcher-row .kbd { margin-left: auto; }
+  .recent-list { border-top: 1px solid var(--border-subtle); padding-top: 4px; }
+  .recent-row .when { font-size: 11.5px; color: var(--fg-secondary); flex-shrink: 0; }
+  @container drawer (max-width: 415px) {
+    .recent-row { gap: 7px; }
+    .recent-row .file-label { flex-direction: column; gap: 0; padding: 5px 0; }
+    .recent-row .dir { max-width: 100%; }
   }
-  .launcher-row:last-child { border-bottom: none; }
-  .launcher-row:hover { background: var(--hover); color: var(--fg-primary); }
-  .launcher-row-ico { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; color: var(--fg-secondary); flex-shrink: 0; }
-  .launcher-row:hover .launcher-row-ico { color: var(--accent-text); }
-  .launcher-row-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
-  .launcher-row-title { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: var(--fg-primary); line-height: 17px; }
-  .launcher-row-sub { font-size: 11px; color: var(--fg-secondary); line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .launcher-row .kbd { flex-shrink: 0; }
-  .launcher-section-title { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; color: var(--fg-secondary); margin: 2px 0 -4px; }
-  .recent-list { display: flex; flex-direction: column; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-panel); overflow: hidden; }
-  .recent-row {
-    display: flex; align-items: center; gap: 8px; padding: 8px 10px; text-align: left; color: var(--fg-secondary);
-    font-size: 12px; border-bottom: 1px solid var(--border-subtle); border-radius: 0;
-  }
-  .recent-row:last-child { border-bottom: none; }
-  .recent-row:hover { background: var(--hover); color: var(--fg-primary); }
-  .recent-row .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-primary); }
-  .recent-row .when { font-size: 11px; color: var(--fg-secondary); flex-shrink: 0; }
 
   /* ═══════════ Files / editor ═══════════ */
   .files-split { flex: 1; min-height: 0; display: flex; }
@@ -847,13 +864,33 @@
   .diff-side::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border: 2px solid transparent; background-clip: content-box; }
 
   /* ═══════════ SSH & PTY ═══════════ */
-  .ssh-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-  .ssh-hosts-panel { flex: 1; min-height: 120px; overflow: auto; padding: 10px 12px; background: var(--bg-panel); display: flex; flex-direction: column; gap: 8px; }
-  .ssh-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--fg-secondary); }
-  .ssh-panel-head strong { color: var(--fg-primary); font-weight: 600; }
-  .ssh-card { padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border-subtle); background: var(--bg-canvas); display: flex; flex-direction: column; gap: 6px; }
-  .ssh-card.active.connected { border-color: var(--border-remote); }
-  .ssh-card.active.disconnected { border-color: var(--border-danger); }
+  .ssh-view, .ssh-body, .pty-section { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+  .ssh-summary { flex: none; padding: 12px 14px 7px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-panel); }
+  .ssh-target, .ssh-actions, #sshHostBtn { display: flex; align-items: center; gap: 7px; }
+  .ssh-target { flex-wrap: wrap; gap: 4px 10px; }
+  .ssh-target > button:last-child { margin-left: auto; }
+  #sshHostBtn { padding: 4px; margin-left: -4px; min-width: 0; font-size: 15px; text-align: left; overflow-wrap: anywhere; }
+  #sshHostBtn svg:first-child { color: var(--signal-remote-text); width: 18px; height: 18px; }
+  #sshHostBtn svg:last-child { color: var(--fg-secondary); }
+  #sshHostBtn:hover { background: var(--hover); }
+  .ssh-online, .ssh-offline { color: var(--signal-remote-text); display: inline-flex; gap: 6px; align-items: center; }
+  .ssh-offline, .topo-link.down .topo-tag, #hostFormError { color: var(--signal-danger-text); }
+  .ssh-online::before, .ssh-offline::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .ssh-endpoint { font-size: 12px; color: var(--fg-secondary); margin-block: 4px 7px; overflow-wrap: anywhere; }
+  .ssh-endpoint span { color: var(--fg-primary); margin-left: 6px; }
+  .ssh-actions { margin-left: -6px; }
+  .ssh-view .btn-sm { height: 29px; font-size: 12px; }
+  .ssh-actions [aria-expanded="true"] { background: var(--hover); color: var(--fg-primary); }
+  .ssh-hosts-panel { flex: 1; min-height: 0; overflow: auto; padding: 0 14px; background: var(--bg-panel); }
+  .ssh-host-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; border-bottom: 1px solid var(--border-subtle); padding-block: 10px; }
+  .ssh-host-row > div { flex: 1 1 150px; min-width: 0; color: var(--fg-secondary); overflow-wrap: anywhere; }
+  .ssh-host-row strong { color: var(--fg-primary); font-size: 13px; }
+  #sshHostForm { display: grid; grid-template-columns: minmax(0, 1fr) 96px; gap: 9px; }
+  #sshHostForm > * { grid-column: 1 / -1; }
+  #sshHostForm > label:nth-child(3), #sshHostForm > label:nth-child(4) { grid-column: auto; }
+  #sshHostForm input, #hostQuery { height: 34px; font-size: 13px; padding-inline: 10px; }
+  #sshHostForm .field, .ssh-form-note { font-size: 12px; color: var(--fg-secondary); }
+  #hostFormError:empty { display: none; }
   .ssh-topology-card {
     border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle);
     padding: 11px 2px; display: flex; flex-direction: column; gap: 11px; margin-top: 2px;
@@ -880,14 +917,22 @@
   .topo-meta-item span { font-size: 11px; color: var(--fg-secondary); }
   .topo-meta-item strong { font-size: 11.5px; font-weight: 500; color: var(--fg-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ssh-topology-events { display: flex; flex-direction: column; gap: 3px; border-top: 1px dashed var(--border-subtle); padding-top: 8px; font-size: 11px; line-height: 16px; color: var(--fg-secondary); }
-  .ssh-topology-events .event-row { display: grid; grid-template-columns: 34px 1fr; gap: 8px; align-items: baseline; }
+  .ssh-topology-events .event-row { display: grid; grid-template-columns: 64px 1fr; gap: 8px; align-items: baseline; }
   .ssh-topology-events .mono { color: var(--fg-muted); }
   .ssh-topology-ports { display: flex; align-items: flex-start; gap: 8px 10px; flex-wrap: wrap; border-top: 1px dashed var(--border-subtle); padding-top: 8px; }
+  .topo-node strong, .topo-sub, .topo-meta-item strong { white-space: normal; overflow-wrap: anywhere; }
+  @container drawer (max-width: 590px) {
+    .ssh-topology-flow { grid-template-columns: 1fr; gap: 6px; }
+    .topo-link { flex-direction: row; justify-content: flex-start; min-width: 0; padding-left: 14px; gap: 8px; }
+    .topo-link .topo-line { width: 1px; height: 16px; flex-shrink: 0; }
+    .topo-link .topo-line::after { right: auto; left: -2.5px; top: auto; bottom: -1px; transform: rotate(135deg); }
+    .ssh-topology-meta { grid-template-columns: 1fr; gap: 8px; }
+    .topo-meta-item { padding: 0; border-left: none; flex-direction: row; justify-content: space-between; gap: 10px; }
+    .topo-node { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+    .topo-meta-item strong { text-align: right; }
+  }
   .ssh-security-note { display: flex; align-items: flex-start; gap: 6px; font-size: 11px; line-height: 17px; color: var(--fg-secondary); padding-top: 2px; }
-  .ssh-security-note [data-ico] { color: var(--signal-safe-text); margin-top: 2px; flex-shrink: 0; }
-  .ssh-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .ssh-card-title { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
-  .ssh-card-body { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .ssh-security-note svg { color: var(--signal-safe-text); margin-top: 2px; flex-shrink: 0; }
   .chip-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .fact-row { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 7px; font-size: 11px; line-height: 17px; color: var(--fg-secondary); }
   .fact-sep { color: var(--fg-muted); }
@@ -898,26 +943,57 @@
   .chip.ok { color: var(--signal-safe-text); border-color: var(--border-safe); }
   .chip.remote { color: var(--signal-remote-text); border-color: var(--border-remote); }
   .chip.warn { color: var(--signal-advisor-text); border-color: var(--border-advisor); }
-  .ssh-countdown { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--signal-danger-text); }
-  .countdown-track { height: 4px; border-radius: 2px; background: var(--bg-elevated); overflow: hidden; }
-  .countdown-fill { height: 100%; background: var(--signal-danger); border-radius: 2px; transition: width .9s linear; }
-  .pty-section { flex-shrink: 0; display: flex; flex-direction: column; background: var(--bg-canvas); min-height: 110px; }
-  .pty-bar { height: 34px; padding: 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--bg-panel); border-bottom: 1px solid var(--border-subtle); font-size: 11px; flex-shrink: 0; }
-  .pty-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-  .pty-banner {
-    padding: 5px 10px; font-size: 11px; line-height: 16px; border-bottom: 1px solid var(--border-advisor);
-    background: var(--signal-advisor-soft); color: var(--signal-advisor-text); display: flex; gap: 6px; align-items: flex-start; flex-shrink: 0;
+  .workbench:has(.ssh-max) > :is(.left-rail, .resizer-v, .agent-stage) { display: none; }
+  .workbench:has(.ssh-max) #drawerWidthBtn { display: none; }
+  .workbench:has(.ssh-max) .work-drawer { width: 100% !important; }
+  .ssh-target:has(.ssh-offline) #sshHostBtn svg:first-child { color: var(--fg-secondary); }
+  .ssh-max .ssh-summary { padding-block: 5px; }
+  .ssh-body { overflow: hidden; }
+  .with-details .pty-section { flex: 0 1 auto; min-height: min(180px, 65%); max-height: 80%; }
+  .pty-bar, .pty-toolbar, .pty-tabs, .pty-tab { display: flex; align-items: center; }
+  .pty-bar, .pty-toolbar { flex: none; background: var(--bg-panel); padding-inline: 7px; gap: 3px; }
+  .pty-bar { border-top: 1px solid var(--border-subtle); min-height: 38px; color: var(--fg-secondary); }
+  .pty-bar button { padding: 4px 9px; white-space: nowrap; }
+  .pty-bar button:hover { background: var(--hover); }
+  .pty-bar button[aria-pressed="true"] { color: var(--fg-primary); font-weight: 600; background: var(--bg-elevated); }
+  .pty-bar .mono { margin-left: auto; padding: 0 5px; font-size: 11px; white-space: nowrap; }
+  .pty-toolbar { padding: 0 7px 0 0; border-bottom: 1px solid var(--border-subtle); }
+  .pty-toolbar .spacer { flex: 1; }
+  .pty-toolbar [aria-pressed="true"].icon-btn { color: var(--accent-text); background: var(--accent-soft); }
+  .pty-toolbar button:disabled { opacity: .4; }
+  .pty-tabs { overflow-x: auto; min-width: 0; scrollbar-width: thin; }
+  .pty-tab { flex: none; padding: 0 7px 0 10px; border-right: 1px solid var(--border-subtle); color: var(--fg-secondary); }
+  .pty-tab.current { background: var(--bg-canvas); color: var(--fg-primary); box-shadow: inset 0 2px var(--signal-remote); }
+  .pty-tab.secondary { box-shadow: inset 0 2px var(--border-remote); }
+  .pty-tab > button:first-child { display: flex; align-items: center; gap: 7px; height: 37px; padding-inline: 2px 6px; }
+  .pty-tab > button:hover { color: var(--fg-primary); }
+  .pty-banner { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 12px; color: var(--signal-advisor-text); background: var(--signal-advisor-soft); }
+  .pty-banner button { margin-left: auto; }
+  .pty-panes { display: grid; flex: 1; min-height: 0; grid-auto-rows: minmax(0, 1fr); }
+  .pty-terminal { min-width: 0; overflow: auto; padding: 14px; font-size: 13px; line-height: 22px; background: var(--bg-canvas); }
+  .pty-panes.split { gap: 1px; background: var(--border-strong); }
+  .pty-panes.split .pty-terminal:focus-within { box-shadow: inset 0 0 0 1px var(--signal-remote); }
+  .pty-panes.split .pty-terminal::before { content: 'pts/' attr(data-pty); display: block; margin-bottom: 4px; color: var(--fg-secondary); font-size: 11px; }
+  @container drawer (min-width: 740px) {
+    .pty-panes.split { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
-  .pty-terminal { flex: 1; overflow: auto; padding: 8px 12px 12px; font-size: 12px; line-height: 20px; background: var(--bg-canvas); }
+  @container drawer (max-width: 370px) {
+    .pty-bar .mono { display: none; }
+    .ssh-summary { padding-inline: 10px; }
+    .ssh-target { column-gap: 5px; }
+    .ssh-view .btn-sm { padding-inline: 5px; }
+    #sshHostBtn { font-size: 13px; }
+  }
   .pty-line { white-space: pre-wrap; word-break: break-word; color: var(--fg-primary); }
   .pty-line.dim { color: var(--fg-secondary); }
   .pty-line.ok { color: var(--signal-safe-text); }
   .pty-line.warn { color: var(--signal-advisor-text); }
   .pty-line.err { color: var(--signal-danger-text); }
   .pty-line.info { color: var(--fg-secondary); }
-  .pty-prompt { display: flex; align-items: center; gap: 6px; min-height: 20px; font-size: 12px; }
-  .pty-prompt .ps1 { color: var(--fg-secondary); white-space: pre; flex-shrink: 0; }
-  .pty-input { flex: 1; background: transparent; border: none; color: var(--fg-primary); font-family: inherit; font-size: 12px; line-height: 20px; padding: 0; min-width: 20px; }
+  .pty-prompt { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 7px; margin-top: 5px; }
+  .pty-prompt .ps1 { color: var(--signal-remote-text); overflow-wrap: anywhere; }
+  .pty-prompt:has(:disabled) .ps1 { color: var(--fg-muted); }
+  .pty-input { flex: 1 1 130px; min-width: 0; padding: 0; font: inherit; height: 24px; background: transparent; border: none; color: var(--fg-primary); }
   .pty-input:disabled { color: var(--fg-muted); }
   .pty-body-scroll { flex: 1; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
   .lsp-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-subtle); background: var(--bg-panel); font-size: 11.5px; }
@@ -1165,7 +1241,6 @@
   .toast.info [data-ico] { color: var(--accent-text); }
   .toast.out { animation: toastOut .16s ease-in forwards; }
 
-  .rail-backdrop { display: none !important; }
   .mobile-nav { display: none; }
   .app-root.is-lite .mobile-nav { display: none !important; }
 
@@ -1223,11 +1298,33 @@
   .btn svg.ico { width: 13px; height: 13px; }
   .icon-btn.xs svg.ico { width: 12px; height: 12px; }
 
+  .composer-bottom .ghost-box { min-width: 0; }
+  .composer-bottom .ghost-select { min-width: 0; }
+  #modeSeg, #roleSelect { flex: none; }
+  @container stage (max-width: 590px) {
+    .stage-topbar, .thread-scroll, .composer-dock { --stage-gutter: 12px; }
+    #toggleDrawerLabel, .sandbox-egress { display: none; }
+  }
+  @container stage (max-width: 505px) {
+    .notice-strip.patch-notice { grid-template-columns: 1fr; }
+    .patch-notice .notice-actions { width: 100%; }
+    .patch-notice .notice-actions > :first-child { margin-right: auto; }
+  }
+  @container stage (max-width: 480px) {
+    .model-chip, .change-bar { display: none; }
+    .composer-bottom { gap: 3px; padding-inline: 6px; }
+    .composer-bottom .ctrl-group { gap: 2px; }
+    .composer-bottom .ghost-box { padding-inline: 0; }
+    .composer-bottom .ghost-box:first-of-type { flex: none; }
+    #roleSelect { flex-shrink: 1; }
+    .composer-top { padding-inline: 6px; gap: 3px; }
+    .composer-top > .ctrl-group:first-child { flex: 1; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+    .composer-top .host-pill, .composer-top .ghost-box { flex: none; }
+  }
   @media (max-width: 1280px) {
-    .demo-hint { display: none; }
     .thread-scroll { padding-top: 18px; padding-bottom: 8px; }
     .composer-dock { padding-top: 8px; padding-bottom: 12px; }
-    .launcher-view { padding: 14px 12px 16px; }
+    .launcher-view { padding: 18px 14px; }
   }
   @media (max-width: 1080px) {
     .settings-nav { width: 124px; }
@@ -1236,6 +1333,20 @@
   @media (max-width: 860px) {
     .lite-path, .demo-brand .demo-ver { display: none; }
     .suggest-grid { grid-template-columns: 1fr; }
+  }
+  .workbench.overlay-rail { position: relative; }
+  .overlay-rail .rail-backdrop:not([hidden]) { display: block; position: absolute; inset: 0; z-index: 55; background: var(--backdrop); }
+  .overlay-rail .left-rail:not(.collapsed) { position: absolute; left: 0; top: 0; bottom: 0; z-index: 65; width: min(280px, 84vw); min-width: 0; box-shadow: var(--shadow-overlay); border-right: 1px solid var(--border-strong); }
+  @container drawer (max-width: 550px) {
+    .files-split { flex-direction: column; }
+    .files-split > .resizer-v { display: none; }
+    .embedded-tree { width: 100% !important; max-height: min(30dvh, 200px); flex-shrink: 0; border-bottom: 1px solid var(--border-subtle); }
+    .editor-pane { min-width: 0; }
+    .editor-subbar { height: auto; min-height: 36px; flex-wrap: wrap; padding-block: 3px; }
+    .editor-left { flex-basis: 215px; }
+    .breadcrumb .crumb-dir { display: none; }
+    .breadcrumb .crumb-file { flex-shrink: 1; text-overflow: ellipsis; overflow: hidden; }
+    .banner-actions { max-width: 100%; }
   }
   @media (max-width: 760px) {
     body { --stage-gutter: 12px; }
@@ -1247,9 +1358,8 @@
     .composer-textarea { font-size: 16px !important; line-height: 22px; }
     .demo-bar { display: flex; align-items: center; gap: 4px; padding: 4px 6px; flex-wrap: nowrap; min-height: 44px; }
     .demo-left { display: flex; align-items: center; flex: 1; min-width: 0; gap: 4px; }
-    .demo-brand { flex-shrink: 0; }
-    .demo-brand > span[data-i18n], .demo-hint, .demo-ver { display: none; }
-    .demo-scenes { flex: 1; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 1px; }
+    .demo-brand { display: none; }
+    .demo-scenes { flex: 1; min-width: 0; }
     .demo-scenes::-webkit-scrollbar { display: none; }
     .demo-pill { padding: 4px 8px; font-size: 12px; }
     .demo-right { flex-shrink: 0; position: relative; gap: 0; flex-wrap: nowrap; }
@@ -1261,14 +1371,11 @@
     .mobile-nav { display: flex; height: 46px; flex-shrink: 0; background: var(--bg-panel); border-top: 1px solid var(--border-subtle); padding-bottom: env(safe-area-inset-bottom, 0); }
     .mobile-nav button { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; color: var(--fg-secondary); font-size: 11.5px; border-radius: 0; }
     .mobile-nav button.active { color: var(--accent-text); background: var(--accent-soft); font-weight: 600; }
-    .workbench { position: relative; }
     .workbench.mobile-agent .work-drawer, .workbench.mobile-agent #rightResizer { display: none !important; }
     .workbench.mobile-workspace .agent-stage { display: none !important; }
     .workbench.mobile-workspace .work-drawer { display: flex !important; width: 100% !important; min-width: 0 !important; flex: 1; }
     .workbench.mobile-workspace #rightResizer { display: none !important; }
     .resizer-v, .resizer-h { display: none !important; }
-    .rail-backdrop:not([hidden]) { display: block !important; position: absolute; inset: 0; z-index: 55; background: var(--backdrop); }
-    .left-rail:not(.collapsed) { position: absolute; left: 0; top: 0; bottom: 0; z-index: 65; width: min(280px, 84vw) !important; min-width: 0; box-shadow: var(--shadow-overlay); border-right: 1px solid var(--border-strong); }
     .stage-topbar { padding-left: var(--stage-gutter); padding-right: var(--stage-gutter); }
     .thread-scroll { padding: 14px var(--stage-gutter) 8px; }
     .composer-dock { padding: 8px var(--stage-gutter) 10px; }
@@ -1303,7 +1410,7 @@
     #roleSelect { max-width: 112px; }
     #projectSelect { max-width: 86px; }
     .composer-bottom { flex-wrap: nowrap; gap: 4px; padding: 4px 8px 7px; }
-    .composer-bottom > .ctrl-group:first-child { flex: 1 1 auto; flex-wrap: nowrap; gap: 4px; }
+    .composer-bottom > .ctrl-group:first-child { gap: 4px; }
     .composer-bottom > .ctrl-group:last-child { margin-left: auto; gap: 4px; }
     .sandbox-pill { height: 36px; padding: 0 5px; }
     .sandbox-egress { display: none; }
@@ -1312,21 +1419,11 @@
     .row-act.icon-only { width: 40px; height: 40px; }
     .diff-footer .left { display: none; }
     .diff-footer .right { width: 100%; justify-content: space-between; }
-    .ssh-topology-flow { grid-template-columns: 1fr; gap: 6px; }
-    .topo-link { flex-direction: row; justify-content: flex-start; min-width: 0; padding-left: 14px; gap: 8px; }
-    .topo-link .topo-line { width: 1px; height: 16px; flex-shrink: 0; }
-    .topo-link .topo-line::after { right: auto; left: -2.5px; top: auto; bottom: -1px; transform: rotate(135deg); }
-    .ssh-topology-meta { grid-template-columns: 1fr; gap: 8px; }
-    .topo-meta-item { padding: 0; border-left: none; flex-direction: row; justify-content: space-between; gap: 10px; }
     .settings-view { flex-direction: column; }
     .settings-nav { width: 100%; flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border-subtle); padding: 6px; flex-shrink: 0; }
     .settings-nav-btn { width: auto; white-space: nowrap; padding: 6px 9px; }
-    .files-split { flex-direction: column; }
-    .embedded-tree { width: 100% !important; max-height: 170px; flex-shrink: 0; border-bottom: 1px solid var(--border-subtle); }
-    .tree-scroll { max-height: 125px; }
-    .editor-pane { min-width: 0; }
-    .editor-subbar { height: 44px; padding: 0 6px; }
-    .breadcrumb .crumb-dir { display: none; }
+    .embedded-tree { max-height: 170px; }
+    .editor-subbar { min-height: 44px; padding-inline: 6px; }
     .tree-toggle-btn { width: auto !important; padding: 0 8px !important; gap: 5px; }
     .tree-toggle-label { display: inline; }
     #toggleDrawerBtn { display: none; }
@@ -1340,8 +1437,15 @@
     .sftp-pane.local { width: 100% !important; max-height: 150px; }
     .sftp-pane.remote { min-height: 150px; }
     .sftp-queue { height: auto !important; max-height: 190px; }
-    .ssh-hosts-panel { flex: 0 0 auto; max-height: 46%; min-height: 120px; }
-    .pty-section { height: auto !important; flex: 1; min-height: 180px; }
+    .ssh-view .btn-sm, .pty-bar button, .pty-tab > button:first-child, #sshHostBtn { min-height: 40px; }
+    .ssh-summary { padding-block: 4px; }
+    .ssh-endpoint { margin-block: 0; }
+    .pty-terminal { padding: 10px; }
+    .pty-input { height: 36px; }
+    .ssh-view .pty-bar { gap: 0; }
+    .ssh-view .pty-bar button { padding-inline: 7px; }
+    .ssh-view .pty-body-scroll { padding: 8px; }
+    .with-details .pty-section { flex-basis: 50% !important; }
     .lite-topbar { height: auto; min-height: 42px; padding: 6px 10px; flex-wrap: wrap; gap: 6px; }
     .lite-title-group { flex: 1 1 100%; min-width: 0; }
     .lite-actions { width: 100%; flex-wrap: wrap; justify-content: space-between; }
@@ -1368,9 +1472,12 @@
   @media (max-width: 420px) {
     .status-group .mem-extra { display: none; }
     .host-pill .host-state-link { font-size: 11px; }
+    .sandbox-core > span:last-child { display: none; }
+    .sandbox-pill { min-width: 32px; justify-content: center; }
+    .statusbar:has(.demo-restore:not([hidden])) #statusRight { display: none; }
   }
   @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+    *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; scroll-behavior: auto !important; }
   }
 </style>
 </head>
@@ -1380,15 +1487,14 @@
   <div class="demo-bar" id="demoBar">
     <div class="demo-left">
       <div class="demo-brand">
-        <span class="brand-mark brand-mark-sm">H</span>
-        <span data-i18n="demoTitle">Harnix UI 原型</span>
+        <span data-i18n="demoTitle">交互原型</span>
         <span class="demo-ver">v3</span>
       </div>
-      <div class="demo-scenes" id="sceneTabs" role="tablist" aria-label="Prototype scenes"></div>
+      <div class="demo-scenes" id="sceneTabs" onkeydown="onSceneKey(event)" role="tablist" aria-label="Prototype scenes"></div>
     </div>
     <div class="demo-right" id="demoRight">
-      <span class="demo-hint" data-i18n="demoHint">场景与控件均可交互 · 数据结构与状态联动</span>
       <div class="demo-actions" id="demoActions">
+        <button class="demo-btn" id="sshDropBtn" hidden onclick="simulateDropSsh()" data-i18n="sshDrop">模拟断线</button>
         <button class="demo-btn" id="resetBtn" onclick="resetPrototype()" data-i18n="reset">重置</button>
         <button class="demo-btn" id="themeBtn" onclick="toggleTheme()"></button>
         <button class="demo-btn" id="langBtn" onclick="toggleLang()"></button>
@@ -1397,7 +1503,6 @@
       <button class="demo-btn demo-more-btn" id="demoMoreBtn" type="button" onclick="toggleDemoMenu(event)" aria-label="More prototype controls" aria-expanded="false">···</button>
     </div>
   </div>
-  <button class="demo-restore" id="demoRestore" hidden onclick="showDemoBar()" data-i18n="showBar">显示原型控制条</button>
 
   <!-- 主工作区（完整模式） -->
   <div class="workbench" id="workbench">
@@ -1406,7 +1511,7 @@
     <aside class="left-rail" id="leftRail" aria-label="Navigation" data-i18n-aria="ariaNavigation">
       <div class="rail-top">
         <div class="brand">
-          <span class="brand-mark">H</span>
+          <span class="brand-mark" aria-hidden="true"></span>
           <span>Harnix</span>
         </div>
         <button class="icon-btn" id="btnHideLeft" onclick="toggleLeftRail()" type="button" data-i18n-title="collapseRail" data-i18n-aria="collapseRail"><span data-ico="panel"></span></button>
@@ -1417,7 +1522,7 @@
           <span class="nav-label"><span data-ico="home"></span><span data-i18n="navHome">工作台</span></span>
         </button>
         <button class="nav-btn" id="navSearch" onclick="openPalette()" type="button">
-          <span class="nav-label"><span data-ico="search"></span><span data-i18n="navSearch">搜索会话与文件</span></span>
+          <span class="nav-label"><span data-ico="search"></span><span data-i18n="navSearch">命令面板</span></span>
           <span class="kbd" data-kbd="modK"></span>
         </button>
         <button class="nav-btn" id="navNew" onclick="newSession()" type="button">
@@ -1429,8 +1534,7 @@
         <span class="search-ico" data-ico="search"></span>
         <input class="filter-input" id="sessionFilter" type="text" autocomplete="off" spellcheck="false" oninput="onSessionFilter(this.value)" data-i18n-placeholder="sessionFilter" data-i18n-aria="sessionFilter" />
       </div>
-      <div class="rail-section-label" id="sessionsLabel"></div>
-      <div class="session-scroll" id="sessionList" role="list"></div>
+      <div class="session-scroll" id="sessionList" role="group" aria-label="Sessions" data-i18n-aria="ariaSessions"></div>
 
       <div class="rail-footer">
         <button class="nav-btn" id="navSettings" onclick="openRightTab('settings')" type="button">
@@ -1563,6 +1667,7 @@
   <footer class="statusbar" id="statusbar">
     <div class="status-group" id="statusLeft"></div>
     <div class="status-group mono" id="statusRight"></div>
+    <button class="demo-restore" id="demoRestore" hidden onclick="showDemoBar()" data-i18n="showBar">显示原型控制条</button>
   </footer>
 </div>
 
@@ -1596,7 +1701,10 @@
     home: '<svg class="ico" viewBox="0 0 16 16"><path d="M2.5 7.5 8 2.5l5.5 5v5.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/></svg>',
     search: '<svg class="ico" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><line x1="10.5" y1="10.5" x2="14" y2="14"/></svg>',
     plus: '<svg class="ico" viewBox="0 0 16 16"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>',
-    settings: '<svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>',
+    splitPane: '<svg class="ico" viewBox="0 0 16 16"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M8 2v12"/></svg>',
+    expandPane: '<svg class="ico" viewBox="0 0 16 16"><path d="M2 6V2h4m4 0h4v4m0 4v4h-4m-4 0H2v-4"/></svg>',
+    restorePane: '<svg class="ico" viewBox="0 0 16 16"><path d="M6 2v4H2m12 0h-4V2m0 12v-4h4M2 10h4v4"/></svg>',
+    settings: '<svg class="ico" viewBox="0 0 16 16"><path d="M6.7 1.4h2.6l.5 1.7 1.5.9 1.7-.4 1.3 2.2L13 7.2v1.6l1.3 1.4-1.3 2.2-1.7-.4-1.5.9-.5 1.7H6.7l-.5-1.7-1.5-.9-1.7.4-1.3-2.2L3 8.8V7.2L1.7 5.8 3 3.6l1.7.4 1.5-.9z"/><circle cx="8" cy="8" r="2.2"/></svg>',
     folder: '<svg class="ico" viewBox="0 0 16 16"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>',
     folderOpen: '<svg class="ico" viewBox="0 0 16 16"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H12a1 1 0 0 1 1 1V7"/><path d="M2 7h12.2a.8.8 0 0 1 .78.98l-1.1 4.6a1 1 0 0 1-.98.77H3.1a1 1 0 0 1-.98-.78L1.1 7.8A.8.8 0 0 1 2 7z"/></svg>',
     file: '<svg class="ico" viewBox="0 0 16 16"><path d="M4 2h5.5L13 5.5V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/><path d="M9.5 2v3.5H13"/></svg>',
@@ -1647,16 +1755,16 @@
   /* ═══════════ i18n helpers ═══════════ */
   const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
   const I18N = {
-    demoTitle: ['Harnix UI 原型', 'Harnix UI Prototype'],
-    demoHint: ['场景与控件均可交互 · 数据结构与状态联动', 'Interactive scenes & controls · state-linked mock'],
+    sshDrop: ['模拟断线', 'Simulate drop'],
+    demoTitle: ['交互原型', 'Prototype'],
     reset: ['重置', 'Reset'],
     hide: ['隐藏控制条', 'Hide bar'],
     showBar: ['显示原型控制条', 'Show prototype bar'],
     navHome: ['工作台', 'Workspace'],
-    navSearch: ['搜索会话与文件', 'Search'],
+    navSearch: ['命令面板', 'Command palette'],
     navNew: ['新建会话', 'New session'],
     navSettings: ['设置', 'Settings'],
-    sessionFilter: ['搜索会话（标题 / 项目）', 'Search sessions (title / project)'],
+    sessionFilter: ['筛选会话或项目', 'Filter sessions or projects'],
     collapseRail: ['收起侧栏', 'Collapse sidebar'],
     expandRail: ['展开侧栏', 'Expand sidebar'],
     leftResizer: ['拖拽调节左侧栏宽度，双击复位', 'Drag to resize sidebar; double-click to reset'],
@@ -1670,6 +1778,7 @@
     mnavAgent: ['Agent', 'Agent'],
     mnavWorkspace: ['文件 / Diff', 'Files / Diff'],
     mnavSsh: ['SSH 终端', 'SSH terminal'],
+    ariaSessions: ['会话', 'Sessions'],
     ariaNavigation: ['导航与会话', 'Navigation & sessions'],
     ariaNavPrimary: ['主导航', 'Primary navigation'],
     ariaAgent: ['Agent 主舞台', 'Agent workspace'],
@@ -1720,11 +1829,11 @@
   ];
   const PROJECTS = ['harnix', 'infra-sandbox'];
   const HOST_OPTIONS = [
-    { key: 'ssh-gpu', label: 'ssh:gpu-dev-01', short: 'gpu-dev-01', user: 'xdo', path: '~/harnix' },
+    { key: 'ssh-gpu', label: 'ssh:gpu-dev-01', short: 'gpu-dev-01', user: 'xdo', address: '192.0.2.10', port: 22, jump: '', fingerprint: 'SHA256:9f3a…c21e', latency: 310, streams: 3 },
     { key: 'local', label: null, shortZh: '本机', shortEn: 'Local', user: 'local', path: '~/ws/harnix' },
-    { key: 'ssh-jump', label: 'ssh:prod-bastion', short: 'prod-bastion', user: 'xdo', path: '/srv/harnix' }
+    { key: 'ssh-jump', label: 'ssh:prod-bastion', short: 'prod-bastion', user: 'xdo', address: '198.51.100.7', port: 22, jump: 'gpu-dev-02', fingerprint: 'SHA256:fb64…02da', latency: 86, streams: 2 }
   ];
-  function hostOpt(key) { return HOST_OPTIONS.find(h => h.key === key) || HOST_OPTIONS[0]; }
+  function hostOpt(key) { return state.hosts.find(h => h.key === key) || state.hosts[0]; }
   function hostLabel(key) {
     const h = hostOpt(key);
     return h.label || t('本机', 'Local');
@@ -2034,8 +2143,8 @@ cargo test --workspace --all-features</pre>
       {
         role: 'user',
         text: {
-          zh: '补齐 `0600` UDS 双向握手和版本协商；顺便检查 `.git/hooks/pre-push` 有没有覆盖 `fmt` / `clippy -D warnings`。',
-          en: 'Finish the `0600` UDS handshake and version negotiation; also check whether `.git/hooks/pre-push` covers `fmt` / `clippy -D warnings`.'
+          zh: '补齐 `0600` UDS 双向握手和版本协商，再检查 `pre-push` 是否运行了 `fmt` 和 `clippy -D warnings`。',
+          en: 'Finish the `0600` UDS handshake and version negotiation. Check that `pre-push` runs `fmt` and `clippy -D warnings`.'
         }
       },
       {
@@ -2045,13 +2154,13 @@ cargo test --workspace --all-features</pre>
           en: 'Locate handshake and hook → verify version negotiation → run workspace tests in sandbox → generate a two-file patch'
         },
         text: {
-          zh: '已核对 `protocol.rs` 与 `pre-push` 钩子，发现两处问题：\n\n- `negotiate` 只校验 `version >= 1`，未返回最低版本与帧上限。\n- `pre-push` 只有 `cargo test`，漏了 `fmt --check` 与 `clippy -D warnings`。\n\n已在沙箱内完成验证并生成 **2 个文件的补丁**，等待你批准后落地。',
-          en: 'Checked `protocol.rs` and the `pre-push` hook; two gaps found:\n\n- `negotiate` only asserts `version >= 1` and never returns the minimum version or frame limit.\n- `pre-push` only runs `cargo test`; it misses `fmt --check` and `clippy -D warnings`.\n\nVerified in the sandbox and generated a **2-file patch** awaiting your approval.'
+          zh: '已生成补丁，沙箱测试通过。\n\n- `negotiate` 现在会检查最低版本，并返回协商版本和帧上限。\n- `pre-push` 增加了 `fmt --check` 和 `clippy -D warnings`。',
+          en: 'The patch passed its sandbox tests.\n\n- `negotiate` checks the minimum version and returns the negotiated version and frame limit.\n- `pre-push` now runs `fmt --check` and `clippy -D warnings`.'
         },
         tools: [
           { icon: 'search', label: { zh: '读取 5 个文件', en: 'Read 5 files' }, action: 'files' },
           { icon: 'terminal', label: { zh: 'cargo test · bwrap · 42ms ✓', en: 'cargo test · bwrap · 42ms ✓' }, action: 'sshAudit' },
-          { icon: 'diff', label: { zh: '生成补丁 2 个文件', en: 'Generated patch · 2 files' }, action: 'approval' }
+          { icon: 'diff', label: { zh: '改动 2 个文件', en: '2 files changed' }, action: 'approval' }
         ],
         patch: true
       }
@@ -2065,14 +2174,6 @@ cargo test --workspace --all-features</pre>
       { id: 's3', project: 'harnix', title: { zh: '日语 IME 组合串光标定位', en: 'Japanese IME preedit caret' }, hostKey: 'local', time: { zh: '昨天', en: 'yesterday' }, writable: true, messages: [] },
       { id: 's4', project: 'infra-sandbox', title: { zh: '评审 bwrap 挂载与 denyRead 清单', en: 'Review bwrap mounts & denyRead' }, hostKey: 'ssh-gpu', time: { zh: '昨天', en: 'yesterday' }, writable: false, messages: [] },
       { id: 's5', project: 'infra-sandbox', title: { zh: 'MCP filesystem 信任指纹复核', en: 'MCP filesystem trust fingerprint' }, hostKey: 'ssh-jump', time: { zh: '12-16', en: '12-16' }, writable: true, messages: [] }
-    ];
-  }
-
-  function initialTerminalLines() {
-    return [
-      { text: '[harnixd] attached /dev/pts/1 (pid=8607) · 断线重连零丢失', cls: 'info' },
-      { text: 'xdo@gpu-dev-01:~/harnix$ cargo test --workspace --all-features', cls: '' },
-      { text: 'test result: ok. 6 passed; 0 failed; finished in 0.04s', cls: 'ok' }
     ];
   }
 
@@ -2116,7 +2217,7 @@ cargo test --workspace --all-features</pre>
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify({
         theme: state.theme, lang: state.lang, leftWidth: state.leftWidth, drawerWidthPx: state.drawerWidthPx,
-        drawerWide: state.drawerWide, treeWidth: state.treeWidth, treeOpen: state.treeOpen, ptyHeight: state.ptyHeight,
+        drawerWide: state.drawerWide, treeWidth: state.treeWidth, treeOpen: state.treeOpen, ptyRatio: state.ptyRatio,
         sftpLocalWidthPct: state.sftpLocalWidthPct, sftpQueueHeight: state.sftpQueueHeight
       }));
     } catch (e) { /* file:// 或隐私模式下忽略 */ }
@@ -2130,13 +2231,14 @@ cargo test --workspace --all-features</pre>
       theme: prefs.theme === 'light' ? 'light' : 'dark',
       lang: prefs.lang === 'en' ? 'en' : 'zh',
       leftOpen: true,
+      overlayOpen: false,
       leftWidth: num(prefs.leftWidth, 220, 170, 340),
       drawerOpen: true,
       drawerWidthPx: typeof prefs.drawerWidthPx === 'number' ? prefs.drawerWidthPx : null,
       drawerWide: !!prefs.drawerWide,
       treeWidth: num(prefs.treeWidth, 210, 150, 340),
       treeOpen: prefs.treeOpen !== false,
-      ptyHeight: num(prefs.ptyHeight, 195, 110, 360),
+      ptyRatio: num(prefs.ptyRatio, 0.6, 0.35, 0.8),
       sftpLocalWidthPct: num(prefs.sftpLocalWidthPct, 50, 25, 70),
       sftpQueueHeight: num(prefs.sftpQueueHeight, 136, 110, 340),
       activeDrawerTab: 'launcher',
@@ -2161,10 +2263,13 @@ cargo test --workspace --all-features</pre>
       role: 'implementer',
       roleModels: Object.fromEntries(ROLES.map(r => [r, ROLE_META[r].defaultModel])),
       ignoreSameModelWarning: false,
-      sshConnected: true,
-      sshRemaining: 0,
+      hosts: HOST_OPTIONS.map(h => ({ ...h })),
+      sshSpaces: new Map(),
+      nextPty: 1,
+      sshDetails: false,
+      ptyMax: false,
+      get sshConnected() { return this.host === 'local' || sshSpace().connected; },
       sshSubTab: 'pty',
-      terminalLines: initialTerminalLines(),
       sftpMode: 'harnixd',
       sftpLocalOpen: true,
       sftpLocalFilter: '',
@@ -2172,8 +2277,9 @@ cargo test --workspace --all-features</pre>
       noticeStamp: false,
       badgeTick: false,
       flashDiff: null,
-      sftpQueue: [
-        { id: 1, dir: 'up', name: 'target-bundle.tar.zst', size: '18.4 MiB', pct: 64, status: 'running', sha: '' },
+      get sftpQueue() { return sshSpace().transfers; },
+      sampleTransfers: [
+        { id: 1, dir: 'up', name: 'target-bundle.tar.zst', size: '18.4 MiB', pct: 64, status: 'paused', sha: '' },
         { id: 2, dir: 'down', name: 'crates/harnix-core/src/lib.rs', size: '14.2 KiB', pct: 100, status: 'done', sha: 'sha256:9d4a…e2' }
       ],
       approvalState: 'pending',
@@ -2216,8 +2322,6 @@ cargo test --workspace --all-features</pre>
       lastFocusBeforePalette: null,
       demoBarHidden: false,
       timers: [],
-      sshTimer: null,
-      transferTimer: null
     };
     return st;
   }
@@ -2267,17 +2371,45 @@ cargo test --workspace --all-features</pre>
 
   function renderDemoBar() {
     const tabs = document.getElementById('sceneTabs');
+    const restoreFocus = tabs.contains(document.activeElement);
+    tabs.setAttribute('aria-label', t('原型场景', 'Prototype scenes'));
     tabs.innerHTML = SCENES.map(s => `
       <button class="demo-pill ${state.scene === s.id ? 'active' : ''}" type="button" role="tab" aria-selected="${state.scene === s.id}"
-        data-scene="${s.id}" onclick="setScene('${s.id}')" title="${esc(t(s.titleZh, s.titleEn))}">${esc(t(s.zh, s.en))}</button>
+        tabindex="${state.scene === s.id ? 0 : -1}" data-scene="${s.id}" onclick="setScene('${s.id}')" title="${esc(t(s.titleZh, s.titleEn))}">${esc(t(s.zh, s.en))}</button>
     `).join('');
     document.getElementById('themeBtn').innerHTML = ico(state.theme === 'dark' ? 'sun' : 'moon') + '<span>' + (state.theme === 'dark' ? t('切亮色', 'Light') : t('切暗色', 'Dark')) + '</span>';
     document.getElementById('langBtn').textContent = state.lang === 'zh' ? 'EN' : '中文';
-    document.getElementById('demoBar').classList.toggle('hidden', state.demoBarHidden);
+    document.getElementById('demoBar').hidden = state.demoBarHidden;
+    const active = tabs.querySelector('[aria-selected="true"]');
+    if (restoreFocus) active?.focus({ preventScroll: true });
+    active?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     document.getElementById('demoRestore').hidden = !state.demoBarHidden;
   }
-  function hideDemoBar() { state.demoBarHidden = true; document.getElementById('demoBar').classList.add('hidden'); document.getElementById('demoRestore').hidden = false; }
-  function showDemoBar() { state.demoBarHidden = false; document.getElementById('demoBar').classList.remove('hidden'); document.getElementById('demoRestore').hidden = true; }
+  function onSceneKey(event) {
+    const index = SCENES.findIndex(scene => scene.id === state.scene);
+    const count = SCENES.length;
+    let next;
+    switch (event.key) {
+      case 'ArrowRight': next = (index + 1) % count; break;
+      case 'ArrowLeft': next = (index + count - 1) % count; break;
+      case 'Home': next = 0; break;
+      case 'End': next = count - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    if (next !== index) setScene(SCENES[next].id);
+  }
+  function hideDemoBar() {
+    state.demoBarHidden = true;
+    closeDemoMenu();
+    renderDemoBar();
+    document.getElementById('demoRestore').focus();
+  }
+  function showDemoBar() {
+    state.demoBarHidden = false;
+    renderDemoBar();
+    document.querySelector('#sceneTabs [aria-selected="true"]')?.focus();
+  }
   function toggleDemoMenu(ev) {
     if (ev) ev.stopPropagation();
     const right = document.getElementById('demoRight');
@@ -2307,7 +2439,7 @@ cargo test --workspace --all-features</pre>
     setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 200); }, 2900);
   }
   function openModal(html) {
-    state.lastFocusBeforeModal = document.activeElement;
+    if (!document.getElementById('modalBackdrop').classList.contains('open')) state.lastFocusBeforeModal = document.activeElement;
     const card = document.getElementById('modalCard');
     card.innerHTML = html;
     const title = card.querySelector('.modal-title');
@@ -2362,6 +2494,10 @@ cargo test --workspace --all-features</pre>
 
   /* ═══════════ Layout / resizers ═══════════ */
   function isMobile() { return window.innerWidth <= 760; }
+  function railOverlays() {
+    return window.innerWidth < 1060 || (state.drawerOpen && state.drawerWide);
+  }
+  function railVisible() { return railOverlays() ? state.overlayOpen : state.leftOpen; }
   function applyLayout() {
     const isLite = state.scene === 'lite';
     const mobile = isMobile();
@@ -2374,19 +2510,21 @@ cargo test --workspace --all-features</pre>
     wb.classList.toggle('mobile-workspace', mobile && state.mobileView !== 'agent');
     const rail = document.getElementById('leftRail');
     const leftRes = document.getElementById('leftResizer');
-    const showRail = !isLite && state.leftOpen;
+    const overlayRail = railOverlays();
+    wb.classList.toggle('overlay-rail', overlayRail);
+    const showRail = !isLite && railVisible();
     rail.classList.toggle('collapsed', !showRail);
-    rail.style.width = mobile ? '' : state.leftWidth + 'px';
-    leftRes.classList.toggle('hidden', !showRail || mobile);
+    rail.style.width = overlayRail ? '' : state.leftWidth + 'px';
+    leftRes.classList.toggle('hidden', !showRail || overlayRail);
     const backdrop = document.getElementById('railBackdrop');
-    if (backdrop) backdrop.hidden = !(mobile && !isLite && showRail);
+    if (backdrop) backdrop.hidden = !overlayRail || !showRail;
     const mobileNav = document.getElementById('mobileNav');
     if (mobileNav) mobileNav.hidden = isLite || !mobile;
     const drawer = document.getElementById('workDrawer');
     const rightRes = document.getElementById('rightResizer');
     const stage = document.getElementById('agentStage');
     if (mobile) {
-      document.getElementById('showLeftBtn').hidden = isLite || state.mobileView !== 'agent' || state.leftOpen;
+      document.getElementById('showLeftBtn').hidden = isLite || state.mobileView !== 'agent' || showRail;
       drawer.classList.remove('collapsed');
       rightRes.classList.add('hidden');
       drawer.style.width = '';
@@ -2397,15 +2535,12 @@ cargo test --workspace --all-features</pre>
       drawer.classList.toggle('collapsed', !showDrawer);
       rightRes.classList.toggle('hidden', !showDrawer || isLite);
       if (!isLite) {
-        if (state.drawerWidthPx) {
-          drawer.style.width = state.drawerWidthPx + 'px';
-          drawer.style.minWidth = '320px';
-        } else {
-          drawer.style.width = state.drawerWide ? '66%' : '40%';
-          drawer.style.minWidth = '';
-        }
+        // 给对话区和分隔线留出空间。窗口变宽后恢复用户拖出的宽度。
+        const railWidth = showRail && !overlayRail ? state.leftWidth + 1 : 0;
+        const requested = state.drawerWidthPx || wb.clientWidth * (state.drawerWide ? 0.66 : 0.4);
+        drawer.style.width = clamp(requested, 320, wb.clientWidth - railWidth - 361) + 'px';
       }
-      document.getElementById('showLeftBtn').hidden = isLite || state.leftOpen;
+      document.getElementById('showLeftBtn').hidden = isLite || showRail;
       if (stage) stage.style.display = isLite ? 'none' : '';
     }
     renderMobileNav();
@@ -2424,18 +2559,18 @@ cargo test --workspace --all-features</pre>
     if (!isMobile()) return;
     closeBudgetPopover();
     closeCompletion();
-    state.leftOpen = false;
+    state.overlayOpen = false;
     if (view === 'ssh') {
       state.mobileView = 'ssh';
       state.drawerOpen = true;
       if (!state.openTabs.includes('ssh')) state.openTabs.push('ssh');
       state.activeDrawerTab = 'ssh';
-      state.sshSubTab = state.sshSubTab || 'pty';
+      state.sshSubTab = 'pty';
     } else if (view === 'workspace') {
       state.mobileView = 'workspace';
       state.drawerOpen = true;
-      if (!state.openTabs.length) state.openTabs = ['files'];
       if (state.activeDrawerTab === 'ssh' || state.activeDrawerTab === 'launcher') state.activeDrawerTab = 'files';
+      if (!state.openTabs.includes(state.activeDrawerTab)) state.openTabs.push(state.activeDrawerTab);
     } else {
       state.mobileView = 'agent';
     }
@@ -2446,7 +2581,6 @@ cargo test --workspace --all-features</pre>
     renderDrawer();
     renderStatusbar();
   }
-  function closeMobileRail() { if (isMobile()) state.leftOpen = false; }
   function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
 
   function startResize(kind, ev) {
@@ -2468,32 +2602,29 @@ cargo test --workspace --all-features</pre>
     const initLeft = leftEl ? leftEl.getBoundingClientRect().width : state.leftWidth;
     const initDrawer = drawerEl ? drawerEl.getBoundingClientRect().width : Math.round(wbWidth * 0.48);
     const initTree = treeEl ? treeEl.getBoundingClientRect().width : state.treeWidth;
-    const initPty = ptyEl ? ptyEl.getBoundingClientRect().height : state.ptyHeight;
+    const initPty = ptyEl?.clientHeight || 0;
     const initSftpPct = state.sftpLocalWidthPct;
     const initSftpQueue = sftpQueueEl ? sftpQueueEl.getBoundingClientRect().height : state.sftpQueueHeight;
 
     function onMove(e) {
       const dx = e.clientX - startX, dy = e.clientY - startY;
       if (kind === 'left' && leftEl) {
-        const maxLeft = Math.min(340, wbWidth - (state.drawerOpen ? initDrawer : 0) - 300);
+        const maxLeft = Math.min(340, wbWidth - (state.drawerOpen ? initDrawer : 0) - 362);
         const next = clamp(Math.round(initLeft + dx), 170, Math.max(170, maxLeft));
         state.leftWidth = next;
         leftEl.style.width = next + 'px';
       } else if (kind === 'right' && drawerEl) {
-        const maxDrawer = Math.min(Math.round(wbWidth * 0.72), wbWidth - (state.leftOpen ? initLeft : 0) - 300);
+        const maxDrawer = Math.min(Math.round(wbWidth * 0.72), wbWidth - (window.innerWidth >= 1060 && state.leftOpen ? state.leftWidth : 0) - 362);
         const next = clamp(Math.round(initDrawer - dx), 320, Math.max(320, maxDrawer));
         state.drawerWidthPx = next;
         state.drawerWide = false;
-        drawerEl.style.width = next + 'px';
-        drawerEl.style.minWidth = '320px';
+        applyLayout();
       } else if (kind === 'tree' && treeEl) {
         const next = clamp(Math.round(initTree + dx), 150, 340);
         state.treeWidth = next;
         treeEl.style.width = next + 'px';
       } else if (kind === 'pty' && ptyEl) {
-        const next = clamp(Math.round(initPty - dy), 110, 360);
-        state.ptyHeight = next;
-        ptyEl.style.height = next + 'px';
+        resizePty(ptyEl, initPty - dy);
       } else if (kind === 'sftp-h' && sftpSplit && sftpLocalEl) {
         const total = sftpSplit.clientWidth || 500;
         const pct = clamp(initSftpPct + (dx / total) * 100, 25, 70);
@@ -2518,11 +2649,15 @@ cargo test --workspace --all-features</pre>
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
   }
+  function resizePty(el, height) {
+    state.ptyRatio = clamp(height / el.parentElement.clientHeight, 0.35, 0.8);
+    el.style.flexBasis = state.ptyRatio * 100 + '%';
+  }
   function resetResize(kind) {
     if (kind === 'left') { state.leftWidth = 220; applyLayout(); }
     else if (kind === 'right') { state.drawerWidthPx = null; state.drawerWide = false; applyLayout(); }
     else if (kind === 'tree') { state.treeWidth = 210; renderDrawer(); }
-    else if (kind === 'pty') { state.ptyHeight = 195; renderDrawer(); }
+    else if (kind === 'pty') { state.ptyRatio = 0.6; renderDrawer(); }
     else if (kind === 'sftp-h') { state.sftpLocalWidthPct = 50; renderDrawer(); }
     else if (kind === 'sftp-v') { state.sftpQueueHeight = 136; renderDrawer(); }
     savePrefs();
@@ -2541,7 +2676,11 @@ cargo test --workspace --all-features</pre>
       if (ev.key === 'ArrowLeft') state.drawerWidthPx = clamp(Math.round(cur + step), 320, Math.round(document.getElementById('workbench').clientWidth * 0.72));
       else if (ev.key === 'ArrowRight') state.drawerWidthPx = clamp(Math.round(cur - step), 320, Math.round(document.getElementById('workbench').clientWidth * 0.72));
       else handled = false;
-      if (handled) { state.drawerWide = false; applyLayout(); }
+      if (handled) {
+        state.drawerWide = false;
+        applyLayout();
+        if (state.activeDrawerTab === 'diff') renderDrawerKeepScroll();
+      }
     } else if (kind === 'tree') {
       if (ev.key === 'ArrowLeft') state.treeWidth = clamp(state.treeWidth - step, 150, 340);
       else if (ev.key === 'ArrowRight') state.treeWidth = clamp(state.treeWidth + step, 150, 340);
@@ -2549,11 +2688,10 @@ cargo test --workspace --all-features</pre>
       const el = document.getElementById('embeddedTree');
       if (handled && el) el.style.width = state.treeWidth + 'px';
     } else if (kind === 'pty') {
-      if (ev.key === 'ArrowUp') state.ptyHeight = clamp(state.ptyHeight + step, 110, 360);
-      else if (ev.key === 'ArrowDown') state.ptyHeight = clamp(state.ptyHeight - step, 110, 360);
-      else handled = false;
       const el = document.getElementById('ptySection');
-      if (handled && el) el.style.height = state.ptyHeight + 'px';
+      if (ev.key === 'ArrowUp') resizePty(el, el.clientHeight + step);
+      else if (ev.key === 'ArrowDown') resizePty(el, el.clientHeight - step);
+      else handled = false;
     } else if (kind === 'sftp-h') {
       if (ev.key === 'ArrowLeft') state.sftpLocalWidthPct = clamp(state.sftpLocalWidthPct - 2, 25, 70);
       else if (ev.key === 'ArrowRight') state.sftpLocalWidthPct = clamp(state.sftpLocalWidthPct + 2, 25, 70);
@@ -2578,7 +2716,7 @@ cargo test --workspace --all-features</pre>
     closeCompletion();
     state.scene = scene;
     state.budgetPopoverOpen = false;
-    state.leftOpen = true;
+    state.overlayOpen = false;
     state.drawerOpen = true;
     if (scene === 'lite') {
       state.liteView = 'preview';
@@ -2587,11 +2725,11 @@ cargo test --workspace --all-features</pre>
       renderAll();
       return;
     }
+    if (scene === 'approval' && !sessionHasPatch()) selectSession('s1');
     if (scene === 'home') {
       state.openTabs = ['launcher', 'files', 'diff', 'ssh']; state.activeDrawerTab = 'launcher';
     } else if (scene === 'approval') {
       state.openTabs = ['diff', 'files', 'ssh']; state.activeDrawerTab = 'diff';
-      state.diffSelected = Object.fromEntries(DIFF_FILES.map(f => [f.id, (state.fileDecisions[f.id] || 'pending') === 'pending']));
     } else if (scene === 'files') {
       state.openTabs = ['files', 'diff', 'ssh']; state.activeDrawerTab = 'files'; state.activeFile = 'protocol.rs'; state.treeOpen = !isMobile();
     } else if (scene === 'search') {
@@ -2613,8 +2751,6 @@ cargo test --workspace --all-features</pre>
       }
     }
     if (isMobile()) {
-      state.leftOpen = false;
-      state.drawerOpen = true;
       state.mobileView = scene === 'home' ? 'agent' : (scene === 'ssh' ? 'ssh' : 'workspace');
     }
     applyLayout();
@@ -2626,7 +2762,7 @@ cargo test --workspace --all-features</pre>
     else if (state.scene !== 'home') setScene('home');
     else openRightTab('launcher');
     if (isMobile()) {
-      state.leftOpen = false;
+      state.overlayOpen = false;
       state.mobileView = 'agent';
       applyLayout();
       renderMobileNav();
@@ -2639,8 +2775,8 @@ cargo test --workspace --all-features</pre>
     if (!state.openTabs.includes(tab)) state.openTabs.push(tab);
     state.activeDrawerTab = tab;
     state.drawerOpen = true;
+    state.overlayOpen = false;
     if (isMobile()) {
-      state.leftOpen = false;
       state.mobileView = tab === 'ssh' ? 'ssh' : 'workspace';
     }
     closeBudgetPopover();
@@ -2665,7 +2801,15 @@ cargo test --workspace --all-features</pre>
     renderLeftRail();
     renderStageChrome();
   }
-  function toggleLeftRail() { state.leftOpen = !state.leftOpen; applyLayout(); renderLeftRail(); renderStageChrome(); }
+  function toggleLeftRail() {
+    if (railOverlays()) state.overlayOpen = !state.overlayOpen;
+    else state.leftOpen = !state.leftOpen;
+    applyLayout();
+    renderLeftRail();
+    renderStageChrome();
+    if (state.activeDrawerTab === 'diff' && state.drawerOpen) renderDrawerKeepScroll();
+    ensureActiveTabVisible();
+  }
   function toggleDrawer() {
     if (isMobile()) {
       if (state.mobileView === 'agent') {
@@ -2676,7 +2820,7 @@ cargo test --workspace --all-features</pre>
       } else {
         state.mobileView = 'agent';
       }
-      state.leftOpen = false;
+      state.overlayOpen = false;
       applyLayout(); renderLeftRail(); renderStageChrome(); renderTabs(); renderDrawer();
       return;
     }
@@ -2685,10 +2829,16 @@ cargo test --workspace --all-features</pre>
     applyLayout();
     renderStageChrome();
     renderLeftRail();
-    if (state.drawerOpen) { renderTabs(); renderDrawer(); }
+    if (state.drawerOpen) renderTabs();
+    renderDrawer();
   }
   function toggleDrawerWidth() {
-    state.drawerWide = !state.drawerWide; state.drawerWidthPx = null; applyLayout(); savePrefs();
+    state.overlayOpen = false;
+    state.drawerWide = !state.drawerWide;
+    state.drawerWidthPx = null;
+    applyLayout();
+    ensureActiveTabVisible();
+    savePrefs();
     if (state.drawerOpen && state.activeDrawerTab === 'diff' && state.scene !== 'lite') renderDrawerKeepScroll();
   }
 
@@ -2699,11 +2849,11 @@ cargo test --workspace --all-features</pre>
   function onSessionFilter(val) { state.sessionFilter = val; renderSessionList(); }
   function selectSession(id) {
     if (state.activeSession === id) {
-      if (isMobile()) { closeMobileRail(); applyLayout(); }
+      if (state.overlayOpen) toggleLeftRail();
       return;
     }
     if (state.streaming) cancelStreaming(true);
-    if (!state.sshConnected) reconnectSsh(true);
+    state.takeoverPending = false;
     const prev = currentSession();
     const prevTa = document.getElementById('composerInput');
     prev.draft = prevTa ? prevTa.value : (state.draft || '');
@@ -2716,7 +2866,7 @@ cargo test --workspace --all-features</pre>
     state.draft = s.draft || '';
     const ta = document.getElementById('composerInput');
     if (ta) { ta.value = state.draft; autoGrowComposer(); }
-    if (isMobile()) state.leftOpen = false;
+    state.overlayOpen = false;
     renderComposerState();
     renderMentionBar();
     renderCompletionMenu();
@@ -2726,6 +2876,8 @@ cargo test --workspace --all-features</pre>
     renderNotices();
     renderStatusbar();
     applyLayout();
+    renderTabs();
+    renderDrawer();
     scrollThreadBottom();
   }
   function newSession() {
@@ -2738,12 +2890,14 @@ cargo test --workspace --all-features</pre>
       hostKey: state.host, time: { zh: '刚刚', en: 'now' }, writable: true, messages: [], draft: ''
     });
     state.activeSession = id;
+    state.takeoverPending = false;
     state.leaseWriter = true;
     state.draft = '';
     state.completion.open = false;
     const ta = document.getElementById('composerInput');
     if (ta) { ta.value = ''; ta.style.height = 'auto'; }
-    if (isMobile()) { state.leftOpen = false; state.mobileView = 'agent'; }
+    state.overlayOpen = false;
+    if (isMobile()) state.mobileView = 'agent';
     closePalette();
     renderAll();
     if (ta) setTimeout(() => ta.focus(), 0);
@@ -2757,7 +2911,7 @@ cargo test --workspace --all-features</pre>
     clearPrototypeTimers();
     state = createInitialState();
     state._wasMobile = isMobile();
-    if (isMobile()) state.leftOpen = false;
+    state.overlayOpen = false;
     applyTheme();
     hydrateStatic();
     applyLayout();
@@ -2766,8 +2920,10 @@ cargo test --workspace --all-features</pre>
     toast(t('已重置原型状态', 'Prototype state reset'), 'ok');
   }
   function clearPrototypeTimers() {
-    if (state.sshTimer) { clearInterval(state.sshTimer); state.sshTimer = null; }
-    if (state.transferTimer) { clearInterval(state.transferTimer); state.transferTimer = null; }
+    state.sshSpaces.forEach(space => {
+      clearInterval(space.timer);
+      clearInterval(space.transferTimer);
+    });
     if (state.timers) { state.timers.forEach(id => { clearTimeout(id); clearInterval(id); }); }
   }
 
@@ -2779,7 +2935,7 @@ cargo test --workspace --all-features</pre>
     const hostSel = document.getElementById('hostSelect');
     if (hostSel) {
       const compactHost = isMobile();
-      hostSel.innerHTML = HOST_OPTIONS.map(h => `<option value="${h.key}">${esc(compactHost ? hostShort(h.key) : hostLabel(h.key))}</option>`).join('');
+      hostSel.innerHTML = state.hosts.map(h => `<option value="${h.key}">${esc(compactHost ? hostShort(h.key) : hostLabel(h.key))}</option>`).join('');
       hostSel.value = state.host;
       hostSel.title = hostLabel(state.host);
     }
@@ -2793,7 +2949,7 @@ cargo test --workspace --all-features</pre>
       stateBtn.textContent = t('已连接', 'Connected');
     } else {
       pill.className = 'host-pill disconnected';
-      stateBtn.textContent = t(`已断开 · ${Math.max(0, state.sshRemaining)}s 后重连`, `Disconnected · ${Math.max(0, state.sshRemaining)}s`);
+      stateBtn.textContent = sshOfflineLabel();
     }
 
     const projSel = document.getElementById('projectSelect');
@@ -2831,7 +2987,7 @@ cargo test --workspace --all-features</pre>
     const chip = document.getElementById('modelChip');
     if (chip) {
       const model = effectiveModel(state.role);
-      chip.innerHTML = `<span>${esc(model)}</span>`;
+      chip.innerHTML = `<span>${esc(model.split('/').pop())}</span>`;
       chip.title = model + ' · ' + t('点击在设置中切换角色模型 · 覆盖链：任务临时 > 项目 > 角色绑定 > 全局默认', 'Click to change role model in settings · Override chain: task > project > role > global default');
       chip.setAttribute('aria-label', t(`当前模型 ${model}，打开模型与角色设置`, `Model ${model}; open model & role settings`));
     }
@@ -2880,33 +3036,21 @@ cargo test --workspace --all-features</pre>
     if (!state.leaseWriter) closeCompletion();
   }
 
-  function onHostSelect(value) {
-    if (!HOST_OPTIONS.some(h => h.key === value)) return;
-    state.host = value;
-    const s = currentSession();
-    s.hostKey = value;
-    if (state.sshTimer) { clearInterval(state.sshTimer); state.sshTimer = null; }
-    state.sshConnected = true;
-    state.sshRemaining = 0;
-    renderComposerState();
-    renderLeftRail();
-    renderStageChrome();
-    renderStatusbar();
-    if (state.drawerOpen && state.activeDrawerTab === 'ssh') renderDrawer();
-    if (state.drawerOpen && state.activeDrawerTab === 'sftp') renderDrawer();
-  }
+  function onHostSelect(value) { switchHost(value); }
   function onHostStateClick() {
-    if (state.host === 'local') { toast(t('当前为本机模式，无需 SSH 连接', 'Local mode — no SSH tunnel needed'), 'info'); return; }
+    if (state.host === 'local') { manageSshHosts(); return; }
     openRightTab('ssh');
   }
   function onProjectSelect(value) {
     if (!PROJECTS.includes(value)) return;
+    state.takeoverPending = false;
     state.project = value;
     currentSession().project = value;
+    renderStatusbar();
     renderComposerState();
     renderStageChrome();
     renderLeftRail();
-    if (state.scene !== 'lite' && state.drawerOpen && ['sftp', 'ssh', 'files'].includes(state.activeDrawerTab)) renderDrawerKeepScroll();
+    if (state.scene !== 'lite' && state.drawerOpen && ['launcher', 'sftp', 'ssh', 'files'].includes(state.activeDrawerTab)) renderDrawerKeepScroll();
   }
   function toggleLeaseWrite() {
     if (state.streaming) cancelStreaming(true);
@@ -2918,21 +3062,25 @@ cargo test --workspace --all-features</pre>
     renderLeftRail();
     renderNotices();
     renderStageChrome();
+    if (state.activeDrawerTab === 'ssh') renderDrawer();
     toast(t('已切换为只读旁观（模拟另一客户端持有写租约）', 'Switched to read-only observer (another client holds the lease)'), 'warn');
   }
   function requestTakeover() {
     if (state.leaseWriter || state.takeoverPending) return;
     state.takeoverPending = true;
+    const session = currentSession();
     renderComposerState();
+    if (state.activeDrawerTab === 'ssh') renderDrawer();
     toast(t('已向持有者发送交接申请…', 'Takeover request sent to lease holder…'), 'info');
     setTimeout(() => {
-      if (!state.takeoverPending) return;
+      if (currentSession() !== session || !state.takeoverPending) return;
       state.takeoverPending = false;
       state.leaseWriter = true;
       currentSession().writable = true;
       renderComposerState();
       renderLeftRail();
       renderNotices();
+      if (state.activeDrawerTab === 'ssh') renderDrawer();
       toast(t('已获得写租约，可以继续编辑与发送', 'Write lease granted — you can edit and send again'), 'ok');
     }, 900);
   }
@@ -3409,11 +3557,16 @@ cargo test --workspace --all-features</pre>
     if (state.auditLog.length > 80) state.auditLog.shift();
     if (state.drawerOpen && state.activeDrawerTab === 'ssh' && state.sshSubTab === 'audit' && state.scene !== 'lite') renderDrawer();
   }
-  function selectedPendingDiffIds() { return DIFF_FILES.filter(f => state.diffSelected[f.id] && (state.fileDecisions[f.id] || 'pending') === 'pending').map(f => f.id); }
-  function pendingPatchIds() { return DIFF_FILES.filter(f => (state.fileDecisions[f.id] || 'pending') === 'pending').map(f => f.id); }
-  function approvedPatchIds() { return DIFF_FILES.filter(f => state.fileDecisions[f.id] === 'approved').map(f => f.id); }
-  function rejectedPatchIds() { return DIFF_FILES.filter(f => state.fileDecisions[f.id] === 'rejected').map(f => f.id); }
-  function pendingTriggerPending() { return DIFF_FILES.some(f => f.trigger && (state.fileDecisions[f.id] || 'pending') === 'pending'); }
+  function sessionHasPatch() { return currentSession().messages.some(m => m.patch); }
+  function patchIdsByDecision(decision) {
+    if (!sessionHasPatch()) return [];
+    return DIFF_FILES.filter(f => state.fileDecisions[f.id] === decision).map(f => f.id);
+  }
+  function pendingPatchIds() { return patchIdsByDecision('pending'); }
+  function approvedPatchIds() { return patchIdsByDecision('approved'); }
+  function rejectedPatchIds() { return patchIdsByDecision('rejected'); }
+  function selectedPendingDiffIds() { return pendingPatchIds().filter(id => state.diffSelected[id]); }
+  function pendingTriggerPending() { return pendingPatchIds().some(id => diffById(id).trigger); }
   function refreshApprovalState() {
     const pending = pendingPatchIds().length;
     const appr = approvedPatchIds().length;
@@ -3426,7 +3579,7 @@ cargo test --workspace --all-features</pre>
     const rej = rejectedPatchIds().length;
     if (pending > 0) {
       if (appr > 0 || rej > 0) return { title: t('补丁处理中', 'Patch partially decided'), cls: 'badge advisor', text: t(`${pending} 个待批准`, `${pending} pending`) };
-      return { title: t('待审补丁', 'Pending patch'), cls: 'badge danger', text: t(`待批准 ${pending}`, `Pending ${pending}`) };
+      return { title: t('文件改动', 'Changes'), cls: 'badge advisor', text: t(`待批准 ${pending}`, `Pending ${pending}`) };
     }
     if (appr > 0 && rej > 0) return { title: t('补丁部分落地', 'Patch partially applied'), cls: 'badge advisor', text: t(`已批 ${appr} · 已拒 ${rej}`, `${appr} applied · ${rej} rejected`) };
     if (appr > 0) return { title: t('已落地补丁', 'Applied patch'), cls: 'badge safe', text: t('已批准', 'Approved') };
@@ -3434,7 +3587,8 @@ cargo test --workspace --all-features</pre>
   }
   function decidePatchFiles(ids, decision) {
     if (!state.leaseWriter) { toast(t('只读旁观不能审批，请先申请接管', 'Read-only observer cannot approve; request takeover first'), 'warn'); return; }
-    const targets = ids.filter(id => (state.fileDecisions[id] || 'pending') === 'pending');
+    const pending = pendingPatchIds();
+    const targets = ids.filter(id => pending.includes(id));
     if (!targets.length) { toast(t('没有可处理的待审文件', 'No pending files to decide'), 'warn'); return; }
     targets.forEach(id => { state.fileDecisions[id] = decision; state.diffSelected[id] = false; });
     refreshApprovalState();
@@ -3450,10 +3604,12 @@ cargo test --workspace --all-features</pre>
     if (state.drawerOpen && (state.activeDrawerTab === 'diff' || state.activeDrawerTab === 'launcher')) renderDrawerKeepScroll();
     state.flashDiff = null;
   }
-  function approvePatch() { decidePatchFiles(pendingPatchIds(), 'approved'); }
-  function rejectPatch() { decidePatchFiles(pendingPatchIds(), 'rejected'); }
-  function approveSelectedDiff() { decidePatchFiles(selectedPendingDiffIds(), 'approved'); }
-  function rejectSelectedDiff() { decidePatchFiles(selectedPendingDiffIds(), 'rejected'); }
+  function approveSelectedDiff(event) {
+    if (event.isTrusted) decidePatchFiles(selectedPendingDiffIds(), 'approved');
+  }
+  function rejectSelectedDiff(event) {
+    if (event.isTrusted) decidePatchFiles(selectedPendingDiffIds(), 'rejected');
+  }
   function dismissNotice() { state.noticeDismissed = true; renderNotices(); }
   function approveGrant() {
     if (!state.leaseWriter) { toast(t('只读旁观不能批准画像，请先申请接管', 'Read-only observer cannot grant profiles; request takeover first'), 'warn'); return; }
@@ -3499,6 +3655,7 @@ cargo test --workspace --all-features</pre>
   function toggleDiffSelected(id, checked) {
     if ((state.fileDecisions[id] || 'pending') !== 'pending') return;
     state.diffSelected[id] = !!checked;
+    renderNotices();
     updateDiffFooterState();
   }
   function updateDiffFooterState() {
@@ -3830,7 +3987,7 @@ cargo test --workspace --all-features</pre>
   /* ═══════════ Left rail render ═══════════ */
   function renderLeftRail() {
     const home = document.getElementById('navHome');
-    if (home) home.classList.toggle('active', state.scene === 'home');
+    if (home) home.classList.toggle('active', state.drawerOpen && state.activeDrawerTab === 'launcher');
     const navSet = document.getElementById('navSettings');
     if (navSet) navSet.classList.toggle('active', state.drawerOpen && state.activeDrawerTab === 'settings' && state.scene !== 'lite');
     renderSessionList();
@@ -3851,10 +4008,10 @@ cargo test --workspace --all-features</pre>
     filtered.forEach(s => { (groups[s.project] = groups[s.project] || []).push(s); });
     let html = '';
     Object.keys(groups).forEach(project => {
-      html += `<div class="session-group-label"><span>${esc(project)}</span><span class="count">${groups[project].length}</span></div>`;
+      html += `<div class="session-group-label"><span>${ico("folder")}${esc(project)}</span><span class="count">${groups[project].length}</span></div>`;
       groups[project].forEach(s => {
         const active = s.id === state.activeSession;
-        html += `<button class="session-item ${active ? 'active' : ''}" type="button" role="listitem" onclick="selectSession('${esc(s.id)}')">
+        html += `<button class="session-item ${active ? 'active' : ''}" type="button" aria-current="${active}" title="${esc(tx(s.title))}" onclick="selectSession('${esc(s.id)}')">
           <span class="session-title">${esc(tx(s.title))}</span>
           <span class="session-meta">
             <span class="host">${esc(hostShort(s.hostKey))}</span>
@@ -3874,12 +4031,16 @@ cargo test --workspace --all-features</pre>
     const crumb = document.getElementById('stageCrumb');
     if (crumb) crumb.innerHTML = `<span class="muted">${esc(state.project)} /</span> ${esc(tx(cur.title))}`;
     const showLeft = document.getElementById('showLeftBtn');
-    if (showLeft) showLeft.hidden = state.scene === 'lite' || state.leftOpen || (mobile && state.mobileView !== 'agent');
+    if (showLeft) showLeft.hidden = state.scene === 'lite' || railVisible() || (mobile && state.mobileView !== 'agent');
     const lbl = document.getElementById('toggleDrawerLabel');
     if (lbl) lbl.textContent = mobile
       ? (state.mobileView === 'agent' ? t('工作区', 'Workspace') : t('对话', 'Agent'))
       : (state.drawerOpen ? t('收起工作区', 'Hide drawer') : t('工作区', 'Drawer'));
     const toggleBtn = document.getElementById('toggleDrawerBtn');
+    if (toggleBtn && lbl) {
+      toggleBtn.title = lbl.textContent;
+      toggleBtn.setAttribute('aria-label', lbl.textContent);
+    }
     if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(mobile ? state.mobileView !== 'agent' : state.drawerOpen));
     const budgetBtn = document.getElementById('budgetBtn');
     if (budgetBtn) budgetBtn.title = t('上下文预算：超过 65% 自动折叠，超过 75% 生成摘要', 'Context budget: folds above 65%, summarizes above 75%');
@@ -3933,29 +4094,38 @@ cargo test --workspace --all-features</pre>
     const text = typeof m.text === 'string' ? m.text : tx(m.text);
     return `<div class="user-bubble">${md(text)}</div>`;
   }
+  function fileLabel(path) {
+    const parts = path.split('/');
+    const name = parts.pop();
+    return `<span class="file-label" title="${esc(path)}"><span class="name">${esc(name)}</span>
+      ${parts.length ? `<span class="dir">${esc(parts.join('/'))}</span>` : ''}</span>`;
+  }
   function renderAssistantMessage(m, idx) {
     const text = typeof m.text === 'string' ? m.text : tx(m.text);
     const reasoning = m.reasoning ? (typeof m.reasoning === 'string' ? m.reasoning : tx(m.reasoning)) : '';
     const steps = reasoning ? reasoning.split('→').length : 0;
     const reasoningHtml = reasoning ? `<details class="turn-reasoning"><summary>${esc(t('思考过程', 'Reasoning'))} · ${steps} ${esc(t('步', 'steps'))}</summary><div class="reasoning-body">${esc(reasoning)}</div></details>` : '';
-    const toolsHtml = (m.tools && m.tools.length) ? `<div class="tool-summary">${m.tools.map((tl, i) => `${i ? '<span class="tool-sep">·</span>' : ''}<button class="tool-link" type="button" onclick="handleToolAction('${tl.action}')">${ico(tl.icon)}<span>${esc(tx(tl.label))}</span></button>`).join('')}</div>` : '';
+    const toolsHtml = (m.tools && m.tools.length) ? `<div class="tool-summary">${m.tools.map(tl => `<button class="tool-link" type="button" onclick="handleToolAction('${tl.action}')">${ico(tl.icon)}<span>${esc(tx(tl.label))}</span></button>`).join('')}</div>` : '';
     let patchHtml = '';
     if (m.patch) {
       const info = patchBadgeInfo();
       patchHtml = `<div class="patch-card">
-        <div class="patch-head">${ico('diff')}<strong data-patch-title>${esc(info.title)}</strong><span class="badge">2 ${esc(t('个文件', 'files'))}</span><span class="spacer"></span><span class="${info.cls}" data-patch-badge>${esc(info.text)}</span></div>
+        <div class="patch-head">${ico('diff')}<strong data-patch-title>${esc(info.title)}</strong><span class="spacer"></span><span class="${info.cls}" data-patch-badge>${esc(info.text)}</span></div>
         ${DIFF_FILES.map(f => {
           const st = diffStats(f);
           return `<button class="patch-file-row" type="button" onclick="openDiffFile('${f.id}')">
-            ${ico(f.trigger ? 'alert' : 'fileCode')}${f.trigger ? `<span class="badge danger">${esc(t('触发器', 'Trigger'))}</span>` : ''}
-            <span class="file-name mono">${esc(f.path)}</span>
-            <span class="diffstat"><span class="add">+${st.add}</span><span class="del">−${st.del}</span></span>${ico('chevronRight')}
+            ${f.trigger ? ico('alert', 'trigger-icon') : ico('fileCode')}
+            ${fileLabel(f.path)}
+            <span class="diffstat"><span class="add">+${st.add}</span><span class="del">−${st.del}</span></span>
+            <span class="change-bar" aria-hidden="true"><i class="add" style="flex:${st.add}"></i><i class="del" style="flex:${st.del}"></i></span>${ico('chevronRight')}
           </button>`;
         }).join('')}
       </div>`;
     }
     return `<div class="assistant-turn">
-      ${reasoningHtml}
+      <div class="assistant-byline">
+        <span class="brand-mark" aria-hidden="true"></span><strong>Harnix</strong>${reasoningHtml}
+      </div>
       ${md(text)}
       ${toolsHtml}
       ${patchHtml}
@@ -4017,29 +4187,26 @@ cargo test --workspace --all-features</pre>
 
     // 高危/待批补丁优先，不被画像申请挤掉
     if (pendingCount > 0) {
-      const parts = pendingIds.map(id => {
-        const f = diffById(id);
-        const st = diffStats(f);
-        const label = f.trigger ? f.path : f.path.split('/').pop();
-        return `<span class="mono" title="${esc(f.path)}">${esc(label)}</span> <span class="diffstat">(<span class="add">+${st.add}</span> <span class="del">−${st.del}</span>)</span>`;
-      }).join(' · ');
-      const riskBadge = pendingTrigger
-        ? `<span class="badge danger">${esc(t('高危', 'High risk'))}</span>`
-        : `<span class="badge advisor">${esc(t('待处理', 'Pending'))}</span>`;
-      const approveLabel = pendingCount > 1
-        ? t(`批准全部 (${pendingCount} 项)`, `Approve all (${pendingCount})`)
-        : t('批准落地', 'Approve');
-      const scopeBadge = t(`${pendingCount} 个文件待批准`, `${pendingCount} file${pendingCount > 1 ? 's' : ''} pending`);
-      const desc = `${parts} · <span class="mono">hmac:9f3a1c</span>`;
-      strips.push(`<div class="notice-strip compact ${pendingTrigger ? 'high-risk' : ''}" data-notice="patch" title="${esc(pendingTrigger ? t('命中 .git/hooks 执行触发器：git push 时会在本机直接执行并绕过沙箱，请逐行核查后再批准。', 'Hits the .git/hooks execution trigger: runs natively on git push outside the sandbox. Review line by line before approving.') : t('写前自动创建外部影子快照，批准后原子落盘。', 'External shadow snapshot is taken before write; applied atomically after approval.'))}">
-        <div class="notice-main">${ico(pendingTrigger ? 'alert' : 'info')}<div class="notice-text">
-          <div class="notice-title"><span>${esc(t('待批补丁', 'Pending patch'))}</span>${riskBadge}<span class="badge">${esc(scopeBadge)}</span></div>
-          <div class="notice-desc">${desc}</div>
-        </div></div>
+      const selected = selectedPendingDiffIds();
+      const targets = selected.map(id => diffById(id).path.split('/').pop()).join(' · ');
+      const disabled = !state.leaseWriter || !selected.length ? 'disabled' : '';
+      const summary = pendingTrigger
+        ? t('git push 时，pre-push 会在沙箱外运行。', 'On git push, pre-push runs outside the sandbox.')
+        : t('批准后将写入所选文件。', 'Approval writes the selected files.');
+      strips.push(`<div class="notice-strip patch-notice ${pendingTrigger ? 'high-risk' : ''}" data-notice="patch">
+        <div class="notice-title">
+          ${ico(pendingTrigger ? 'alert' : 'diff')}
+          ${esc(t(`${pendingCount} 个文件待审`, `${pendingCount} file${pendingCount === 1 ? '' : 's'} pending`))}
+          ${pendingTrigger ? `<span class="badge danger">${esc(t('高危', 'High risk'))}</span>` : ''}
+          <span class="fingerprint mono">hmac:9f3a1c</span>
+        </div>
+        <div class="notice-desc">${esc(summary)}
+          <span class="mono">${esc(targets ? t('已选 ', 'Selected ') + targets : t('未选择文件', 'No files selected'))}</span>
+        </div>
         <div class="notice-actions">
-          <button class="btn btn-outline btn-sm" type="button" onclick="openRightTab('diff')">${esc(t('查看 Diff', 'View diff'))}</button>
-          <button class="btn btn-primary btn-sm" type="button" onclick="approvePatch()" ${dis}>${esc(approveLabel)}</button>
-          <button class="btn btn-ghost btn-sm" type="button" onclick="rejectPatch()" ${dis}>${esc(t('拒绝', 'Reject'))}</button>
+          <button class="btn btn-outline btn-sm" type="button" onclick="openRightTab('diff')">${esc(t('查看差异', 'View diff'))}</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick="rejectSelectedDiff(event)" ${disabled}>${esc(t('拒绝', 'Reject'))}</button>
+          <button class="btn btn-primary btn-sm" type="button" onclick="approveSelectedDiff(event)" ${disabled}>${esc(t('批准', 'Approve'))} (${selected.length})</button>
         </div>
       </div>`);
     }
@@ -4137,15 +4304,15 @@ cargo test --workspace --all-features</pre>
     if (state.host === 'local') {
       tunnel = `<span class="status-item"><span class="status-dot"></span>${esc(t('本机模式 · 无 SSH 隧道', 'Local · no SSH tunnel'))}</span>`;
     } else if (state.sshConnected) {
-      tunnel = `<span class="status-item remote"><span class="status-dot"></span>${esc(t('SSH 单隧道', 'SSH single tunnel'))} · yamux 3 ${esc(t('流', 'streams'))}</span>`;
+      tunnel = `<span class="status-item remote"><span class="status-dot"></span>${esc(t('SSH 单隧道', 'SSH single tunnel'))} · yamux ${hostOpt(state.host).streams} ${esc(t('流', 'streams'))}</span>`;
     } else {
-      tunnel = `<span class="status-item danger"><span class="status-dot"></span>${esc(t(`SSH 断线 · ${Math.max(0, state.sshRemaining)}s 后重连`, `SSH dropped · reconnect in ${Math.max(0, state.sshRemaining)}s`))}</span>`;
+      tunnel = `<span class="status-item danger"><span class="status-dot"></span>SSH · ${esc(sshOfflineLabel())}</span>`;
     }
     const add = DIFF_FILES.reduce((a, f) => a + diffStats(f).add, 0);
     const del = DIFF_FILES.reduce((a, f) => a + diffStats(f).del, 0);
     let html = tunnel + `<span class="status-item">main <span style="color:var(--signal-safe-text)">+${add}</span> <span style="color:var(--signal-danger-text)">−${del}</span></span>`;
     const pendingP = pendingPatchIds().length;
-    if (pendingP > 0) html += `<span class="status-item advisor"><span class="status-dot"></span>${esc(t(`${pendingP} 个补丁待批准`, `${pendingP} patch${pendingP > 1 ? 'es' : ''} pending`))}</span>`;
+    if (pendingP > 0) html += `<span class="status-item advisor"><span class="status-dot"></span>${esc(t(`${pendingP} 个文件待审`, `${pendingP} file${pendingP > 1 ? 's' : ''} pending`))}</span>`;
     if (state.pendingGrant && state.grantState === 'pending') html += `<span class="status-item advisor"><span class="status-dot"></span>${esc(t('1 个画像申请待处理', '1 grant pending'))}</span>`;
     left.innerHTML = html;
     const file = FILES[state.activeFile] || FILES['protocol.rs'];
@@ -4216,13 +4383,17 @@ cargo test --workspace --all-features</pre>
   function renderDrawer() {
     const content = document.getElementById('drawerContent');
     if (!content) return;
+    const sshVisible = state.scene !== 'lite' && state.drawerOpen && state.activeDrawerTab === 'ssh' &&
+      state.host !== 'local' && (!isMobile() || state.mobileView !== 'agent');
+    if (!sshVisible || state.sshSubTab !== 'pty') state.ptyMax = false;
+    document.getElementById('sshDropBtn').hidden = !sshVisible || !state.sshConnected;
     if (state.scene === 'lite') { content.innerHTML = ''; return; }
     if (!state.drawerOpen) { content.innerHTML = ''; return; }
     const tab = state.activeDrawerTab;
     if (tab === 'launcher') content.innerHTML = renderLauncherHTML();
     else if (tab === 'files') { content.innerHTML = renderFilesHTML(); renderTreeList(); }
     else if (tab === 'diff') { content.innerHTML = renderDiffHTML(); wireDiffSplitScroll(); }
-    else if (tab === 'ssh') { content.innerHTML = renderSshHTML(); renderTerminal(); }
+    else if (tab === 'ssh') { content.innerHTML = renderSshHTML(); restoreTerminals(); }
     else if (tab === 'sftp') { content.innerHTML = renderSftpHTML(); renderSftpLocalList(); renderSftpRemoteList(); renderSftpQueue(); }
     else if (tab === 'search') { content.innerHTML = renderSearchHTML(); renderSearchResults(); }
     else if (tab === 'settings') { content.innerHTML = renderSettingsHTML(); }
@@ -4232,19 +4403,13 @@ cargo test --workspace --all-features</pre>
   /* ═══════════ Launcher（次要支撑：扁平分组列表，不与主舞台抢重心） ═══════════ */
   function renderLauncherHTML() {
     const k = (c) => fmtKbd(c);
-    const groups = [
-      { title: t('工作区', 'Workspace'), items: [
-        { icon: 'fileCode', title: t('文件与目录树', 'Files & tree'), sub: t('可折叠目录树 · 过滤 · 代码编辑器', 'Collapsible tree · filter · editor'), kbd: k('Mod+P'), run: "openRightTab('files')" },
-        { icon: 'diff', title: t('Diff 与审批', 'Diff & review'), sub: t('逐文件审阅 · 触发器提醒 · HMAC 审批', 'Per-file review · trigger alert · HMAC approval'), kbd: k('Mod+Shift+R'), run: "openRightTab('diff')", badge: pendingPatchIds().length ? String(pendingPatchIds().length) : '' }
-      ] },
-      { title: t('远程与检索', 'Remote & search'), items: [
-        { icon: 'terminal', title: t('SSH 连接与保活终端', 'SSH & live PTY'), sub: t('单隧道 · ProxyJump · 断线保活远端的 PTY', 'Single tunnel · ProxyJump · surviving PTY'), kbd: k('Mod+Alt+T'), run: "openRightTab('ssh')" },
-        { icon: 'transfer', title: t('远程文件传输 (SFTP)', 'Remote file transfer (SFTP)'), sub: t('双栏目录 · 分片续传 · SHA-256 校验', 'Dual panes · resumable · SHA-256'), kbd: k('Mod+Alt+F'), run: "openRightTab('sftp')" },
-        { icon: 'search', title: t('全文检索 (ripgrep)', 'Full-text search (ripgrep)'), sub: t('正则 · 大小写 · .gitignore', 'Regex · case · .gitignore'), kbd: k('Mod+Shift+F'), run: "openRightTab('search')" }
-      ] },
-      { title: t('配置', 'Configuration'), items: [
-        { icon: 'settings', title: t('设置与扩展', 'Settings & extensions'), sub: t('模型角色 · MCP 授信 · 沙箱与数据出端', 'Model roles · MCP trust · sandbox & egress'), kbd: k('Mod+,'), run: "openSettingsSection('models')" }
-      ] }
+    const commands = [
+      { icon: 'fileCode', title: t('浏览文件', 'Browse files'), kbd: k('Mod+P'), run: "openRightTab('files')" },
+      { icon: 'diff', title: t('审阅改动', 'Review changes'), kbd: k('Mod+Shift+R'), run: "openRightTab('diff')", badge: pendingPatchIds().length },
+      { icon: 'search', title: t('全文搜索', 'Search in files'), kbd: k('Mod+Shift+F'), run: "openRightTab('search')" },
+      { icon: 'terminal', title: t('SSH 终端', 'SSH terminal'), kbd: k('Mod+Alt+T'), run: "openRightTab('ssh')" },
+      { icon: 'transfer', title: t('文件传输 (SFTP)', 'File transfer (SFTP)'), kbd: k('Mod+Alt+F'), run: "openRightTab('sftp')" },
+      { icon: 'settings', title: t('设置与扩展', 'Settings & extensions'), kbd: k('Mod+,'), run: "openSettingsSection('models')" }
     ];
     const recents = [
       { id: 'protocol.rs', when: t('2 分钟前', '2 min ago'), badge: 'M', cls: 'advisor' },
@@ -4252,39 +4417,37 @@ cargo test --workspace --all-features</pre>
       { id: 'README.md', when: t('昨天', 'yesterday'), badge: '', cls: '' },
       { id: 'trace.json', when: t('12-16', '12-16'), badge: t('大文件', 'Large'), cls: 'advisor' }
     ];
-    return `<div class="launcher-view">
+    return `<div class="launcher-view"><div class="launcher-inner">
       <div class="launcher-head">
-        <h2>${esc(t('快捷入口', 'Quick open'))}</h2>
-        <p>${esc(t('当前工作区', 'Current workspace'))}: <span class="mono">${esc(state.project)}</span> · ${esc(hostLabel(state.host))} · <span class="kbd">${esc(k('Mod+K'))}</span> ${esc(t('搜索会话、文件与命令', 'search sessions, files & commands'))}</p>
+        <span class="project-icon">${ico('folderOpen')}</span>
+        <div>
+          <h2>${esc(state.project)}</h2>
+          <p>${ico('branch')} main · ${esc(hostLabel(state.host))}</p>
+        </div>
       </div>
-      <div class="launcher-groups">
-        ${groups.map(g => `<div class="launcher-group">
-          <div class="launcher-group-title">${esc(g.title)}</div>
-          <div class="launcher-list">
-            ${g.items.map(c => `<button class="launcher-row" type="button" onclick="${c.run}">
-              <span class="launcher-row-ico">${ico(c.icon)}</span>
-              <span class="launcher-row-body">
-                <span class="launcher-row-title">${esc(c.title)}${c.badge ? ` <span class="dtab-badge">${c.badge}</span>` : ''}</span>
-                <span class="launcher-row-sub">${esc(c.sub)}</span>
-              </span>
-              <span class="kbd">${esc(c.kbd)}</span>
-            </button>`).join('')}
-          </div>
-        </div>`).join('')}
-      </div>
-      <div class="launcher-section-title"><span>${esc(t('最近文件', 'Recent files'))}</span><span style="font-weight:400">${esc(t('点击直接打开', 'click to open'))}</span></div>
+      <button class="launcher-search" type="button" onclick="openPalette()">
+        ${ico('search')}<span>${esc(t('搜索会话、文件或命令', 'Find sessions, files or commands'))}</span>
+        <span class="kbd">${esc(k('Mod+K'))}</span>
+      </button>
+      <h3 class="launcher-section-title">${esc(t('快捷操作', 'Quick actions'))}</h3>
+      ${commands.map(c => `<button class="launcher-row" type="button" onclick="${c.run}">
+        ${ico(c.icon)}<span>${esc(c.title)}</span>
+        ${c.badge ? `<span class="dtab-badge">${c.badge}</span>` : ''}
+        <span class="kbd">${esc(c.kbd)}</span>
+      </button>`).join('')}
+      <h3 class="launcher-section-title">${esc(t('最近文件', 'Recent files'))}</h3>
       <div class="recent-list">
         ${recents.map(r => {
           const f = FILES[r.id];
           return `<button class="recent-row" type="button" onclick="openFileFromPalette('${r.id}')">
             ${ico(f.kind === 'markdown' ? 'fileText' : 'fileCode')}
-            <span class="path">${esc(f.path)}</span>
+            ${fileLabel(f.path)}
             ${r.badge ? `<span class="badge ${r.cls}">${esc(r.badge)}</span>` : ''}
             <span class="when">${esc(r.when)}</span>
           </button>`;
         }).join('')}
       </div>
-    </div>`;
+    </div></div>`;
   }
 
   /* ═══════════ Files & editor ═══════════ */
@@ -4562,6 +4725,9 @@ cargo test --workspace --all-features</pre>
     </section>`;
   }
   function renderDiffHTML() {
+    if (!sessionHasPatch()) {
+      return `<div class="session-empty">${esc(t('当前会话没有可审阅的改动', 'No changes to review in this session'))}</div>`;
+    }
     const layout = effectiveDiffLayout();
     const narrow = isNarrowDiff();
     const totalAdd = DIFF_FILES.reduce((a, f) => a + diffStats(f).add, 0);
@@ -4586,7 +4752,7 @@ cargo test --workspace --all-features</pre>
         </div>
       </div>`;
     if (pendingTrigger) {
-      html += `<div class="diff-banner">${ico('alert')}<span><strong>${esc(t('高危执行面提醒', 'High-risk execution surface'))}</strong>：${esc(t('仓库钩子会在 git push 时于本机直接执行并绕过沙箱，请逐行核查后再批准。', 'Repository hooks execute natively on git push and bypass the sandbox. Review line by line before approving.'))}</span></div>`;
+      html += `<div class="diff-banner">${ico('alert')}<span><strong>${esc(t('高危 · pre-push', 'High risk · pre-push'))}</strong> ${esc(t('会在 git push 时绕过沙箱在本机执行，请逐行核查。', 'runs locally outside the sandbox on git push. Check each line.'))} <span class="mono">hmac:9f3a1c</span></span></div>`;
     } else if (pending > 0) {
       html += `<div class="diff-banner" style="background:var(--bg-panel);border-bottom-color:var(--border-subtle)">${ico('info')}<span>${esc(t(`还有 ${pending} 个文件待审；已批准 ${appr} 个，已拒绝 ${rej} 个。`, `${pending} file(s) pending; ${appr} approved, ${rej} rejected.`))}</span></div>`;
     } else if (appr > 0 && rej > 0) {
@@ -4605,81 +4771,266 @@ cargo test --workspace --all-features</pre>
     html += `<div class="diff-footer">
       <div class="left">${ico('shieldCheck')}<span>${esc(t('已选', 'Selected'))} <strong id="diffSelCount">${sel}</strong> · ${esc(t('待审', 'Pending'))} <strong id="diffPendingCount">${pending}</strong> · ${esc(t('已批', 'Approved'))} <strong id="diffApprovedCount">${appr}</strong> · ${esc(t('已拒', 'Rejected'))} <strong id="diffRejectedCount">${rej}</strong> · ${esc(t('HMAC 绑定动作与内容哈希', 'HMAC binds action & content hash'))}</span></div>
       <div class="right">
-        <button class="btn btn-ghost btn-sm" id="diffRejectBtn" type="button" onclick="rejectSelectedDiff()" ${disabled ? 'disabled' : ''}>${esc(t('拒绝所选', 'Reject selected'))}</button>
-        <button class="btn btn-primary btn-sm" id="diffApproveBtn" type="button" onclick="approveSelectedDiff()" ${disabled ? 'disabled' : ''}>${esc(t('批准所选落地', 'Approve selected'))} (${sel})</button>
+        <button class="btn btn-ghost btn-sm" id="diffRejectBtn" type="button" onclick="rejectSelectedDiff(event)" ${disabled ? 'disabled' : ''}>${esc(t('拒绝所选', 'Reject selected'))}</button>
+        <button class="btn btn-primary btn-sm" id="diffApproveBtn" type="button" onclick="approveSelectedDiff(event)" ${disabled ? 'disabled' : ''}>${esc(t('批准所选落地', 'Approve selected'))} (${sel})</button>
       </div>
     </div>
     </div>`;
     return html;
   }
   /* ═══════════ SSH & live PTY ═══════════ */
-  function stopSshTimer() {
-    if (state.sshTimer) { clearInterval(state.sshTimer); state.sshTimer = null; }
-  }
-  function simulateDropSsh() {
-    if (state.host === 'local' || !state.sshConnected) return;
-    state.sshConnected = false;
-    state.sshRemaining = 30;
-    stopSshTimer();
-    state.sshTimer = setInterval(() => {
-      if (state.sshConnected) { stopSshTimer(); return; }
-      state.sshRemaining = Math.max(0, state.sshRemaining - 1);
-      if (state.sshRemaining <= 0) { reconnectSsh(false); return; }
-      updateSshIndicators();
-    }, 1000);
-    renderComposerState();
-    renderStatusbar();
-    if (state.drawerOpen && state.activeDrawerTab === 'ssh') renderDrawer();
-    toast(t('SSH 已断开 · 30s 后自动重连，远端 PTY 保活中', 'SSH dropped · auto-reconnect in 30s, remote PTY stays alive'), 'warn');
-  }
-  function updateSshIndicators() {
-    renderComposerState();
-    renderStatusbar();
-    const countEl = document.querySelector('[data-ssh-countdown]');
-    if (countEl) countEl.textContent = t(`将自动重连：${state.sshRemaining}s / 30s`, `Auto-reconnect in ${state.sshRemaining}s / 30s`);
-    const bar = document.querySelector('[data-ssh-countdown-bar]');
-    if (bar) bar.style.width = Math.max(0, Math.min(100, (state.sshRemaining / 30) * 100)) + '%';
-  }
-  function reconnectSsh(silent) {
-    const wasDisconnected = !state.sshConnected;
-    stopSshTimer();
-    state.sshConnected = true;
-    state.sshRemaining = 0;
-    if (wasDisconnected && state.terminalLines) {
-      state.terminalLines.push({ text: '[harnixd] reconnected · attached /dev/pts/1 (pid=8607) · buffered output replayed', cls: 'info' });
+  // 每台主机上的工作区各有自己的终端、连接状态和重连计时器。
+  function sshSpace() {
+    const h = hostOpt(state.host);
+    // 修改地址或用户时保留旧连接的草稿，但不把它带到新目标。
+    const key = JSON.stringify([h.key, h.user, h.address, h.port, h.jump, state.project]);
+    if (!state.sshSpaces.has(key)) {
+      const space = { connected: true, remaining: 0, timer: null, events: [], tabs: [], active: null, split: null };
+      state.sshSpaces.set(key, space);
+      const sample = state.host === 'ssh-gpu' && state.project === 'harnix' && h.address === HOST_OPTIONS[0].address;
+      space.transfers = sample ? state.sampleTransfers.splice(0) : [];
+      addTerminal(space, sample);
+      logSsh(space, '已连接，主机指纹校验通过', 'Connected, host key verified');
     }
+    return state.sshSpaces.get(key);
+  }
+  function logSsh(space, zh, en) {
+    const time = new Date().toTimeString().slice(0, 8);
+    space.events.unshift({ time, zh, en });
+    space.events.length = Math.min(5, space.events.length);
+  }
+  function sshOfflineLabel() {
+    const seconds = sshSpace().remaining;
+    return seconds ? t(`已断线 · ${seconds}s 后重连`, `Offline · retry in ${seconds}s`) : t('已断开', 'Disconnected');
+  }
+  function renderConnection() {
     renderComposerState();
     renderStatusbar();
-    if (state.drawerOpen && state.activeDrawerTab === 'ssh' && state.scene !== 'lite') renderDrawer();
-    if (!silent && wasDisconnected) toast(t('SSH 已重连（310ms）· 远端 PTY 已接回', 'SSH reconnected (310ms) · remote PTY reattached'), 'ok');
+    if (['ssh', 'sftp', 'settings', 'launcher'].includes(state.activeDrawerTab)) renderDrawer();
+  }
+  function disconnectSsh(retry = false) {
+    if (state.host === 'local' || !state.sshConnected) return;
+    const space = sshSpace();
+    space.connected = false;
+    clearInterval(space.transferTimer);
+    space.transferTimer = null;
+    space.remaining = retry ? 30 : 0;
+    logSsh(space, retry ? '网络断开，等待重连' : '已手动断开', retry ? 'Connection lost, waiting to retry' : 'Manually disconnected');
+    if (retry) {
+      space.timer = setInterval(() => {
+        if (--space.remaining <= 0) { reconnectSsh(space); return; }
+        if (state.host === 'local' || space !== sshSpace()) return;
+        const label = sshOfflineLabel();
+        document.querySelectorAll('[data-ssh-offline]').forEach(el => { el.textContent = label; });
+        document.getElementById('hostStateBtn').textContent = label;
+        renderStatusbar();
+      }, 1000);
+    }
+    renderConnection();
+  }
+  function simulateDropSsh() { disconnectSsh(true); }
+  function reconnectSsh(space = sshSpace()) {
+    if (space.connected) return;
+    clearInterval(space.timer);
+    space.timer = null;
+    space.connected = true;
+    space.remaining = 0;
+    logSsh(space, '已重连，终端会话已恢复', 'Reconnected, terminal sessions restored');
+    for (const tab of space.tabs) {
+      tab.lines.push({ text: `[harnixd] reattached /dev/pts/${tab.id} · pid ${tab.pid}`, cls: 'info' });
+    }
+    if (space.transfers.some(q => q.status === 'running' && q.started)) ensureTransferTimer(space);
+    if (state.host !== 'local' && space === sshSpace()) renderConnection();
   }
   function switchHost(key) {
-    if (!HOST_OPTIONS.some(h => h.key === key)) return;
-    stopSshTimer();
-    state.sshConnected = true;
-    state.sshRemaining = 0;
+    if (!state.hosts.some(h => h.key === key)) return;
+    state.takeoverPending = false;
     state.host = key;
     currentSession().hostKey = key;
-    renderComposerState();
+    state.sshDetails = false;
+    state.ptyMax = false;
+    state.sshSubTab = 'pty';
     renderLeftRail();
     renderStageChrome();
-    renderStatusbar();
-    renderDrawer();
-    toast(t('已切换主机：' + hostLabel(key), 'Active host: ' + hostLabel(key)), 'info');
+    renderConnection();
   }
-  function ptyRunCommand(cmd) {
+  function chooseHost(key) {
+    closeModal();
+    switchHost(key);
+    if (!state.sshConnected) reconnectSsh();
+    openRightTab('ssh');
+    if (!isMobile()) document.getElementById('ptyInput')?.focus({ preventScroll: true });
+  }
+  function sshHostRows() {
+    return state.hosts.filter(h => h.key !== 'local').map(h => {
+      const active = h.key === state.host && state.sshConnected;
+      return `<div class="ssh-host-row">
+        <div><strong class="mono">${esc(h.short)}</strong>${active ? ` <span class="badge remote">${esc(t('当前', 'Active'))}</span>` : ''}
+          <div class="mono">${esc(h.user)}@${esc(h.address)}:${h.port}</div>
+          ${h.jump ? `<span>ProxyJump → ${esc(h.jump)}</span>` : ''}
+        </div>
+        <button class="btn btn-ghost" onclick="editSshHost('${h.key}')">${esc(t('编辑', 'Edit'))}</button>
+        <button class="btn ${active ? 'btn-ghost' : 'btn-outline'}" onclick="chooseHost('${h.key}')">
+          ${esc(active ? t('打开终端', 'Terminal') : t('连接', 'Connect'))}</button>
+      </div>`;
+    }).join('');
+  }
+  function manageSshHosts() {
+    openModal(`<h3 class="modal-title">${ico('server')} SSH ${esc(t('主机', 'hosts'))}</h3>
+      <input id="hostQuery" class="filter-input" type="search" aria-label="${esc(t('搜索主机', 'Find hosts'))}" placeholder="${esc(t('搜索名称、地址或用户名', 'Find a name, address or user'))}" oninput="filterSshHosts(this.value)">
+      <div id="hostResults">${sshHostRows()}</div>
+      <div id="noHosts" hidden>${esc(t('没有匹配的主机', 'No matching hosts'))}</div>
+      <div class="modal-foot"><button class="btn btn-ghost" onclick="closeModal()">${esc(t('关闭', 'Close'))}</button>
+      <button class="btn btn-primary" onclick="editSshHost()">${ico('plus')}${esc(t('新增主机', 'Add host'))}</button></div>`);
+    document.getElementById('hostQuery').focus();
+  }
+  function filterSshHosts(query) {
+    const rows = document.querySelectorAll('#hostResults .ssh-host-row');
+    for (const row of rows) row.hidden = !row.firstElementChild.textContent.toLowerCase().includes(query.trim().toLowerCase());
+    document.getElementById('noHosts').hidden = Array.from(rows).some(row => !row.hidden);
+  }
+  function editSshHost(key = '') {
+    const h = state.hosts.find(item => item.key === key) || { port: 22 };
+    const field = (name, label, attrs = 'required') => `<label class="field">${esc(label)}
+      <input name="${name}" value="${esc(h[name])}" maxlength="64" ${attrs}></label>`;
+    openModal(`<h3 class="modal-title">${esc(key ? t('编辑主机', 'Edit host') : t('新增主机', 'Add host'))}</h3>
+      <form id="sshHostForm" onsubmit="saveSshHost(event,'${key}')">
+        ${field('short', t('主机别名', 'Alias'))}
+        ${field('address', t('主机名或 IP 地址', 'Hostname or IP address'))}
+        ${field('user', t('用户名', 'User'))}
+        ${field('port', t('端口', 'Port'), 'type="number" min="1" max="65535" required')}
+        ${field('jump', t('跳板机（可选）', 'ProxyJump (optional)'), '')}
+        <div class="ssh-form-note">${esc(t('原型只在当前页面保存设置，不会发起真实连接。', 'This demo keeps settings in this page and makes no network connections.'))}</div>
+        <div id="hostFormError" role="alert"></div>
+        <div class="modal-foot"><button type="button" class="btn btn-ghost" onclick="manageSshHosts()">${esc(t('取消', 'Cancel'))}</button>
+        <button class="btn btn-primary">${esc(t('保存', 'Save'))}</button></div>
+      </form>`);
+    document.querySelector('#sshHostForm input').focus();
+  }
+  function saveSshHost(event, key) {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.currentTarget));
+    for (const name in values) values[name] = values[name].trim();
+    const error = document.getElementById('hostFormError');
+    if (!values.short || !values.address || !values.user || /\s/.test(values.address + values.user)) {
+      error.textContent = t('请填写别名，地址和用户名中不能有空格。', 'Enter an alias and remove spaces from the address and user.');
+      return;
+    }
+    if (state.hosts.some(h => h.key !== key && h.short?.toLowerCase() === values.short.toLowerCase())) {
+      error.textContent = t('这个主机别名已被使用。', 'This alias is already in use.');
+      return;
+    }
+    const old = state.hosts.find(h => h.key === key);
+    const id = key || 'host-' + state.hosts.length;
+    const changed = old && ['address', 'port', 'user', 'jump'].some(name => String(old[name]) !== values[name]);
+    const host = old || { key: id, streams: 1, latency: 42 };
+    if (!old || changed) host.fingerprint = 'SHA256:' + randHex(4) + '…' + randHex(4);
+    Object.assign(host, values, { port: Number(values.port), label: 'ssh:' + values.short });
+    if (!old) state.hosts.push(host);
+    renderLeftRail();
+    renderConnection();
+    manageSshHosts();
+  }
+
+  function ptyPrompt() {
+    const h = hostOpt(state.host);
+    return `${h.user}@${h.short}:${workspacePathForHost(h.key)}$`;
+  }
+  function addTerminal(space, example = false) {
+    const id = state.nextPty++;
+    const pid = 8606 + id;
+    const lines = [{ text: `[harnixd] attached /dev/pts/${id} · pid ${pid}`, cls: 'info' }];
+    if (example && id === 1) {
+      lines.push({ text: ptyPrompt() + ' cargo test --workspace --all-features', cls: '' },
+        { text: 'test result: ok. 6 passed; 0 failed; finished in 0.04s', cls: 'ok' });
+    }
+    space.tabs.push({ id, pid, draft: '', lines, scrollTop: null });
+    space.active = id;
+    return id;
+  }
+  function activeTerminal(space = sshSpace()) { return space.tabs.find(tab => tab.id === space.active); }
+  function canTypePty() { return state.host !== 'local' && state.sshConnected && state.leaseWriter; }
+  function changeTerminal(action, id) {
+    const space = sshSpace();
+    if (action === 'select') {
+      if (space.split === id) space.split = space.active;
+      space.active = id;
+    } else if (action === 'split' && space.split) {
+      space.split = null;
+    } else {
+      if (!canTypePty()) return;
+      if (action === 'close') {
+        space.tabs = space.tabs.filter(tab => tab.id !== id);
+        if (space.active === id) space.active = space.split || space.tabs[0]?.id;
+        if (space.split === id || space.split === space.active) space.split = null;
+        if (!space.tabs.length) addTerminal(space);
+      } else if (action === 'split') {
+        const first = space.active;
+        space.split = space.tabs.find(tab => tab.id !== first)?.id || addTerminal(space);
+        space.active = first;
+      } else {
+        addTerminal(space);
+      }
+    }
+    renderDrawer();
+    document.getElementById('ptyInput')?.focus({ preventScroll: true });
+  }
+  function onPtyKey(event, id) {
+    if (event.isComposing || event.keyCode === 229 || event.key !== 'Enter') return;
+    event.preventDefault();
+    const tab = sshSpace().tabs.find(item => item.id === id);
+    const cmd = event.currentTarget.value.trim();
+    if (!canTypePty() || !tab || !cmd) return;
+    tab.draft = '';
+    tab.scrollTop = null;
+    if (cmd === 'clear') tab.lines = [];
+    else tab.lines.push({ text: ptyPrompt() + ' ' + cmd, cls: 'dim' }, ...ptyRunCommand(cmd, tab));
+    tab.lines = tab.lines.slice(-120);
+    const pane = event.currentTarget.closest('.pty-terminal');
+    pane.innerHTML = terminalContent(tab, pane.id === 'ptyTerminal');
+    pane.scrollTop = pane.scrollHeight;
+    pane.querySelector('input').focus({ preventScroll: true });
+  }
+  function terminalContent(tab, primary) {
+    const prompt = ptyPrompt();
+    const disabled = !canTypePty();
+    return tab.lines.map(line => `<div class="pty-line ${line.cls}">${esc(line.text)}</div>`).join('') + `
+      <div class="pty-prompt"><span class="ps1" title="${esc(prompt)}">${esc(prompt)}</span>
+      <input class="pty-input" id="${primary ? 'ptyInput' : 'ptyInputSplit'}" type="text" autocomplete="off" spellcheck="false"
+        value="${esc(tab.draft)}" ${disabled ? 'disabled' : ''} onkeydown="onPtyKey(event, ${tab.id})"
+        aria-label="${esc(t('终端输入', 'Terminal input'))} ${tab.id}"></div>`;
+  }
+  function terminalPane(tab, primary) {
+    return `<div class="pty-terminal mono" id="${primary ? 'ptyTerminal' : 'ptyTerminalSplit'}" data-pty="${tab.id}">
+      ${terminalContent(tab, primary)}</div>`;
+  }
+  function restoreTerminals() {
+    const panes = document.querySelectorAll('#drawerContent [data-pty]');
+    for (const pane of panes) {
+      const tab = sshSpace().tabs.find(item => item.id === Number(pane.dataset.pty));
+      pane.scrollTop = tab.scrollTop ?? pane.scrollHeight;
+      pane.onscroll = () => {
+        if (pane.clientHeight) tab.scrollTop = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 2 ? null : pane.scrollTop;
+      };
+      pane.oninput = event => { tab.draft = event.target.value; };
+      pane.onclick = () => {
+        if (!window.getSelection().toString()) pane.querySelector('input').focus();
+      };
+    }
+    document.querySelector('.pty-tab.current')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  function ptyRunCommand(cmd, tab) {
     const c = cmd.trim();
-    if (c === 'clear') { state.terminalLines = []; return []; }
     if (c === 'help') return [
-      { text: '可用示例：ls · pwd · git status · cargo test --workspace · clear', cls: 'dim' }
+      { text: t('可用命令有 ls、pwd、git status、cargo test 和 clear。', 'Try ls, pwd, git status, cargo test or clear.'), cls: 'dim' }
     ];
     if (c === 'ls') return [
       { text: 'Cargo.toml  README.md  crates/  docs/  target/', cls: '' }
     ];
-    if (c === 'pwd') return [{ text: workspacePathForHost(state.host).replace(/^~/, '/home/xdo'), cls: '' }];
+    if (c === 'pwd') return [{ text: workspacePathForHost(state.host).replace(/^~/, '/home/' + hostOpt(state.host).user), cls: '' }];
     if (c.indexOf('cargo test') === 0) return [
       { text: 'test result: ok. 6 passed; 0 failed; finished in 0.04s', cls: 'ok' },
-      { text: '[harnixd] pid=8607 · stdout buffered for reconnect replay', cls: 'dim' }
+      { text: `[harnixd] pid=${tab.pid} · stdout buffered for reconnect replay`, cls: 'dim' }
     ];
     if (c.indexOf('git status') === 0) return [
       { text: 'On branch main', cls: '' },
@@ -4687,33 +5038,6 @@ cargo test --workspace --all-features</pre>
       { text: 'Pending patch (advisor): .git/hooks/pre-push', cls: 'dim' }
     ];
     return [{ text: 'bash: ' + c + ': command not found', cls: 'err' }];
-  }
-  function onPtyKey(event) {
-    if (event.isComposing || event.keyCode === 229) return;
-    if (event.key !== 'Enter') return;
-    event.preventDefault();
-    const input = event.currentTarget;
-    const cmd = (input.value || '').trim();
-    if (!cmd || !state.sshConnected || state.host === 'local') return;
-    const host = hostShort(state.host);
-    state.terminalLines.push({ text: 'xdo@' + host + ':' + workspacePathForHost(state.host) + '$ ' + cmd, cls: 'dim' });
-    const out = ptyRunCommand(cmd);
-    out.forEach(line => state.terminalLines.push(line));
-    if (state.terminalLines.length > 120) state.terminalLines = state.terminalLines.slice(-120);
-    renderTerminal();
-    setTimeout(() => { const inp = document.getElementById('ptyInput'); if (inp && !inp.disabled) inp.focus(); }, 0);
-  }
-  function renderTerminal() {
-    const el = document.getElementById('ptyTerminal');
-    if (!el) return;
-    if (state.host === 'local') return;
-    const host = hostShort(state.host);
-    const wp = workspacePathForHost(state.host);
-    const lines = state.terminalLines.map(l => `<div class="pty-line ${l.cls || ''}">${esc(l.text)}</div>`).join('');
-    const disabled = !state.sshConnected ? 'disabled' : '';
-    const ph = state.sshConnected ? '' : t('等待重连…', 'Waiting for reconnect…');
-    el.innerHTML = lines + `<div class="pty-prompt"><span class="ps1">xdo@${esc(host)}:${esc(wp)}$</span><input class="pty-input" id="ptyInput" type="text" autocomplete="off" spellcheck="false" ${disabled} placeholder="${esc(ph)}" onkeydown="onPtyKey(event)" aria-label="${esc(t('PTY 终端输入', 'PTY terminal input'))}"></div>`;
-    el.scrollTop = el.scrollHeight;
   }
   function jumpToFile(id) {
     if (!FILES[id]) return;
@@ -4724,59 +5048,100 @@ cargo test --workspace --all-features</pre>
   function verifyAuditChain() {
     toast(t(`链完整 · ${state.auditLog.length} 条记录哈希一致 · checkpoint #0044 已签名存入 OS Keychain`, `Chain valid · ${state.auditLog.length} records hashed consistently · checkpoint #0044 signed in OS keychain`), 'ok');
   }
-  function renderSshHTML() {
-    const activeRemote = state.host !== 'local';
-    const cards = HOST_OPTIONS.filter(h => h.key !== 'local').map(h => {
-      const isActive = state.host === h.key;
-      const connected = isActive && state.sshConnected;
-      const disconnected = isActive && !state.sshConnected;
-      const cls = isActive ? (connected ? 'active connected' : 'active disconnected') : '';
-      const dot = connected ? 'var(--signal-remote)' : disconnected ? 'var(--signal-danger)' : 'var(--fg-muted)';
-      const badge = isActive
-        ? (connected ? `<span class="badge remote"><span class="dot"></span>${esc(t('已连接 · 310ms', 'Connected · 310ms'))}</span>` : `<span class="badge danger"><span class="dot"></span>${esc(t('已断开', 'Disconnected'))}</span>`)
-        : `<span class="badge">${esc(t('待机', 'Idle'))}</span>`;
-      const facts = h.key === 'ssh-gpu'
-        ? ['UDS 0600', 'known_hosts Strict ✓', 'ssh-agent', `ProxyJump ${t('无', 'none')}`, `yamux ${connected ? 3 : '—'} ${t('流', 'streams')}`]
-        : ['UDS 0600', 'known_hosts Strict ✓', 'ssh-agent', 'ProxyJump → gpu-dev-02', `yamux ${connected ? 2 : '—'} ${t('流', 'streams')}`];
-      let actions = '';
-      if (isActive && connected) actions = `<button class="btn btn-outline btn-sm" type="button" onclick="openRightTab('sftp')">${esc(t('文件传输', 'SFTP'))}</button><button class="btn btn-outline btn-sm" type="button" onclick="simulateDropSsh()">${esc(t('模拟断线', 'Simulate drop'))}</button>`;
-      else if (isActive && disconnected) actions = `<button class="btn btn-primary btn-sm" type="button" onclick="reconnectSsh(false)">${esc(t('立即重连', 'Reconnect now'))}</button>`;
-      else actions = `<button class="btn btn-outline btn-sm" type="button" onclick="switchHost('${h.key}')">${esc(t('切换为主机', 'Use host'))}</button>`;
-      const countdown = disconnected ? `<div class="ssh-countdown">
-          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span data-ssh-countdown>${esc(t(`将自动重连：${state.sshRemaining}s / 30s`, `Auto-reconnect in ${state.sshRemaining}s / 30s`))}</span><span style="color:var(--signal-advisor-text)">${esc(t('断线保活 PTY 仍在远端存活', 'PTY kept alive on remote'))}</span></div>
-          <div class="countdown-track"><div class="countdown-fill" data-ssh-countdown-bar style="width:${Math.max(0, Math.min(100, (state.sshRemaining / 30) * 100))}%"></div></div>
-        </div>` : '';
-      return `<div class="ssh-card ${cls}">
-        <div class="ssh-card-top">
-          <div class="ssh-card-title"><span class="dot" style="color:${dot}"></span><span class="mono">${esc(h.short)}</span>${badge}</div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap">${actions}</div>
+  function sshDetailsHTML(h, space) {
+    const live = space.connected;
+    const tab = activeTerminal(space);
+    return `<div class="ssh-hosts-panel" id="sshDetails">
+      <div class="ssh-topology-card">
+        <div class="ssh-topology-head">
+          <strong class="ssh-topology-title">${ico('branch')}${esc(t('连接拓扑', 'Connection topology'))}</strong>
+          <button class="btn btn-ghost btn-sm" onclick="editSshHost('${h.key}')">${esc(t('编辑主机', 'Edit host'))}</button>
         </div>
-        <div class="fact-row">${facts.map((x, i) => `${i ? '<span class="fact-sep">·</span>' : ''}<span>${esc(x)}</span>`).join('')}</div>
-        ${countdown}
+        <div class="ssh-topology-flow">
+          <div class="topo-node"><span class="topo-kicker">${esc(t('本机', 'Local'))}</span><strong>Harnix</strong></div>
+          <div class="topo-link ${live ? 'live' : 'down'}"><span class="topo-line"></span><span class="topo-tag">${live ? 'SSH' : esc(t('已断开', 'Offline'))}</span></div>
+          <div class="topo-node ${live ? 'is-remote' : ''}">
+            <span class="topo-kicker">harnixd</span><strong class="mono">${esc(h.short)}</strong>
+            <span class="topo-sub">yamux · ${live ? h.streams : 0} ${esc(t('流', 'streams'))}</span>
+          </div>
+          <div class="topo-link ${live ? 'live' : ''}"><span class="topo-line"></span><span class="topo-tag">PTY</span></div>
+          <div class="topo-node"><span class="topo-kicker">/dev/pts/${tab.id}</span><strong class="mono">pid ${tab.pid}</strong>
+            <span class="topo-sub">${esc(live ? t('运行中', 'Running') : t('远端保活', 'Kept alive'))}</span>
+          </div>
+        </div>
+        <div class="ssh-topology-meta">
+          <div class="topo-meta-item"><span>known_hosts · Strict</span><strong class="mono">${esc(h.fingerprint)}</strong></div>
+          <div class="topo-meta-item"><span>UDS</span><strong class="mono">0600 · ${esc(h.user)}</strong></div>
+          <div class="topo-meta-item"><span>ProxyJump</span><strong class="mono">${esc(h.jump || t('直连', 'Direct'))}</strong></div>
+        </div>
+        <div class="ssh-topology-events">
+          ${space.events.map(e => `<div class="event-row"><span class="mono">${e.time}</span><span>${esc(tx(e))}</span></div>`).join('')}
+        </div>
+        <div class="ssh-topology-ports"><span>${esc(t('端口转发', 'Port forwarding'))}</span>
+          <span class="mono">${!live ? esc(t('已暂停', 'Paused')) : h.key === 'ssh-gpu' ? '127.0.0.1:5432 → 5432 · 127.0.0.1:3000 → 3000' : esc(t('无', 'None'))}</span>
+        </div>
+        <div class="ssh-security-note">${ico('shieldCheck')}${esc(t('由本机 ssh-agent 认证，私钥留在本机。', 'The local ssh-agent keeps private keys on this device.'))}</div>
+      </div>
+    </div>
+    <div class="resizer-h" role="separator" aria-label="${esc(t('调节终端高度', 'Resize terminal'))}" aria-orientation="horizontal" tabindex="0" onpointerdown="startResize('pty', event)" ondblclick="resetResize('pty')" onkeydown="onResizerKey('pty', event)"></div>`;
+  }
+  function toggleSshDetails() {
+    state.sshDetails = !state.sshDetails;
+    renderDrawer();
+    document.getElementById('sshDetailsBtn')?.focus({ preventScroll: true });
+  }
+  function togglePtyMax() {
+    state.ptyMax = !state.ptyMax;
+    renderDrawer();
+    document.getElementById('ptyMaxBtn')?.focus({ preventScroll: true });
+  }
+  function ptyTabsHTML(space) {
+    const add = t('新建终端', 'New terminal');
+    const split = space.split ? t('退出分屏', 'Exit split') : t('分屏', 'Split terminal');
+    const max = state.ptyMax ? t('还原', 'Restore') : t('最大化终端', 'Maximize terminal');
+    return `<div class="pty-toolbar">
+      <div class="pty-tabs">
+        ${space.tabs.map(tab => {
+          const current = tab.id === space.active;
+          const label = t('终端 ', 'Terminal ') + tab.id;
+          return `<div class="pty-tab ${current ? 'current' : tab.id === space.split ? 'secondary' : ''}">
+            <button aria-pressed="${current}" onclick="changeTerminal('select',${tab.id})">${ico('terminal')}${esc(label)}</button>
+            ${space.tabs.length > 1 && canTypePty() ? `<button class="icon-btn xs" aria-label="${esc(t('关闭', 'Close ') + label)}" onclick="changeTerminal('close',${tab.id})">${ico('close')}</button>` : ''}
+          </div>`;
+        }).join('')}
+      </div>
+      <button class="icon-btn" title="${esc(add)}" aria-label="${esc(add)}" onclick="changeTerminal('add')" ${canTypePty() ? '' : 'disabled'}>${ico('plus')}</button>
+      <span class="spacer"></span>
+      <button class="icon-btn" title="${esc(split)}" aria-label="${esc(split)}" aria-pressed="${!!space.split}" onclick="changeTerminal('split')" ${canTypePty() || space.split ? '' : 'disabled'}>${ico('splitPane')}</button>
+      <button class="icon-btn" id="ptyMaxBtn" title="${esc(max)}" aria-label="${esc(max)}" aria-pressed="${state.ptyMax}" onclick="togglePtyMax()">${ico(state.ptyMax ? 'restorePane' : 'expandPane')}</button>
+    </div>`;
+  }
+  function terminalHTML(space) {
+    const second = space.tabs.find(tab => tab.id === space.split);
+    return `${ptyTabsHTML(space)}
+      <div class="pty-panes ${second ? 'split' : ''}">
+        ${terminalPane(activeTerminal(space), true)}
+        ${second ? terminalPane(second, false) : ''}
       </div>`;
-    }).join('');
-
+  }
+  function renderSshHTML() {
+    if (state.host === 'local') {
+      return `<div class="search-empty">${ico('server')}<strong>${esc(t('当前工作区在本机', 'Local workspace'))}</strong>
+        <button class="btn btn-primary" onclick="manageSshHosts()">${esc(t('选择 SSH 主机', 'Choose SSH host'))}</button></div>`;
+    }
+    const h = hostOpt(state.host);
+    const space = sshSpace();
+    const live = space.connected;
+    const max = state.ptyMax && state.sshSubTab === 'pty';
+    const details = state.sshDetails && !max;
     const tabs = [
-      { id: 'pty', label: t('PTY 终端', 'PTY') },
+      { id: 'pty', label: t('终端', 'Terminal') },
       { id: 'lsp', label: t('LSP 诊断', 'LSP') },
       { id: 'audit', label: t('审计', 'Audit') }
     ];
-    let ptyRightBadge;
-    if (!activeRemote) ptyRightBadge = `<span class="badge">${esc(t('本机模式', 'Local mode'))}</span>`;
-    else if (state.sshConnected) ptyRightBadge = `<span class="badge"><span class="mono">harnixd · pts/1</span></span>`;
-    else ptyRightBadge = `<span class="badge advisor">${esc(t('断线保活 · harnixd 存活', 'Kept alive · harnixd up'))}</span>`;
-
-    let body = '';
-    if (!activeRemote) {
-      body = `<div class="pty-body-scroll"><div class="lsp-status"><span>${esc(t('当前宿主机为本机模式，未激活 SSH 主机。', 'Active host is local; no SSH host is active.'))}</span><button class="btn btn-outline btn-sm" type="button" onclick="switchHost('ssh-gpu')">${esc(t('切换到 gpu-dev-01', 'Use gpu-dev-01'))}</button></div></div>`;
-    } else if (state.sshSubTab === 'pty') {
-      body = `<div class="pty-wrap">
-        ${!state.sshConnected ? `<div class="pty-banner">${ico('alert')}<span>${esc(t('SSH 已断开，远端 PTY (pid=8607) 仍在 harnixd 存活；缓冲区保留最近输出，重连后自动接回。本地 <10MB 副本仍可继续编辑。', 'SSH is down but remote PTY (pid=8607) stays alive in harnixd; buffered output reconnects automatically. Local copies under 10MB stay editable.'))}</span></div>` : ''}
-        <div class="pty-terminal mono" id="ptyTerminal" onclick="if(event.target.id!=='ptyInput'){const i=document.getElementById('ptyInput');if(i&&!i.disabled)i.focus();}">
-          ${state.terminalLines.map(l => `<div class="pty-line ${l.cls || ''}">${esc(l.text)}</div>`).join('')}
-          <div class="pty-prompt"><span class="ps1">xdo@${esc(hostShort(state.host))}:${esc(workspacePathForHost(state.host))}$</span><input class="pty-input" id="ptyInput" type="text" autocomplete="off" spellcheck="false" ${state.sshConnected ? '' : 'disabled'} placeholder="${state.sshConnected ? '' : esc(t('等待重连…', 'Waiting for reconnect…'))}" onkeydown="onPtyKey(event)" aria-label="${esc(t('PTY 终端输入', 'PTY terminal input'))}"></div>
-        </div>
-      </div>`;
+    let body;
+    if (state.sshSubTab === 'pty') {
+      body = terminalHTML(space);
     } else if (state.sshSubTab === 'lsp') {
       body = `<div class="pty-body-scroll">
         <div class="lsp-status"><span style="display:inline-flex;align-items:center;gap:6px">${ico('circleCheck')} rust-analyzer · ${esc(t('工作区隔离', 'workspace isolated'))} · ${state.sshConnected ? '0 errors, 1 warning · 214ms' : esc(t('缓存结果（SSH 断线）', 'cached (SSH offline)'))}</span><span class="badge safe">LSP</span></div>
@@ -4800,75 +5165,46 @@ cargo test --workspace --all-features</pre>
       </div>`;
     }
 
-    const remoteShort = activeRemote ? hostShort(state.host) : '—';
-    const topoActive = activeRemote && state.sshConnected;
-    const infoCards = `<div class="ssh-topology-card">
-      <div class="ssh-topology-head">
-        <span class="ssh-topology-title">${ico('branch')}<span>${esc(t('连接拓扑', 'Connection topology'))}</span></span>
-      </div>
-      <div class="ssh-topology-flow">
-        <div class="topo-node">
-          <span class="topo-kicker">${esc(t('本机', 'Local'))}</span>
-          <strong>${esc(t('客户端', 'Client'))}</strong>
-          <span class="topo-sub mono">harnix-ui</span>
+    const target = `${h.user}@${h.address}:${h.port}`;
+    const status = live ? `<span class="ssh-online">${esc(t('已连接', 'Connected'))} · ${h.latency} ms</span>`
+      : `<span class="ssh-offline" data-ssh-offline>${esc(sshOfflineLabel())}</span>`;
+    return `<div class="ssh-view ${max ? 'ssh-max' : ''} ${details ? 'with-details' : ''}">
+      <header class="ssh-summary">
+        <div class="ssh-target">
+          <button id="sshHostBtn" aria-haspopup="dialog" title="${esc(t('切换或管理主机', 'Switch or manage hosts'))}" onclick="manageSshHosts()">
+            ${ico('server')}<strong>${esc(h.short)}</strong>${ico('chevronDown')}
+          </button>
+          ${status}
+          <button class="btn btn-sm ${live ? 'btn-ghost' : 'btn-primary'}" onclick="${live ? 'disconnectSsh()' : 'reconnectSsh()'}">
+            ${esc(live ? t('断开', 'Disconnect') : space.remaining ? t('立即重连', 'Retry now') : t('连接', 'Connect'))}
+          </button>
         </div>
-        <div class="topo-link ${activeRemote ? 'live' : ''}">
-          <span class="topo-line"></span>
-          <span class="topo-tag">${activeRemote ? 'ssh' : esc(t('无隧道', 'No tunnel'))}</span>
-        </div>
-        <div class="topo-node ${activeRemote && topoActive ? 'is-remote' : ''}">
-          <span class="topo-kicker">${esc(t('远端 harnixd', 'Remote harnixd'))}</span>
-          <strong class="mono">${esc(remoteShort)}</strong>
-          <span class="topo-sub mono">${activeRemote ? `yamux · ${topoActive ? 3 : 0} ${esc(t('流', 'streams'))}` : '—'}</span>
-        </div>
-        <div class="topo-link ${topoActive ? 'live' : ''}">
-          <span class="topo-line"></span>
-          <span class="topo-tag">${activeRemote ? 'PTY /dev/pts/1' : esc(t('未连接', 'Not connected'))}</span>
-        </div>
-        <div class="topo-node">
-          <span class="topo-kicker">${esc(t('终端会话', 'Terminal session'))}</span>
-          <strong class="mono">${activeRemote ? 'pid 8607' : '—'}</strong>
-          <span class="topo-sub">${activeRemote ? esc(t('断线保活 30s', 'Keep-alive 30s')) : esc(t('本机模式', 'Local mode'))}</span>
-        </div>
-      </div>
-      <div class="ssh-topology-meta">
-        <div class="topo-meta-item"><span>${esc(t('主机指纹', 'Host key'))}</span><strong class="mono">SHA256:9f3a…c21e</strong></div>
-        <div class="topo-meta-item"><span>${esc(t('UDS 权限', 'UDS mode'))}</span><strong class="mono">0600 · xdo</strong></div>
-        <div class="topo-meta-item"><span>${esc(t('保活策略', 'Keep-alive'))}</span><strong>${esc(t('30s 重连 · 订阅恢复', '30s reconnect · resubscribe'))}</strong></div>
-      </div>
-      <div class="ssh-topology-events">
-        <div class="event-row"><span class="mono">09:41</span><span>[${esc(remoteShort)}] UDS 0600 ${esc(t('握手完成', 'handshake ok'))} · yamux 3 ${esc(t('流', 'streams'))}</span></div>
-        <div class="event-row"><span class="mono">09:40</span><span>[prod-bastion] known_hosts ${esc(t('指纹校验通过', 'host key verified'))}</span></div>
-        <div class="event-row"><span class="mono">09:38</span><span>[gpu-dev-01] PTY /dev/pts/1 ${esc(t('创建', 'created'))} (pid=8607)</span></div>
-        <div class="event-row"><span class="mono">09:36</span><span>[prod-bastion] ${esc(t('空闲隧道保留', 'Idle tunnel kept'))} · ${esc(t('最近活动 2 小时前', 'last active 2h ago'))}</span></div>
-      </div>
-      <div class="ssh-topology-ports">
-        <span class="topo-kicker">${esc(t('端口转发', 'Port forwarding'))}</span>
-        <div class="fact-row"><span class="mono">127.0.0.1:5432 → 5432</span><span class="fact-sep">·</span><span class="mono">127.0.0.1:3000 → 3000</span><span class="fact-sep">·</span><span>${esc(t('仅绑定本机', 'Loopback only'))}</span></div>
-      </div>
-    </div>
-    <div class="ssh-security-note">${ico('shieldCheck')}<span>${esc(t('所有主机共用本机 ssh-agent，私钥不进入 harnixd 或网页端。', 'All hosts share the local ssh-agent; private keys never enter harnixd or the web client.'))}</span></div>`;
-    return `<div class="ssh-view">
-      <div class="ssh-hosts-panel">
-        <div class="ssh-panel-head"><strong>${esc(t('SSH 单隧道列表', 'SSH tunnels'))}</strong><span>${esc(t('每个工作区仅 1 条 SSH 单隧道', 'One SSH tunnel per workspace'))}</span></div>
-        ${cards}
-        ${infoCards}
-      </div>
-      <div class="resizer-h" role="separator" aria-orientation="horizontal" tabindex="0" onpointerdown="startResize('pty', event)" ondblclick="resetResize('pty')" onkeydown="onResizerKey('pty', event)" title="${esc(t('拖拽调节终端高度（双击复位）', 'Drag to resize terminal (double-click to reset)'))}"></div>
-      <div class="pty-section" id="ptySection" style="height:${state.ptyHeight}px">
-        <div class="pty-bar">
-          <div class="segmented" role="group" aria-label="${esc(t('SSH 下方面板', 'SSH lower panel'))}">
-            ${tabs.map(tb => `<button type="button" class="${state.sshSubTab === tb.id ? 'active' : ''}" onclick="setSshSubTab('${tb.id}')">${esc(tb.label)}</button>`).join('')}
-          </div>
-          ${ptyRightBadge}
-        </div>
-        ${body}
+        ${max ? '' : `<div class="ssh-endpoint mono">${esc(target)} <span>${esc(workspacePathForHost(h.key))}</span></div>
+          <div class="ssh-actions">
+            <button class="btn btn-ghost btn-sm" id="sshDetailsBtn" aria-expanded="${details}" onclick="toggleSshDetails()">${ico(details ? 'chevronDown' : 'chevronRight')}${esc(t('连接详情', 'Connection details'))}</button>
+            <button class="btn btn-ghost btn-sm" onclick="openRightTab('sftp')" ${live ? '' : 'disabled'}>${ico('transfer')}${esc(t('文件传输', 'SFTP'))}</button>
+          </div>`}
+      </header>
+      ${!live ? `<div class="pty-banner" role="status">${ico('alert')}${esc(t('远端终端仍在运行。重连后可以继续输入。', 'Remote terminals are still running. Reconnect to type.'))}</div>` : ''}
+      ${!state.leaseWriter ? `<div class="pty-banner">${ico('lock')}${esc(t('只读旁观', 'Read-only'))}
+        <button class="btn btn-outline btn-sm" onclick="requestTakeover()" ${state.takeoverPending ? 'disabled' : ''}>${esc(state.takeoverPending ? t('等待交接', 'Pending') : t('申请接管', 'Request control'))}</button>
+      </div>` : ''}
+      <div class="ssh-body">
+        ${details ? sshDetailsHTML(h, space) : ''}
+        <section id="ptySection" class="pty-section" ${details ? `style="flex-basis:${state.ptyRatio * 100}%"` : ''}>
+          ${body}
+          <footer class="pty-bar">
+            ${tabs.map(tb => `<button aria-pressed="${state.sshSubTab === tb.id}" onclick="setSshSubTab('${tb.id}')">${esc(tb.label)}</button>`).join('')}
+            <span class="mono">pts/${space.active} · pid ${activeTerminal(space).pid}</span>
+          </footer>
+        </section>
       </div>
     </div>`;
   }
   function setSshSubTab(id) {
     state.sshSubTab = id;
     renderDrawer();
+    document.querySelector('.pty-bar [aria-pressed="true"]')?.focus({ preventScroll: true });
   }
 
   /* ═══════════ SFTP ═══════════ */
@@ -4931,6 +5267,9 @@ cargo test --workspace --all-features</pre>
     el.innerHTML = rows.map(sftpLocalRowHTML).join('');
   }
   function renderSftpHTML() {
+    if (!state.sshConnected) return `<div class="search-empty">
+      ${ico('wifi')}<strong>${esc(hostShort(state.host))} · <span data-ssh-offline>${esc(sshOfflineLabel())}</span></strong>
+      <button class="btn btn-primary" onclick="openRightTab('ssh')">${esc(t('打开 SSH 面板', 'Open SSH panel'))}</button></div>`;
     const host = hostShort(state.host);
     const remotePath = workspacePathForHost(state.host);
     const localPath = workspacePathForHost('local');
@@ -4945,8 +5284,7 @@ cargo test --workspace --all-features</pre>
         <div class="search-empty" style="flex:1">
           ${ico('wifi')}
           <strong style="color:var(--fg-primary);font-size:13px">${esc(t('文件传输需要连接 SSH 主机', 'File transfer needs an SSH host'))}</strong>
-          <span style="max-width:360px">${esc(t('当前宿主机为本机；请在会话框切换到 gpu-dev-01 或 prod-bastion 后再使用 SFTP / harnixd 传输流。', 'Active host is local; switch to gpu-dev-01 or prod-bastion in the composer before using SFTP / harnixd transfer.'))}</span>
-          <button class="btn btn-primary btn-sm" type="button" onclick="switchHost('ssh-gpu')">${esc(t('切换到 gpu-dev-01', 'Use gpu-dev-01'))}</button>
+          <button class="btn btn-primary btn-sm" type="button" onclick="manageSshHosts()">${esc(t('选择 SSH 主机', 'Choose SSH host'))}</button>
         </div>
       </div>`;
     }
@@ -5023,17 +5361,19 @@ cargo test --workspace --all-features</pre>
       </div>`;
     }).join('');
   }
-  function ensureTransferTimer() {
-    if (state.transferTimer) return;
-    state.transferTimer = setInterval(tickTransfers, 330);
+  function ensureTransferTimer(space = sshSpace()) {
+    if (space.transferTimer || !space.connected) return;
+    space.transferTimer = setInterval(() => tickTransfers(space), 330);
   }
   function randHex(n) { let s = ''; for (let i = 0; i < n; i++) s += Math.floor(Math.random() * 16).toString(16); return s; }
-  function tickTransfers() {
-    const running = state.sftpQueue.filter(q => q.status === 'running');
+  function tickTransfers(space) {
+    const running = space.transfers.filter(q => q.status === 'running' && q.started);
     if (!running.length) {
-      if (state.transferTimer) { clearInterval(state.transferTimer); state.transferTimer = null; }
+      clearInterval(space.transferTimer);
+      space.transferTimer = null;
       return;
     }
+    const current = state.host !== 'local' && space === sshSpace();
     let anyDone = false;
     running.forEach(q => {
       const delta = 3 + Math.floor(Math.random() * 6);
@@ -5043,8 +5383,8 @@ cargo test --workspace --all-features</pre>
         q.status = 'done';
         q.sha = 'sha256:' + randHex(4) + '..' + randHex(2);
         anyDone = true;
-        toast(t(`${q.dir === 'up' ? '上传' : '下载'}完成：${q.name} · SHA-256 校验通过并原子落盘`, `${q.dir === 'up' ? 'Upload' : 'Download'} done: ${q.name} · SHA-256 verified, written atomically`), 'ok');
-      } else {
+        if (current) toast(t(`${q.dir === 'up' ? '上传' : '下载'}完成：${q.name} · SHA-256 校验通过并原子落盘`, `${q.dir === 'up' ? 'Upload' : 'Download'} done: ${q.name} · SHA-256 verified, written atomically`), 'ok');
+      } else if (current) {
         const row = document.querySelector('.queue-item[data-qid="' + q.id + '"]');
         if (row) {
           const fill = row.querySelector('[data-qfill]');
@@ -5054,11 +5394,11 @@ cargo test --workspace --all-features</pre>
         }
       }
     });
-    if (anyDone) renderSftpQueue();
+    if (current && anyDone) renderSftpQueue();
   }
   function enqueueTransfer(dir, name, size) {
     const id = Date.now() + Math.floor(Math.random() * 1000);
-    state.sftpQueue.unshift({ id, dir, name, size, pct: 4, status: 'running', sha: '' });
+    state.sftpQueue.unshift({ id, dir, name, size, pct: 4, started: true, status: 'running', sha: '' });
     ensureTransferTimer();
     renderSftpQueue();
     toast(t(`已加入队列：${dir === 'up' ? '↑' : '↓'} ${name}`, `Queued: ${dir === 'up' ? '↑' : '↓'} ${name}`), 'info');
@@ -5066,12 +5406,12 @@ cargo test --workspace --all-features</pre>
   function toggleTransferPause(id) {
     const q = state.sftpQueue.find(x => x.id === id);
     if (!q || q.status === 'done') return;
-    if (q.status === 'paused') { q.status = 'running'; ensureTransferTimer(); }
+    if (q.status === 'paused') { q.status = 'running'; q.started = true; ensureTransferTimer(); }
     else q.status = 'paused';
     renderSftpQueue();
   }
   function cancelTransfer(id) {
-    state.sftpQueue = state.sftpQueue.filter(x => x.id !== id);
+    sshSpace().transfers = state.sftpQueue.filter(x => x.id !== id);
     renderSftpQueue();
   }
 
@@ -5314,14 +5654,15 @@ cargo test --workspace --all-features</pre>
       <h2 class="settings-title">${esc(t('SSH 主机', 'SSH hosts'))}</h2>
       <p class="settings-desc">${esc(t('每个工作区仅使用 1 条 SSH 单隧道承载 yamux 多路复用；UDS 0600 隔离工作区，主机指纹按 known_hosts Strict 校验。', 'Each workspace uses a single SSH tunnel multiplexed by yamux; workspace isolation uses UDS 0600 and host keys follow known_hosts Strict checking.'))}</p>
       <div class="setting-card">
-        <div class="setting-card-head"><strong>${esc(t('已配置主机', 'Configured hosts'))}</strong><button class="btn btn-outline btn-sm" type="button" onclick="openRightTab('ssh')">${esc(t('打开 SSH 面板', 'Open SSH panel'))}</button></div>
-        <div class="setting-row"><span><span class="mono">gpu-dev-01</span><br><span class="hint">xdo@192.0.2.10:22 · ssh-agent</span></span><span class="chip-row"><span class="chip ok">known_hosts: Strict ✓</span><span class="chip">ProxyJump: ${esc(t('无', 'none'))}</span></span></div>
-        <div class="setting-row"><span><span class="mono">prod-bastion</span><br><span class="hint">xdo@198.51.100.7:22 · ssh-agent</span></span><span class="chip-row"><span class="chip ok">known_hosts: Strict ✓</span><span class="chip warn">ProxyJump → gpu-dev-02</span></span></div>
+        <div class="setting-card-head"><strong>${esc(t('已配置主机', 'Configured hosts'))}</strong>
+          <button class="btn btn-outline btn-sm" onclick="manageSshHosts()">${esc(t('管理主机', 'Manage hosts'))}</button>
+        </div>
+        ${sshHostRows()}
       </div>
       <div class="setting-card">
         <div class="setting-card-head"><strong>${esc(t('连接与保活', 'Connection & keep-alive'))}</strong></div>
         <div class="setting-row"><span>${esc(t('断线自动重连窗口', 'Auto-reconnect window'))}</span><span class="mono">30s</span></div>
-        <div class="setting-row"><span>${esc(t('远端 PTY 保活', 'Remote PTY keep-alive'))}</span><span class="badge remote">harnixd · /dev/pts/1</span></div>
+        <div class="setting-row"><span>${esc(t('远端 PTY 保活', 'Remote PTY keep-alive'))}</span><span class="badge remote">harnixd · ${esc(t('断线后保留', 'Keep on disconnect'))}</span></div>
         <div class="setting-row"><span>${esc(t('本地可编辑副本阈值', 'Local editable copy threshold'))}</span><span class="mono">&lt; 10 MB</span></div>
       </div>`;
   }
@@ -5492,7 +5833,7 @@ cargo test --workspace --all-features</pre>
     state.activeDrawerTab = 'files';
     state.openTabs = ['files', 'launcher'];
     state.treeOpen = !isMobile();
-    if (isMobile()) { state.leftOpen = false; state.mobileView = 'workspace'; state.drawerOpen = true; }
+    if (isMobile()) { state.overlayOpen = false; state.mobileView = 'workspace'; state.drawerOpen = true; }
     renderAll();
     toast(t('已保存 README.md 并启动 harnixd · 切入完整工作台', 'Saved README.md and started harnixd · opened full workspace'), 'ok');
   }
@@ -5529,6 +5870,9 @@ cargo test --workspace --all-features</pre>
       if (mb && mb.classList.contains('open')) { closeModal(); return; }
       if (state.budgetPopoverOpen) { closeBudgetPopover(); return; }
       if (state.completion && state.completion.open) { closeCompletion(); return; }
+      if (document.querySelector('.ssh-max')) { togglePtyMax(); return; }
+      if (state.overlayOpen) { toggleLeftRail(); document.getElementById('showLeftBtn').focus(); return; }
+      closeDemoMenu();
       return;
     }
     const mod = event.metaKey || event.ctrlKey;
@@ -5541,7 +5885,13 @@ cargo test --workspace --all-features</pre>
     }
     if (key === ',') { event.preventDefault(); openSettingsSection('models'); return; }
     if (key === 'p') { event.preventDefault(); openRightTab('files'); return; }
-    if (event.altKey && key === 't') { event.preventDefault(); openRightTab('ssh'); return; }
+    if (event.altKey && key === 't') {
+      event.preventDefault();
+      state.sshSubTab = 'pty';
+      openRightTab('ssh');
+      document.getElementById('ptyInput')?.focus();
+      return;
+    }
     if (event.altKey && key === 'f') { event.preventDefault(); openRightTab('sftp'); return; }
     if ((event.shiftKey && key === 'f') || (event.ctrlKey && event.metaKey && key === 'f')) { event.preventDefault(); openRightTab('search'); return; }
     if ((event.shiftKey && key === 'r') || (event.ctrlKey && event.metaKey && key === 'r')) { event.preventDefault(); openRightTab('diff'); return; }
@@ -5561,10 +5911,10 @@ cargo test --workspace --all-features</pre>
     clearTimeout(viewportTimer);
     viewportTimer = setTimeout(() => {
       const nowMobile = isMobile();
+      state.overlayOpen = false;
       if (nowMobile !== state._wasMobile) {
         state._wasMobile = nowMobile;
         if (nowMobile) {
-          state.leftOpen = false;
           state.treeOpen = false;
           if (state.scene === 'lite') state.liteOutlineOpen = false;
         }
@@ -5572,6 +5922,7 @@ cargo test --workspace --all-features</pre>
       } else {
         applyLayout();
         renderMobileNav();
+        ensureActiveTabVisible();
         if (!nowMobile && state.drawerOpen && state.activeDrawerTab === 'diff' && state.scene !== 'lite') renderDrawerKeepScroll();
       }
     }, 140);
@@ -5579,7 +5930,6 @@ cargo test --workspace --all-features</pre>
   function initPrototype() {
     hydrateIcons();
     state._wasMobile = isMobile();
-    if (window.innerWidth < 1060) state.leftOpen = false;
     if (isMobile()) { state.mobileView = 'agent'; state.treeOpen = false; }
     document.addEventListener('keydown', onGlobalKey);
     document.addEventListener('click', onDocClick);

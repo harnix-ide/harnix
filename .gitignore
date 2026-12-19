@@ -1,6 +1,10 @@
 /target
 experiments/**/target/
 
+# 工作区信任和构建权限由每位开发者在本机设置。
+/.harnix/workspace.toml
+/.harnix/workspace.toml.tmp
+
 # M-1a 生成的语料文件不入仓（生成器在 experiments/m1a/corpus_gen.py）
 experiments/m1a/corpus/
 # >>> Comet managed project state >>>

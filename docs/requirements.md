@@ -2,7 +2,7 @@
 
 Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无头服务端加几个瘦客户端。原来的单文件（v0.32）已经按模块拆开，本页只做目录和对照，正文不在这里。
 
-当前状态：工作区已有 8 个正式 crate（`harnix-core`、`harnix-theme`、`harnix-protocol`、`harnix-editor`、`harnix-workspace`、`harnix-agent`、`harnixd`、`harnix-desktop`），已完成 M-1a（已签批 ADR 0001）、M0 最小联调闭环、M-1b 沙箱预研（已签批 ADR 0002）、M1 核心验收（Windows/Linux 与日韩输入法真机矩阵待跨平台补测）、M2 开发基础能力（工作区隔离 LSP 与 D65 门控、Git、持久化 PTY、ripgrep 全文检索、GFM 渲染与三级配置体系）、M2.5 内部 dogfood 自用验收（报告见 `docs/dogfood/M2.5-dogfood-report.md`）、M3 远程化验收（系统 SSH 单隧道、统一分片文件传输与纯 SFTP 模式、双向端口转发、断线重连保活与 LSP 第二批，报告见 `docs/reports/M3-remote-report.md`）、M4a 单 Agent 顾问模式首发线验收（报告见 `docs/reports/M4a-agent-advisor-report.md`）以及 M4b-1 日常可用版验收（异步多轮 Session、`Advisor/Execute` 双模式、`fs_list`/`fs_edit`、DeepSeek/Claude/OpenAI/兼容接口优先体验与桌面会话 UI，报告见 `docs/reports/M4b1-daily-driver-report.md`），后续 Ollama/MCP/Web-PWA/验签更新器/DAP 归入 M4b-2 按需跟进；远程仓库已建在 https://github.com/harnix-ide/harnix（2026-12-13 创建并推送，待办完成情况见 `docs/design/security-and-ops.md` 的 6.2 节）。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。当前总规格基线为 **v0.37**（已完成独立架构审核后的纠偏与简化）。
+当前状态：工作区已有 8 个正式 crate（`harnix-core`、`harnix-theme`、`harnix-protocol`、`harnix-editor`、`harnix-workspace`、`harnix-agent`、`harnixd`、`harnix-desktop`），已完成 M-1a（已签批 ADR 0001）、M0 最小联调闭环、M-1b 沙箱预研（已签批 ADR 0002）、M1 核心验收（Windows/Linux 与日韩输入法真机矩阵待跨平台补测）、M2 开发基础能力（工作区隔离 LSP 与 D65 门控、Git、持久化 PTY、ripgrep 全文检索、GFM 渲染与三级配置体系）、M2.5 内部 dogfood 自用验收（报告见 `docs/dogfood/M2.5-dogfood-report.md`）、M3 远程化验收（系统 SSH 单隧道、统一分片文件传输与纯 SFTP 模式、双向端口转发、断线重连保活与 LSP 第二批，报告见 `docs/reports/M3-remote-report.md`）、M4a 单 Agent 顾问模式首发线验收（报告见 `docs/reports/M4a-agent-advisor-report.md`）以及 M4b-1 日常可用版验收（异步多轮 Session、`Advisor/Execute` 双模式、`fs_list`/`fs_edit`、DeepSeek/Claude/OpenAI/兼容接口优先体验与桌面会话 UI，报告见 `docs/reports/M4b1-daily-driver-report.md`）。M4b-2 已完成到 M4b-2e，涵盖 MCP、工具调用、长对话压缩、角色路由和 Diff 审阅。Web/PWA、验签更新器和本机 Ollama 调优留到 M4b-3 按需推进；远程仓库已建在 https://github.com/harnix-ide/harnix（2026-12-13 创建并推送，待办完成情况见 `docs/design/security-and-ops.md` 的 6.2 节）。里程碑进度看 `docs/requirements/milestones.md`。工具链锁在 Rust 1.100.1。另有轻量模式：只开一个文件没带项目时默认进入、不起服务端，见 FR-A17/A18 和决策 D69。当前总规格基线为 **v0.37**（已完成独立架构审核后的纠偏与简化）。
 
 ## 文档地图
 
@@ -29,8 +29,9 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | `docs/design/remote.md` | SSH 传输底座与通道映射 |
 | `docs/design/security-and-ops.md` | 安全机制索引、仓库运维基线、发布账号规则 |
 | `docs/design/reuse-research.md` | opencode-rune 参照与复用调研 |
-| `docs/design/ui-architecture.md` | 桌面与轻量模式 UI 骨架、设计 Token、焦点路由与安全信号落点 |
-| `docs/design/ui-prototype.html` | 可离线打开的交互式 HTML UI 原型（5 个核心场景 + 暗/亮色 + 中英文切换） |
+| [界面设计](design/ui-architecture.md) | 工作台和轻量模式的布局、审批范围、SSH 终端、焦点和窄屏交互 |
+| [工作台原型 v3](design/ui-prototype-v3.html) | 当前交互设计。浏览器离线打开，含 9 个场景、中英文和深浅主题，使用模拟数据 |
+| [早期界面原型](design/ui-prototype.html) | 保留原有 5 个场景，供对照 |
 
 ## 旧章节去哪了
 
