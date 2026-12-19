@@ -9,17 +9,35 @@
 [![CI](https://github.com/harnix-ide/harnix/actions/workflows/ci.yml/badge.svg)](https://github.com/harnix-ide/harnix/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Harnix is a cross-platform, AI-native remote development environment written in Rust. It is split in two: a headless server (`harnixd`) that owns the workspace — editing, language servers, Git, terminal, search, and the agent runtime — and a thin desktop client (`harnix`, built on the `rune` UI toolkit) that only renders and takes input. The same server runs next to the client locally, or on a remote machine behind a single system `ssh` tunnel.
+**Harnix is an agent-first, native cross-platform IDE built with Rust and Rune.** You and a coding agent edit code, run tests and review patches in the same workspace, locally or over SSH.
 
-> Status: development stands at milestone M4b-2e (see [Status](#status)). This is a pre-1.0 codebase under active development, not a finished product.
+## Why Harnix?
+
+- **Agent first, editor on demand.** Open a project and the agent conversation takes center stage. Describe a task and follow its progress there. Open the panel on the right to read code, review a diff or make edits yourself. Opening a single file takes you straight to the lightweight editor by default.
+- **“Everything is a plugin” is the design goal.** Even built-in features can register commands through a common interface. Search the command palette for “Document Word” to run the [document statistics module](crates/harnix-workspace/src/modules.rs). Today, Harnix supports first-party modules compiled into the app. Third-party plugins, a public SDK and a marketplace are [planned for V2](docs/requirements/plugins.md).
+- **Native Rust core.** The editor and server compile to native code. Rust’s ownership checks catch memory safety errors at compile time without requiring a garbage collector. For local UTF-8 files over 1 MiB without a byte order mark, the [editor](crates/harnix-editor/src/document.rs) shows the first 256 KiB while it loads the rest in the background.
+- **Rune draws the desktop UI on the GPU.** The app runs without an embedded browser. The [code view](crates/harnix-desktop/src/ui.rs) builds rows near the viewport and reuses unchanged rows. Scrolling through 100,000 lines doesn’t require laying out the entire file on every frame.
+
+In a [100,000-line editor prototype on macOS](docs/spikes/track-2-report.md), Rune’s p95 CPU time per frame was **8.89 ms** while scrolling and **10.94 ms** while typing. The benchmark ran headlessly and excluded GPU rendering and display time.
+
+| When this happens | What Harnix does |
+| --- | --- |
+| **You and the agent edit the same file** | The editor tells the agent which files have unsaved changes. Even in Execute mode, edits to your unsaved `src/lib.rs` or to build scripts like `build.rs` require your approval. If the file on disk changes before approval, the server blocks the write. [Patch approval tests](crates/harnixd/tests/m4a_agent.rs) |
+| **SSH drops halfway through a test run** | The remote `harnixd` owns the terminal process. As long as the daemon and process are still running, reconnecting reattaches you to the same terminal with its shell environment intact. [Reconnect test](docs/reports/M3-remote-report.md) |
+| **You want to undo the edits but keep the investigation** | For turns with a pre-edit snapshot, restore just the code and keep the conversation. You can also rewind just the conversation or fork it from an earlier message. Snapshots live outside your repository and add no commits to its history. [Session recovery](docs/reports/M4b2c-session-compaction-report.md) |
+| **You want a different model to review the code** | Choose separate providers, models and fallbacks for implementation and review. Use `/role reviewer` in the same session. By default, Harnix warns you if both roles use the same model. [Model routing](docs/reports/M4b2d-role-routing-report.md) |
+
+[Quick start](#quick-start) · [Offline UI prototype](docs/design/ui-prototype-v3.html) · [Project status](#status) (M4b-2e, pre-1.0)
 
 ## Features
 
-- **Editor and workspace** — a document model with byte-offset to line/UTF-16-column mapping, Tree-sitter syntax highlighting, GFM Markdown preview, file tree, command palette, keymap, and a three-level configuration system (user / project / workspace). Opening a single file uses a lightweight mode that starts no server.
-- **Development tools on the server** — per-workspace isolated LSP (Rust and Go first, TypeScript/JavaScript and Python second, gated by the D65 trust model), Git status/diff/conflict handling, persistent PTY terminals, and full-text search backed by ripgrep.
-- **Remote development** — one system `ssh` tunnel carries workspace commands, terminal traffic, file transfers and port forwarding. Hosts without `harnixd` can use standalone SFTP. `harnixd` is launched or attached automatically on the remote side; reconnecting keeps your terminals alive.
-- **Agent, with approval in the loop** — a single-agent advisor/execute mode over OpenAI-compatible and native Anthropic endpoints. Commands run in an OS sandbox behind six permission layers and a read-only package-cache proxy; changes wait in a pending-patch queue until you approve them (HMAC-signed), every step lands in a tamper-evident encrypted audit log, and automatic shadow snapshots (external `GIT_DIR`) allow one-click rollback.
-- **Agent tooling** — MCP tool hosting, `@file` mentions and `/` commands in the composer, long-session compaction with search/rewind/fork, per-role model routing with fallbacks and budgets, and highlighted diff review with a sandbox grant-upgrade loop.
+The desktop client (`harnix`) uses `rune` for rendering and input. The server (`harnixd`) manages files, language servers, Git, terminals and the agent on your machine or a remote host. Lightweight mode opens a single file without starting a server.
+
+- **Choose which edits need review.** Use `/mode advisor` to queue proposed file changes and `/diff` to inspect them. In `/mode execute`, the agent takes a snapshot before writing ordinary source edits. The server checks an HMAC to verify that the patch it applies matches the version you approved.
+- **Limit command permissions.** If a test needs a scratch directory, you can grant that specific permission. Commands pass through six permission checks and can access package caches through a read-only proxy. OS sandbox backends are available on macOS and Linux. By default, commands that require a sandbox are blocked when it is unavailable. Harnix redacts and encrypts audit records and lets you verify their integrity. [Sandbox grant example](docs/reports/M4b2e-diff-grant-report.md)
+- **Work remotely.** One system `ssh` tunnel carries workspace commands, terminal traffic, resumable file transfers and bidirectional port forwarding. Standalone SFTP works on hosts without `harnixd`.
+- **Give the agent context.** Reference a line range with `@path:10-40` and connect tools through MCP. After `/compact` summarizes a long conversation, the original messages remain searchable. Harnix supports OpenAI-compatible endpoints and the native Anthropic API.
+- **Edit and navigate.** Use the file tree, command palette, Tree-sitter highlighting, GFM Markdown preview, Git diffs and conflict tools, ripgrep search, and per-workspace language servers for Rust, Go, TypeScript/JavaScript and Python.
 
 ## Quick start
 

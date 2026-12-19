@@ -9,17 +9,35 @@
 [![CI](https://github.com/harnix-ide/harnix/actions/workflows/ci.yml/badge.svg)](https://github.com/harnix-ide/harnix/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Harnix 是一个用 Rust 写的跨平台 AI 原生远程开发环境。它分两部分：无头服务端 `harnixd` 管工作区（编辑、语言服务器、Git、终端、搜索、Agent 运行时），桌面客户端 `harnix` 只是瘦壳（基于 `rune` 界面工具包），只负责显示和接收输入。同一套服务端既可以跟客户端一起跑在本机，也可以跑在远端机器上，通过一条系统 `ssh` 隧道连过来。
+**Harnix 是一款以 Agent 为中心的跨平台原生 IDE，用 Rust 和 Rune 构建。** 无论在本机还是 SSH 远端，你和 Agent 都在同一个工作区里改代码、跑测试、审补丁。
 
-> 状态：开发进度到了 M4b-2e 里程碑（见[状态](#状态)）。这是 1.0 之前、还在活跃开发中的代码，不是成品。
+## 为什么用 Harnix
+
+- **Agent 为主，编辑器为辅。** 打开项目后，Agent 会话在工作台中央。你在会话里交代任务、跟进进度，需要看源码、审 Diff 或亲手改几行时，打开右侧面板就行。只打开单个文件时，默认直接进入轻量编辑器。
+- **「万物皆插件」是 Harnix 的设计目标。** 内置功能也可以通过统一接口向命令面板注册命令。比如搜索“统计当前文档”，就能运行[文档统计模块](crates/harnix-workspace/src/modules.rs)。目前只支持随程序编译的官方模块，第三方插件、SDK 和插件市场[计划在 V2 提供](docs/requirements/plugins.md)。
+- **Rust 原生内核。** 编辑器和服务端都编译为原生程序。Rust 的所有权检查能在编译时发现内存安全问题，无需垃圾回收器。打开超过 1 MiB 的本地 UTF-8 文件（无 BOM）时，[编辑器](crates/harnix-editor/src/document.rs)先显示前 256 KiB 的内容，其余部分在后台分块加载。
+- **Rune 用 GPU 绘制桌面界面。** 桌面端无需内置浏览器。[代码视图](crates/harnix-desktop/src/ui.rs)只为视口附近的行构建界面，并复用未变化的行。即使文件有十万行，滚动时也不用每帧都给整份文件重新排版。
+
+在 [macOS 上的十万行编辑器原型测试](docs/spikes/track-2-report.md)中，Rune 滚动时每帧的 CPU 处理耗时 P95 为 **8.89 毫秒**，键入时为 **10.94 毫秒**。测试在无窗口模式下运行，未计入 GPU 绘制和屏幕显示时间。
+
+| 开发时遇到的问题 | Harnix 怎么处理 |
+| --- | --- |
+| **我和 Agent 正在改同一个文件** | 编辑器会告诉 Agent 哪些文件还没保存。即使在执行模式下，Agent 修改你还没保存的 `src/lib.rs` 或 `build.rs` 这类构建脚本，也要先交补丁供你审阅。若审批前磁盘内容有变，服务端会拒绝写入。[补丁审批测试](crates/harnixd/tests/m4a_agent.rs) |
+| **远程测试跑到一半，SSH 断了** | 终端进程由远端 `harnixd` 托管。只要远端服务和进程仍在运行，重连后就能接回原终端，保留原来的 shell 环境。[断线重连实测](docs/reports/M3-remote-report.md) |
+| **想撤销这轮改动，但保留排查思路** | 如果这一轮有写入前的快照，可以只恢复代码，保留对话。也可以只回退对话，或从历史消息分叉。快照保存在仓库外，不会在项目里生成 Git 提交。[会话与回退](docs/reports/M4b2c-session-compaction-report.md) |
+| **想让不同模型写代码和做审查** | 可以给实现和审查角色分别指定模型、服务商和备用模型。在同一会话里用 `/role reviewer` 切到审查角色。两个角色使用同一模型时，默认会提醒你。[角色与模型](docs/reports/M4b2d-role-routing-report.md) |
+
+[从源码运行](#快速开始) · [查看离线交互原型](docs/design/ui-prototype-v3.html) · [开发进度](#状态)（M4b-2e，尚未发布 1.0）
 
 ## 功能
 
-- **编辑器和工作区** — 文本模型（字节偏移与行、UTF-16 列互相换算）、Tree-sitter 语法高亮、GFM Markdown 预览、文件树、命令面板、快捷键映射、三级配置体系（用户级、项目级、工作区级）。只打开单个文件时用轻量模式，不起服务端。
-- **服务端开发工具** — 按工作区隔离的 LSP（第一批 Rust、Go，第二批 TypeScript/JavaScript、Python，受 D65 信任模型门控）、Git 状态与差异和冲突处理、持久化 PTY 终端、ripgrep 全文搜索。
-- **远程开发** — 工作区指令、终端、文件传输和端口转发共用一条系统 `ssh` 隧道。没有安装 `harnixd` 的主机可以单独使用 SFTP。远端的 `harnixd` 自动拉起或附加，断线重连后终端还活着。
-- **Agent，审批在闭环里** — 单 Agent 顾问/执行双模式，接 OpenAI 兼容接口和 Anthropic 原生接口。命令在 OS 沙箱里跑，经过六层权限和只读包缓存代理；改动先排进待审补丁队列，你批准（HMAC 签名）后才生效；每一步都写进防篡改的加密审计，所有改动前自动做影子快照（外部 `GIT_DIR`），一键回滚。
-- **Agent 工具链** — MCP 工具托管、输入框里的 `@` 文件引用和 `/` 命令、长对话压缩与会话搜索和回退/分叉、按角色的模型路由（带备用模型和预算）、Diff 高亮审阅和沙箱授权升级闭环。
+桌面客户端 `harnix` 用 `rune` 显示界面、接收输入。服务端 `harnixd` 在本机或远端管理文件、语言服务、Git、终端和 Agent。打开单个文件时可以用轻量模式，无需启动服务端。
+
+- **决定哪些改动要先审。** 输入 `/mode advisor`，Agent 的文件改动会先生成待审补丁，用 `/diff` 查看差异。切到 `/mode execute` 后，普通源码修改会先拍快照再写入。服务端用 HMAC 校验你批准的补丁，确保写入的是你审过的版本。
+- **控制命令权限。** 如果测试需要临时目录，可以单独批准这项权限。命令需经过六层权限检查，可通过只读代理访问包缓存。macOS 和 Linux 提供系统沙箱，沙箱不可用时默认拒绝执行受限命令。Harnix 会对审计记录脱敏、加密，并提供完整性校验。[沙箱授权示例](docs/reports/M4b2e-diff-grant-report.md)
+- **在远端工作。** 工作区指令、终端、可续传的文件传输和双向端口转发共用一条系统 `ssh` 隧道。没装 `harnixd` 的主机也可以单独使用 SFTP。
+- **给 Agent 提供上下文。** 用 `@path:10-40` 引用文件片段，通过 MCP 接入工具。用 `/compact` 压缩长对话后，仍能搜索早期消息原文。支持 OpenAI 兼容接口和 Anthropic 原生接口。
+- **日常编辑。** 支持文件树、命令面板、Tree-sitter 高亮、GFM Markdown 预览、Git 差异与冲突处理、ripgrep 全文搜索，以及按工作区隔离的 Rust、Go、TypeScript/JavaScript 和 Python 语言服务。
 
 ## 快速开始
 
