@@ -1,0 +1,264 @@
+use super::workspace::wait_for;
+use super::*;
+use std::fs;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_navigation_live_f12_and_references() {
+    if !std::process::Command::new(harnixd::lsp::default_rust_analyzer_path())
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        println!("跳过 Rust 导航联调，未找到可用的 rust-analyzer");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"nav\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let library = root.join("src/lib.rs");
+    let main = root.join("src/main.rs");
+    fs::write(
+        &library,
+        "/// Return double.\npub fn twice(n: i32) -> i32 { n + n }\n",
+    )
+    .unwrap();
+    let prefix = "    /*🦀*/ let _ = nav::";
+    fs::write(&main, format!("fn main(){{\n{prefix}twice(21);\n}}\n")).unwrap();
+
+    let runtime_dir = tmp.path().join("runtime");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(harnixd::run_daemon_until(
+        harnixd::DaemonConfig {
+            runtime_dir: runtime_dir.clone(),
+            exit_with_clients: false,
+        },
+        Some(ready_tx),
+        Some(end_rx),
+    ));
+    ready_rx.await.unwrap();
+    let s = DesktopState::new(
+        AppMode::FullWorkspace,
+        Some(WorkspaceTree::open(root).unwrap()),
+        Some(DaemonClientHandle::start(runtime_dir, None)),
+        false,
+        Instant::now(),
+    );
+    let mut rt = runtime(s, 1280.);
+    wait_for(&mut rt, DesktopState::writer).await;
+    rt.state.open_file(&main);
+    let pos = TextPosition::new(1, prefix.encode_utf16().count() as u32);
+    rt.state.move_to_location(pos, None);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rt.state.lsp_indexing != Some(false) {
+        rt.state.execute_command("lsp.diagnostics", None);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        rt.update(|s, tx| {
+            poll_desktop(s, 0., tx);
+        });
+        rt.frame(0.016);
+        assert!(
+            Instant::now() < deadline,
+            "等待 Rust 索引超时，{}",
+            rt.state.status_notice
+        );
+    }
+    rt.state.execute_command("lsp.hover", None);
+    wait_for(&mut rt, |s| !s.lsp_hover.is_empty()).await;
+    assert!(
+        rt.state.lsp_hover.contains("Return double"),
+        "{}",
+        rt.state.lsp_hover
+    );
+    rt.state.show_tab(DrawerTab::Files);
+    rt.frame(0.016);
+    rt.key(KeyEvent {
+        key: Key::Function(12),
+        mods: Default::default(),
+    });
+    wait_for(&mut rt, |s| s.active_tab_ref().unwrap().path == library).await;
+    assert_eq!(
+        rt.state.active_tab_ref().unwrap().caret_pos(),
+        TextPosition::new(1, 7)
+    );
+    rt.key(KeyEvent {
+        key: Key::Function(12),
+        mods: rune::Mods {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    wait_for(&mut rt, |s| s.lsp_matches.entries.len() >= 2).await;
+    let call = rt
+        .state
+        .lsp_matches
+        .entries
+        .iter()
+        .position(|loc| Path::new(&loc.file_path) == main)
+        .unwrap();
+    click(&mut rt, &format!("lsp-location-{call}"));
+    let tab = rt.state.active_tab_ref().unwrap();
+    assert_eq!(tab.path, main);
+    assert_eq!(tab.caret_pos(), pos);
+    let text = tab.doc.export_string();
+    let col = pos.column_utf16;
+    rt.state
+        .move_to_location(TextPosition::new(1, col + 6), None);
+    rt.state.execute_command("lsp.signature", None);
+    wait_for(&mut rt, |s| s.assist.signature.is_some()).await;
+    let sig = rt.state.assist.signature.as_ref().unwrap();
+    assert!(sig.parameter.contains("n: i32"), "{sig:?}");
+    bounds(&rt, "signature-help");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert!(rt.state.assist.signature.is_none());
+    rt.state
+        .move_to_location(TextPosition::new(1, col + 5), None);
+    for _ in 0..2 {
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Default::default(),
+        });
+    }
+    rt.key(KeyEvent {
+        key: Key::Command(' '),
+        mods: rune::Mods {
+            ctrl: true,
+            ..Default::default()
+        },
+    });
+    wait_for(&mut rt, |s| !s.assist.items.is_empty()).await;
+    let selected = rt
+        .state
+        .assist
+        .items
+        .iter()
+        .position(|item| item.insert_text == "twice")
+        .unwrap();
+    click(&mut rt, &format!("completion-{selected}"));
+    assert_eq!(rt.state.active_tab_ref().unwrap().doc.export_string(), text);
+    let version = rt.state.lsp_doc_version;
+    rt.state.execute_command("editor.undo", None);
+    assert!(rt.state.lsp_doc_version > version, "撤销后须同步语言服务器");
+    assert!(
+        rt.state
+            .active_tab_ref()
+            .unwrap()
+            .doc
+            .export_string()
+            .contains("nav::twi(21)")
+    );
+    assert_eq!(
+        rt.state.active_tab_ref().unwrap().caret_pos(),
+        TextPosition::new(1, col + 3)
+    );
+    let version = rt.state.lsp_doc_version;
+    rt.state.execute_command("editor.redo", None);
+    assert!(rt.state.lsp_doc_version > version, "重做后须同步语言服务器");
+    assert_eq!(rt.state.active_tab_ref().unwrap().doc.export_string(), text);
+    rt.state.execute_command("lsp.format", None);
+    wait_for(&mut rt, |s| {
+        s.active_tab_ref()
+            .unwrap()
+            .doc
+            .export_string()
+            .starts_with("fn main() {")
+    })
+    .await;
+    rt.state.execute_command("editor.undo", None);
+    assert_eq!(rt.state.active_tab_ref().unwrap().doc.export_string(), text);
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), text);
+    drop(rt);
+    let _ = end_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+fn completion_reply(ticket: u64) -> ClientEvent {
+    let completions = ["rust", "run"].map(|text| harnix_protocol::LspCompletion {
+        label: text.into(),
+        insert_text: text.into(),
+        detail: "fn()".into(),
+        start_col_utf16: 2,
+        end_col_utf16: 4,
+    });
+    ClientEvent::LspAssist {
+        ticket,
+        result: Ok(Box::new(harnix_protocol::LspQueryResp {
+            completions: Vec::from(completions),
+            ..Default::default()
+        })),
+    }
+}
+
+fn completion_state() -> DesktopState {
+    let mut s = state();
+    s.push_tab("a.rs".into(), EditorDocument::from_text("🦀ru"));
+    s.move_to_location(TextPosition::new(0, 4), None);
+    s
+}
+
+#[test]
+fn completion_ignores_old_requests_edits_tabs_ime_and_read_only_changes() {
+    for change in 0..6 {
+        let mut s = completion_state();
+        let ticket = s.assist.begin(&s.tabs[0], false).unwrap();
+        match change {
+            0 => {
+                s.assist.begin(&s.tabs[0], false);
+            }
+            1 => {
+                let tab = &mut s.tabs[0];
+                tab.doc.insert_at_cursors(&mut tab.cursors, "x");
+                tab.doc.undo(&mut tab.cursors);
+            }
+            2 => {
+                s.push_tab("b.rs".into(), EditorDocument::from_text("🦀ru"));
+                s.move_to_location(TextPosition::new(0, 4), None);
+            }
+            3 => s.preedit.text = "拼".into(),
+            4 => s.access.managed = true,
+            _ => s.move_to_location(TextPosition::new(0, 2), None),
+        }
+        s.handle_client_event(completion_reply(ticket));
+        assert!(s.assist.items.is_empty(), "旧请求仍显示，场景 {change}");
+        assert_eq!(s.active_tab_ref().unwrap().doc.export_string(), "🦀ru");
+    }
+}
+
+#[test]
+fn completion_keyboard_selection_cancel_and_undo_preserve_emoji() {
+    let mut s = completion_state();
+    let ticket = s.assist.begin(&s.tabs[0], false).unwrap();
+    s.handle_client_event(completion_reply(ticket));
+    let mut rt = runtime(s, 390.);
+    let key = |key| KeyEvent {
+        key,
+        mods: Default::default(),
+    };
+    let [x, _, w, _] = bounds(&rt, "completion-menu");
+    assert!(x >= 0. && x + w <= 390.);
+    rt.key(key(Key::Escape));
+    rt.frame(0.016);
+    assert_eq!(rt.state.tabs[0].doc.export_string(), "🦀ru");
+    assert!(rt.state.assist.items.is_empty());
+    let ticket = rt.state.assist.begin(&rt.state.tabs[0], false).unwrap();
+    rt.state.handle_client_event(completion_reply(ticket));
+    rt.frame(0.016);
+    rt.key(key(Key::Down));
+    rt.frame(0.016);
+    rt.key(key(Key::Tab));
+    rt.frame(0.016);
+    assert_eq!(rt.state.tabs[0].doc.export_string(), "🦀run");
+    rt.state.execute_command("editor.undo", None);
+    assert_eq!(rt.state.tabs[0].doc.export_string(), "🦀ru");
+    assert!(rt.state.tabs[0].cursors.selection().is_none());
+    assert_eq!(rt.state.tabs[0].caret_pos(), TextPosition::new(0, 4));
+}

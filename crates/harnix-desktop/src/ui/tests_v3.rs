@@ -1,0 +1,610 @@
+use super::*;
+use harnix_protocol::{AgentPendingPatch, PtyOpenResp};
+use rune::{Env, Runtime};
+
+fn state() -> DesktopState {
+    DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now())
+}
+fn runtime(s: DesktopState, width: f32) -> Runtime<DesktopState> {
+    let mut rt = Runtime::new(s, view_desktop, (width, 800.), Env::new(true, 1.));
+    rt.on_key = Some(on_key);
+    rt.frame(0.);
+    rt
+}
+fn rect(rt: &Runtime<DesktopState>, key: &str) -> Option<[f32; 4]> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+}
+fn bounds(rt: &Runtime<DesktopState>, key: &str) -> [f32; 4] {
+    rect(rt, key).unwrap_or_else(|| panic!("找不到 {key}"))
+}
+fn click(rt: &mut Runtime<DesktopState>, key: &str) {
+    let [x, y, w, h] = bounds(rt, key);
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    for _ in 0..64 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn lsp_references_let_me_choose_the_second_file_and_utf16_column() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = state();
+    s.workspace_root = root.path().canonicalize().unwrap();
+    let first = s.workspace_root.join("lib.rs");
+    let second = s.workspace_root.join("main.rs");
+    std::fs::write(&first, "pub fn add() {}\n").unwrap();
+    std::fs::write(&second, "fn main() {\n    /*🦀*/ add();\n}\n").unwrap();
+    s.open_file(&first);
+    s.show_tab(DrawerTab::Lsp);
+    let query = |locations| ClientEvent::LspQuery {
+        kind: "references".into(),
+        resp: harnix_protocol::LspQueryResp {
+            locations,
+            ..Default::default()
+        },
+    };
+    let location = |path: &Path, line, col_utf16| harnix_protocol::LspLocation {
+        file_path: path.to_string_lossy().into_owned(),
+        line,
+        col_utf16,
+        ..Default::default()
+    };
+    s.handle_client_event(query(vec![
+        location(&first, 0, 7),
+        location(&second, 1, 11),
+    ]));
+    assert_eq!(s.drawer_tab, DrawerTab::Lsp);
+    assert_eq!(
+        s.active_tab_ref().unwrap().caret_pos(),
+        TextPosition::new(0, 0)
+    );
+    let mut rt = runtime(s, 1280.);
+    bounds(&rt, "lsp-ref-btn");
+    bounds(&rt, "lsp-location-0");
+    click(&mut rt, "lsp-location-1");
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    let tab = rt.state.active_tab_ref().unwrap();
+    assert_eq!(tab.path, second);
+    assert_eq!(tab.caret_pos(), TextPosition::new(1, 11));
+    rt.state.show_tab(DrawerTab::Lsp);
+    rt.state.handle_client_event(query(vec![]));
+    rt.frame(0.016);
+    assert!(rect(&rt, "lsp-location-0").is_none());
+    rt.state.jump_to_file_location("missing.rs", 0, 0, None);
+    assert_eq!(
+        rt.state.active_tab_ref().unwrap().caret_pos(),
+        TextPosition::new(1, 11)
+    );
+}
+
+#[test]
+fn lsp_empty_results_distinguish_indexing_from_no_match() {
+    let mut s = state();
+    for kind in ["definition", "references", "hover"] {
+        for indexing in [true, false] {
+            s.handle_client_event(ClientEvent::LspQuery {
+                kind: kind.into(),
+                resp: harnix_protocol::LspQueryResp {
+                    indexing: Some(indexing),
+                    ..Default::default()
+                },
+            });
+            let message = if kind == "hover" {
+                &s.lsp_hover
+            } else {
+                &s.status_notice
+            };
+            assert_eq!(
+                message.contains(s.tr("索引", "Indexing")),
+                indexing,
+                "{kind} {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prototype_layout_at_desktop_overlay_and_mobile_widths() {
+    let mut rt = runtime(state(), 1280.);
+    assert_eq!(bounds(&rt, "left-rail"), [0., 0., 220., 776.]);
+    assert_eq!(bounds(&rt, "agent-stage"), [221., 0., 546., 776.]);
+    assert_eq!(bounds(&rt, "right-drawer"), [768., 0., 512., 776.]);
+    assert_eq!(bounds(&rt, "statusbar"), [0., 776., 1280., 24.]);
+    assert_eq!(bounds(&rt, "composer-card"), [233., 629., 522., 135.]);
+    assert!(rect(&rt, "agent-welcome").is_some());
+    click(&mut rt, "launcher-Files");
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert_eq!(bounds(&rt, "embedded-tree")[2..], [512., 199.]);
+    click(&mut rt, "drawer-wide");
+    assert!(rt.state.drawer_wide);
+    assert!(rect(&rt, "left-rail").is_none());
+    assert!(
+        (bounds(&rt, "right-drawer")[2] - 845.).abs() < 1.,
+        "{:?}",
+        bounds(&rt, "right-drawer")
+    );
+    assert_eq!(bounds(&rt, "embedded-tree")[2].round(), 210.);
+    click(&mut rt, "stage-show-left-btn");
+    assert!(rect(&rt, "left-rail").is_some());
+    let mut rt = runtime(state(), 950.);
+    assert!(rect(&rt, "left-rail").is_none());
+    assert_eq!(bounds(&rt, "right-drawer")[2], 380.);
+    click(&mut rt, "drawer-close");
+    assert!(rect(&rt, "right-drawer").is_none());
+    assert_eq!(bounds(&rt, "composer-card")[2].round(), 720.);
+    let mut rt = runtime(state(), 390.);
+    assert!(rect(&rt, "right-drawer").is_none());
+    assert!(rect(&rt, "left-rail").is_none());
+    assert!(rect(&rt, "agent-open-model-settings-btn").is_none());
+    assert!(bounds(&rt, "agent-send-btn")[0] < 358.);
+    click(&mut rt, "mobile-SSH 终端");
+    assert_eq!(bounds(&rt, "right-drawer")[2], 390.);
+    assert!(rect(&rt, "agent-prompt-box").is_none());
+    click(&mut rt, "pty-max");
+    click(&mut rt, "mobile-Agent");
+    assert!(rect(&rt, "agent-prompt-box").is_some());
+    assert!(!rt.state.terminal_max);
+}
+
+#[test]
+fn review_and_composer_share_selection_for_the_active_session() {
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.apply_loaded_session_json(r#"{"session_id":"a","patch_ids":["one","two"]}"#);
+    let patch = |name: &str| AgentPendingPatch {
+        patch_id: name.into(),
+        rel_path: name.into(),
+        status: "pending".into(),
+        task_id: "other".into(),
+        unified_diff: "@@ -1 +1 @@\n-before\n+after".into(),
+        ..Default::default()
+    };
+    s.agent_status = Some(AgentStatusResp {
+        pending_patches: vec![patch("one"), patch("two"), patch("outside")],
+        ..Default::default()
+    });
+    s.show_tab(DrawerTab::Review);
+    let mut rt = runtime(s, 1280.);
+    assert_eq!(rt.state.pending_count(), 2);
+    assert!(rect(&rt, "select-outside").is_none());
+    assert!(rect(&rt, "strip-approve").is_some());
+    click(&mut rt, "select-one");
+    assert!(rt.state.unchecked_patches.contains("one"));
+    click(&mut rt, "select-two");
+    assert_eq!(rt.state.unchecked_patches.len(), 2);
+    click(&mut rt, "new-session-btn");
+    assert_eq!(rt.state.pending_count(), 0);
+    assert!(rect(&rt, "strip-approve").is_none());
+    assert!(rect(&rt, "review-approve").is_none());
+    assert_eq!(rt.state.pending_count(), 0);
+}
+
+#[test]
+fn keyboard_palette_opens_and_runs_the_selected_command() {
+    let mut rt = runtime(state(), 1280.);
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.016);
+    for _ in 0..64 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.command_palette_open);
+    assert!(rect(&rt, "palette-input").is_some());
+    rt.key(KeyEvent {
+        key: Key::Text("view.toggle_theme".into()),
+        mods: Default::default(),
+    });
+    rt.frame(0.032);
+    assert_eq!(rt.state.palette_input.text, "view.toggle_theme");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.048);
+    assert!(!rt.state.command_palette_open);
+    assert_eq!(rt.state.theme_kind, ThemeKind::Light);
+}
+
+#[test]
+fn terminal_output_and_unsent_commands_stay_with_their_session() {
+    let mut s = state();
+    let opened = |id| PtyOpenResp {
+        session_id: id,
+        accepted: true,
+        ..Default::default()
+    };
+    s.handle_client_event(ClientEvent::PtyOpened(opened(3)));
+    s.pty_cmd_input = TextEdit::new("primary");
+    s.handle_client_event(ClientEvent::SplitOpened(opened(5)));
+    s.terminal.input = TextEdit::new("secondary");
+    for id in [3, 5, 7] {
+        s.handle_client_event(ClientEvent::PtyOutput {
+            session_id: id,
+            bytes: format!("output-{id}").into_bytes(),
+        });
+    }
+    assert_eq!(s.terminal.grids[0].screen().unwrap().contents(), "output-3");
+    assert_eq!(s.terminal.grids[1].screen().unwrap().contents(), "output-5");
+    s.handle_client_event(ClientEvent::PtyOpened(opened(7)));
+    assert!(s.pty_cmd_input.text.is_empty());
+    s.handle_client_event(ClientEvent::PtyOpened(opened(3)));
+    assert_eq!(s.pty_cmd_input.text, "primary");
+    assert_eq!(s.terminal.input.text, "secondary");
+}
+
+#[test]
+fn lite_has_no_workspace_controls_and_can_split_markdown() {
+    let mut s = DesktopState::new(AppMode::LiteSingleFile, None, None, false, Instant::now());
+    s.push_tab("doc.md".into(), EditorDocument::from_text("# 标题\n正文"));
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "agent-stage").is_none());
+    assert!(rect(&rt, "right-drawer").is_none());
+    assert_eq!(bounds(&rt, "outline")[2], 207.);
+    click(&mut rt, "markdown-2");
+    assert!(rt.state.split_preview);
+    assert!(rect(&rt, "markdown-preview-viewport").is_some());
+    assert!(rect(&rt, "editor-rows").is_some());
+    assert!(rt.state.client.is_none());
+}
+
+#[test]
+fn late_session_response_and_transfer_error_leave_the_current_turn_intact() {
+    let mut s = state();
+    let generation = s.session_generation;
+    s.start_new_session();
+    s.agent_running = true;
+    s.handle_client_event(ClientEvent::AgentSessionLoaded(
+        generation,
+        harnix_protocol::AgentSessionGetResp {
+            ok: true,
+            session_json: r#"{"session_id":"old","patch_ids":["old-patch"]}"#.into(),
+            ..Default::default()
+        },
+    ));
+    s.handle_client_event(ClientEvent::TransferFailed {
+        rel_path: "file".into(),
+        message: "已取消".into(),
+    });
+    assert!(s.agent_active_session_id.is_empty());
+    assert!(s.session_patch_ids.is_empty());
+    assert!(s.agent_running);
+    assert!(s.transfer_history.last().unwrap().contains("已取消"));
+}
+
+#[test]
+fn conflict_preview_keeps_the_buffer_undo_stack_and_disk_unchanged() {
+    let path = std::env::temp_dir().join(format!(
+        "harnix-preview-{}-{}.rs",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let original = "fn main() {}\n";
+    let disk = "fn other() {}\n";
+    std::fs::write(&path, original).unwrap();
+    let mut s = state();
+    s.open_file(&path);
+    let tab = s.active_tab_mut().unwrap();
+    tab.doc.insert_at_cursors(&mut tab.cursors, "pub ");
+    tab.sync_derived();
+    std::fs::write(&path, disk).unwrap();
+    s.save_active(false);
+    let mut rt = runtime(s, 1280.);
+    click(&mut rt, "conflict-diff-btn");
+    assert!(rect(&rt, "conflict-preview").is_some());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), disk);
+    std::fs::remove_file(path).unwrap();
+    let tab = rt.state.active_tab_mut().unwrap();
+    assert_eq!(tab.doc.export_string(), format!("pub {original}"));
+    assert!(tab.doc.undo(&mut tab.cursors));
+    assert_eq!(tab.doc.export_string(), original);
+}
+
+#[test]
+fn mcp_form_opens_on_request_and_keeps_the_draft() {
+    let mut s = state();
+    s.open_settings(SettingsSection::Extensions);
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "mcp-draft-name-input").is_none());
+    click(&mut rt, "mcp-add-btn");
+    assert!(rect(&rt, "mcp-draft-name-input").is_some());
+    rt.state.mcp_draft_name = TextEdit::new("filesystem");
+    click(&mut rt, "mcp-add-btn");
+    assert!(!rt.state.mcp_form_open);
+    assert_eq!(rt.state.mcp_draft_name.text, "filesystem");
+}
+
+#[test]
+fn overlay_shortcut_and_hidden_editor_follow_window_layout() {
+    let mut s = state();
+    s.push_tab("main.rs".into(), EditorDocument::from_text("fn main() {}"));
+    s.show_tab(DrawerTab::Launcher);
+    let mut rt = runtime(s, 950.);
+    rt.key(KeyEvent {
+        key: Key::Text("abc".into()),
+        mods: Default::default(),
+    });
+    rt.frame(1. / 60.);
+    assert!(!rt.state.active_tab_ref().unwrap().doc.is_dirty());
+    rt.key(KeyEvent {
+        key: Key::Command('b'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(1. / 60.);
+    assert!(rect(&rt, "left-rail").is_some());
+    assert!(rt.state.overlay_open);
+}
+
+#[test]
+fn rewind_dialog_targets_the_preceding_user_turn_and_escape_closes_it() {
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.apply_loaded_session_json(
+        r#"{
+        "session_id":"s",
+        "turn_checkpoints":[{"message_index":0,"pre_edit_snapshot_id":"first"}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"修改标题"}]},
+                    {"role":"assistant","content":[{"type":"text","text":"已修改"}]}]
+    }"#,
+    );
+    let mut rt = runtime(s, 1280.);
+    click(&mut rt, "msg-rewind-1");
+    assert!(
+        matches!(&rt.state.dialog,Some(conversation::Dialog::Rewind{index:0,snapshot:Some(id)}) if id=="first")
+    );
+    assert!(rect(&rt, "rewind-rewind_both").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(1. / 60.);
+    assert!(rt.state.dialog.is_none());
+    assert_eq!(rt.state.agent_timeline.len(), 2);
+}
+
+mod daily;
+
+#[test]
+fn startup_probe_only_runs_when_requested_and_keeps_initial_sync() {
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.connecting = false;
+    let mut rt = runtime(s, 1280.);
+    rt.update(|s, tx| {
+        poll_desktop(s, 0., tx);
+    });
+    assert!(rt.state.initial_sync_sent);
+    assert!(!rt.state.startup_armed);
+    rt.state.measure_startup = true;
+    rt.update(|s, tx| {
+        poll_desktop(s, 0., tx);
+    });
+    assert!(rt.state.startup_armed);
+    let phases = startup_phases(
+        rt.state.proc_start,
+        rt.state.proc_start + Duration::from_millis(35),
+    );
+    assert_eq!(phases["ready_ms"], 35.);
+    assert!(phases["harnix.first_poll"].is_number());
+}
+
+#[test]
+fn terminal_preserves_fragmented_unicode_and_applies_cursor_motion() {
+    let mut s = state();
+    s.handle_client_event(ClientEvent::PtyOpened(PtyOpenResp {
+        session_id: 8,
+        accepted: true,
+        scrollback: b"\x1b[31mold".to_vec(),
+        ..Default::default()
+    }));
+    for byte in "\r\x1b[2K好🙂\x1b[0mxx\x1b[1D!".as_bytes() {
+        s.handle_client_event(ClientEvent::PtyOutput {
+            session_id: 8,
+            bytes: vec![*byte],
+        });
+    }
+    let grid = &mut s.terminal.grids[0];
+    let screen = grid.screen().unwrap();
+    assert_eq!(screen.contents(), "好🙂x!");
+    assert_eq!(screen.cursor_position(), (0, 6));
+    assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+    assert!(screen.cell(0, 1).unwrap().is_wide_continuation());
+    assert_eq!(screen.cell(0, 4).unwrap().fgcolor(), vt100::Color::Default);
+    grid.process(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[38;2;12;34;56mVim");
+    assert!(grid.screen().unwrap().alternate_screen());
+    assert_eq!(
+        grid.screen().unwrap().cell(0, 0).unwrap().fgcolor(),
+        vt100::Color::Rgb(12, 34, 56)
+    );
+    grid.process(b"\x1b[?1049l");
+    assert_eq!(grid.screen().unwrap().contents(), "好🙂x!");
+}
+
+#[cfg(unix)]
+mod terminal_live;
+
+#[test]
+fn agent_turn_is_not_ended_by_an_unrelated_error() {
+    let mut s = state();
+    s.agent_running = true;
+    s.agent_active_task_id = "active".into();
+    s.handle_client_event(ClientEvent::BackendError("Git 状态读取失败".into()));
+    assert!(s.agent_running);
+}
+
+#[test]
+fn early_agent_events_are_matched_to_the_confirmed_task() {
+    let mut s = state();
+    s.agent_running = true;
+    for (task_id, kind, delta) in [
+        ("other", "text_delta", "wrong"),
+        ("active", "text_delta", "right"),
+        ("active", "task_completed", "done"),
+    ] {
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: task_id.into(),
+                kind: kind.into(),
+                delta: delta.into(),
+                ..Default::default()
+            },
+        ));
+    }
+    assert!(s.agent_streaming_text.is_empty());
+    s.handle_client_event(ClientEvent::AgentSessionTurnStarted(
+        0,
+        harnix_protocol::AgentSessionTurnResp {
+            ok: true,
+            task_id: "active".into(),
+            session_id: "current".into(),
+            ..Default::default()
+        },
+    ));
+    assert!(!s.agent_running);
+    assert_eq!(s.agent_timeline.len(), 1);
+    assert_eq!(s.agent_timeline[0].body, "right");
+}
+
+#[test]
+fn editing_a_failed_agent_message_never_submits_or_discards_a_draft() {
+    let failed = |performed_tool: bool| {
+        let mut s = state();
+        s.snapshot.connected = true;
+        s.agent_running = true;
+        s.agent_active_task_id = "current".into();
+        s.turn = turn::Turn::submitted("请改正测试");
+        let event = |kind: &str| {
+            ClientEvent::AgentStream(harnix_protocol::AgentStreamEvent {
+                task_id: "current".into(),
+                kind: kind.into(),
+                delta: "HTTP 401".into(),
+                ..Default::default()
+            })
+        };
+        if performed_tool {
+            s.handle_client_event(event("file_edited"));
+        }
+        s.handle_client_event(event("task_failed"));
+        runtime(s, 1280.)
+    };
+    let mut rt = failed(false);
+    rt.update(|s, _| s.agent_prompt_input = TextEdit::new("已有草稿"));
+    rt.frame(0.);
+    click(&mut rt, "turn-edit-retry");
+    assert_eq!(rt.state.agent_prompt_input.text, "已有草稿");
+    rt.update(|s, _| s.agent_prompt_input = TextEdit::new(""));
+    rt.frame(0.);
+    click(&mut rt, "turn-edit-retry");
+    assert_eq!(rt.state.agent_prompt_input.text, "请改正测试");
+    assert!(!rt.state.agent_running);
+    assert!(rect(&rt, "turn-edit-retry").is_none());
+
+    let mut after_edit = failed(true);
+    assert!(rect(&after_edit, "turn-interrupted").is_some());
+    assert!(rect(&after_edit, "turn-edit-retry").is_none());
+    after_edit.state.start_new_session();
+    assert!(after_edit.state.agent_prompt_input.text.is_empty());
+}
+
+#[test]
+fn provider_check_button_is_available_on_both_settings_pages() {
+    for section in [SettingsSection::Providers, SettingsSection::Models] {
+        let mut s = state();
+        s.snapshot.connected = true;
+        s.open_settings(section);
+        let rt = runtime(s, 1280.);
+        assert!(rect(&rt, "provider-check-btn").is_some(), "{section:?}");
+        assert!(rt.state.agent_api_key_input.is_secure());
+    }
+}
+
+#[test]
+fn stop_before_ack_and_old_cancel_response_are_scoped_to_their_task() {
+    let mut s = state();
+    s.agent_running = true;
+    s.trigger_agent_cancel();
+    assert!(s.turn.stop_requested);
+    s.agent_active_task_id = "current".into();
+    let cancelled = harnix_protocol::AgentCancelResp {
+        ok: true,
+        message: "已取消".into(),
+    };
+    s.handle_client_event(ClientEvent::AgentCancelled("old".into(), cancelled.clone()));
+    assert!(s.agent_running);
+    s.handle_client_event(ClientEvent::AgentCancelled("current".into(), cancelled));
+    assert!(!s.agent_running);
+    assert!(!s.turn.stop_requested);
+}
+
+#[test]
+fn restoring_a_session_never_sends_the_last_providers_credentials_to_another_model() {
+    let mut s = state();
+    s.agent_provider = "deepseek".into();
+    s.agent_base_url_input = TextEdit::new("https://private.invalid");
+    s.agent_api_key_input = TextEdit::new("private-key").secure();
+    s.agent_egress_mode = "local_only".into();
+    s.apply_loaded_session_json(
+        r#"{"session_id":"other","provider":"anthropic","model":"claude"}"#,
+    );
+    assert_eq!(s.agent_provider, "anthropic");
+    assert_eq!(s.agent_model_input.text, "claude");
+    assert_eq!(s.agent_egress_mode, "local_only");
+    assert!(s.agent_api_key_input.text.is_empty());
+    assert!(!s.agent_base_url_input.text.contains("private.invalid"));
+}
+mod hosts;
+mod navigation;
+#[cfg(unix)]
+mod release;
+mod workspace;
+
+#[test]
+fn git_diff_lines_have_unique_keys_across_files_and_hunks() {
+    use harnix_protocol::{GitDiffHunk, GitDiffLine, GitFileDiff};
+    let mut s = state();
+    s.show_tab(DrawerTab::Git);
+    s.git_diff = Some(GitDiffResp {
+        files: ["measure.py", "test_measure.py"]
+            .into_iter()
+            .map(|path| GitFileDiff {
+                path: path.into(),
+                hunks: [1, 20]
+                    .into_iter()
+                    .map(|line| GitDiffHunk {
+                        header: format!("@@ -{line} +{line} @@"),
+                        lines: vec![GitDiffLine {
+                            kind: "add".into(),
+                            text: "added".into(),
+                            new_line: line,
+                            ..Default::default()
+                        }],
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let rt = runtime(s, 1280.);
+    for path in ["measure.py", "test_measure.py"] {
+        for hunk in 0..2 {
+            bounds(&rt, &format!("diff-l-{path}-{hunk}-0"));
+        }
+    }
+}

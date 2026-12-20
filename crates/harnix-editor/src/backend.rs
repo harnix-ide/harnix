@@ -5,13 +5,13 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 /// 文本编码类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum TextEncoding {
     #[default]
     Utf8,
@@ -21,7 +21,7 @@ pub enum TextEncoding {
 }
 
 /// 文本行尾风格。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum LineEnding {
     #[default]
     Lf,
@@ -211,12 +211,28 @@ impl DocumentBackend for LocalDiskBackend {
             )),
         })?;
 
+        let normalized = apply_line_ending(utf8_text, line_ending);
+        let encoded = encode_text_bytes(&normalized, encoding);
+        let new_sha256 = compute_sha256_hex(&encoded);
+
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&encoded)?;
+        if let Ok(meta) = fs::metadata(&target) {
+            tmp.as_file().set_permissions(meta.permissions())?;
+        }
+        tmp.as_file().sync_all()?;
+        // 临时文件写完后再核对磁盘版本，尽量缩短检查和替换之间的时间。
         if !force_overwrite
             && let Some(expected) = expected_sha256
             && !expected.is_empty()
-            && target.exists()
         {
-            let actual = sha256_file(&target)?;
+            let actual = match sha256_file(&target) {
+                Ok(hash) => hash,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
+            };
             if actual != expected {
                 return Err(SaveError::ExternalConflict {
                     expected_sha256: expected.to_string(),
@@ -225,19 +241,11 @@ impl DocumentBackend for LocalDiskBackend {
             }
         }
 
-        let normalized = apply_line_ending(utf8_text, line_ending);
-        let encoded = encode_text_bytes(&normalized, encoding);
-        let new_sha256 = compute_sha256_hex(&encoded);
-
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let file_name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("harnix-file");
-        let tmp = parent.join(format!(".{file_name}.harnix.tmp.{}", std::process::id()));
-        fs::write(&tmp, &encoded)?;
-        fs::rename(&tmp, &target)?;
+        if expected_sha256 == Some("") && !force_overwrite {
+            tmp.persist_noclobber(&target).map_err(|e| e.error)?;
+        } else {
+            tmp.persist(&target).map_err(|e| e.error)?;
+        }
         Ok(new_sha256)
     }
 
@@ -248,15 +256,18 @@ impl DocumentBackend for LocalDiskBackend {
         is_dirty: bool,
     ) -> Result<ExternalChangeState, OpenError> {
         let resolved = resolve_symlink_preserving_target(path)?;
+        if is_dirty {
+            let disk_sha256 = sha256_file(&resolved)?;
+            return Ok(if disk_sha256 == known_sha256 {
+                ExternalChangeState::Unchanged
+            } else {
+                ExternalChangeState::DirtyConflict { disk_sha256 }
+            });
+        }
         let raw = fs::read(&resolved)?;
         let actual_sha256 = compute_sha256_hex(&raw);
-        if !known_sha256.is_empty() && actual_sha256 == known_sha256 {
+        if known_sha256 == actual_sha256 {
             return Ok(ExternalChangeState::Unchanged);
-        }
-        if is_dirty {
-            return Ok(ExternalChangeState::DirtyConflict {
-                disk_sha256: actual_sha256,
-            });
         }
         let (text, encoding, line_ending) = decode_text_bytes(&raw)?;
         let total_bytes = raw.len() as u64;

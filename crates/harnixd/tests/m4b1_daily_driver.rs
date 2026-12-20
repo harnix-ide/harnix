@@ -7,7 +7,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+
+#[path = "support/mock_llm.rs"]
+mod mock_llm;
+use mock_llm::{read_full_http_request, spawn_mock_llm_capture};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harnix_protocol::{
@@ -18,7 +22,7 @@ use harnix_protocol::{
 };
 use harnixd::{DaemonConfig, run_daemon_until};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
 fn unique_test_dir(label: &str) -> PathBuf {
@@ -121,76 +125,6 @@ async fn rpc(
         .expect("rpc eof");
     assert_eq!(resp.id, *id);
     resp.payload.expect("payload")
-}
-
-async fn read_full_http_request(sock: &mut TcpStream) -> String {
-    let mut raw = Vec::with_capacity(65536);
-    let mut chunk = [0u8; 8192];
-    let mut target_len: Option<usize> = None;
-
-    loop {
-        if let Some(total) = target_len
-            && raw.len() >= total
-        {
-            break;
-        }
-        let n = sock.read(&mut chunk).await.unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if target_len.is_none()
-            && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-        {
-            let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-            let content_len = hdr_str
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    if k.trim().eq_ignore_ascii_case("content-length") {
-                        v.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            target_len = Some(hdr_end + 4 + content_len);
-        }
-    }
-    String::from_utf8_lossy(&raw).into_owned()
-}
-
-async fn spawn_mock_llm_capture(
-    responses: Vec<(String, String)>,
-) -> (
-    String,
-    Arc<tokio::sync::Mutex<Vec<String>>>,
-    Arc<AtomicUsize>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let hits = Arc::new(AtomicUsize::new(0));
-    let reqs_clone = Arc::clone(&requests);
-    let hits_clone = Arc::clone(&hits);
-
-    tokio::spawn(async move {
-        for (status_headers, body) in responses {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                hits_clone.fetch_add(1, Ordering::SeqCst);
-                let req_str = read_full_http_request(&mut sock).await;
-                reqs_clone.lock().await.push(req_str);
-                let resp = format!(
-                    "{status_headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.shutdown().await;
-            }
-        }
-    });
-
-    (format!("http://{addr}"), requests, hits)
 }
 
 async fn spawn_hanging_llm() -> String {
@@ -748,4 +682,66 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
 
     let _ = shutdown_tx.send(());
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn provider_check_is_isolated_and_does_not_disclose_the_key() {
+    use harnix_protocol::{ProviderCheckReq, ProviderCheckResp};
+    let root = unique_test_dir("check");
+    let _cleanup = DirCleanup(root.clone());
+    let (mux, ctrl, stop, server) = spawn_test_daemon(&root.join("rt")).await;
+    let (url, captured, hits) = spawn_mock_llm_capture(vec![
+        ("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json".into(),
+            r#"{"error":"private-test-key"}"#.into()),
+        ("HTTP/1.1 200 OK\r\nContent-Type: application/json".into(),
+            r#"{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#.into()),
+    ]).await;
+    let check = |base_url: String| {
+        let mux = mux.clone();
+        async move {
+            let mut stream = mux.open_stream(StreamKind::ProviderCheck, 0).await.unwrap();
+            let req = ProviderCheckReq {
+                provider: "custom".into(),
+                model: "test-model".into(),
+                api_key: "private-test-key".into(),
+                base_url,
+                egress_mode: "local_only".into(),
+            };
+            write_frame(&mut stream, &req, &mut Vec::new())
+                .await
+                .unwrap();
+            read_frame::<_, ProviderCheckResp>(&mut stream, &mut Vec::new())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let blocked = check("https://example.invalid".into()).await;
+    assert!(!blocked.ok && blocked.message.contains("仅本机"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let disconnected = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = read_full_http_request(&mut sock).await;
+    });
+    let lost = check(disconnected).await;
+    assert!(!lost.ok && lost.message.contains("连接"), "{lost:?}");
+    let denied = check(url.clone()).await;
+    assert!(!denied.ok && denied.message.contains("401"));
+    assert!(!denied.message.contains("private-test-key"));
+    let good = check(url).await;
+    assert!(good.ok, "{good:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    for raw in captured.lock().await.iter() {
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["content"], "Reply OK");
+        assert!(body.get("tools").is_none());
+    }
+    assert!(!root.join("credentials.json").exists());
+    assert!(!root.join("config.toml").exists());
+    drop(ctrl);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }

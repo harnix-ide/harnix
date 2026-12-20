@@ -189,6 +189,11 @@ pub struct MuxClient {
 }
 
 impl MuxClient {
+    /// 底层连接已经退出，不能再打开新的流。
+    pub fn is_closed(&self) -> bool {
+        self.open_tx.is_closed()
+    }
+
     /// 在已建立的底层传输（UDS / TCP / 内存双工流）上启动 `yamux` 客户端驱动任务（忽略服务端入站流）。
     pub fn connect<T>(io: T) -> Self
     where

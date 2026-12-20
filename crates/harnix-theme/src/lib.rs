@@ -64,31 +64,44 @@ impl ThemeKind {
     }
 }
 
-/// 分层表面背景色，保持“画布 < 侧栏 < 浮块 < 弹层”层次。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceTokens {
     pub canvas: Rgba,
     pub panel: Rgba,
     pub elevated: Rgba,
     pub overlay: Rgba,
+    pub fold: Rgba,
 }
 
-/// 边框与分割线颜色。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BorderTokens {
     pub subtle: Rgba,
     pub strong: Rgba,
 }
 
-/// 文本层级颜色。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextTokens {
     pub primary: Rgba,
     pub secondary: Rgba,
     pub muted: Rgba,
+    pub accent: Rgba,
+    pub remote: Rgba,
+    pub advisor: Rgba,
+    pub danger: Rgba,
+    pub safe: Rgba,
 }
 
-/// 语义与强调色，仅用于交互焦点与关键状态。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActionTokens {
+    pub primary: Rgba,
+    pub primary_hover: Rgba,
+    pub danger: Rgba,
+    pub danger_hover: Rgba,
+    pub brand: Rgba,
+    pub brand_bg: Rgba,
+    pub brand_border: Rgba,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SignalTokens {
     pub accent_primary: Rgba,
@@ -98,7 +111,6 @@ pub struct SignalTokens {
     pub safe: Rgba,
 }
 
-/// 代码与 Markdown 语法高亮色彩令牌。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SyntaxTokens {
     pub keyword: Rgba,
@@ -119,6 +131,7 @@ pub struct ColorTokens {
     pub border: BorderTokens,
     pub text: TextTokens,
     pub signal: SignalTokens,
+    pub action: ActionTokens,
     pub syntax: SyntaxTokens,
 }
 
@@ -140,10 +153,10 @@ impl Default for TypographyScale {
             ui_xs: 11.0,
             ui_sm: 12.0,
             ui_base: 13.0,
-            ui_title: 14.5,
+            ui_title: 14.0,
             code_size: 13.0,
             code_line_height: 22.0,
-            body_line_height: 20.0,
+            body_line_height: 23.0,
         }
     }
 }
@@ -176,15 +189,15 @@ impl Default for LayoutMetrics {
             left_rail_default: 220.0,
             left_rail_min: 170.0,
             left_rail_max: 340.0,
-            drawer_default: 520.0,
+            drawer_default: 512.0,
             drawer_min: 320.0,
             drawer_max: 860.0,
-            topbar_height: 40.0,
+            topbar_height: 46.0,
             statusbar_height: 24.0,
             splitter_hit_width: 5.0,
-            radius_sm: 6.0,
-            radius_md: 10.0,
-            radius_lg: 14.0,
+            radius_sm: 5.0,
+            radius_md: 8.0,
+            radius_lg: 12.0,
             radius_pill: 999.0,
             padding_xs: 4.0,
             padding_sm: 8.0,
@@ -212,7 +225,7 @@ impl ThemeTokens {
         }
     }
 
-    /// 默认深色主题（与设计稿 v2 一致）。
+    /// 默认深色主题（与设计稿 v3 一致）。
     pub fn dark() -> Self {
         Self {
             kind: ThemeKind::Dark,
@@ -222,15 +235,30 @@ impl ThemeTokens {
                     panel: Rgba::from_rgb_u8(0x13, 0x16, 0x1B),
                     elevated: Rgba::from_rgb_u8(0x19, 0x1D, 0x24),
                     overlay: Rgba::from_rgb_u8(0x20, 0x25, 0x2F),
+                    fold: Rgba::from_rgb_u8(0x16, 0x1A, 0x20),
                 },
                 border: BorderTokens {
                     subtle: Rgba::from_rgb_u8(0x22, 0x27, 0x31),
                     strong: Rgba::from_rgb_u8(0x31, 0x38, 0x47),
                 },
                 text: TextTokens {
-                    primary: Rgba::from_rgb_u8(0xE8, 0xEC, 0xF4),
+                    primary: Rgba::from_rgb_u8(0xE6, 0xEA, 0xF2),
                     secondary: Rgba::from_rgb_u8(0x9A, 0xA4, 0xB5),
-                    muted: Rgba::from_rgb_u8(0x66, 0x70, 0x85),
+                    muted: Rgba::from_rgb_u8(0x85, 0x90, 0xA5),
+                    accent: Rgba::from_rgb_u8(0x4C, 0x9A, 0xFF),
+                    remote: Rgba::from_rgb_u8(0x2D, 0xD4, 0xBF),
+                    advisor: Rgba::from_rgb_u8(0xF5, 0xA5, 0x24),
+                    danger: Rgba::from_rgb_u8(0xFF, 0x8A, 0x86),
+                    safe: Rgba::from_rgb_u8(0x3E, 0xCF, 0x8E),
+                },
+                action: ActionTokens {
+                    primary: Rgba::from_rgb_u8(0x25, 0x63, 0xEB),
+                    primary_hover: Rgba::from_rgb_u8(0x1D, 0x4E, 0xD8),
+                    danger: Rgba::from_rgb_u8(0xC9, 0x3B, 0x39),
+                    danger_hover: Rgba::from_rgb_u8(0xB4, 0x32, 0x30),
+                    brand: Rgba::from_rgb_u8(0x68, 0xAF, 0xFF),
+                    brand_bg: Rgba::from_rgb_u8(0x10, 0x1D, 0x31),
+                    brand_border: Rgba::from_rgb_u8(0x29, 0x47, 0x6E),
                 },
                 signal: SignalTokens {
                     accent_primary: Rgba::from_rgb_u8(0x4C, 0x9A, 0xFF),
@@ -240,15 +268,15 @@ impl ThemeTokens {
                     safe: Rgba::from_rgb_u8(0x3E, 0xCF, 0x8E),
                 },
                 syntax: SyntaxTokens {
-                    keyword: Rgba::from_rgb_u8(0xC6, 0x78, 0xDD),
-                    type_name: Rgba::from_rgb_u8(0xE5, 0xC0, 0x7B),
-                    function: Rgba::from_rgb_u8(0x61, 0xAF, 0xEF),
-                    string: Rgba::from_rgb_u8(0x98, 0xC3, 0x79),
-                    comment: Rgba::from_rgb_u8(0x66, 0x70, 0x85),
-                    number: Rgba::from_rgb_u8(0xD1, 0x9A, 0x66),
-                    macro_name: Rgba::from_rgb_u8(0x56, 0xB6, 0xC2),
+                    keyword: Rgba::from_rgb_u8(0x7A, 0xA2, 0xF7),
+                    type_name: Rgba::from_rgb_u8(0x2D, 0xD4, 0xBF),
+                    function: Rgba::from_rgb_u8(0xBB, 0x9A, 0xF7),
+                    string: Rgba::from_rgb_u8(0x9E, 0xCE, 0x6A),
+                    comment: Rgba::from_rgb_u8(0x7C, 0x87, 0x9B),
+                    number: Rgba::from_rgb_u8(0xF5, 0xA5, 0x24),
+                    macro_name: Rgba::from_rgb_u8(0x2D, 0xD4, 0xBF),
                     operator: Rgba::from_rgb_u8(0x9A, 0xA4, 0xB5),
-                    heading: Rgba::from_rgb_u8(0x4C, 0x9A, 0xFF),
+                    heading: Rgba::from_rgb_u8(0xE6, 0xEA, 0xF2),
                 },
             },
             typography: TypographyScale::default(),
@@ -256,16 +284,17 @@ impl ThemeTokens {
         }
     }
 
-    /// 浅色主题（与设计稿 v2 一致）。
+    /// 浅色主题（与设计稿 v3 一致）。
     pub fn light() -> Self {
         Self {
             kind: ThemeKind::Light,
             colors: ColorTokens {
                 surface: SurfaceTokens {
                     canvas: Rgba::from_rgb_u8(0xFF, 0xFF, 0xFF),
-                    panel: Rgba::from_rgb_u8(0xF7, 0xF8, 0xFA),
-                    elevated: Rgba::from_rgb_u8(0xEE, 0xF0, 0xF4),
+                    panel: Rgba::from_rgb_u8(0xF5, 0xF7, 0xFA),
+                    elevated: Rgba::from_rgb_u8(0xEB, 0xEF, 0xF5),
                     overlay: Rgba::from_rgb_u8(0xFF, 0xFF, 0xFF),
+                    fold: Rgba::from_rgb_u8(0xF1, 0xF3, 0xF6),
                 },
                 border: BorderTokens {
                     subtle: Rgba::from_rgb_u8(0xE6, 0xE9, 0xEF),
@@ -274,7 +303,21 @@ impl ThemeTokens {
                 text: TextTokens {
                     primary: Rgba::from_rgb_u8(0x18, 0x1B, 0x22),
                     secondary: Rgba::from_rgb_u8(0x55, 0x60, 0x70),
-                    muted: Rgba::from_rgb_u8(0x8A, 0x94, 0xA6),
+                    muted: Rgba::from_rgb_u8(0x5F, 0x6A, 0x7C),
+                    accent: Rgba::from_rgb_u8(0x1D, 0x4E, 0xD8),
+                    remote: Rgba::from_rgb_u8(0x0B, 0x63, 0x5C),
+                    advisor: Rgba::from_rgb_u8(0x92, 0x40, 0x0E),
+                    danger: Rgba::from_rgb_u8(0x99, 0x1B, 0x1B),
+                    safe: Rgba::from_rgb_u8(0x16, 0x65, 0x34),
+                },
+                action: ActionTokens {
+                    primary: Rgba::from_rgb_u8(0x25, 0x63, 0xEB),
+                    primary_hover: Rgba::from_rgb_u8(0x1D, 0x4E, 0xD8),
+                    danger: Rgba::from_rgb_u8(0xDC, 0x26, 0x26),
+                    danger_hover: Rgba::from_rgb_u8(0xB9, 0x1C, 0x1C),
+                    brand: Rgba::from_rgb_u8(0x68, 0xAF, 0xFF),
+                    brand_bg: Rgba::from_rgb_u8(0x10, 0x1D, 0x31),
+                    brand_border: Rgba::from_rgb_u8(0x29, 0x47, 0x6E),
                 },
                 signal: SignalTokens {
                     accent_primary: Rgba::from_rgb_u8(0x25, 0x63, 0xEB),
@@ -284,15 +327,15 @@ impl ThemeTokens {
                     safe: Rgba::from_rgb_u8(0x16, 0xA3, 0x4A),
                 },
                 syntax: SyntaxTokens {
-                    keyword: Rgba::from_rgb_u8(0x93, 0x33, 0xEA),
-                    type_name: Rgba::from_rgb_u8(0xB4, 0x53, 0x09),
-                    function: Rgba::from_rgb_u8(0x25, 0x63, 0xEB),
-                    string: Rgba::from_rgb_u8(0x15, 0x80, 0x3D),
-                    comment: Rgba::from_rgb_u8(0x8A, 0x94, 0xA6),
-                    number: Rgba::from_rgb_u8(0xC2, 0x41, 0x0C),
-                    macro_name: Rgba::from_rgb_u8(0x0D, 0x94, 0x88),
+                    keyword: Rgba::from_rgb_u8(0x1D, 0x4E, 0xD8),
+                    type_name: Rgba::from_rgb_u8(0x0F, 0x76, 0x6E),
+                    function: Rgba::from_rgb_u8(0x6D, 0x28, 0xD9),
+                    string: Rgba::from_rgb_u8(0x16, 0x65, 0x34),
+                    comment: Rgba::from_rgb_u8(0x5F, 0x6A, 0x7C),
+                    number: Rgba::from_rgb_u8(0x92, 0x40, 0x0E),
+                    macro_name: Rgba::from_rgb_u8(0x0F, 0x76, 0x6E),
                     operator: Rgba::from_rgb_u8(0x55, 0x60, 0x70),
-                    heading: Rgba::from_rgb_u8(0x25, 0x63, 0xEB),
+                    heading: Rgba::from_rgb_u8(0x18, 0x1B, 0x22),
                 },
             },
             typography: TypographyScale::default(),
@@ -334,7 +377,7 @@ mod tests {
         );
         assert_eq!(
             light.colors.surface.panel,
-            Rgba::from_rgb_u8(0xF7, 0xF8, 0xFA)
+            Rgba::from_rgb_u8(0xF5, 0xF7, 0xFA)
         );
         assert_eq!(
             light.colors.signal.accent_primary,

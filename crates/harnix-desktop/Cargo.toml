@@ -19,7 +19,16 @@ harnix-workspace = { path = "../harnix-workspace" }
 rune.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+serde.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
+vt100 = "0.18.1"
+
+[dev-dependencies]
+harnixd = { path = "../harnixd" }
 
 [lints]
 workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

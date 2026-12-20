@@ -71,7 +71,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let bin = args.first().map(String::as_str).unwrap_or("harnix");
 
-    let opts: LaunchOptions = match parse_launch_args(&args) {
+    let mut opts: LaunchOptions = match parse_launch_args(&args) {
         Ok(opts) => opts,
         Err(msg) if msg == "help" => {
             print_usage(bin);
@@ -144,7 +144,21 @@ fn main() {
         }
     }
 
+    let recovery_dir = harnix_desktop::ui::state_directory()
+        .filter(|_| remote_target.is_none() && !opts.measure_startup);
+    if opts.targets.is_empty()
+        && !args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--full" | "--lite"))
+        && let Some((mode, path)) = recovery_dir
+            .as_deref()
+            .and_then(harnix_desktop::ui::last_location)
+    {
+        opts.mode = mode;
+        opts.targets.push(path);
+    }
     // D69：轻量模式绝不启动也不连接 harnixd，直开文件以达标 <500ms 冷启。
+    let workspace_start = Some((runtime_dir.clone(), opts.server_bin.clone()));
     let (workspace_tree, client) = match opts.mode {
         AppMode::LiteSingleFile => (None, None),
         AppMode::FullWorkspace => {
@@ -157,7 +171,7 @@ fn main() {
                 (None, Some(c))
             } else {
                 let root = resolve_workspace_root(&opts.targets);
-                let tree = WorkspaceTree::open(root).ok();
+                let tree = WorkspaceTree::open(root.canonicalize().unwrap_or(root)).ok();
                 let client = Some(DaemonClientHandle::start(runtime_dir, opts.server_bin));
                 (tree, client)
             }
@@ -171,16 +185,15 @@ fn main() {
         opts.measure_startup,
         proc_start,
     );
+    state.workspace_start = workspace_start;
+    if opts.mode == AppMode::FullWorkspace
+        && !opts.measure_startup
+        && let Some(dir) = harnix_desktop::ui::state_directory()
+    {
+        state.enable_hosts(&dir);
+    }
     if let Some(target) = remote_target {
-        state.remote_host_input = rune::TextEdit::new(&target.host);
-        state.remote_ws_input = rune::TextEdit::new(&target.remote_workspace);
-        state.remote_ssh_cfg_input = rune::TextEdit::new(
-            target
-                .ssh_config
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        );
+        state.set_initial_remote(target);
         state.remote_sftp_mode = opts.sftp_only;
         state.drawer_tab = if opts.sftp_only {
             DrawerTab::Transfer
@@ -189,12 +202,14 @@ fn main() {
         };
     } else {
         for path in &opts.targets {
-            if path.is_file() {
+            if path.is_file() || (opts.mode == AppMode::LiteSingleFile && !path.exists()) {
                 state.open_file(path);
             }
         }
     }
-    state.poll_external_clean_reload();
+    if let Some(dir) = recovery_dir {
+        state.enable_recovery(&dir);
+    }
     if opts.measure_startup {
         let pre_ms = proc_start.elapsed().as_secs_f64() * 1000.0;
         println!("PRE_WINDOW_MS={pre_ms:.2} MODE={:?}", opts.mode);

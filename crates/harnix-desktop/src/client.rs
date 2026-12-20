@@ -1,5 +1,7 @@
 //! 桌面端与 `harnixd` 通信客户端：本地建锁拉起、系统 SSH 单隧道建连、心跳重连与流多路复用控制。
 
+mod access;
+pub(crate) use access::LocalPermit;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -25,18 +27,19 @@ use harnix_protocol::{
     FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp,
     GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp,
     LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream, PingReq,
-    PortForwardReq, PortForwardResp, PtyFrame, PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq,
-    PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp,
-    ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir, pty_frame,
-    read_frame, read_runtime_info, write_frame,
+    PortForwardReq, PortForwardResp, ProviderCheckReq, ProviderCheckResp, PtyFrame, PtyKillReq,
+    PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME,
+    RuntimeInfo, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp, StreamKind,
+    control_envelope, ensure_secure_dir, pty_frame, read_frame, read_runtime_info, write_frame,
 };
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use crate::remote::{
-    RemoteErrorKind, RemoteTarget, SshTunnelGuard, connect_remote_harnixd, download_file_stream,
-    handle_reverse_port_forward_stream, start_local_port_forward, upload_file_stream,
+    RemoteErrorKind, RemoteTarget, SshTunnelGuard, TransferControl, TransferWorker,
+    connect_remote_harnixd, download_with_progress, handle_reverse_port_forward_stream,
+    start_local_port_forward, transfer_channel, upload_with_progress,
 };
 use crate::sftp::{sftp_download_atomic, sftp_list_dir, sftp_upload_atomic};
 
@@ -107,6 +110,9 @@ impl ConnectionSnapshot {
 /// 异步推送到 UI 的 M2/M3 后端结果事件。
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
+    Workspace(u64, harnix_protocol::WorkspaceAccess),
+    Refreshed(String, FsReadResp),
+    RemoteRestored,
     SearchResult(SearchResp),
     GitStatus(GitStatusResp),
     GitDiff(GitDiffResp),
@@ -117,8 +123,13 @@ pub enum ClientEvent {
         kind: String,
         resp: LspQueryResp,
     },
+    LspAssist {
+        ticket: u64,
+        result: Result<Box<LspQueryResp>, String>,
+    },
     ConfigInspected(ConfigInspectResp),
     PtyOpened(PtyOpenResp),
+    SplitOpened(PtyOpenResp),
     PtyOutput {
         session_id: u64,
         bytes: Vec<u8>,
@@ -144,6 +155,10 @@ pub enum ClientEvent {
         rel_path: String,
         resp: FsWriteResp,
     },
+    TransferFailed {
+        rel_path: String,
+        message: String,
+    },
     TransferCompleted {
         direction: String,
         rel_path: String,
@@ -155,7 +170,7 @@ pub enum ClientEvent {
     EventsPolled(EventPollResp),
     AgentStream(AgentStreamEvent),
     AgentRunCompleted(AgentRunResp),
-    AgentCancelled(AgentCancelResp),
+    AgentCancelled(String, AgentCancelResp),
     AgentPatchDecided(AgentPatchDecisionResp),
     AgentGrantDecided(AgentGrantDecisionResp),
     AgentStatus(AgentStatusResp),
@@ -164,8 +179,9 @@ pub enum ClientEvent {
     AgentProvenance(AgentProvenanceResp),
     AgentRolledBack(AgentRollbackResp),
     AgentSessionList(AgentSessionListResp),
-    AgentSessionLoaded(AgentSessionGetResp),
-    AgentSessionTurnStarted(AgentSessionTurnResp),
+    AgentSessionLoaded(u64, AgentSessionGetResp),
+    AgentSessionTurnStarted(u64, AgentSessionTurnResp),
+    ProviderChecked(u64, ProviderCheckResp),
     AgentProviderConfig(AgentProviderConfigResp),
     AgentSessionDeleted(AgentSessionDeleteResp),
     AgentMcpList(AgentMcpListResp),
@@ -179,9 +195,14 @@ pub enum ClientEvent {
 }
 
 enum ClientCommand {
+    Workspace {
+        epoch: u64,
+        req: harnix_protocol::WorkspaceRequest,
+        reply: Option<access::Reply>,
+    },
+    Refresh(FsReadReq),
     Ping,
-    ConnectRemote(RemoteTarget),
-    SwitchLocal,
+    Disconnect,
     Reconnect,
     Search(SearchReq),
     GitStatus(GitStatusReq),
@@ -189,27 +210,21 @@ enum ClientCommand {
     GitAction(GitActionReq),
     LspEnsure(LspEnsureReq),
     LspDocSync(LspDocSyncReq),
-    LspQuery(LspQueryReq),
+    LspQuery(LspQueryReq, Option<u64>),
     ConfigInspect(ConfigInspectReq),
-    PtyOpen(PtyOpenReq),
-    PtyInput(Vec<u8>),
-    PtyResize(u32, u32),
-    PtyDetach,
+    PtyOpen {
+        req: PtyOpenReq,
+        split: bool,
+    },
+    CloseSplit,
+    PtyStream(u64, PtyStreamCommand),
+    PtyDetach(u64),
     PtyList(PtyListReq),
     PtyKill(u64),
     FsList(FsListReq),
     FsRead(FsReadReq),
     FsWrite(FsWriteReq),
-    TransferUpload {
-        local_path: PathBuf,
-        workspace_root: String,
-        rel_path: String,
-    },
-    TransferDownload {
-        workspace_root: String,
-        rel_path: String,
-        local_dest: PathBuf,
-    },
+    Transfer(Transfer),
     PortForward(PortForwardReq),
     EventPoll(u64),
     AgentSubscribeEvents(String),
@@ -223,8 +238,9 @@ enum ClientCommand {
     AgentProvenance(AgentProvenanceReq),
     AgentRollback(AgentRollbackReq),
     AgentSessionList(AgentSessionListReq),
-    AgentSessionGet(AgentSessionGetReq),
-    AgentSessionTurn(AgentSessionTurnReq),
+    AgentSessionGet(u64, AgentSessionGetReq),
+    AgentSessionTurn(u64, AgentSessionTurnReq),
+    CheckProvider(u64, ProviderCheckReq),
     AgentProviderConfig(AgentProviderConfigReq),
     AgentSessionDelete(AgentSessionDeleteReq),
     AgentMcpList(AgentMcpListReq),
@@ -248,13 +264,112 @@ enum ClientCommand {
         remote_path: String,
         local_dest: PathBuf,
     },
+    #[cfg(all(test, unix))]
+    InterruptTunnel,
     Shutdown,
 }
 
 enum PtyStreamCommand {
     Input(Vec<u8>),
     Resize(u32, u32),
-    Detach,
+}
+
+struct Transfer {
+    upload: bool,
+    worker: TransferWorker,
+    local_path: PathBuf,
+    workspace_root: String,
+    rel_path: String,
+}
+
+impl Transfer {
+    async fn run(
+        mut self,
+        mut link: watch::Receiver<Option<MuxClient>>,
+        remote: bool,
+    ) -> ClientEvent {
+        let direction = if self.upload { "upload" } else { "download" };
+        let id = format!("ui-{direction}-{}", self.rel_path);
+        let message = loop {
+            // 每个客户端只发布自己的连接。断线时保留队列和手动暂停状态。
+            let current = link.borrow_and_update().clone();
+            let Some(mux) = current.filter(|m| !m.is_closed()) else {
+                if !remote {
+                    break "本机服务已断开".to_owned();
+                }
+                tokio::select! {
+                    result = link.changed() => {
+                        if result.is_err() {break "连接已关闭".to_owned();}
+                        continue;
+                    }
+                    _ = self.worker.cancelled() => break "传输已取消".to_owned(),
+                }
+            };
+            let transfer = async {
+                let worker = Some(self.worker.clone());
+                if self.upload {
+                    upload_with_progress(
+                        &mux,
+                        &self.local_path,
+                        &self.workspace_root,
+                        &self.rel_path,
+                        &id,
+                        worker,
+                    )
+                    .await
+                } else {
+                    let _permit = if remote {
+                        None
+                    } else {
+                        let dest =
+                            std::path::absolute(&self.local_path).map_err(|e| e.to_string())?;
+                        Some(access::transfer_permit(&mux, &self.workspace_root, &dest).await?)
+                    };
+                    download_with_progress(
+                        &mux,
+                        &self.workspace_root,
+                        &self.rel_path,
+                        &self.local_path,
+                        &id,
+                        worker,
+                    )
+                    .await
+                }
+            };
+            tokio::select! {
+                result = transfer => match result {
+                    Ok(done) => return ClientEvent::TransferCompleted {
+                        direction:direction.to_owned(),
+                        rel_path:self.rel_path,
+                        bytes:done.bytes_transferred,
+                        sha256:done.sha256,
+                        message:done.message,
+                    },
+                    Err(_) if remote && (mux.is_closed() || link.has_changed().unwrap_or(false)) => continue,
+                    Err(e) => break e,
+                },
+                result = link.changed() => {
+                    if result.is_err() {break "连接已关闭".to_owned();}
+                }
+            }
+        };
+        ClientEvent::TransferFailed {
+            rel_path: self.rel_path,
+            message,
+        }
+    }
+}
+
+struct PtyStream {
+    id: u64,
+    tx: tokio_mpsc::UnboundedSender<PtyStreamCommand>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for PtyStream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct ActiveConn {
@@ -263,10 +378,19 @@ struct ActiveConn {
     tunnel: Option<SshTunnelGuard>,
     is_remote: bool,
     local_forwards: HashMap<String, JoinHandle<()>>,
+    ptys: [Option<PtyStream>; 2],
+    workspace_task: Option<JoinHandle<()>>,
 }
 
 impl ActiveConn {
-    fn shutdown_forwards(&mut self) {
+    fn disconnect(&mut self) {
+        self.ptys = [None, None];
+        if let Some(task) = self.workspace_task.take() {
+            task.abort();
+        }
+        if let Some(tunnel) = &mut self.tunnel {
+            tunnel.close();
+        }
         for (_, h) in self.local_forwards.drain() {
             h.abort();
         }
@@ -343,12 +467,13 @@ impl DaemonClientHandle {
         let _ = self.cmd_tx.send(ClientCommand::Ping);
     }
 
-    pub fn connect_remote(&self, target: RemoteTarget) {
-        let _ = self.cmd_tx.send(ClientCommand::ConnectRemote(target));
+    #[cfg(all(test, unix))]
+    pub(crate) fn interrupt_tunnel(&self) {
+        let _ = self.cmd_tx.send(ClientCommand::InterruptTunnel);
     }
 
-    pub fn switch_local(&self) {
-        let _ = self.cmd_tx.send(ClientCommand::SwitchLocal);
+    pub fn disconnect(&self) {
+        let _ = self.cmd_tx.send(ClientCommand::Disconnect);
     }
 
     pub fn reconnect(&self) {
@@ -389,7 +514,11 @@ impl DaemonClientHandle {
     }
 
     pub fn request_lsp_query(&self, req: LspQueryReq) {
-        let _ = self.cmd_tx.send(ClientCommand::LspQuery(req));
+        let _ = self.cmd_tx.send(ClientCommand::LspQuery(req, None));
+    }
+
+    pub(crate) fn request_lsp_assist(&self, req: LspQueryReq, ticket: u64) {
+        let _ = self.cmd_tx.send(ClientCommand::LspQuery(req, Some(ticket)));
     }
 
     pub fn request_config_inspect(&self, req: ConfigInspectReq) {
@@ -397,19 +526,31 @@ impl DaemonClientHandle {
     }
 
     pub fn pty_open(&self, req: PtyOpenReq) {
-        let _ = self.cmd_tx.send(ClientCommand::PtyOpen(req));
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::PtyOpen { req, split: false });
     }
 
-    pub fn pty_send_input(&self, bytes: Vec<u8>) {
-        let _ = self.cmd_tx.send(ClientCommand::PtyInput(bytes));
+    pub fn pty_split(&self, req: Option<PtyOpenReq>) {
+        let _ = self.cmd_tx.send(match req {
+            Some(req) => ClientCommand::PtyOpen { req, split: true },
+            None => ClientCommand::CloseSplit,
+        });
+    }
+    fn pty_command(&self, id: u64, command: PtyStreamCommand) {
+        let _ = self.cmd_tx.send(ClientCommand::PtyStream(id, command));
     }
 
-    pub fn pty_resize(&self, cols: u32, rows: u32) {
-        let _ = self.cmd_tx.send(ClientCommand::PtyResize(cols, rows));
+    pub fn pty_send_input(&self, id: u64, bytes: Vec<u8>) {
+        self.pty_command(id, PtyStreamCommand::Input(bytes));
     }
 
-    pub fn pty_detach(&self) {
-        let _ = self.cmd_tx.send(ClientCommand::PtyDetach);
+    pub fn pty_resize(&self, id: u64, cols: u32, rows: u32) {
+        self.pty_command(id, PtyStreamCommand::Resize(cols, rows));
+    }
+
+    pub fn pty_detach(&self, id: u64) {
+        let _ = self.cmd_tx.send(ClientCommand::PtyDetach(id));
     }
 
     pub fn pty_list(&self, workspace_root: String) {
@@ -426,6 +567,10 @@ impl DaemonClientHandle {
         let _ = self.cmd_tx.send(ClientCommand::FsList(req));
     }
 
+    pub(crate) fn refresh_file(&self, req: FsReadReq) {
+        let _ = self.cmd_tx.send(ClientCommand::Refresh(req));
+    }
+
     pub fn request_fs_read(&self, req: FsReadReq) {
         let _ = self.cmd_tx.send(ClientCommand::FsRead(req));
     }
@@ -439,12 +584,16 @@ impl DaemonClientHandle {
         local_path: PathBuf,
         workspace_root: String,
         rel_path: String,
-    ) {
-        let _ = self.cmd_tx.send(ClientCommand::TransferUpload {
+    ) -> TransferControl {
+        let (control, worker) = transfer_channel();
+        let _ = self.cmd_tx.send(ClientCommand::Transfer(Transfer {
+            upload: true,
+            worker,
             local_path,
             workspace_root,
             rel_path,
-        });
+        }));
+        control
     }
 
     pub fn request_transfer_download(
@@ -452,12 +601,16 @@ impl DaemonClientHandle {
         workspace_root: String,
         rel_path: String,
         local_dest: PathBuf,
-    ) {
-        let _ = self.cmd_tx.send(ClientCommand::TransferDownload {
+    ) -> TransferControl {
+        let (control, worker) = transfer_channel();
+        let _ = self.cmd_tx.send(ClientCommand::Transfer(Transfer {
+            upload: false,
+            worker,
             workspace_root,
             rel_path,
-            local_dest,
-        });
+            local_path: local_dest,
+        }));
+        control
     }
 
     pub fn request_port_forward(&self, req: PortForwardReq) {
@@ -524,17 +677,31 @@ impl DaemonClientHandle {
             }));
     }
 
-    pub fn request_agent_session_get(&self, workspace_root: String, session_id: String) {
-        let _ = self
-            .cmd_tx
-            .send(ClientCommand::AgentSessionGet(AgentSessionGetReq {
+    pub fn request_agent_session_get(
+        &self,
+        generation: u64,
+        workspace_root: String,
+        session_id: String,
+    ) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentSessionGet(
+            generation,
+            AgentSessionGetReq {
                 workspace_root,
                 session_id,
-            }));
+            },
+        ));
     }
 
-    pub fn request_agent_session_turn(&self, req: AgentSessionTurnReq) {
-        let _ = self.cmd_tx.send(ClientCommand::AgentSessionTurn(req));
+    pub fn request_agent_session_turn(&self, generation: u64, req: AgentSessionTurnReq) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentSessionTurn(generation, req));
+    }
+
+    pub fn check_provider(&self, id: u64, req: ProviderCheckReq) -> bool {
+        self.cmd_tx
+            .send(ClientCommand::CheckProvider(id, req))
+            .is_ok()
     }
 
     pub fn request_agent_provider_config(&self, req: AgentProviderConfigReq) {
@@ -697,6 +864,8 @@ async fn establish_local_conn(
         snapshot.connected = false;
         snapshot.status_label = format!("首帧探测失败: {err}");
         snapshot.push_log(format!("探测错误: {err}"));
+    } else {
+        rune::marks::mark("harnixd.local.ready");
     }
 
     Ok((
@@ -706,6 +875,8 @@ async fn establish_local_conn(
             tunnel: None,
             is_remote: false,
             local_forwards: HashMap::new(),
+            ptys: [None, None],
+            workspace_task: None,
         },
         next_id,
         ping_seq,
@@ -759,6 +930,8 @@ async fn establish_remote_conn(
             tunnel: Some(guard),
             is_remote: true,
             local_forwards: HashMap::new(),
+            ptys: [None, None],
+            workspace_task: None,
         },
         next_id,
         ping_seq,
@@ -775,7 +948,8 @@ async fn run_client_loop(
     ev_tx: mpsc::Sender<ClientEvent>,
 ) {
     let mut snapshot = ConnectionSnapshot::default();
-    let mut current_remote = initial_remote.clone();
+    let current_remote = initial_remote;
+    let mut suspended = false;
     if let Some(ref tgt) = current_remote {
         snapshot.is_remote = true;
         snapshot.remote_host = tgt.host.clone();
@@ -807,8 +981,8 @@ async fn run_client_loop(
     }
     let _ = snap_tx.send(snapshot.clone());
 
-    let mut active_pty: Option<(u64, tokio_mpsc::UnboundedSender<PtyStreamCommand>)> = None;
-    let mut last_pty_meta: Option<(u64, String)> = None;
+    let mut resume_ptys = [None; 2];
+    let (transfer_link, _) = watch::channel(conn.as_ref().map(|c| c.mux.clone()));
     let mut agent_events_task: Option<JoinHandle<()>> = None;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.tick().await;
@@ -829,7 +1003,7 @@ async fn run_client_loop(
                             let _ = snap_tx.send(snapshot.clone());
                         }
                     }
-                } else if current_remote.is_some() {
+                } else if current_remote.is_some() && !suspended && !snapshot.sftp_only {
                     need_reconnect = true;
                 }
 
@@ -841,8 +1015,8 @@ async fn run_client_loop(
                         &mut conn,
                         &mut next_id,
                         &mut ping_seq,
-                        &mut active_pty,
-                        &last_pty_meta,
+                        &mut resume_ptys,
+                        &transfer_link,
                         &mut snapshot,
                         &snap_tx,
                         &ev_tx,
@@ -852,89 +1026,28 @@ async fn run_client_loop(
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break };
                 match cmd {
-                    ClientCommand::Shutdown => {
-                        if let Some((_, tx)) = active_pty.take() {
-                            let _ = tx.send(PtyStreamCommand::Detach);
-                        }
-                        if let Some(ref mut c) = conn {
-                            c.shutdown_forwards();
-                            if let Some(ref mut t) = c.tunnel {
-                                t.close();
-                            }
-                        }
-                        break;
-                    }
-                    ClientCommand::ConnectRemote(tgt) => {
-                        if let Some((_, tx)) = active_pty.take() {
-                            let _ = tx.send(PtyStreamCommand::Detach);
-                        }
-                        if let Some(ref mut old) = conn.take() {
-                            old.shutdown_forwards();
-                            if let Some(ref mut t) = old.tunnel {
-                                t.close();
-                            }
-                        }
-                        current_remote = Some(tgt.clone());
-                        snapshot.connecting = true;
+                    ClientCommand::Shutdown | ClientCommand::Disconnect => {
+                        transfer_link.send_replace(None);
+                        if let Some(mut c) = conn.take() { c.disconnect(); }
+                        if let Some(task) = agent_events_task.take() { task.abort(); }
+                        if matches!(cmd, ClientCommand::Shutdown) { break; }
+                        suspended = true;
                         snapshot.connected = false;
-                        snapshot.is_remote = true;
-                        snapshot.remote_host = tgt.host.clone();
-                        snapshot.status_label = format!("正在连接 ssh:{}…", tgt.host);
-                        let _ = snap_tx.send(snapshot.clone());
-                        match establish_remote_conn(&tgt, &mut snapshot).await {
-                            Ok((c, nid, pseq)) => {
-                                conn = Some(c);
-                                next_id = nid;
-                                ping_seq = pseq;
-                            }
-                            Err(err) => {
-                                snapshot.connecting = false;
-                                snapshot.connected = false;
-                                snapshot.status_label = format!("SSH 连接失败: {err}");
-                                snapshot.push_log(err.clone());
-                                let _ = ev_tx.send(ClientEvent::BackendError(err));
-                            }
-                        }
-                        let _ = snap_tx.send(snapshot.clone());
-                    }
-                    ClientCommand::SwitchLocal => {
-                        if let Some((_, tx)) = active_pty.take() {
-                            let _ = tx.send(PtyStreamCommand::Detach);
-                        }
-                        if let Some(ref mut old) = conn.take() {
-                            old.shutdown_forwards();
-                            if let Some(ref mut t) = old.tunnel {
-                                t.close();
-                            }
-                        }
-                        current_remote = None;
-                        snapshot.connecting = true;
-                        snapshot.connected = false;
-                        let _ = snap_tx.send(snapshot.clone());
-                        match establish_local_conn(&runtime_dir, server_bin.as_deref(), &mut snapshot).await {
-                            Ok((c, nid, pseq)) => {
-                                conn = Some(c);
-                                next_id = nid;
-                                ping_seq = pseq;
-                            }
-                            Err(err) => {
-                                snapshot.connecting = false;
-                                snapshot.connected = false;
-                                snapshot.status_label = format!("本机连接失败: {err}");
-                                let _ = ev_tx.send(ClientEvent::BackendError(err));
-                            }
-                        }
+                        snapshot.reconnecting = false;
+                        snapshot.connecting = false;
+                        snapshot.status_label = "已断开".into();
                         let _ = snap_tx.send(snapshot.clone());
                     }
                     ClientCommand::Reconnect => {
+                        suspended = false;
                         if let Some(ref tgt) = current_remote {
                             try_reconnect_remote(
                                 tgt,
                                 &mut conn,
                                 &mut next_id,
                                 &mut ping_seq,
-                                &mut active_pty,
-                                &last_pty_meta,
+                                &mut resume_ptys,
+                                &transfer_link,
                                 &mut snapshot,
                                 &snap_tx,
                                 &ev_tx,
@@ -942,11 +1055,20 @@ async fn run_client_loop(
                         } else if let Ok((c, nid, pseq)) =
                             establish_local_conn(&runtime_dir, server_bin.as_deref(), &mut snapshot).await
                         {
+                            transfer_link.send_replace(Some(c.mux.clone()));
                             conn = Some(c);
                             next_id = nid;
                             ping_seq = pseq;
                             let _ = snap_tx.send(snapshot.clone());
                         }
+                    }
+                    ClientCommand::Transfer(transfer) => {
+                        let tx = ev_tx.clone();
+                        let link = transfer_link.subscribe();
+                        let remote = current_remote.is_some();
+                        tokio::spawn(async move {
+                            let _ = tx.send(transfer.run(link,remote).await);
+                        });
                     }
                     ClientCommand::SftpList { target, remote_dir } => {
                         let dir_c = remote_dir.clone();
@@ -967,6 +1089,20 @@ async fn run_client_loop(
                         }
                     }
                     ClientCommand::SftpUpload { target, local_path, remote_dest } => {
+                        let _permit = if snapshot.sftp_only {
+                            None
+                        } else if let Some(active) = &conn {
+                            match access::transfer_permit(&active.mux, &target.remote_workspace, Path::new(&remote_dest)).await {
+                                Ok(permit) => Some(permit),
+                                Err(message) => {
+                                    let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message});
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:"请先连接目标工作区".into()});
+                            continue;
+                        };
                         let lp = local_path.clone();
                         let rd = remote_dest.clone();
                         match tokio::task::spawn_blocking(move || sftp_upload_atomic(&target, &lp, &rd)).await {
@@ -981,10 +1117,10 @@ async fn run_client_loop(
                                 });
                             }
                             Ok(Err(e)) => {
-                                let _ = ev_tx.send(ClientEvent::BackendError(e));
+                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:e});
                             }
                             Err(e) => {
-                                let _ = ev_tx.send(ClientEvent::BackendError(e.to_string()));
+                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:e.to_string()});
                             }
                         }
                     }
@@ -1003,12 +1139,28 @@ async fn run_client_loop(
                                 });
                             }
                             Ok(Err(e)) => {
-                                let _ = ev_tx.send(ClientEvent::BackendError(e));
+                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_path,message:e});
                             }
                             Err(e) => {
-                                let _ = ev_tx.send(ClientEvent::BackendError(e.to_string()));
+                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_path,message:e.to_string()});
                             }
                         }
+                    }
+                    ClientCommand::CheckProvider(id, req) => {
+                        let mux = conn.as_ref().map(|c| c.mux.clone());
+                        let tx = ev_tx.clone();
+                        tokio::spawn(async move {
+                            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                                let mut stream = mux?.open_stream(StreamKind::ProviderCheck, 0).await.ok()?;
+                                write_frame(&mut stream, &req, &mut Vec::new()).await.ok()?;
+                                read_frame::<_, ProviderCheckResp>(&mut stream, &mut Vec::new()).await.ok()?
+                            }).await;
+                            let resp = result.ok().flatten().unwrap_or_else(|| ProviderCheckResp {
+                                ok: false,
+                                message: "未收到测试结果，请检查连接和服务端版本".into(),
+                            });
+                            let _ = tx.send(ClientEvent::ProviderChecked(id, resp));
+                        });
                     }
                     ClientCommand::AgentSubscribeEvents(ws_root) => {
                         if let Some(old) = agent_events_task.take() {
@@ -1022,6 +1174,11 @@ async fn run_client_loop(
                             ));
                         }
                     }
+                    ClientCommand::AgentSessionTurn(generation, _) if conn.is_none() => {
+                        let _ = ev_tx.send(ClientEvent::AgentSessionTurnStarted(generation, AgentSessionTurnResp {
+                            status: "error".into(), message: "服务端未连接".into(), ..Default::default()
+                        }));
+                    }
                     other => {
                         let Some(ref mut c) = conn else {
                             let _ = ev_tx.send(ClientEvent::BackendError("尚未连接到 harnixd".to_string()));
@@ -1034,8 +1191,7 @@ async fn run_client_loop(
                             &mut snapshot,
                             &snap_tx,
                             &ev_tx,
-                            &mut active_pty,
-                            &mut last_pty_meta,
+                            &mut resume_ptys,
                             other,
                         )
                         .await;
@@ -1052,22 +1208,17 @@ async fn try_reconnect_remote(
     conn: &mut Option<ActiveConn>,
     next_id: &mut u64,
     ping_seq: &mut u64,
-    active_pty: &mut Option<(u64, tokio_mpsc::UnboundedSender<PtyStreamCommand>)>,
-    last_pty_meta: &Option<(u64, String)>,
+    resume_ptys: &mut [Option<u64>; 2],
+    transfer_link: &watch::Sender<Option<MuxClient>>,
     snapshot: &mut ConnectionSnapshot,
     snap_tx: &mpsc::Sender<ConnectionSnapshot>,
     ev_tx: &mpsc::Sender<ClientEvent>,
 ) {
-    if let Some((_, tx)) = active_pty.take() {
-        let _ = tx.send(PtyStreamCommand::Detach);
+    transfer_link.send_replace(None);
+    if let Some(mut old) = conn.take() {
+        old.disconnect();
     }
-    if let Some(ref mut old) = conn.take() {
-        old.shutdown_forwards();
-        if let Some(ref mut t) = old.tunnel {
-            t.close();
-        }
-    }
-
+    let previous_pid = snapshot.server_pid;
     snapshot.reconnecting = true;
     snapshot.connected = false;
     snapshot.status_label = format!("SSH 断线，正在重连 {}…", tgt.host);
@@ -1093,25 +1244,33 @@ async fn try_reconnect_remote(
                 let _ = ev_tx.send(ClientEvent::EventsPolled(ev));
             }
 
-            if let Some((sid, ws)) = last_pty_meta
-                && let Ok((new_sid, pty_tx)) = spawn_pty_stream_task(
-                    &c.mux,
-                    PtyOpenReq {
-                        session_id: *sid,
-                        workspace_root: ws.clone(),
-                        cols: 100,
-                        rows: 30,
-                        shell: String::new(),
-                    },
-                    ev_tx.clone(),
-                )
-                .await
-            {
-                *active_pty = Some((new_sid, pty_tx));
-                snapshot.push_log(format!("断线重连后已自动重附着 PTY #{new_sid}"));
+            // 服务端重启后可能重复分配会话号，不能凭旧编号接入新进程。
+            if previous_pid != snapshot.server_pid {
+                *resume_ptys = [None; 2];
             }
-
+            for (pane, saved) in resume_ptys.iter_mut().enumerate() {
+                let Some(id) = *saved else { continue };
+                let req = PtyOpenReq {
+                    session_id: id,
+                    workspace_root: tgt.remote_workspace.clone(),
+                    cols: 100,
+                    rows: 30,
+                    ..Default::default()
+                };
+                match spawn_pty_stream_task(&c.mux, req, ev_tx.clone(), pane == 1).await {
+                    Ok(stream) => {
+                        c.ptys[pane] = Some(stream);
+                        snapshot.push_log(format!("已重新连接终端 #{id}"));
+                    }
+                    Err(e) => {
+                        *saved = None;
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
+                }
+            }
+            transfer_link.send_replace(Some(c.mux.clone()));
             *conn = Some(c);
+            let _ = ev_tx.send(ClientEvent::RemoteRestored);
         }
         Err(err) => {
             snapshot.reconnecting = false;
@@ -1132,8 +1291,7 @@ async fn dispatch_connected_command(
     snapshot: &mut ConnectionSnapshot,
     snap_tx: &mpsc::Sender<ConnectionSnapshot>,
     ev_tx: &mpsc::Sender<ClientEvent>,
-    active_pty: &mut Option<(u64, tokio_mpsc::UnboundedSender<PtyStreamCommand>)>,
-    last_pty_meta: &mut Option<(u64, String)>,
+    resume_ptys: &mut [Option<u64>; 2],
     cmd: ClientCommand,
 ) {
     match cmd {
@@ -1248,21 +1406,30 @@ async fn dispatch_connected_command(
                 }
             }
         }
-        ClientCommand::LspQuery(req) => {
+        ClientCommand::LspQuery(req, ticket) => {
             let kind = req.kind.clone();
-            match send_control_rpc(
+            let result = send_control_rpc(
                 &mut c.ctrl,
                 next_id,
                 control_envelope::Payload::LspQueryReq(req),
             )
-            .await
-            {
-                Ok(control_envelope::Payload::LspQueryResp(resp)) => {
-                    let _ = ev_tx.send(ClientEvent::LspQuery { kind, resp });
-                }
-                Ok(other) => emit_unexpected_reply(ev_tx, "LspQuery", other),
-                Err(e) => {
-                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+            .await;
+            if let Some(ticket) = ticket {
+                let result = result.and_then(|payload| match payload {
+                    control_envelope::Payload::LspQueryResp(resp) => Ok(Box::new(resp)),
+                    control_envelope::Payload::Error(err) => Err(err.message),
+                    _ => Err("代码提示响应格式错误".into()),
+                });
+                let _ = ev_tx.send(ClientEvent::LspAssist { ticket, result });
+            } else {
+                match result {
+                    Ok(control_envelope::Payload::LspQueryResp(resp)) => {
+                        let _ = ev_tx.send(ClientEvent::LspQuery { kind, resp });
+                    }
+                    Ok(other) => emit_unexpected_reply(ev_tx, "LspQuery", other),
+                    Err(e) => {
+                        let _ = ev_tx.send(ClientEvent::BackendError(e));
+                    }
                 }
             }
         }
@@ -1301,15 +1468,11 @@ async fn dispatch_connected_command(
             }
         }
         ClientCommand::PtyKill(session_id) => {
-            if let Some((cur_id, _)) = active_pty
-                && *cur_id == session_id
-            {
-                *active_pty = None;
-            }
-            if let Some((sid, _)) = last_pty_meta
-                && *sid == session_id
-            {
-                *last_pty_meta = None;
+            for (stream, saved) in c.ptys.iter_mut().zip(resume_ptys) {
+                if *saved == Some(session_id) {
+                    *stream = None;
+                    *saved = None;
+                }
             }
             match send_control_rpc(
                 &mut c.ctrl,
@@ -1325,35 +1488,32 @@ async fn dispatch_connected_command(
                 }
             }
         }
-        ClientCommand::PtyOpen(req) => {
-            if let Some((_, prev_tx)) = active_pty.take() {
-                let _ = prev_tx.send(PtyStreamCommand::Detach);
+        ClientCommand::CloseSplit => {
+            c.ptys[1] = None;
+            resume_ptys[1] = None;
+        }
+        ClientCommand::PtyStream(id, command) => {
+            if let Some(stream) = c.ptys.iter().flatten().find(|stream| stream.id == id) {
+                let _ = stream.tx.send(command);
             }
-            let ws = req.workspace_root.clone();
-            match spawn_pty_stream_task(&c.mux, req, ev_tx.clone()).await {
-                Ok((sid, pty_tx)) => {
-                    *active_pty = Some((sid, pty_tx));
-                    *last_pty_meta = Some((sid, ws));
+        }
+        ClientCommand::PtyOpen { req, split } => {
+            let pane = usize::from(split);
+            match spawn_pty_stream_task(&c.mux, req, ev_tx.clone(), split).await {
+                Ok(stream) => {
+                    resume_ptys[pane] = Some(stream.id);
+                    c.ptys[pane] = Some(stream);
                 }
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }
             }
         }
-        ClientCommand::PtyInput(bytes) => {
-            if let Some((_, pty_tx)) = active_pty {
-                let _ = pty_tx.send(PtyStreamCommand::Input(bytes));
-            }
-        }
-        ClientCommand::PtyResize(cols, rows) => {
-            if let Some((_, pty_tx)) = active_pty {
-                let _ = pty_tx.send(PtyStreamCommand::Resize(cols, rows));
-            }
-        }
-        ClientCommand::PtyDetach => {
-            if let Some((sid, pty_tx)) = active_pty.take() {
-                let _ = pty_tx.send(PtyStreamCommand::Detach);
-                let _ = ev_tx.send(ClientEvent::PtyDetached { session_id: sid });
+        ClientCommand::PtyDetach(id) => {
+            if let Some(index) = resume_ptys.iter().position(|saved| *saved == Some(id)) {
+                resume_ptys[index] = None;
+                c.ptys[index] = None;
+                let _ = ev_tx.send(ClientEvent::PtyDetached { session_id: id });
             }
         }
         ClientCommand::FsList(req) => {
@@ -1378,6 +1538,25 @@ async fn dispatch_connected_command(
                 }
             }
         }
+        ClientCommand::Workspace { epoch, req, reply } => {
+            let watch = req.action == "watch";
+            let task = tokio::spawn(access::run(c.mux.clone(), epoch, req, reply, ev_tx.clone()));
+            if watch && let Some(old) = c.workspace_task.replace(task) {
+                old.abort();
+            }
+        }
+        ClientCommand::Refresh(req) => {
+            let rel = req.rel_path.clone();
+            if let Ok(control_envelope::Payload::FsReadResp(resp)) = send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::FsReadReq(req),
+            )
+            .await
+            {
+                let _ = ev_tx.send(ClientEvent::Refreshed(rel, resp));
+            }
+        }
         ClientCommand::FsRead(req) => {
             let rel_path = req.rel_path.clone();
             match send_control_rpc(
@@ -1398,75 +1577,24 @@ async fn dispatch_connected_command(
         }
         ClientCommand::FsWrite(req) => {
             let rel_path = req.rel_path.clone();
-            match send_control_rpc(
+            let resp = match send_control_rpc(
                 &mut c.ctrl,
                 next_id,
                 control_envelope::Payload::FsWriteReq(req),
             )
             .await
             {
-                Ok(control_envelope::Payload::FsWriteResp(resp)) => {
-                    let _ = ev_tx.send(ClientEvent::FsWritten { rel_path, resp });
-                }
-                Ok(other) => emit_unexpected_reply(ev_tx, "FsWrite", other),
-                Err(e) => {
-                    let _ = ev_tx.send(ClientEvent::BackendError(e));
-                }
-            }
-        }
-        ClientCommand::TransferUpload {
-            local_path,
-            workspace_root,
-            rel_path,
-        } => {
-            let mux = c.mux.clone();
-            let ev_tx_c = ev_tx.clone();
-            tokio::spawn(async move {
-                let tx_id = format!("ui-up-{rel_path}");
-                match upload_file_stream(&mux, &local_path, &workspace_root, &rel_path, &tx_id)
-                    .await
-                {
-                    Ok(done) => {
-                        let _ = ev_tx_c.send(ClientEvent::TransferCompleted {
-                            direction: "upload".to_string(),
-                            rel_path,
-                            bytes: done.bytes_transferred,
-                            sha256: done.sha256,
-                            message: done.message,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = ev_tx_c.send(ClientEvent::BackendError(e));
-                    }
-                }
-            });
-        }
-        ClientCommand::TransferDownload {
-            workspace_root,
-            rel_path,
-            local_dest,
-        } => {
-            let mux = c.mux.clone();
-            let ev_tx_c = ev_tx.clone();
-            tokio::spawn(async move {
-                let tx_id = format!("ui-dl-{rel_path}");
-                match download_file_stream(&mux, &workspace_root, &rel_path, &local_dest, &tx_id)
-                    .await
-                {
-                    Ok(done) => {
-                        let _ = ev_tx_c.send(ClientEvent::TransferCompleted {
-                            direction: "download".to_string(),
-                            rel_path,
-                            bytes: done.bytes_transferred,
-                            sha256: done.sha256,
-                            message: done.message,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = ev_tx_c.send(ClientEvent::BackendError(e));
-                    }
-                }
-            });
+                Ok(control_envelope::Payload::FsWriteResp(resp)) => resp,
+                Ok(_) => FsWriteResp {
+                    message: "保存响应异常，请核对远端文件".into(),
+                    ..Default::default()
+                },
+                Err(message) => FsWriteResp {
+                    message,
+                    ..Default::default()
+                },
+            };
+            let _ = ev_tx.send(ClientEvent::FsWritten { rel_path, resp });
         }
         ClientCommand::PortForward(req) => {
             let action = req.action.clone();
@@ -1561,6 +1689,7 @@ async fn dispatch_connected_command(
             }
         }
         ClientCommand::AgentCancel(req) => {
+            let task_id = req.task_id.clone();
             match send_control_rpc(
                 &mut c.ctrl,
                 next_id,
@@ -1569,7 +1698,7 @@ async fn dispatch_connected_command(
             .await
             {
                 Ok(control_envelope::Payload::AgentCancelResp(r)) => {
-                    let _ = ev_tx.send(ClientEvent::AgentCancelled(r));
+                    let _ = ev_tx.send(ClientEvent::AgentCancelled(task_id, r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentCancel", other),
                 Err(e) => {
@@ -1713,7 +1842,7 @@ async fn dispatch_connected_command(
                 }
             }
         }
-        ClientCommand::AgentSessionGet(req) => {
+        ClientCommand::AgentSessionGet(generation, req) => {
             match send_control_rpc(
                 &mut c.ctrl,
                 next_id,
@@ -1722,7 +1851,7 @@ async fn dispatch_connected_command(
             .await
             {
                 Ok(control_envelope::Payload::AgentSessionGetResp(r)) => {
-                    let _ = ev_tx.send(ClientEvent::AgentSessionLoaded(r));
+                    let _ = ev_tx.send(ClientEvent::AgentSessionLoaded(generation, r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionGet", other),
                 Err(e) => {
@@ -1730,7 +1859,7 @@ async fn dispatch_connected_command(
                 }
             }
         }
-        ClientCommand::AgentSessionTurn(req) => {
+        ClientCommand::AgentSessionTurn(generation, req) => {
             match send_control_rpc(
                 &mut c.ctrl,
                 next_id,
@@ -1739,11 +1868,16 @@ async fn dispatch_connected_command(
             .await
             {
                 Ok(control_envelope::Payload::AgentSessionTurnResp(r)) => {
-                    let _ = ev_tx.send(ClientEvent::AgentSessionTurnStarted(r));
+                    let _ = ev_tx.send(ClientEvent::AgentSessionTurnStarted(generation, r));
                 }
-                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionTurn", other),
-                Err(e) => {
-                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                Ok(_) | Err(_) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSessionTurnStarted(
+                        generation,
+                        AgentSessionTurnResp {
+                            status: "unknown".into(),
+                            ..Default::default()
+                        },
+                    ));
                 }
             }
         }
@@ -1900,9 +2034,16 @@ async fn dispatch_connected_command(
                 }
             }
         }
-        ClientCommand::ConnectRemote(_)
-        | ClientCommand::SwitchLocal
+        #[cfg(all(test, unix))]
+        ClientCommand::InterruptTunnel => {
+            if let Some(tunnel) = &mut c.tunnel {
+                tunnel.close();
+            }
+        }
+        ClientCommand::Disconnect
+        | ClientCommand::Transfer(_)
         | ClientCommand::Reconnect
+        | ClientCommand::CheckProvider(_, _)
         | ClientCommand::AgentSubscribeEvents(_)
         | ClientCommand::SftpList { .. }
         | ClientCommand::SftpUpload { .. }
@@ -1944,7 +2085,8 @@ async fn spawn_pty_stream_task(
     mux: &MuxClient,
     req: PtyOpenReq,
     ev_tx: mpsc::Sender<ClientEvent>,
-) -> Result<(u64, tokio_mpsc::UnboundedSender<PtyStreamCommand>), String> {
+    split: bool,
+) -> Result<PtyStream, String> {
     let mut stream = mux
         .open_stream(StreamKind::Pty, req.session_id)
         .await
@@ -1964,51 +2106,60 @@ async fn spawn_pty_stream_task(
     }
 
     let session_id = resp.session_id;
-    let _ = ev_tx.send(ClientEvent::PtyOpened(resp));
+    let _ = ev_tx.send(if split {
+        ClientEvent::SplitOpened(resp)
+    } else {
+        ClientEvent::PtyOpened(resp)
+    });
 
     let (pty_tx, mut pty_rx) = tokio_mpsc::unbounded_channel::<PtyStreamCommand>();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                cmd = pty_rx.recv() => {
-                    match cmd {
-                        Some(PtyStreamCommand::Input(data)) => {
-                            let frame = PtyFrame { payload: Some(pty_frame::Payload::Input(data)) };
-                            if write_frame(&mut stream, &frame, &mut wbuf).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(PtyStreamCommand::Resize(cols, rows)) => {
-                            let frame = PtyFrame { payload: Some(pty_frame::Payload::Resize(PtyResize { cols, rows })) };
-                            if write_frame(&mut stream, &frame, &mut wbuf).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(PtyStreamCommand::Detach) | None => {
-                            let frame = PtyFrame { payload: Some(pty_frame::Payload::Detach(true)) };
-                            let _ = write_frame(&mut stream, &frame, &mut wbuf).await;
-                            break;
-                        }
+    let task = tokio::spawn(async move {
+        // 收发各自循环。按键到来时，不能打断已经读到一半的帧。
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let send = async {
+            loop {
+                let payload = match pty_rx.recv().await {
+                    Some(PtyStreamCommand::Input(data)) => pty_frame::Payload::Input(data),
+                    Some(PtyStreamCommand::Resize(cols, rows)) => {
+                        pty_frame::Payload::Resize(PtyResize { cols, rows })
                     }
-                }
-                inbound = read_frame::<_, PtyFrame>(&mut stream, &mut rbuf) => {
-                    match inbound {
-                        Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Output(bytes)) })) => {
-                            let _ = ev_tx.send(ClientEvent::PtyOutput { session_id, bytes });
-                        }
-                        Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Exit(code)) })) => {
-                            let _ = ev_tx.send(ClientEvent::PtyExited { session_id, code });
-                            break;
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => break,
-                    }
+                    None => pty_frame::Payload::Detach(true),
+                };
+                let detach = matches!(payload, pty_frame::Payload::Detach(_));
+                let frame = PtyFrame {
+                    payload: Some(payload),
+                };
+                if write_frame(&mut writer, &frame, &mut wbuf).await.is_err() || detach {
+                    break;
                 }
             }
+        };
+        let receive = async {
+            while let Ok(Some(frame)) = read_frame::<_, PtyFrame>(&mut reader, &mut rbuf).await {
+                match frame.payload {
+                    Some(pty_frame::Payload::Output(bytes)) => {
+                        let _ = ev_tx.send(ClientEvent::PtyOutput { session_id, bytes });
+                    }
+                    Some(pty_frame::Payload::Exit(code)) => {
+                        let _ = ev_tx.send(ClientEvent::PtyExited { session_id, code });
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ev_tx.send(ClientEvent::PtyDetached { session_id });
+        };
+        tokio::select! {
+            _ = send => {}
+            _ = receive => {}
         }
     });
 
-    Ok((session_id, pty_tx))
+    Ok(PtyStream {
+        id: session_id,
+        tx: pty_tx,
+        task,
+    })
 }
 
 async fn send_control_rpc(

@@ -110,7 +110,9 @@ cargo test --workspace --all-features
 
 已按顺序完成：M-1a、M-1b 预研，M0 工作区与协议地基，M1 编辑器内核，M2 的 LSP/Git/PTY/检索/配置基础，M2.5 内部自用验收，M3 系统 SSH 远程开发，M4a 单 Agent 顾问模式首发线，M4b-1 日常可用版，以及 M4b-2 Agent 功能完备全线（MCP 托管、工具链与 `@`/`/` 输入、长对话压缩与会话回退、角色模型路由、Diff 审阅与授权升级闭环）。各阶段验收报告在 `docs/reports/`。
 
-还没做的：M4b-3（Web/PWA 移动端、验签更新器、本机 Ollama 调优）已推后，按需再跟进。目前主要在 macOS 上开发。CI 在 Linux 上跑工作区检查，打包流程会验证 macOS 和 Windows 构建。Windows 和 Linux 的真机验证仍待补齐。
+[桌面版发布计划](docs/requirements/desktop-release.md)分三阶段。先补齐日常开发需要的编辑、文件保护和工作区恢复功能，再从 macOS 公开测试推进到正式发布。第三阶段安排 Web/PWA 移动端、内置手动验签更新器、本机 Ollama 调优、图形化调试和内部插件文档。
+
+目前主要在 macOS 上开发。CI 在 Linux 上跑工作区检查，打包流程验证 macOS 和 Windows 构建。Windows 和 Linux 的真机验证仍待补齐。
 
 ## 命名
 

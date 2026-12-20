@@ -29,8 +29,8 @@ struct EditOp {
 #[derive(Debug, Clone)]
 struct EditGroup {
     ops: Vec<EditOp>,
-    before_cursors: Vec<usize>,
-    after_cursors: Vec<usize>,
+    before_cursors: CursorSet,
+    after_cursors: CursorSet,
 }
 
 enum StreamMsg {
@@ -44,6 +44,7 @@ enum StreamMsg {
 pub struct CursorSet {
     offsets: Vec<usize>,
     primary: usize,
+    anchor: Option<usize>,
 }
 
 impl Default for CursorSet {
@@ -58,6 +59,7 @@ impl CursorSet {
         Self {
             offsets: vec![offset],
             primary: offset,
+            anchor: None,
         }
     }
 
@@ -72,10 +74,31 @@ impl CursorSet {
     pub fn set_single(&mut self, offset: usize) {
         self.offsets.clear();
         self.offsets.push(offset);
+        self.anchor = None;
         self.primary = offset;
     }
 
+    /// 选区保留起点，反向拖动或按 Shift 跨过起点也能继续选择。
+    pub fn select(&mut self, anchor: usize, head: usize) {
+        self.set_single(head);
+        self.anchor = (anchor != head).then_some(anchor);
+    }
+
+    pub fn selection(&self) -> Option<Range<usize>> {
+        self.anchor
+            .map(|a| a.min(self.primary)..a.max(self.primary))
+    }
+
+    pub fn move_to(&mut self, offset: usize, extend: bool) {
+        if extend {
+            self.select(self.anchor.unwrap_or(self.primary), offset);
+        } else {
+            self.set_single(offset);
+        }
+    }
+
     pub fn add(&mut self, offset: usize) {
+        self.anchor = None;
         self.primary = offset;
         if !self.offsets.contains(&offset) {
             self.offsets.push(offset);
@@ -126,6 +149,10 @@ impl CursorSet {
             self.offsets.push(0);
         }
         self.primary = doc.clamp_char_boundary(self.primary);
+        self.anchor = self
+            .anchor
+            .map(|a| doc.clamp_char_boundary(a))
+            .filter(|a| *a != self.primary);
         if !self.offsets.contains(&self.primary) {
             self.primary = self.offsets[0];
         }
@@ -143,7 +170,7 @@ pub struct EditorDocument {
     encoding: TextEncoding,
     line_ending: LineEnding,
     disk_sha256: String,
-    dirty: bool,
+    saved_depth: Option<usize>,
     stream_rx: Option<Receiver<StreamMsg>>,
     stream_done: bool,
     stream_error: Option<String>,
@@ -166,7 +193,7 @@ impl EditorDocument {
             encoding: TextEncoding::Utf8,
             line_ending: LineEnding::Lf,
             disk_sha256: String::new(),
-            dirty: false,
+            saved_depth: Some(0),
             stream_rx: None,
             stream_done: true,
             stream_error: None,
@@ -220,7 +247,7 @@ impl EditorDocument {
                 encoding: meta.encoding,
                 line_ending: meta.line_ending,
                 disk_sha256: sha,
-                dirty: false,
+                saved_depth: Some(0),
                 stream_rx: None,
                 stream_done: true,
                 stream_error: None,
@@ -287,7 +314,7 @@ impl EditorDocument {
             encoding: meta.encoding,
             line_ending: meta.line_ending,
             disk_sha256: meta.disk_sha256,
-            dirty: false,
+            saved_depth: Some(0),
             stream_rx: Some(rx),
             stream_done: false,
             stream_error: None,
@@ -383,7 +410,7 @@ impl EditorDocument {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.saved_depth != Some(self.undo_stack.len())
     }
 
     pub fn encoding(&self) -> TextEncoding {
@@ -398,9 +425,15 @@ impl EditorDocument {
         &self.disk_sha256
     }
 
+    /// 写入期间又改过文本，磁盘版本已更新，当前内容仍需保存。
+    pub fn update_disk_base(&mut self, sha: String) {
+        self.disk_sha256 = sha;
+        self.saved_depth = None;
+    }
+
     pub fn mark_saved(&mut self, new_sha256: String) {
         self.disk_sha256 = new_sha256;
-        self.dirty = false;
+        self.saved_depth = Some(self.undo_stack.len());
     }
 
     /// 导出全文 UTF-8 字符串（仅用于小文件高亮/保存/统计，避免在超大文件热路径调用）。
@@ -576,7 +609,6 @@ impl EditorDocument {
         let crosses_lines = deleted.contains('\n') || inserted.contains('\n');
         self.rope.replace(start..end, inserted);
         self.revision += 1;
-        self.dirty = true;
         if crosses_lines {
             self.structure_rev += 1;
             self.line_versions.clear();
@@ -591,19 +623,105 @@ impl EditorDocument {
         }
     }
 
+    fn record_edit(&mut self, ops: Vec<EditOp>, before_cursors: CursorSet, after: &CursorSet) {
+        // 撤销后另写内容，原保存点若在被截断的分支里就不能再命中。
+        if self.saved_depth.is_some_and(|n| n > self.undo_stack.len()) {
+            self.saved_depth = None;
+        }
+        self.undo_stack.push(EditGroup {
+            ops,
+            before_cursors,
+            after_cursors: after.clone(),
+        });
+        self.redo_stack.clear();
+    }
+
+    fn replace_selection(&mut self, cursors: &mut CursorSet, text: &str) -> bool {
+        let Some(range) = cursors.selection() else {
+            return false;
+        };
+        self.replace_range(cursors, range, text)
+    }
+
+    /// 替换指定字节区间。撤销时恢复替换前的真实光标和选区。
+    pub fn replace_range(
+        &mut self,
+        cursors: &mut CursorSet,
+        range: Range<usize>,
+        text: &str,
+    ) -> bool {
+        if range.start > range.end
+            || range.end > self.byte_len()
+            || self.clamp_char_boundary(range.start) != range.start
+            || self.clamp_char_boundary(range.end) != range.end
+        {
+            return false;
+        }
+        let before = cursors.clone();
+        let end = range.start + text.len();
+        let op = self.apply_raw_replace(range, text);
+        cursors.set_single(end);
+        self.record_edit(vec![op], before, cursors);
+        true
+    }
+
+    /// 一次应用同一版文档的多处修改。先检查全部区间，失败时不改文档。
+    pub fn apply_edits(
+        &mut self,
+        cursors: &mut CursorSet,
+        mut edits: Vec<(Range<usize>, String)>,
+    ) -> Result<usize, &'static str> {
+        edits.sort_by_key(|(r, _)| (r.start, r.end));
+        let mut previous_end = 0;
+        for (range, _) in &edits {
+            if range.start < previous_end
+                || range.start > range.end
+                || range.end > self.byte_len()
+                || self.clamp_char_boundary(range.start) != range.start
+                || self.clamp_char_boundary(range.end) != range.end
+            {
+                return Err("修改区间重叠或超出文本边界");
+            }
+            previous_end = range.end;
+        }
+        let before = cursors.clone();
+        let mut caret = before.primary();
+        let mut ops = Vec::with_capacity(edits.len());
+        for (range, text) in edits.into_iter().rev() {
+            if self.slice_string(range.clone()) == text {
+                continue;
+            }
+            if caret >= range.end {
+                caret = caret - range.len() + text.len();
+            } else if caret > range.start {
+                caret = caret.min(range.start + text.len());
+            }
+            ops.push(self.apply_raw_replace(range, &text));
+        }
+        let count = ops.len();
+        if count != 0 {
+            cursors.set_single(self.clamp_char_boundary(caret));
+            self.record_edit(ops, before, cursors);
+        }
+        Ok(count)
+    }
+
     /// 在多光标各位置同时插入文本，整组入一次撤销记录。
     pub fn insert_at_cursors(&mut self, cursors: &mut CursorSet, text: &str) {
         cursors.normalize(self);
-        let before = cursors.offsets.clone();
+        if self.replace_selection(cursors, text) {
+            return;
+        }
+        let before = cursors.clone();
         let mut ops = Vec::with_capacity(cursors.offsets.len());
         // 从后往前修改，前面光标偏移量不受后面改动影响。
         for &off in cursors.offsets.iter().rev() {
             ops.push(self.apply_raw_replace(off..off, text));
         }
         let delta = text.len();
-        let mut new_offsets = Vec::with_capacity(before.len());
+        let mut new_offsets = Vec::with_capacity(before.offsets.len());
         let mut new_primary = cursors.primary;
-        for (idx, old) in before.iter().copied().enumerate() {
+        for (idx, old) in before.offsets.iter().copied().enumerate() {
             let shifted = old + (idx + 1) * delta;
             if old == cursors.primary {
                 new_primary = shifted;
@@ -613,22 +731,20 @@ impl EditorDocument {
         cursors.offsets = new_offsets;
         cursors.primary = new_primary;
         cursors.normalize(self);
-        self.undo_stack.push(EditGroup {
-            ops,
-            before_cursors: before,
-            after_cursors: cursors.offsets.clone(),
-        });
-        self.redo_stack.clear();
+        self.record_edit(ops, before, cursors);
     }
 
     /// 多光标同时向前退格删除。
     pub fn backspace_at_cursors(&mut self, cursors: &mut CursorSet) {
         cursors.normalize(self);
-        let before = cursors.offsets.clone();
+        if self.replace_selection(cursors, "") {
+            return;
+        }
+        let before = cursors.clone();
         let mut ops = Vec::new();
-        let mut deleted_lens = vec![0usize; before.len()];
+        let mut deleted_lens = vec![0usize; before.offsets.len()];
 
-        for (idx, &off) in before.iter().enumerate().rev() {
+        for (idx, &off) in before.offsets.iter().enumerate().rev() {
             if off == 0 {
                 continue;
             }
@@ -642,9 +758,9 @@ impl EditorDocument {
         }
 
         let mut cumulative = 0usize;
-        let mut new_offsets = Vec::with_capacity(before.len());
+        let mut new_offsets = Vec::with_capacity(before.offsets.len());
         let mut new_primary = cursors.primary;
-        for (idx, old) in before.iter().copied().enumerate() {
+        for (idx, old) in before.offsets.iter().copied().enumerate() {
             cumulative += deleted_lens[idx];
             let shifted = old.saturating_sub(cumulative);
             if old == cursors.primary {
@@ -655,22 +771,20 @@ impl EditorDocument {
         cursors.offsets = new_offsets;
         cursors.primary = new_primary;
         cursors.normalize(self);
-        self.undo_stack.push(EditGroup {
-            ops,
-            before_cursors: before,
-            after_cursors: cursors.offsets.clone(),
-        });
-        self.redo_stack.clear();
+        self.record_edit(ops, before, cursors);
     }
 
     /// 多光标同时向后删除一个字符。
     pub fn delete_at_cursors(&mut self, cursors: &mut CursorSet) {
         cursors.normalize(self);
-        let before = cursors.offsets.clone();
+        if self.replace_selection(cursors, "") {
+            return;
+        }
+        let before = cursors.clone();
         let mut ops = Vec::new();
-        let mut deleted_lens = vec![0usize; before.len()];
+        let mut deleted_lens = vec![0usize; before.offsets.len()];
 
-        for (idx, &off) in before.iter().enumerate().rev() {
+        for (idx, &off) in before.offsets.iter().enumerate().rev() {
             if off >= self.rope.byte_len() {
                 continue;
             }
@@ -684,9 +798,9 @@ impl EditorDocument {
         }
 
         let mut cumulative = 0usize;
-        let mut new_offsets = Vec::with_capacity(before.len());
+        let mut new_offsets = Vec::with_capacity(before.offsets.len());
         let mut new_primary = cursors.primary;
-        for (idx, old) in before.iter().copied().enumerate() {
+        for (idx, old) in before.offsets.iter().copied().enumerate() {
             let shifted = old.saturating_sub(cumulative);
             cumulative += deleted_lens[idx];
             if old == cursors.primary {
@@ -697,12 +811,7 @@ impl EditorDocument {
         cursors.offsets = new_offsets;
         cursors.primary = new_primary;
         cursors.normalize(self);
-        self.undo_stack.push(EditGroup {
-            ops,
-            before_cursors: before,
-            after_cursors: cursors.offsets.clone(),
-        });
-        self.redo_stack.clear();
+        self.record_edit(ops, before, cursors);
     }
 
     /// 撤销最近一次（单光标或多光标）编辑组。
@@ -715,8 +824,7 @@ impl EditorDocument {
             let end = op.byte_offset + op.inserted.len();
             self.apply_raw_replace(op.byte_offset..end, &op.deleted);
         }
-        cursors.offsets = group.before_cursors.clone();
-        cursors.primary = *cursors.offsets.first().unwrap_or(&0);
+        *cursors = group.before_cursors.clone();
         cursors.normalize(self);
         self.redo_stack.push(group);
         true
@@ -731,8 +839,7 @@ impl EditorDocument {
             let end = op.byte_offset + op.deleted.len();
             self.apply_raw_replace(op.byte_offset..end, &op.inserted);
         }
-        cursors.offsets = group.after_cursors.clone();
-        cursors.primary = *cursors.offsets.first().unwrap_or(&0);
+        *cursors = group.after_cursors.clone();
         cursors.normalize(self);
         self.undo_stack.push(group);
         true
@@ -837,18 +944,13 @@ impl EditorDocument {
             return 0;
         }
         cursors.normalize(self);
-        let before = cursors.offsets.clone();
+        let before = cursors.clone();
         let mut ops = Vec::with_capacity(count);
         for range in matches.into_iter().rev() {
             ops.push(self.apply_raw_replace(range, replacement));
         }
         cursors.set_single(self.clamp_char_boundary(cursors.primary));
-        self.undo_stack.push(EditGroup {
-            ops,
-            before_cursors: before,
-            after_cursors: cursors.offsets.clone(),
-        });
-        self.redo_stack.clear();
+        self.record_edit(ops, before, cursors);
         count
     }
 }

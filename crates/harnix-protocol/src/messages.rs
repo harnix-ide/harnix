@@ -16,6 +16,8 @@ pub enum StreamKind {
     FileTransfer = 3,
     AgentEvents = 4,
     PortForward = 5,
+    ProviderCheck = 6,
+    Workspace = 7,
 }
 
 impl StreamKind {
@@ -35,6 +37,8 @@ impl TryFrom<u32> for StreamKind {
             3 => Ok(Self::FileTransfer),
             4 => Ok(Self::AgentEvents),
             5 => Ok(Self::PortForward),
+            6 => Ok(Self::ProviderCheck),
+            7 => Ok(Self::Workspace),
             other => Err(other),
         }
     }
@@ -53,8 +57,10 @@ impl StreamPriority {
     /// 按流类别选取默认优先级。
     pub const fn default_for_kind(kind: StreamKind) -> Self {
         match kind {
-            StreamKind::Control => Self::High,
-            StreamKind::PortForward | StreamKind::AgentEvents => Self::Medium,
+            StreamKind::Control | StreamKind::Workspace => Self::High,
+            StreamKind::PortForward | StreamKind::AgentEvents | StreamKind::ProviderCheck => {
+                Self::Medium
+            }
             StreamKind::Pty | StreamKind::FileTransfer => Self::Low,
         }
     }
@@ -478,7 +484,33 @@ pub struct LspTextEdit {
     pub new_text: String,
 }
 
-/// LSP 查询请求（definition / references / hover / rename / code_action / workspace_symbol / diagnostics）。
+/// 补全只替换当前文档、当前行的一个区间。列号使用 UTF-16。
+#[derive(Clone, PartialEq, Message)]
+pub struct LspCompletion {
+    #[prost(string, tag = "1")]
+    pub label: String,
+    #[prost(string, tag = "2")]
+    pub detail: String,
+    #[prost(string, tag = "3")]
+    pub insert_text: String,
+    #[prost(uint32, tag = "4")]
+    pub start_col_utf16: u32,
+    #[prost(uint32, tag = "5")]
+    pub end_col_utf16: u32,
+}
+
+/// 当前调用的函数签名和光标所在的参数。
+#[derive(Clone, PartialEq, Message)]
+pub struct LspSignature {
+    #[prost(string, tag = "1")]
+    pub label: String,
+    #[prost(string, tag = "2")]
+    pub parameter: String,
+    #[prost(string, tag = "3")]
+    pub documentation: String,
+}
+
+/// 查询类型由 kind 指定。completion 的 query 是光标前已输入的标识符前缀。
 #[derive(Clone, PartialEq, Message)]
 pub struct LspQueryReq {
     #[prost(string, tag = "1")]
@@ -516,6 +548,13 @@ pub struct LspQueryResp {
     pub elapsed_ms: u64,
     #[prost(bool, tag = "8")]
     pub restarted: bool,
+    /// true 表示索引仍在更新。未收到状态通知时留空。
+    #[prost(bool, optional, tag = "9")]
+    pub indexing: Option<bool>,
+    #[prost(message, repeated, tag = "10")]
+    pub completions: Vec<LspCompletion>,
+    #[prost(message, optional, tag = "11")]
+    pub signature: Option<LspSignature>,
 }
 
 /// 持久化 PTY 会话元信息。
@@ -1459,6 +1498,35 @@ pub struct AgentRoleBindingUpdateProto {
 }
 
 #[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct ProviderCheckReq {
+    #[prost(string, tag = "1")]
+    pub provider: String,
+    #[prost(string, tag = "2")]
+    pub model: String,
+    #[prost(string, tag = "3")]
+    pub base_url: String,
+    #[prost(string, tag = "4")]
+    pub egress_mode: String,
+    #[prost(string, tag = "5")]
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for ProviderCheckReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderCheckReq").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ProviderCheckResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct AgentProviderConfigReq {
     #[prost(string, tag = "1")]
     pub workspace_root: String,
@@ -1978,4 +2046,40 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= usize::from(a[i] ^ b[i]);
     }
     diff == 0
+}
+
+/// 在已鉴权连接上订阅控制权、申请交接或登记本机写入。客户端不指定自己的身份。
+#[derive(Clone, PartialEq, Message)]
+pub struct WorkspaceRequest {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub action: String,
+    #[prost(uint64, tag = "3")]
+    pub ticket: u64,
+    #[prost(string, repeated, tag = "4")]
+    pub paths: Vec<String>,
+}
+
+/// 订阅时立即返回完整状态。控制权或磁盘内容变化时再次推送。
+#[derive(Clone, PartialEq, Message)]
+pub struct WorkspaceAccess {
+    #[prost(uint64, tag = "1")]
+    pub client_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub writer_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub requester_id: u64,
+    #[prost(uint64, tag = "4")]
+    pub ticket: u64,
+    #[prost(string, tag = "5")]
+    pub requested_root: String,
+    #[prost(string, tag = "6")]
+    pub canonical_root: String,
+    #[prost(string, repeated, tag = "7")]
+    pub blocked_paths: Vec<String>,
+    #[prost(uint64, tag = "8")]
+    pub revision: u64,
+    #[prost(string, tag = "9")]
+    pub error: String,
 }

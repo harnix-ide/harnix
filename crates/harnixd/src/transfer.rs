@@ -306,10 +306,12 @@ fn meta_matches(meta_path: &Path, rel_path: &str, total_bytes: u64, expected_sha
 }
 
 /// 处理 `StreamKind::FileTransfer` 统一传输子流（上传 / 下载 + 分片 + 续传 + 取消 + SHA-256）。
-pub async fn handle_file_transfer_stream(
+pub(crate) async fn handle_file_transfer_stream(
     mut stream: MuxStream,
     events: &EventLog,
     gate: &Arc<PriorityGate>,
+    access: &Arc<crate::access::Access>,
+    client: u64,
     mut rbuf: Vec<u8>,
     mut wbuf: Vec<u8>,
 ) {
@@ -336,8 +338,19 @@ pub async fn handle_file_transfer_stream(
 
     match init.direction.trim().to_ascii_lowercase().as_str() {
         "upload" => {
-            handle_upload_stream(stream, &canon_root, &target, init, events, gate, rbuf, wbuf)
-                .await;
+            handle_upload_stream(
+                stream,
+                &canon_root,
+                &target,
+                init,
+                events,
+                gate,
+                access,
+                client,
+                rbuf,
+                wbuf,
+            )
+            .await;
         }
         "download" => {
             handle_download_stream(stream, &target, init, events, gate, wbuf).await;
@@ -363,10 +376,25 @@ async fn handle_upload_stream(
     init: FileTransferInitReq,
     events: &EventLog,
     gate: &Arc<PriorityGate>,
+    access: &Arc<crate::access::Access>,
+    client: u64,
     mut rbuf: Vec<u8>,
     mut wbuf: Vec<u8>,
 ) {
     let (part_path, meta_path) = staging_paths(canon_root, &init.transfer_id, &init.rel_path);
+    let paths = [target.to_path_buf(), part_path.clone(), meta_path.clone()];
+    let begin = |notify| access.begin(client, &init.workspace_root, &paths, notify);
+    let setup = match begin(false) {
+        Ok(permit) => permit,
+        Err(error_message) => {
+            let deny = FileTransferInitResp {
+                error_message,
+                ..Default::default()
+            };
+            let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
+            return;
+        }
+    };
     if let Some(parent) = part_path.parent()
         && let Err(err) = fs::create_dir_all(parent)
     {
@@ -437,6 +465,7 @@ async fn handle_upload_stream(
         &init.expected_sha256,
     );
 
+    drop(setup);
     let init_resp = FileTransferInitResp {
         accepted: true,
         resume_offset,
@@ -452,17 +481,29 @@ async fn handle_upload_stream(
     }
 
     let mut written = resume_offset;
-    let mut cancelled = false;
-    let mut finished_eof = false;
-
-    loop {
+    // 等待下一片期间可以交接。旧连接恢复时，连暂存文件都不能再改。
+    let (cancelled, _permit) = loop {
         let chunk: FileTransferChunk = match read_frame(&mut stream, &mut rbuf).await {
             Ok(Some(c)) => c,
-            _ => break,
+            _ => {
+                let _ = file.flush();
+                return;
+            }
+        };
+        let permit = match begin(chunk.eof && !chunk.cancel) {
+            Ok(permit) => permit,
+            Err(message) => {
+                let done = FileTransferDone {
+                    message,
+                    bytes_transferred: written,
+                    ..Default::default()
+                };
+                let _ = write_frame(&mut stream, &done, &mut wbuf).await;
+                return;
+            }
         };
         if chunk.cancel {
-            cancelled = true;
-            break;
+            break (true, permit);
         }
         if chunk.offset != written {
             let done = FileTransferDone {
@@ -488,11 +529,11 @@ async fn handle_upload_stream(
             written += chunk.data.len() as u64;
         }
         if chunk.eof {
-            finished_eof = true;
-            break;
+            break (false, permit);
         }
+        drop(permit);
         gate.yield_for_high().await;
-    }
+    };
 
     if cancelled {
         drop(file);
@@ -505,12 +546,6 @@ async fn handle_upload_stream(
             message: "上传已取消并清理暂存文件".to_string(),
         };
         let _ = write_frame(&mut stream, &done, &mut wbuf).await;
-        return;
-    }
-
-    if !finished_eof {
-        // 连接异常中断：故意保留 `.part` 与 `.meta.json`，确保后续可从 written 续传且不产生半截目标文件
-        let _ = file.flush();
         return;
     }
 

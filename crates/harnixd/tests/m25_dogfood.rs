@@ -460,7 +460,7 @@ async fn dogfood_pty_builds_and_tests_harnix_core() {
 
 #[tokio::test]
 async fn dogfood_real_rust_analyzer_on_copied_harnix_core() {
-    let ra_bin = Path::new("/Users/xdo/.cargo/bin/rust-analyzer");
+    let ra_bin = harnixd::lsp::default_rust_analyzer_path();
     let ra_available = Command::new(ra_bin)
         .arg("--version")
         .output()
@@ -488,10 +488,10 @@ async fn dogfood_real_rust_analyzer_on_copied_harnix_core() {
     fs::write(iso_dir.join("src/lib.rs"), &core_lib).expect("copy lib.rs");
 
     // 动态定位 `self.line_range(` 调用位置，验证对真实 Harnix 源码的定义跳转与悬停
-    let (call_line, call_col) = core_lib
+    let expected_calls: Vec<_> = core_lib
         .lines()
         .enumerate()
-        .find_map(|(idx, line)| {
+        .filter_map(|(idx, line)| {
             line.find("self.line_range(").map(|col| {
                 (
                     idx as u32,
@@ -499,7 +499,12 @@ async fn dogfood_real_rust_analyzer_on_copied_harnix_core() {
                 )
             })
         })
-        .expect("self.line_range call in harnix-core");
+        .collect();
+    let (call_line, call_col) = expected_calls[0];
+    let definition = core_lib
+        .lines()
+        .position(|line| line.contains("fn line_range("))
+        .unwrap() as u32;
 
     let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
     let mut id = 0u64;
@@ -559,7 +564,11 @@ async fn dogfood_real_rust_analyzer_on_copied_harnix_core() {
             }
             other => panic!("def query: {other:?}"),
         };
-        if !q.locations.is_empty() {
+        if q.indexing == Some(false)
+            && q.locations
+                .iter()
+                .any(|loc| loc.file_path.ends_with("src/lib.rs") && loc.line == definition)
+        {
             println!(
                 "DOGFOOD_RA_DEF elapsed_ms={} target_line={}",
                 q.elapsed_ms,
@@ -571,6 +580,33 @@ async fn dogfood_real_rust_analyzer_on_copied_harnix_core() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     assert!(def_ok, "rust-analyzer did not resolve LineMap::line_range");
+
+    let refs = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::LspQueryReq(LspQueryReq {
+            workspace_root: iso_dir.to_string_lossy().into_owned(),
+            language: "rust".into(),
+            kind: "references".into(),
+            file_path: "src/lib.rs".into(),
+            line: call_line,
+            col_utf16: call_col,
+            query: String::new(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::LspQueryResp(r) => r.locations,
+        other => panic!("references: {other:?}"),
+    };
+    for (line, col) in expected_calls {
+        assert!(
+            refs.iter().any(|loc| loc.file_path.ends_with("src/lib.rs")
+                && (loc.line, loc.col_utf16) == (line, col)),
+            "缺少第 {} 行的引用 {refs:?}",
+            line + 1
+        );
+    }
 
     let mut hover_md = String::new();
     while Instant::now() < deadline {

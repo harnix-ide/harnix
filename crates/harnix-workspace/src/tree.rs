@@ -54,6 +54,18 @@ impl WorkspaceTree {
         Ok(self.expanded.contains(path))
     }
 
+    /// 展开目标的所有父目录，让新建和移动后的文件可见。
+    pub fn reveal(&mut self, path: &Path) -> io::Result<()> {
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(&self.root))
+        {
+            self.expanded.insert(parent.to_path_buf());
+        }
+        self.rebuild()
+    }
+
     pub fn rebuild(&mut self) -> io::Result<()> {
         self.rows.clear();
         let root_clone = self.root.clone();

@@ -315,3 +315,46 @@ fn markdown_parses_gfm_table_hr_and_sanitizes_unsafe_links() {
             if p.contains("blocked:unsafe-link") && p.contains("外链·无referrer: https://example.com")
     )));
 }
+
+#[test]
+fn replacing_a_completion_range_keeps_the_original_caret_on_undo() {
+    let mut doc = EditorDocument::from_text("🦀name");
+    let mut cursors = CursorSet::single(6);
+    let revision = doc.revision();
+    assert!(!doc.replace_range(&mut cursors, 2..6, "bad"));
+    assert!(!doc.replace_range(&mut cursors, 4..12, "bad"));
+    assert_eq!(doc.revision(), revision);
+    assert!(doc.replace_range(&mut cursors, 4..8, "名称"));
+    assert_eq!(doc.export_string(), "🦀名称");
+    assert_eq!(cursors.primary(), 10);
+    assert!(doc.undo(&mut cursors));
+    assert_eq!(doc.export_string(), "🦀name");
+    assert_eq!(cursors.primary(), 6);
+    assert!(cursors.selection().is_none());
+    assert!(doc.redo(&mut cursors));
+    assert_eq!(doc.export_string(), "🦀名称");
+}
+
+#[test]
+fn formatting_edits_are_checked_together_and_undo_as_one_step() {
+    let mut doc = EditorDocument::from_text("🦀a  b   c");
+    let mut cursors = CursorSet::single(8);
+    for edits in [
+        vec![(5..7, " ".into()), (6..9, "oops".into())],
+        vec![(1..3, "bad".into()), (5..7, " ".into())],
+        vec![(5..7, " ".into()), (8..88, "bad".into())],
+    ] {
+        assert!(doc.apply_edits(&mut cursors, edits).is_err());
+        assert_eq!(doc.export_string(), "🦀a  b   c");
+        assert!(!doc.undo(&mut cursors));
+    }
+    let edits = vec![(8..11, " ".into()), (5..7, " ".into())];
+    assert_eq!(doc.apply_edits(&mut cursors, edits), Ok(2));
+    assert_eq!(doc.export_string(), "🦀a b c");
+    assert_eq!(cursors.primary(), 7);
+    assert!(doc.undo(&mut cursors));
+    assert_eq!(doc.export_string(), "🦀a  b   c");
+    assert_eq!(cursors.primary(), 8);
+    assert!(doc.redo(&mut cursors));
+    assert_eq!(doc.export_string(), "🦀a b c");
+}

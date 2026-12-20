@@ -110,7 +110,9 @@ Commits require a DCO sign-off (`git commit -s`); see [CONTRIBUTING.md](CONTRIBU
 
 Completed in order: M-1a/M-1b spikes, M0 workspace and protocol foundation, M1 editor kernel, M2 LSP/Git/PTY/search/configuration foundations, M2.5 internal dogfooding, M3 remote SSH development, M4a agent advisor first release, M4b-1 daily-driver agent, and the M4b-2 agent completion line (MCP hosting, tool chain and `@`/`/` composer input, compaction and session rewind, role model routing, diff review and grant-upgrade loop). Acceptance reports are kept in `docs/reports/`.
 
-Still pending: M4b-3 (web/PWA mobile client, signed in-app updater, local Ollama tuning) is deferred and picked up on demand. macOS is the primary development platform. CI runs workspace checks on Linux. The packaging workflow checks the macOS and Windows builds. Full device testing on Windows and Linux is still pending.
+The [desktop release plan](docs/requirements/desktop-release.md) starts with everyday editing, file safety and workspace recovery. Phase two covers public testing on macOS first, followed by stable releases for each platform that passes device testing. Phase three covers the web/PWA mobile client, a manual updater with signature verification, local Ollama tuning, graphical debugging and internal plugin documentation.
+
+macOS is the primary development platform. CI runs workspace checks on Linux. The packaging workflow checks the macOS and Windows builds. Full device testing on Windows and Linux is still pending.
 
 ## Naming
 

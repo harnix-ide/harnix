@@ -1221,6 +1221,15 @@ impl AgentRuntime {
         self: &Arc<Self>,
         req: SessionTurnRequest,
     ) -> Result<(String, String), String> {
+        self.start_session_turn_with_guard(req, ()).await
+    }
+
+    /// 把调用方的写入许可留到后台任务结束，防止执行途中交接工作区。
+    pub async fn start_session_turn_with_guard(
+        self: &Arc<Self>,
+        req: SessionTurnRequest,
+        guard: impl Send + 'static,
+    ) -> Result<(String, String), String> {
         let cfg = self.config.lock().await.clone();
         let now = now_unix_ms();
         let task_id = format!("task-{now}");
@@ -1369,6 +1378,7 @@ impl AgentRuntime {
         let mode = req.mode;
 
         tokio::spawn(async move {
+            let _write_guard = guard;
             let _run_guard = run_guard;
             let mut prov = TaskProvenance {
                 task_id: task_id.clone(),

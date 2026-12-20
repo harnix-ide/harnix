@@ -56,6 +56,11 @@ async fn spawn_test_daemon(
     });
 
     let info: RuntimeInfo = ready_rx.await.expect("daemon ready");
+    let (mux, ctrl) = connect_test_client(runtime_dir, &info).await;
+    (mux, ctrl, shutdown_tx, server)
+}
+
+async fn connect_test_client(runtime_dir: &Path, info: &RuntimeInfo) -> (MuxClient, MuxStream) {
     let token = fs::read_to_string(runtime_dir.join(TOKEN_FILENAME))
         .expect("token file")
         .trim()
@@ -86,7 +91,7 @@ async fn spawn_test_daemon(
         .await
         .expect("hello succeeds");
     assert!(hello.accepted);
-    (mux, ctrl, shutdown_tx, server)
+    (mux, ctrl)
 }
 
 async fn rpc(
@@ -612,12 +617,14 @@ while True:
         (root / ".harnix" / "last_init.json").write_text(json.dumps({
             "pid": os.getpid(),
             "init": params.get("initializationOptions", {}),
+            "status": params.get("capabilities", {}).get("experimental", {}).get("serverStatusNotification"),
             "has_secret": "HARNIX_TOKEN" in os.environ
         }))
         send_msg({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"definitionProvider": True}}})
     elif method == "textDocument/didOpen":
         td = params.get("textDocument") or {}
         last_doc_uri = td.get("uri", "")
+        send_msg({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": False}})
         send_msg({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
@@ -633,9 +640,30 @@ while True:
         })
     elif method in ("textDocument/definition", "textDocument/references"):
         uri = (params.get("textDocument") or {}).get("uri", last_doc_uri)
+        if method == "textDocument/references":
+            send_msg({"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": {"quiescent": True}})
         send_msg({"jsonrpc": "2.0", "id": mid, "result": [{"uri": uri, "range": {"start": {"line": 3, "character": 5}, "end": {"line": 3, "character": 9}}}]})
     elif method == "textDocument/hover":
         send_msg({"jsonrpc": "2.0", "id": mid, "result": {"contents": {"kind": "markdown", "value": "mock hover doc"}}})
+    elif method == "textDocument/completion":
+        span = {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 4}}
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": {"items": [
+            {"label":"run()", "detail":"fn run()", "textEdit":{"replace":span, "insert":span, "newText":"run"}},
+            {"label":"rust", "insertText":"rust"},
+            {"label":"run_snippet", "insertText":"$1", "insertTextFormat":2},
+            {"label":"run_import", "additionalTextEdits":[{"newText":"use unintended;"}]},
+            {"label":"run_invalid", "textEdit":{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":4}},"newText":"bad"}},
+            {"label":"other"}
+        ]}})
+    elif method == "textDocument/signatureHelp":
+        send_msg({"jsonrpc": "2.0", "id": mid, "result": {"activeSignature":1, "activeParameter":0, "signatures":[
+            {"label":"skip()"},
+            {"label":"f(🦀, 名称)", "activeParameter":1, "parameters":[{"label":"🦀"}, {"label":[6,8], "documentation":{"kind":"plaintext","value":"要显示的名称"}}]}
+        ]}})
+    elif method == "textDocument/formatting":
+        assert params["options"]["tabSize"] == 3
+        assert params["options"]["insertSpaces"]
+        send_msg({"jsonrpc":"2.0", "id":mid, "result":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"newText":"   "}]})
     elif method == "textDocument/rename":
         uri = (params.get("textDocument") or {}).get("uri", last_doc_uri)
         send_msg({"jsonrpc": "2.0", "id": mid, "result": {"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": params.get("newName", "x")}]}}})
@@ -658,7 +686,7 @@ while True:
     fs::write(
         ws_a.join(".harnix/config.toml"),
         format!(
-            "[lsp]\nrust_analyzer_path = \"{}\"\n",
+            "[editor]\ntab_size = 3\n[lsp]\nrust_analyzer_path = \"{}\"\n",
             mock_script.display()
         ),
     )
@@ -721,6 +749,7 @@ while True:
     assert_eq!(init_a["init"]["cargo"]["buildScripts"]["enable"], false);
     assert_eq!(init_a["init"]["procMacro"]["enable"], false);
     assert_eq!(init_a["has_secret"], false);
+    assert_eq!(init_a["status"], true);
 
     // 同步文档并测试所有 LSP 查询能力
     let sync_resp = match rpc(
@@ -744,8 +773,12 @@ while True:
 
     for (kind, query) in [
         ("definition", ""),
+        ("hover", "indexing"),
         ("references", ""),
         ("hover", ""),
+        ("completion", "ru"),
+        ("signature", ""),
+        ("formatting", ""),
         ("rename", "renamed_a"),
         ("code_action", ""),
         ("workspace_symbol", "mock"),
@@ -769,8 +802,36 @@ while True:
             other => panic!("query {kind}: {other:?}"),
         };
         match kind {
-            "definition" | "references" => assert_eq!(q.locations[0].line, 3),
-            "hover" => assert_eq!(q.hover_markdown, "mock hover doc"),
+            "definition" => {
+                assert_eq!(q.indexing, Some(true), "索引期间也能命中定义");
+                assert_eq!(q.locations[0].line, 3);
+            }
+            "references" => assert_eq!(q.locations[0].line, 3),
+            "hover" if query == "indexing" => {
+                assert_eq!(q.indexing, Some(true));
+                assert!(q.hover_markdown.is_empty());
+            }
+            "hover" => {
+                assert_eq!(q.indexing, Some(false), "索引已经完成");
+                assert_eq!(q.hover_markdown, "mock hover doc");
+            }
+            "completion" => {
+                assert_eq!(q.completions.len(), 2, "{:?}", q.completions);
+                let first = &q.completions[0];
+                assert_eq!(first.insert_text, "run");
+                assert_eq!((first.start_col_utf16, first.end_col_utf16), (1, 4));
+                assert_eq!(q.completions[1].end_col_utf16, 3);
+            }
+            "signature" => {
+                let info = q.signature.unwrap();
+                assert_eq!(info.parameter, "名称");
+                assert_eq!(info.documentation, "要显示的名称");
+            }
+            "formatting" => {
+                assert_eq!(q.edits.len(), 1);
+                assert_eq!(q.edits[0].new_text, "   ");
+                assert_eq!(q.edits[0].file_path, "lib.rs");
+            }
             "rename" => assert_eq!(q.edits[0].new_text, "renamed_a"),
             "code_action" => assert_eq!(q.action_titles[0], "Apply mock fix"),
             "workspace_symbol" => assert_eq!(q.symbols[0].name, "mock_fn"),
@@ -832,8 +893,114 @@ while True:
 }
 
 #[tokio::test]
+async fn lsp_real_gopls_cross_file_navigation() {
+    if ![("go", "version"), ("gopls", "version")]
+        .iter()
+        .all(|(bin, arg)| {
+            Command::new(bin)
+                .arg(arg)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+    {
+        println!("跳过 Go 跨文件导航，未找到可用的 go 和 gopls");
+        return;
+    }
+
+    let ws = unique_test_dir("gopls");
+    let _cleanup = DirCleanup(ws.clone());
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("go.mod"),
+        "module example.org/navigation\n\ngo 1.22\n",
+    )
+    .unwrap();
+    let service = harnixd::lsp::LspManager::new();
+    let workspace_root = ws.to_string_lossy().into_owned();
+    let library = "package main\n\n// Twice doubles n.\nfunc Twice(n int) int { return n + n }\n";
+    let main = "package main\n\nfunc main(){\n\t/*🦀*/ _ = Twice(21)\n\t_ = Twice(3)\n}\n";
+    let files = [("math.go", library), ("main.go", main)];
+    for (name, text) in files {
+        fs::write(ws.join(name), text).unwrap();
+    }
+    for (name, text) in files {
+        service
+            .doc_sync(&LspDocSyncReq {
+                workspace_root: workspace_root.clone(),
+                language: "go".into(),
+                action: "open".into(),
+                file_path: name.into(),
+                version: 1,
+                text: text.into(),
+            })
+            .await
+            .unwrap();
+    }
+    let column = "\t/*🦀*/ _ = ".encode_utf16().count() as u32;
+    let query = |kind: &str| LspQueryReq {
+        workspace_root: workspace_root.clone(),
+        language: "go".into(),
+        kind: kind.into(),
+        file_path: "main.go".into(),
+        line: 3,
+        col_utf16: column,
+        query: String::new(),
+    };
+    let definition = service.query(&query("definition")).await.unwrap();
+    let refs = service.query(&query("references")).await.unwrap();
+    let hover = service.query(&query("hover")).await.unwrap();
+    let signature = service
+        .query(&LspQueryReq {
+            col_utf16: column + 6,
+            ..query("signature")
+        })
+        .await
+        .unwrap()
+        .signature
+        .unwrap();
+    let completions = service
+        .query(&LspQueryReq {
+            col_utf16: column + 3,
+            query: "Twi".into(),
+            ..query("completion")
+        })
+        .await
+        .unwrap()
+        .completions;
+    let format = service.query(&query("formatting")).await.unwrap();
+    service.shutdown_all().await;
+    assert!(
+        format.edits.iter().any(|e| e.file_path == "main.go"),
+        "{format:?}"
+    );
+    assert!(signature.parameter.contains("n int"), "{signature:?}");
+    assert!(
+        completions.iter().any(|c| c.insert_text == "Twice"
+            && c.start_col_utf16 == column
+            && c.end_col_utf16 == column + 5),
+        "{completions:?}"
+    );
+    let has = |locations: &[harnix_protocol::LspLocation], file: &str, line, col| {
+        locations.iter().any(|loc| {
+            Path::new(&loc.file_path).ends_with(file) && (loc.line, loc.col_utf16) == (line, col)
+        })
+    };
+    assert!(
+        has(&definition.locations, "math.go", 3, 5),
+        "{definition:?}"
+    );
+    for (file, line, col) in [("math.go", 3, 5), ("main.go", 3, column), ("main.go", 4, 5)] {
+        assert!(has(&refs.locations, file, line, col), "{refs:?}");
+    }
+    assert!(
+        hover.hover_markdown.contains("Twice doubles n"),
+        "{hover:?}"
+    );
+}
+
+#[tokio::test]
 async fn lsp_real_rust_analyzer_nfr_p6_cached_goto() {
-    let ra_bin = Path::new("/Users/xdo/.cargo/bin/rust-analyzer");
+    let ra_bin = harnixd::lsp::default_rust_analyzer_path();
     let ra_available = Command::new(ra_bin)
         .arg("--version")
         .output()
@@ -896,7 +1063,7 @@ async fn lsp_real_rust_analyzer_nfr_p6_cached_goto() {
         .await;
     }
 
-    // 预热等待 rust-analyzer 完成微小工程索引并首次命中跳转目标 src/lib.rs
+    // 首次命中时索引可能还在更新。等索引完成后再开始测缓存。
     let prime_deadline = Instant::now() + Duration::from_secs(20);
     let mut warmed = false;
     while Instant::now() < prime_deadline {
@@ -918,9 +1085,10 @@ async fn lsp_real_rust_analyzer_nfr_p6_cached_goto() {
             control_envelope::Payload::LspQueryResp(r) => r,
             other => panic!("ra prime query: {other:?}"),
         };
-        if q.locations
-            .iter()
-            .any(|l| l.file_path.ends_with("src/lib.rs"))
+        if q.indexing == Some(false)
+            && q.locations
+                .iter()
+                .any(|l| l.file_path.ends_with("src/lib.rs") && l.line == 0)
         {
             warmed = true;
             break;
@@ -970,4 +1138,332 @@ async fn lsp_real_rust_analyzer_nfr_p6_cached_goto() {
     drop(ctrl);
     let _ = shutdown_tx.send(());
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn workspace_access_second_connection_cannot_write_in_the_first_project() {
+    use harnix_protocol::{FsWriteReq, control_envelope::Payload as P, read_runtime_info};
+    let dir = unique_test_dir("lease");
+    let _clean = DirCleanup(dir.clone());
+    let runtime = dir.join("rt");
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let (_mux, mut first, end, server) = spawn_test_daemon(&runtime).await;
+    let info = read_runtime_info(&runtime.join(harnix_protocol::RUNTIME_INFO_FILENAME)).unwrap();
+    let (_mux2, mut second) = connect_test_client(&runtime, &info).await;
+    let mut counter = 0;
+    let write = |text: &str| {
+        P::FsWriteReq(FsWriteReq {
+            workspace_root: project.display().to_string(),
+            rel_path: "same.txt".into(),
+            content: text.as_bytes().to_vec(),
+            force: true,
+            ..Default::default()
+        })
+    };
+    assert!(matches!(rpc(&mut first,&mut counter,write("first")).await,P::FsWriteResp(r) if r.ok));
+    assert!(
+        matches!(rpc(&mut second,&mut counter,write("second")).await,P::Error(e) if e.code=="WORKSPACE_READ_ONLY")
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("same.txt")).unwrap(),
+        "first"
+    );
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}
+
+async fn workspace(
+    mux: &MuxClient,
+    root: &Path,
+    action: &str,
+    ticket: u64,
+) -> (MuxStream, harnix_protocol::WorkspaceAccess) {
+    let mut stream = mux.open_stream(StreamKind::Workspace, 0).await.unwrap();
+    write_frame(
+        &mut stream,
+        &harnix_protocol::WorkspaceRequest {
+            workspace_root: root.display().to_string(),
+            action: action.into(),
+            ticket,
+            ..Default::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    let state = next_access(&mut stream).await;
+    (stream, state)
+}
+
+async fn next_access(stream: &mut MuxStream) -> harnix_protocol::WorkspaceAccess {
+    tokio::time::timeout(Duration::from_secs(5), read_frame(stream, &mut Vec::new()))
+        .await
+        .expect("未收到工作区状态")
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn workspace_access_grants_only_current_request_and_refuses_stale_writes() {
+    use harnix_protocol::{
+        AgentGrantDecisionReq, AgentPatchDecisionReq, AgentSessionTurnReq, FileTransferChunk,
+        FileTransferDone, FileTransferInitReq, FileTransferInitResp, FsWriteReq,
+        control_envelope::Payload as P, read_runtime_info,
+    };
+    let dir = unique_test_dir("handover");
+    let _clean = DirCleanup(dir.clone());
+    let runtime = dir.join("rt");
+    let project = dir.join("project");
+    let other = dir.join("other");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let alias = dir.join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    #[cfg(not(unix))]
+    let alias = project.join(".");
+    let (a, mut first, end, server) = spawn_test_daemon(&runtime).await;
+    let info = read_runtime_info(&runtime.join(harnix_protocol::RUNTIME_INFO_FILENAME)).unwrap();
+    let (b, mut second) = connect_test_client(&runtime, &info).await;
+    let (mut watch_a, owner) = workspace(&a, &project, "watch", 0).await;
+    let (mut watch_b, observer) = workspace(&b, &alias, "watch", 0).await;
+    assert_eq!(owner.writer_id, owner.client_id);
+    assert_eq!(observer.writer_id, owner.client_id);
+    assert_eq!(owner.canonical_root, observer.canonical_root);
+    assert_ne!(owner.client_id, observer.client_id);
+    let first_ticket = workspace(&b, &alias, "request", 0).await.1.ticket;
+    assert_ne!(first_ticket, 0);
+    assert_eq!(next_access(&mut watch_a).await.ticket, first_ticket);
+    assert_eq!(next_access(&mut watch_b).await.ticket, first_ticket);
+    assert!(
+        workspace(&b, &alias, "accept", first_ticket)
+            .await
+            .1
+            .error
+            .contains("无权")
+    );
+    assert!(
+        workspace(&b, &alias, "cancel", first_ticket)
+            .await
+            .1
+            .error
+            .is_empty()
+    );
+    assert_eq!(next_access(&mut watch_a).await.ticket, 0);
+    assert_eq!(next_access(&mut watch_b).await.ticket, 0);
+    let ticket = workspace(&b, &project, "request", 0).await.1.ticket;
+    assert_ne!(ticket, first_ticket);
+    assert_eq!(next_access(&mut watch_a).await.ticket, ticket);
+    assert_eq!(next_access(&mut watch_b).await.ticket, ticket);
+    assert!(
+        workspace(&a, &project, "accept", first_ticket)
+            .await
+            .1
+            .error
+            .contains("失效")
+    );
+    let (mut saving, state) = workspace(&a, &project, "local_write", 0).await;
+    assert!(state.error.is_empty());
+    assert!(
+        workspace(&a, &project, "accept", ticket)
+            .await
+            .1
+            .error
+            .contains("写入")
+    );
+    write_frame(
+        &mut saving,
+        &harnix_protocol::WorkspaceRequest::default(),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next_access(&mut watch_a).await.revision, 1);
+    assert_eq!(next_access(&mut watch_b).await.revision, 1);
+    let root = project.display().to_string();
+    let mut upload = a.open_stream(StreamKind::FileTransfer, 0).await.unwrap();
+    write_frame(
+        &mut upload,
+        &FileTransferInitReq {
+            direction: "upload".into(),
+            workspace_root: root.clone(),
+            rel_path: "old.txt".into(),
+            total_bytes: 3,
+            transfer_id: "paused".into(),
+            ..Default::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    let init: FileTransferInitResp = read_frame(&mut upload, &mut Vec::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(init.accepted);
+    let state = workspace(&a, &project, "accept", ticket).await.1;
+    assert!(state.error.is_empty());
+    assert_eq!(
+        next_access(&mut watch_a).await.writer_id,
+        observer.client_id
+    );
+    assert_eq!(
+        next_access(&mut watch_b).await.writer_id,
+        observer.client_id
+    );
+    write_frame(
+        &mut upload,
+        &FileTransferChunk {
+            data: b"old".to_vec(),
+            eof: true,
+            ..Default::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    let done: FileTransferDone = read_frame(&mut upload, &mut Vec::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!done.ok && done.message.contains("只读"));
+    assert!(!project.join("old.txt").exists());
+    let write = |path: &Path| {
+        P::FsWriteReq(FsWriteReq {
+            workspace_root: path.display().to_string(),
+            rel_path: "written".into(),
+            content: b"ok".to_vec(),
+            force: true,
+            ..Default::default()
+        })
+    };
+    let mut counter = 0;
+    for req in [
+        write(&alias),
+        P::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: root.clone(),
+            ..Default::default()
+        }),
+        P::AgentPatchDecisionReq(AgentPatchDecisionReq {
+            workspace_root: root.clone(),
+            ..Default::default()
+        }),
+        P::AgentGrantDecisionReq(AgentGrantDecisionReq {
+            workspace_root: root.clone(),
+            ..Default::default()
+        }),
+        P::ConfigInspectReq(ConfigInspectReq {
+            workspace_root: root.clone(),
+            set_trust: true,
+            ..Default::default()
+        }),
+        P::GitActionReq(GitActionReq {
+            workspace_root: root.clone(),
+            action: "commit".into(),
+            ..Default::default()
+        }),
+    ] {
+        assert!(
+            matches!(rpc(&mut first,&mut counter,req).await,P::Error(e) if e.code=="WORKSPACE_READ_ONLY")
+        );
+    }
+    assert!(!project.join("written").exists());
+    assert!(
+        matches!(rpc(&mut second,&mut counter,write(&project)).await,P::FsWriteResp(r) if r.ok)
+    );
+    assert!(matches!(rpc(&mut first,&mut counter,write(&other)).await,P::FsWriteResp(r) if r.ok));
+    assert_eq!(fs::read(other.join("written")).unwrap(), b"ok");
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_access_switches_an_attached_terminal_without_reopening_it() {
+    use harnix_protocol::{control_envelope::Payload as P, read_runtime_info};
+    async fn attach(mux: &MuxClient, root: &Path, session_id: u64) -> (MuxStream, PtyOpenResp) {
+        let mut stream = mux.open_stream(StreamKind::Pty, 0).await.unwrap();
+        write_frame(
+            &mut stream,
+            &PtyOpenReq {
+                workspace_root: root.display().to_string(),
+                session_id,
+                cols: 80,
+                rows: 24,
+                shell: "/bin/sh".into(),
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let resp = read_frame(&mut stream, &mut Vec::new())
+            .await
+            .unwrap()
+            .unwrap();
+        (stream, resp)
+    }
+    async fn send(stream: &mut MuxStream, cmd: &str) {
+        write_frame(
+            stream,
+            &PtyFrame {
+                payload: Some(pty_frame::Payload::Input(cmd.as_bytes().to_vec())),
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    }
+    async fn output(stream: &mut MuxStream, expected: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut seen = String::new();
+            while !seen.lines().any(|line| line == expected) {
+                let frame: PtyFrame = read_frame(stream, &mut Vec::new()).await.unwrap().unwrap();
+                if let Some(pty_frame::Payload::Output(data)) = frame.payload {
+                    seen.push_str(&String::from_utf8_lossy(&data));
+                }
+            }
+        })
+        .await
+        .expect("未收到终端输出");
+    }
+    let dir = unique_test_dir("switch");
+    let _clean = DirCleanup(dir.clone());
+    let runtime = dir.join("rt");
+    let project = dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let (a, mut first, end, server) = spawn_test_daemon(&runtime).await;
+    let info = read_runtime_info(&runtime.join(harnix_protocol::RUNTIME_INFO_FILENAME)).unwrap();
+    let (b, mut second) = connect_test_client(&runtime, &info).await;
+    let (_wa, owner) = workspace(&a, &project, "watch", 0).await;
+    let (_wb, observer) = workspace(&b, &project, "watch", 0).await;
+    assert_eq!(owner.writer_id, observer.writer_id);
+    assert!(!attach(&b, &project, 0).await.1.accepted);
+    let (mut old, shell) = attach(&a, &project, 0).await;
+    assert!(shell.accepted);
+    let sid = shell.session_id;
+    let (mut new, other) = attach(&b, &project, sid).await;
+    assert!(other.reattached);
+    send(&mut old, "export HX_TEST=retained; echo original\n").await;
+    output(&mut new, "original").await;
+    let ticket = workspace(&b, &project, "request", 0).await.1.ticket;
+    assert_eq!(
+        workspace(&a, &project, "accept", ticket).await.1.writer_id,
+        observer.client_id
+    );
+    send(&mut old, "touch forbidden\n").await;
+    let kill = || P::PtyKillReq(PtyKillReq { session_id: sid });
+    let mut counter = 0;
+    assert!(
+        matches!(rpc(&mut first,&mut counter,kill()).await,P::Error(e) if e.code=="WORKSPACE_READ_ONLY")
+    );
+    send(&mut new, "echo new-$HX_TEST\n").await;
+    output(&mut old, "new-retained").await;
+    assert!(!project.join("forbidden").exists());
+    assert!(matches!(
+        rpc(&mut second, &mut counter, kill()).await,
+        P::PtyKillResp(_)
+    ));
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
 }

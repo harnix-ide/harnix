@@ -6,3 +6,7 @@ pub mod launch;
 pub mod remote;
 pub mod sftp;
 pub mod ui;
+
+#[cfg(all(test, unix))]
+#[path = "../tests/support/ssh.rs"]
+mod test_ssh;

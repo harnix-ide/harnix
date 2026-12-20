@@ -1,5 +1,7 @@
 //! 工作区隔离的异步 LSP 客户端与监管器（FR-C6–C9 / D42 / D65 / NFR-P6）。
 
+mod assistance;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ use harnix_workspace::load_resolved_config;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use url::Url;
 
 const SENSITIVE_ENV_VARS: &[&str] = &[
@@ -93,6 +95,7 @@ struct LspInstance {
     policy: TrustPolicy,
     next_id: AtomicU64,
     alive: AtomicBool,
+    indexing: watch::Sender<Option<bool>>,
     stdin: AsyncMutex<Option<ChildStdin>>,
     child: AsyncMutex<Option<Child>>,
     pending: Arc<PendingRpcMap>,
@@ -321,21 +324,21 @@ impl LspManager {
     /// 执行 LSP 查询（定义跳转 / 引用 / 悬停 / 重命名 / 代码动作 / 工作区符号 / 诊断）。
     pub async fn query(&self, req: &LspQueryReq) -> Result<LspQueryResp, String> {
         let lang = LspLanguage::parse(&req.language)?;
-        let (instance, mut restarted, _) = self.ensure_instance(&req.workspace_root, lang).await?;
+        let (mut instance, mut restarted, _) =
+            self.ensure_instance(&req.workspace_root, lang).await?;
         let t0 = Instant::now();
 
         let mut resp = LspQueryResp {
-            hover_markdown: String::new(),
-            locations: Vec::new(),
-            symbols: Vec::new(),
-            diagnostics: Vec::new(),
-            edits: Vec::new(),
-            action_titles: Vec::new(),
-            elapsed_ms: 0,
             restarted,
+            indexing: *instance.indexing.borrow(),
+            ..Default::default()
         };
 
-        if req.kind == "diagnostics" {
+        // 索引期间的悬停请求可能占满整个超时时间，先让界面提示稍后再试。
+        if req.kind == "diagnostics"
+            || (matches!(req.kind.as_str(), "hover" | "completion" | "signature")
+                && resp.indexing == Some(true))
+        {
             resp.diagnostics = instance
                 .diagnostics
                 .lock()
@@ -359,13 +362,16 @@ impl LspManager {
                     let (new_inst, r2, _) = self.ensure_instance(&req.workspace_root, lang).await?;
                     restarted |= r2;
                     resp.restarted = restarted;
-                    new_inst
+                    instance = new_inst;
+                    resp.indexing = *instance.indexing.borrow();
+                    instance
                         .request("workspace/symbol", json!({ "query": req.query }))
                         .await?
                 }
                 Err(e) => return Err(e),
             };
             resp.symbols = parse_workspace_symbols(&val);
+            resp.indexing = resp.indexing.max(*instance.indexing.borrow());
             resp.elapsed_ms = t0.elapsed().as_millis() as u64;
             return Ok(resp);
         }
@@ -380,11 +386,15 @@ impl LspManager {
                 let (new_inst, r2, _) = self.ensure_instance(&req.workspace_root, lang).await?;
                 restarted |= r2;
                 resp.restarted = restarted;
-                self.dispatch_doc_rpc(&new_inst, req, &uri).await?
+                instance = new_inst;
+                resp.indexing = *instance.indexing.borrow();
+                self.dispatch_doc_rpc(&instance, req, &uri).await?
             }
             Err(e) => return Err(e),
         };
 
+        // 查询期间才开始索引时，空结果也可能只是暂时的。
+        resp.indexing = resp.indexing.max(*instance.indexing.borrow());
         match req.kind.as_str() {
             "definition" | "references" => {
                 resp.locations = parse_locations(&val);
@@ -392,6 +402,17 @@ impl LspManager {
             "hover" => {
                 resp.hover_markdown = parse_hover(&val);
             }
+            "completion" => resp.completions = assistance::completions(&val, req),
+            "signature" => resp.signature = assistance::signature(&val),
+            "formatting" if !val.is_null() => {
+                let edits = val.as_array().ok_or("格式化结果不是编辑列表")?;
+                resp.edits = edits
+                    .iter()
+                    .map(|edit| parse_text_edit(&req.file_path, edit))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("格式化结果有无效的编辑区间")?;
+            }
+            "formatting" => {}
             "rename" => {
                 resp.edits = parse_workspace_edit(&val);
             }
@@ -421,10 +442,30 @@ impl LspManager {
     ) -> Result<Value, String> {
         let pos = json!({ "line": req.line, "character": req.col_utf16 });
         match req.kind.as_str() {
-            "definition" => {
+            "formatting" => {
+                let config = load_resolved_config(None, &instance.workspace_root);
                 instance
                     .request(
-                        "textDocument/definition",
+                        "textDocument/formatting",
+                        json!({
+                            "textDocument": { "uri": uri },
+                            "options": {
+                                "tabSize": config.effective.editor.tab_size,
+                                "insertSpaces": instance.language != LspLanguage::Go,
+                            }
+                        }),
+                    )
+                    .await
+            }
+            "definition" | "completion" | "signature" => {
+                let method = match req.kind.as_str() {
+                    "completion" => "textDocument/completion",
+                    "signature" => "textDocument/signatureHelp",
+                    _ => "textDocument/definition",
+                };
+                instance
+                    .request(
+                        method,
                         json!({
                             "textDocument": { "uri": uri },
                             "position": pos,
@@ -581,12 +622,7 @@ fn resolve_trust_policy(canon_root: &Path, language: LspLanguage) -> Result<Trus
             if let Some(custom) = resolved.effective.lsp.rust_analyzer_path {
                 PathBuf::from(custom)
             } else {
-                find_binary(&[
-                    "/Users/xdo/.cargo/bin/rust-analyzer",
-                    "/opt/homebrew/bin/rust-analyzer",
-                    "/usr/local/bin/rust-analyzer",
-                ])
-                .unwrap_or_else(|| PathBuf::from("rust-analyzer"))
+                default_rust_analyzer_path()
             }
         }
         LspLanguage::Go => {
@@ -636,6 +672,25 @@ fn resolve_trust_policy(canon_root: &Path, language: LspLanguage) -> Result<Trus
         request_timeout_ms: resolved.effective.lsp.request_timeout_ms,
         server_bin,
     })
+}
+
+/// 桌面启动时 PATH 可能不含 Cargo 的 bin 目录。
+pub fn default_rust_analyzer_path() -> PathBuf {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".cargo")));
+    let name = format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX);
+    cargo_home
+        .map(|home| home.join("bin").join(&name))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            find_binary(&[
+                "/opt/homebrew/bin/rust-analyzer",
+                "/usr/local/bin/rust-analyzer",
+            ])
+        })
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn find_binary(candidates: &[&str]) -> Option<PathBuf> {
@@ -688,6 +743,7 @@ async fn spawn_lsp_instance(
         policy: policy.clone(),
         next_id: AtomicU64::new(1),
         alive: AtomicBool::new(true),
+        indexing: watch::Sender::new(None),
         stdin: AsyncMutex::new(Some(stdin)),
         child: AsyncMutex::new(Some(child)),
         pending: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -742,7 +798,7 @@ async fn spawn_lsp_instance(
         }),
     };
 
-    let init_params = json!({
+    let mut init_params = json!({
         "processId": std::process::id(),
         "rootUri": root_uri,
         "workspaceFolders": [{
@@ -757,6 +813,16 @@ async fn spawn_lsp_instance(
             "textDocument": {
                 "hover": { "contentFormat": ["markdown", "plaintext"] },
                 "definition": { "linkSupport": true },
+                "formatting": { "dynamicRegistration": false },
+                "completion": { "completionItem": {
+                    "snippetSupport": false,
+                    "insertReplaceSupport": true
+                }},
+                "signatureHelp": { "signatureInformation": {
+                    "documentationFormat": ["plaintext", "markdown"],
+                    "parameterInformation": { "labelOffsetSupport": true },
+                    "activeParameterSupport": true
+                }},
                 "publishDiagnostics": { "relatedInformation": false }
             },
             "workspace": {
@@ -766,6 +832,9 @@ async fn spawn_lsp_instance(
         }
     });
 
+    if language == LspLanguage::Rust {
+        init_params["capabilities"]["experimental"] = json!({"serverStatusNotification": true});
+    }
     inst.request("initialize", init_params).await?;
     inst.notify("initialized", json!({})).await?;
     Ok(inst)
@@ -816,6 +885,11 @@ async fn handle_lsp_inbound(inst: &Arc<LspInstance>, msg: Value) {
                     let res = msg.get("result").cloned().unwrap_or(Value::Null);
                     let _ = tx.send(Ok(res));
                 }
+            }
+        }
+        (false, Some("experimental/serverStatus")) if inst.language == LspLanguage::Rust => {
+            if let Some(ready) = msg.pointer("/params/quiescent").and_then(Value::as_bool) {
+                inst.indexing.send_replace(Some(!ready));
             }
         }
         (false, Some("textDocument/publishDiagnostics")) => {
@@ -1055,35 +1129,24 @@ fn parse_workspace_edit(val: &Value) -> Vec<LspTextEdit> {
     out
 }
 
+fn parse_text_edit(file_path: &str, edit: &Value) -> Option<LspTextEdit> {
+    let coordinate =
+        |point: &str, name: &str| u32::try_from(edit["range"][point][name].as_u64()?).ok();
+    Some(LspTextEdit {
+        file_path: file_path.into(),
+        start_line: coordinate("start", "line")?,
+        start_col_utf16: coordinate("start", "character")?,
+        end_line: coordinate("end", "line")?,
+        end_col_utf16: coordinate("end", "character")?,
+        new_text: edit["newText"].as_str()?.into(),
+    })
+}
+
 fn push_text_edits(file_path: &str, arr: &[Value], out: &mut Vec<LspTextEdit>) {
-    for e in arr {
-        let start = e.pointer("/range/start");
-        let end = e.pointer("/range/end");
-        out.push(LspTextEdit {
-            file_path: file_path.to_string(),
-            start_line: start
-                .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            start_col_utf16: start
-                .and_then(|s| s.get("character"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            end_line: end
-                .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            end_col_utf16: end
-                .and_then(|s| s.get("character"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            new_text: e
-                .get("newText")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-        });
-    }
+    out.extend(
+        arr.iter()
+            .filter_map(|edit| parse_text_edit(file_path, edit)),
+    );
 }
 
 fn parse_code_action_titles(val: &Value) -> Vec<String> {

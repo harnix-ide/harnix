@@ -223,6 +223,11 @@ impl Default for PtyManager {
     }
 }
 
+fn same_workspace(a: &str, b: &str) -> bool {
+    a == b
+        || matches!((Path::new(a).canonicalize(),Path::new(b).canonicalize()),(Ok(x),Ok(y)) if x==y)
+}
+
 impl PtyManager {
     pub fn new() -> Self {
         Self {
@@ -244,6 +249,11 @@ impl PtyManager {
                 .get(&req.session_id)
                 .cloned();
             if let Some(session) = existing {
+                if !req.workspace_root.is_empty()
+                    && !same_workspace(&session.cwd, &req.workspace_root)
+                {
+                    return Err("终端不属于这个工作区".into());
+                }
                 let (scrollback, _, _) = session.subscribe_with_scrollback();
                 session.attach_client();
                 let resp = PtyOpenResp {
@@ -268,6 +278,13 @@ impl PtyManager {
         } else {
             req.workspace_root.clone()
         };
+        // 固定启动时的真实目录。符号链接改指向后，原终端仍归原工作区。
+        let cwd = Path::new(&cwd)
+            .canonicalize()
+            .map_err(|e| format!("无法打开终端工作目录。{e}"))?
+            .to_str()
+            .ok_or("无法识别终端工作目录")?
+            .to_owned();
         let cwd_path = Path::new(&cwd);
         if !cwd_path.is_dir() {
             return Err(format!("终端工作目录不存在: {cwd}"));
@@ -398,18 +415,26 @@ impl PtyManager {
         Ok((session, resp))
     }
 
-    /// 列出全部会话，若提供 `workspace_root` 则优先返回匹配目录（或全量）。
+    /// 传入工作区时，只列出该目录的会话。
     pub fn list_sessions(&self, workspace_root: &str) -> Vec<PtySessionInfo> {
         let Ok(guard) = self.sessions.lock() else {
             return Vec::new();
         };
         let mut items: Vec<PtySessionInfo> = guard
             .values()
-            .filter(|s| workspace_root.is_empty() || s.cwd == workspace_root)
+            .filter(|s| workspace_root.is_empty() || same_workspace(&s.cwd, workspace_root))
             .map(|s| s.info())
             .collect();
         items.sort_by_key(|i| i.session_id);
         items
+    }
+
+    pub(crate) fn workspace(&self, id: u64) -> Option<String> {
+        self.sessions
+            .lock()
+            .ok()?
+            .get(&id)
+            .map(|session| session.cwd.clone())
     }
 
     /// 显式销毁指定 PTY 会话。

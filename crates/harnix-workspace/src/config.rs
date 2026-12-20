@@ -458,6 +458,15 @@ impl HarnixConfig {
 
 /// 按「默认 → 用户级 → 项目级 → 工作区级」合并 TOML/JSON 配置文件。
 pub fn load_resolved_config(user_dir: Option<&Path>, workspace_root: &Path) -> ResolvedConfig {
+    load_config_layers(user_dir, Some(workspace_root))
+}
+
+/// 仅加载用户设置。项目不能指定用户已有凭据可用于哪些模型地址。
+pub fn load_user_config(user_dir: &Path) -> ResolvedConfig {
+    load_config_layers(Some(user_dir), None)
+}
+
+fn load_config_layers(user_dir: Option<&Path>, workspace_root: Option<&Path>) -> ResolvedConfig {
     let mut merged = serde_json::to_value(HarnixConfig::default()).unwrap_or_else(|_| json!({}));
     let mut loaded_sources = Vec::new();
     let mut diagnostics = Vec::new();
@@ -468,12 +477,13 @@ pub fn load_resolved_config(user_dir: Option<&Path>, workspace_root: &Path) -> R
         candidates.push((ConfigLayer::User, udir.join("config.toml")));
         candidates.push((ConfigLayer::User, udir.join("config.json")));
     }
-    let harnix_dir = workspace_root.join(".harnix");
-    candidates.push((ConfigLayer::Project, harnix_dir.join("config.toml")));
-    candidates.push((ConfigLayer::Project, harnix_dir.join("config.json")));
-    candidates.push((ConfigLayer::Workspace, harnix_dir.join("workspace.toml")));
-    candidates.push((ConfigLayer::Workspace, harnix_dir.join("workspace.json")));
-
+    if let Some(workspace_root) = workspace_root {
+        let harnix_dir = workspace_root.join(".harnix");
+        candidates.push((ConfigLayer::Project, harnix_dir.join("config.toml")));
+        candidates.push((ConfigLayer::Project, harnix_dir.join("config.json")));
+        candidates.push((ConfigLayer::Workspace, harnix_dir.join("workspace.toml")));
+        candidates.push((ConfigLayer::Workspace, harnix_dir.join("workspace.json")));
+    }
     for (layer, path) in candidates {
         if !path.is_file() {
             continue;

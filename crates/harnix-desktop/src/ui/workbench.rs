@@ -1,0 +1,1369 @@
+use super::*;
+use icons as i;
+use rune::Icon;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct WorkbenchLayout {
+    pub title_inset: f32,
+    pub width: f32,
+    pub stage: f32,
+    pub drawer: f32,
+    pub mobile: bool,
+    pub overlay: bool,
+    pub rail: bool,
+    pub maximized: bool,
+}
+impl WorkbenchLayout {
+    fn new(s: &DesktopState, width: f32) -> Self {
+        let mobile = width <= 760.;
+        let maximized = s.drawer_open
+            && s.terminal_max
+            && matches!(s.drawer_tab, DrawerTab::Remote | DrawerTab::Terminal)
+            && (!mobile || s.mobile_panel);
+        let overlay = width < 1060. || s.drawer_open && s.drawer_wide;
+        let rail = !maximized
+            && if overlay {
+                s.overlay_open
+            } else {
+                s.left_rail_open
+            };
+        let available = width
+            - if rail && !overlay {
+                s.left_rail_width + 1.
+            } else {
+                0.
+            };
+        let requested = if s.drawer_manual {
+            s.drawer_width
+        } else {
+            width * if s.drawer_wide { 0.66 } else { 0.4 }
+        };
+        let drawer = if mobile || maximized {
+            width
+        } else if s.drawer_open {
+            requested.clamp(320., (available - 361.).min(width * 0.72))
+        } else {
+            0.
+        };
+        let stage = if mobile {
+            width
+        } else {
+            available - if s.drawer_open { drawer + 1. } else { 0. }
+        };
+        Self {
+            title_inset: 0.,
+            width,
+            stage,
+            drawer,
+            mobile,
+            overlay,
+            rail,
+            maximized,
+        }
+    }
+    pub fn gutter(self) -> f32 {
+        if self.stage <= 590. { 12. } else { 20. }
+    }
+    pub fn thread_margin(self) -> f32 {
+        self.gutter().max((self.stage - 720.) / 2.)
+    }
+}
+
+impl DesktopState {
+    pub(super) fn tr(&self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.locale == Locale::ZhCn { zh } else { en }
+    }
+    pub(super) fn project(&self) -> String {
+        let path = self.workspace_root_str();
+        Path::new(&path)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or(&path)
+            .to_owned()
+    }
+    pub(super) fn host(&self) -> String {
+        if self.snapshot.is_remote {
+            format!("ssh:{}", self.remote_name())
+        } else {
+            self.tr("本机", "Local").into()
+        }
+    }
+    pub(super) fn show_tab(&mut self, tab: DrawerTab) {
+        if self.mode == AppMode::LiteSingleFile {
+            return;
+        }
+        self.settings_open = tab == DrawerTab::Settings;
+        self.drawer_open = true;
+        self.drawer_tab = tab;
+        self.mobile_panel = true;
+        self.overlay_open = false;
+        self.terminal_max = false;
+        if !self.drawer_tabs.contains(&tab) {
+            self.drawer_tabs.push(tab)
+        }
+    }
+    pub(super) fn leave_settings(&mut self) {
+        self.settings_open = false;
+        if self.drawer_tab == DrawerTab::Settings {
+            self.drawer_tab = DrawerTab::Launcher
+        }
+    }
+    pub(super) fn activate_tab(&mut self, tab: DrawerTab) {
+        self.show_tab(tab);
+        match tab {
+            DrawerTab::Launcher => self.trigger_config_inspect(None),
+            DrawerTab::Review => self.trigger_agent_refresh(),
+            DrawerTab::Git => self.trigger_git_status(),
+            DrawerTab::Lsp => self.trigger_lsp_query("diagnostics", String::new()),
+            DrawerTab::Remote | DrawerTab::Terminal => {
+                self.terminal.page = 0;
+                if !self.pty_attached && self.snapshot.connected && !self.snapshot.sftp_only {
+                    self.trigger_pty_open_or_reattach(self.pty_session_id.unwrap_or(0));
+                }
+                self.trigger_port_forward_list();
+                if let Some(client) = &self.client {
+                    client.request_event_poll(self.snapshot.event_cursor);
+                }
+            }
+            DrawerTab::Transfer => self.list_transfer_files(),
+            DrawerTab::Settings => self.open_settings(self.settings_section),
+            DrawerTab::Files if self.snapshot.is_remote && !self.remote_sftp_mode => {
+                self.trigger_remote_fs_list(self.remote_cur_dir.clone())
+            }
+            DrawerTab::Files | DrawerTab::Search => {}
+        }
+    }
+    fn close_panel(&mut self) {
+        self.drawer_open = false;
+        self.settings_open = false;
+        self.mobile_panel = false;
+        self.terminal_max = false;
+    }
+    pub(super) fn pending_count(&self) -> usize {
+        review::session_patches(self).len()
+    }
+}
+
+pub(super) fn glyph(icon: &'static Icon, color: Color) -> El {
+    rune::icon(icon, 14.).color(color)
+}
+pub(super) fn mark(p: &Palette, size: f32) -> El {
+    let a = p.tokens.colors.action;
+    el().size(size, size)
+        .radius(size * 0.29)
+        .border(1., c(a.brand_border))
+        .fill(c(a.brand_bg))
+        .center()
+        .child(rune::icon(&i::LOGO, size * 0.58).color(c(a.brand)))
+}
+pub(super) fn line(p: &Palette) -> El {
+    el().w_full().h(1.).fill(p.border_subtle)
+}
+pub(super) fn divider(p: &Palette) -> El {
+    el().w(1.).h_full().fill(p.border_subtle)
+}
+pub(super) fn small(label: impl Into<String>, color: Color) -> El {
+    text(label.into())
+        .font(ui_text(12., 400., 18.))
+        .color(color)
+}
+pub(super) fn hint(label: impl Into<String>, color: Color) -> El {
+    text(label.into())
+        .font(ui_text(11., 400., 16.))
+        .color(color)
+}
+pub(super) fn tool(p: &Palette, key: &str, label: &str, icon: &'static Icon) -> El {
+    el().key(key.to_string())
+        .label(label.to_string())
+        .size(26., 26.)
+        .center()
+        .radius(5.)
+        .hover_fill(p.hover)
+        .child(glyph(icon, p.fg_secondary))
+}
+pub(super) fn primary(p: &Palette, label: impl Into<String>) -> El {
+    el().h(30.)
+        .px(9.)
+        .radius(5.)
+        .center()
+        .fill(p.blue)
+        .hover_fill(c(p.tokens.colors.action.primary_hover))
+        .child(small(label, Color::WHITE))
+}
+pub(super) fn badge(p: &Palette, label: impl Into<String>, color: Color) -> El {
+    el().h(20.)
+        .px(6.)
+        .radius(4.)
+        .center()
+        .fill(color.alpha(0.10))
+        .border(1., color.alpha(0.38))
+        .hover_border(p.border_strong)
+        .child(hint(label, color))
+}
+pub(super) fn kbd(p: &Palette, key: &str) -> El {
+    let key = if cfg!(target_os = "macos") {
+        key.to_string()
+    } else {
+        key.replace('⌘', "Ctrl+")
+            .replace('⇧', "Shift+")
+            .replace('⌥', "Alt+")
+    };
+    el().px(5.)
+        .h(18.)
+        .center()
+        .radius(4.)
+        .border(1., p.border_subtle)
+        .fill(p.canvas)
+        .child(hint(key, p.fg_secondary))
+}
+pub(super) fn dot(color: Color) -> El {
+    el().size(6., 6.).radius(3.).fill(color)
+}
+pub(super) fn scroll_column(key: &str) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Split {
+    Rail,
+    Drawer,
+    Tree,
+}
+pub(super) fn splitter(p: &Palette, which: Split) -> El {
+    let l = p.layout;
+    let metrics = p.tokens.layout;
+    let (key, initial, min, max, reset) = match which {
+        Split::Rail => (
+            "left-splitter",
+            metrics.left_rail_default,
+            metrics.left_rail_min,
+            metrics.left_rail_max,
+            metrics.left_rail_default,
+        ),
+        Split::Drawer => (
+            "right-splitter",
+            l.drawer,
+            320.,
+            l.width * 0.72,
+            l.width * 0.4,
+        ),
+        Split::Tree => ("tree-splitter", 210., 150., 340., 210.),
+    };
+    let set = move |s: &mut DesktopState, v: f32, manual: bool| match which {
+        Split::Rail => s.left_rail_width = v,
+        Split::Drawer => {
+            s.drawer_manual = manual;
+            s.drawer_width = v;
+            if !manual {
+                s.drawer_wide = false;
+            }
+        }
+        Split::Tree => s.tree_width = v,
+    };
+    divider(p).key(format!("{key}-border")).child(
+        el().absolute(-2., 0.)
+            .key(key)
+            .w(metrics.splitter_hit_width)
+            .h_full()
+            .hover_fill(p.accent.alpha(0.52))
+            .on_drag(
+                move |s: &mut DesktopState, d: &mut Drag, _: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        d.data = match which {
+                            Split::Rail => s.left_rail_width,
+                            Split::Tree => s.tree_width,
+                            _ => initial,
+                        }
+                    }
+                    Phase::Move => set(
+                        s,
+                        (d.data
+                            + if matches!(which, Split::Drawer) {
+                                -d.dx
+                            } else {
+                                d.dx
+                            })
+                        .clamp(min, max),
+                        true,
+                    ),
+                    Phase::Up => {}
+                },
+            )
+            .on_double_press(move |s: &mut DesktopState| set(s, reset, false)),
+    )
+}
+
+pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
+    let mut layout = WorkbenchLayout::new(s, cx.window_size().0);
+    layout.title_inset = cx.titlebar_inset();
+    s.last_layout.set(layout);
+    let tokens = ThemeTokens::for_kind(s.theme_kind);
+    let p = &Palette::from_tokens(tokens, layout);
+    let xs = ui_text(11., 400., 16.);
+    let sm = ui_text(12., 400., 18.);
+    let med = ui_text(12., 500., 18.);
+    let body = ui_text(14., 400., tokens.typography.body_line_height);
+    let code = ui_text(
+        tokens.typography.code_size,
+        400.,
+        tokens.typography.code_line_height,
+    )
+    .mono();
+    let mut root = col()
+        .key("harnix-shell-root")
+        .on_paste(editor_input::paste)
+        .on_drop_files(files::drop_files)
+        .w_full()
+        .h_full()
+        .fill(p.canvas);
+    let mut main = row().key("workspace-body").w_full().grow(1.).min_h(0.);
+    if s.mode == AppMode::LiteSingleFile {
+        main = main.child(build_center_editor(s, p, xs, sm, med, body, code));
+    } else {
+        if layout.rail && !layout.overlay {
+            main = main.child(rail(s, p)).child(splitter(p, Split::Rail));
+        }
+        if !layout.maximized && (!layout.mobile || !s.mobile_panel) {
+            main = main.child(build_center_agent(s, p, xs, sm, med, body, code));
+        }
+        if (layout.mobile && s.mobile_panel) || (!layout.mobile && s.drawer_open) {
+            if !layout.mobile && !layout.maximized {
+                main = main.child(splitter(p, Split::Drawer));
+            }
+            let inner = match s.drawer_tab {
+                DrawerTab::Launcher => launcher(s, p),
+                DrawerTab::Files => build_drawer_files(s, p, xs, sm, med, body, code),
+                DrawerTab::Settings => build_settings_page(s, p, xs, sm, med),
+                DrawerTab::Review => build_drawer_review(s, p, xs, med, code),
+                DrawerTab::Search => build_drawer_search(s, p, xs, med),
+                DrawerTab::Remote | DrawerTab::Terminal => ssh_panel(s, p, xs, med),
+                DrawerTab::Transfer => transfer::view(s, p),
+                other => col().w_full().grow(1.).min_h(0.).px(12.).py(12.).child(
+                    if other == DrawerTab::Git {
+                        build_drawer_git(s, p, xs, med)
+                    } else {
+                        build_drawer_lsp(s, p, xs, med)
+                    },
+                ),
+            };
+            let mut drawer = col()
+                .key("right-drawer")
+                .w(layout.drawer)
+                .h_full()
+                .fill(p.canvas)
+                .clip_x();
+            if !layout.maximized {
+                drawer = drawer.child(drawer_header(s, p));
+            }
+            main = main.child(drawer.child(inner));
+        }
+        if layout.rail && layout.overlay {
+            main = main
+                .child(
+                    el().absolute(0., 0.)
+                        .w_full()
+                        .h_full()
+                        .fill(Color::BLACK.alpha(0.56))
+                        .on_press(|s: &mut DesktopState| s.overlay_open = false),
+                )
+                .child(rail(s, p).absolute(0., 0.));
+        }
+    }
+    root = root.child(main);
+    if layout.mobile && s.mode == AppMode::FullWorkspace {
+        let mut nav = row().w_full().h(44.).fill(p.panel);
+        for (tab, name, ic) in [
+            (None, "Agent", &i::MESSAGE),
+            (
+                Some(DrawerTab::Files),
+                s.tr("文件 / Diff", "Files / Diff"),
+                &i::FILE_CODE,
+            ),
+            (
+                Some(DrawerTab::Remote),
+                s.tr("SSH 终端", "SSH terminal"),
+                &i::TERMINAL,
+            ),
+        ] {
+            let active = if !s.mobile_panel {
+                tab.is_none()
+            } else if matches!(s.drawer_tab, DrawerTab::Remote | DrawerTab::Terminal) {
+                tab == Some(DrawerTab::Remote)
+            } else {
+                tab == Some(DrawerTab::Files)
+            };
+            let color = if active { p.accent } else { p.fg_secondary };
+            nav = nav.child(
+                row()
+                    .key(format!("mobile-{name}"))
+                    .grow(1.)
+                    .h_full()
+                    .gap(5.)
+                    .center()
+                    .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.blur_text_inputs(Some(tx));
+                        s.terminal_max = false;
+                        if let Some(t) = tab {
+                            s.activate_tab(
+                                if t == DrawerTab::Files && s.drawer_tab == DrawerTab::Review {
+                                    DrawerTab::Review
+                                } else {
+                                    t
+                                },
+                            );
+                        } else {
+                            s.mobile_panel = false;
+                        }
+                    })
+                    .child(glyph(ic, color))
+                    .child(small(name, color)),
+            );
+        }
+        root = root.child(nav);
+    }
+    root = root.child(statusbar(s, p));
+    if s.files.pending.is_some() {
+        root = root.child(files::overlay(s, p));
+    } else if let Some(dialog) = &s.dialog {
+        root = root.child(dialog.view(s, p));
+    } else if s.command_palette_open {
+        root = root.child(palette::view(s, p));
+    }
+    root
+}
+
+fn rail(s: &DesktopState, p: &Palette) -> El {
+    let overlay = p.layout.overlay;
+    let mut header = row().w_full().h(46.).px(10.).center_y().gap(8.);
+    if p.layout.title_inset > 0. {
+        header = header.child(el().w(p.layout.title_inset));
+    }
+    header = header
+        .child(mark(p, 24.))
+        .child(
+            text("Harnix")
+                .font(ui_text(14., 600., 20.))
+                .color(p.fg_primary)
+                .shrink()
+                .truncate(),
+        )
+        .child(el().grow(1.))
+        .child(
+            tool(
+                p,
+                "toggle-left-btn",
+                t(s.locale, TextKey::ToggleLeftRail),
+                &i::PANEL,
+            )
+            .on_press(move |s: &mut DesktopState| {
+                if overlay {
+                    s.overlay_open = false
+                } else {
+                    s.left_rail_open = false
+                }
+            }),
+        );
+    let nav = |ic: &'static Icon, label: &str, key: &str| {
+        row()
+            .key(key.to_string())
+            .label(label.to_string())
+            .w_full()
+            .h(34.)
+            .px(9.)
+            .center_y()
+            .gap(8.)
+            .radius(6.)
+            .hover_fill(p.hover)
+            .child(glyph(ic, p.fg_secondary))
+            .child(small(label, p.fg_secondary))
+    };
+    let actions = col()
+        .w_full()
+        .px(8.)
+        .gap(1.)
+        .child(el().h(1.))
+        .child(
+            nav(&i::HOME, s.tr("工作台", "Workbench"), "rail-home")
+                .fill(if s.drawer_open && s.drawer_tab == DrawerTab::Launcher {
+                    p.elevated
+                } else {
+                    p.panel
+                })
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.show_tab(DrawerTab::Launcher);
+                    s.mobile_panel = false;
+                }),
+        )
+        .child(
+            nav(
+                &i::SEARCH,
+                t(s.locale, TextKey::OpenCommandPalette),
+                "rail-palette",
+            )
+            .child(el().grow(1.))
+            .child(kbd(p, "⌘K"))
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.execute_command("workbench.command_palette", Some(tx))
+            }),
+        )
+        .child(el().h(3.))
+        .child(
+            row()
+                .key("new-session-btn")
+                .w_full()
+                .h(34.)
+                .px(9.)
+                .gap(8.)
+                .center_y()
+                .radius(6.)
+                .fill(p.accent_soft)
+                .hover_border(p.accent)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.start_new_session();
+                    tx.focus("agent-prompt-input", false);
+                })
+                .child(glyph(&i::PLUS, p.accent))
+                .child(small(
+                    s.tr("新建会话", "New session"),
+                    c(p.tokens.colors.text.accent),
+                )),
+        );
+    let search = el().w_full().px(10.).child(
+        row()
+            .key("left-session-search-box")
+            .w_full()
+            .h(30.)
+            .px(8.)
+            .gap(5.)
+            .center_y()
+            .radius(6.)
+            .fill(p.canvas)
+            .border(
+                1.,
+                if s.session_search_input.focused {
+                    p.accent
+                } else {
+                    p.border_subtle
+                },
+            )
+            .child(glyph(&i::SEARCH, p.fg_muted))
+            .child(
+                single_line_field(
+                    &s.session_search_input,
+                    ui_text(12., 400., 18.),
+                    "left-session-search",
+                    s.tr("筛选会话或项目", "Filter sessions or projects"),
+                    p,
+                    |s| &mut s.session_search_input,
+                )
+                .shrink(),
+            ),
+    );
+    let project = s.project();
+    let q = s.session_search_input.text.trim().to_lowercase();
+    let project_match = project.to_lowercase().contains(&q);
+    let mut sessions = col().w_full();
+    let mut count = 0;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let fresh = s.agent_active_session_id.is_empty();
+    let new_title = s.tr("新会话", "New session");
+    let iter = fresh.then_some(("", new_title, now)).into_iter().chain(
+        s.agent_sessions
+            .iter()
+            .map(|x| (x.session_id.as_str(), x.title.as_str(), x.updated_ms / 1000)),
+    );
+    for (id, title, time) in iter {
+        if !project_match && !title.to_lowercase().contains(&q) {
+            continue;
+        }
+        count += 1;
+        let elapsed = now.saturating_sub(time);
+        let age = match elapsed {
+            0..60 => s.tr("刚刚", "now").to_string(),
+            60..3600 => format!("{}{}", elapsed / 60, s.tr(" 分钟前", "m")),
+            3600..86400 => format!("{}{}", elapsed / 3600, s.tr(" 小时前", "h")),
+            _ => format!("{}{}", elapsed / 86400, s.tr(" 天前", "d")),
+        };
+        let active = id == s.agent_active_session_id;
+        let id = id.to_owned();
+        let mut title_row = row().w_full().center_y().child(
+            text(title.to_owned())
+                .font(ui_text(12.5, if active { 600. } else { 400. }, 19.))
+                .color(if active { p.fg_primary } else { p.fg_secondary })
+                .grow(1.)
+                .shrink()
+                .truncate(),
+        );
+        if active && !id.is_empty() {
+            let target = id.clone();
+            title_row = title_row.child(
+                tool(
+                    p,
+                    "delete-session",
+                    s.tr("删除会话", "Delete session"),
+                    &i::TRASH,
+                )
+                .size(18., 18.)
+                .on_press(move |s: &mut DesktopState| s.delete_session(target.clone())),
+            );
+        }
+        let mut card = col()
+            .key(format!("session-{id}"))
+            .w_full()
+            .h(56.)
+            .px(10.)
+            .py(8.)
+            .gap(3.)
+            .radius(6.)
+            .fill(if active { p.accent_soft } else { p.panel })
+            .hover_fill(p.hover)
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                if !id.is_empty() {
+                    s.select_session(id.clone());
+                }
+            })
+            .child(title_row)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(hint(s.host(), p.fg_secondary).grow(1.).shrink().truncate())
+                    .child(hint(age, p.fg_muted)),
+            );
+        if active {
+            card = card.child(el().absolute(1., 8.).w(2.).h(40.).fill(p.accent));
+        }
+        sessions = sessions.child(card);
+    }
+    let list = scroll_column("sessions")
+        .px(8.)
+        .child(
+            row()
+                .w_full()
+                .h(30.)
+                .gap(7.)
+                .px(8.)
+                .center_y()
+                .child(glyph(&i::FOLDER, p.fg_secondary))
+                .child(small(project, p.fg_secondary).grow(1.).shrink().truncate())
+                .child(small(count.to_string(), p.fg_muted)),
+        )
+        .child(sessions);
+    col()
+        .key("left-rail")
+        .w(if overlay {
+            p.layout.width.min(284.)
+        } else {
+            s.left_rail_width
+        })
+        .h_full()
+        .fill(p.panel)
+        .clip_x()
+        .child(header)
+        .child(actions)
+        .child(el().h(13.))
+        .child(search)
+        .child(el().h(10.))
+        .child(list)
+        .child(line(p))
+        .child(
+            el().w_full().px(8.).py(7.).child(
+                nav(&i::SETTINGS, s.tr("设置", "Settings"), "rail-settings")
+                    .child(el().grow(1.))
+                    .child(kbd(p, "⌘,"))
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.blur_text_inputs(Some(tx));
+                        s.activate_tab(DrawerTab::Settings);
+                    }),
+            ),
+        )
+}
+impl DrawerTab {
+    fn meta(self, s: &DesktopState) -> (&'static Icon, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Launcher => (
+                &i::HOME,
+                s.tr("入口", "Home"),
+                s.tr("工作台", "Workbench"),
+                "",
+            ),
+            Self::Files => (
+                &i::FILE_CODE,
+                s.tr("文件", "Files"),
+                s.tr("浏览文件", "Browse files"),
+                "⌘P",
+            ),
+            Self::Review => (
+                &i::DIFF,
+                s.tr("审阅", "Review"),
+                s.tr("审阅改动", "Review changes"),
+                "⌘⇧R",
+            ),
+            Self::Search => (
+                &i::SEARCH,
+                s.tr("搜索", "Search"),
+                s.tr("全文搜索", "Search workspace"),
+                "⌘⇧F",
+            ),
+            Self::Remote => (&i::TERMINAL, "SSH", s.tr("SSH 终端", "SSH terminal"), "⌘⌥T"),
+            Self::Transfer => (
+                &i::TRANSFER,
+                s.tr("传输", "Transfer"),
+                s.tr("文件传输 (SFTP)", "File transfer (SFTP)"),
+                "⌘⌥F",
+            ),
+            Self::Settings => (
+                &i::SETTINGS,
+                s.tr("设置", "Settings"),
+                s.tr("设置与扩展", "Settings & extensions"),
+                "⌘,",
+            ),
+            Self::Terminal => (
+                &i::TERMINAL,
+                s.tr("终端", "Terminal"),
+                s.tr("终端", "Terminal"),
+                "⌘`",
+            ),
+            Self::Git => (&i::BRANCH, "Git", "Git", "⌘⇧G"),
+            Self::Lsp => (&i::ZAP, "LSP", s.tr("LSP 诊断", "LSP diagnostics"), ""),
+        }
+    }
+}
+fn count_badge(p: &Palette, n: usize) -> El {
+    el().h(17.)
+        .px(5.)
+        .center()
+        .radius(9.)
+        .fill(p.advisor.alpha(0.13))
+        .child(hint(n.to_string(), p.advisor))
+}
+fn drawer_header(s: &DesktopState, p: &Palette) -> El {
+    let mut strip = row()
+        .key("drawer-tab-strip")
+        .grow(1.)
+        .min_w(0.)
+        .h_full()
+        .scroll_x()
+        .clip_x();
+    let mut tabs = s.drawer_tabs.clone();
+    if !tabs.contains(&s.drawer_tab) {
+        tabs.push(s.drawer_tab);
+    }
+    // 窄抽屉里优先露出当前标签。
+    if (tabs
+        .iter()
+        .position(|t| *t == s.drawer_tab)
+        .unwrap_or_default()
+        + 1) as f32
+        * 90.
+        > p.layout.drawer - 90.
+    {
+        tabs.retain(|t| *t != s.drawer_tab);
+        tabs.insert(0, s.drawer_tab);
+    }
+    for tab in tabs {
+        let (ic, name, label, _) = tab.meta(s);
+        let active = s.drawer_tab == tab;
+        let color = if active { p.fg_primary } else { p.fg_secondary };
+        let mut title = row()
+            .key(format!("drawer-tab-{tab:?}"))
+            .label(label)
+            .h_full()
+            .px(10.)
+            .gap(5.)
+            .center_y()
+            .hover_fill(p.hover)
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                s.activate_tab(tab);
+                if tab == DrawerTab::Search {
+                    tx.focus("search-input", false);
+                }
+            })
+            .child(glyph(ic, color))
+            .child(small(name, color));
+        if tab == DrawerTab::Review && s.pending_count() > 0 {
+            title = title.child(count_badge(p, s.pending_count()));
+        }
+        if tab == DrawerTab::Files && s.tabs.iter().any(|t| t.doc.is_dirty()) {
+            title = title.child(dot(p.advisor));
+        }
+        let close = tool(
+            p,
+            &format!("close-{tab:?}"),
+            s.tr("关闭标签", "Close tab"),
+            &i::CLOSE,
+        )
+        .size(20., 22.)
+        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+            s.blur_text_inputs(Some(tx));
+            let index = s.drawer_tabs.iter().position(|t| *t == tab).unwrap_or(0);
+            s.drawer_tabs.retain(|t| *t != tab);
+            if s.drawer_tab == tab {
+                if let Some(next) = s.drawer_tabs.get(index).or(s.drawer_tabs.last()).copied() {
+                    s.show_tab(next);
+                } else {
+                    s.close_panel();
+                    s.drawer_tab = DrawerTab::Launcher;
+                }
+            }
+        });
+        strip = strip
+            .child(
+                col()
+                    .key(format!("drawer-head-{tab:?}"))
+                    .h_full()
+                    .fill(if active { p.canvas } else { p.panel })
+                    .child(
+                        row()
+                            .h(43.)
+                            .center_y()
+                            .child(title)
+                            .child(close)
+                            .child(el().w(5.)),
+                    )
+                    .child(
+                        el().h(2.)
+                            .w_full()
+                            .fill(if active { p.accent } else { p.panel }),
+                    ),
+            )
+            .child(divider(p).key(format!("tab-line-{tab:?}")));
+    }
+    let mut header = row().w_full().h(45.).fill(p.panel).center_y();
+    if p.layout.mobile {
+        header = header.child(el().w(p.layout.title_inset + 6.));
+    }
+    header = header.child(strip).child(
+        tool(p, "drawer-add", s.tr("快捷入口", "Quick actions"), &i::PLUS).on_press(
+            |s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                s.show_tab(DrawerTab::Launcher)
+            },
+        ),
+    );
+    if !p.layout.mobile {
+        header = header.child(
+            tool(
+                p,
+                "drawer-wide",
+                s.tr("切换宽度", "Toggle width"),
+                &i::WIDTH,
+            )
+            .on_press(DesktopState::toggle_drawer_width),
+        );
+    }
+    col()
+        .key("drawer-header")
+        .w_full()
+        .child(
+            header
+                .child(
+                    tool(
+                        p,
+                        "drawer-close",
+                        s.tr("关闭抽屉", "Close panel"),
+                        &i::CLOSE,
+                    )
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.blur_text_inputs(Some(tx));
+                        s.close_panel();
+                    }),
+                )
+                .child(el().w(6.)),
+        )
+        .child(line(p))
+}
+
+fn launcher(s: &DesktopState, p: &Palette) -> El {
+    let branch = s
+        .git_status
+        .as_ref()
+        .map(|g| g.branch.as_str())
+        .filter(|b| !b.is_empty());
+    let host = s.host();
+    let heading = row()
+        .key("launcher-workspace")
+        .w_full()
+        .h(48.)
+        .px(6.)
+        .center_y()
+        .gap(12.)
+        .child(
+            el().size(42., 42.)
+                .key("file-menu")
+                .label(s.tr("文件与项目", "Files and projects"))
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| files::command(s, "file.menu", tx))
+                .radius(10.)
+                .fill(p.accent_soft)
+                .center()
+                .child(rune::icon(&i::FOLDER_OPEN, 22.).color(p.accent)),
+        )
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(4.)
+                .child(
+                    text(s.project())
+                        .font(ui_text(18., 600., 24.))
+                        .color(p.fg_primary)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .gap(6.)
+                        .center_y()
+                        .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Git))
+                        .child(glyph(&i::BRANCH, p.fg_secondary))
+                        .child(
+                            small(
+                                branch.map_or_else(|| host.clone(), |b| format!("{b} · {host}")),
+                                p.fg_secondary,
+                            )
+                            .shrink()
+                            .truncate(),
+                        ),
+                ),
+        );
+    let mut view = scroll_column("drawer-launcher")
+        .px(if p.layout.width <= 1280. { 14. } else { 20. })
+        .py(18.)
+        .child(heading)
+        .child(el().h(19.))
+        .child(
+            row()
+                .key("launcher-search")
+                .h(40.)
+                .w_full()
+                .px(11.)
+                .gap(10.)
+                .center_y()
+                .fill(p.panel)
+                .border(1., p.border_strong)
+                .hover_border(p.accent)
+                .radius(6.)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.execute_command("workbench.command_palette", Some(tx))
+                })
+                .child(glyph(&i::SEARCH, p.fg_secondary))
+                .child(
+                    small(
+                        s.tr("搜索会话、文件或命令", "Search sessions, files or commands"),
+                        p.fg_secondary,
+                    )
+                    .grow(1.)
+                    .shrink()
+                    .truncate(),
+                )
+                .child(kbd(p, "⌘K")),
+        )
+        .child(el().h(17.))
+        .child(
+            el().px(10.)
+                .h(31.)
+                .center_y()
+                .child(small(s.tr("快捷操作", "Quick actions"), p.fg_secondary)),
+        );
+    for tab in [
+        DrawerTab::Files,
+        DrawerTab::Review,
+        DrawerTab::Search,
+        DrawerTab::Remote,
+        DrawerTab::Transfer,
+        DrawerTab::Settings,
+    ] {
+        let (ic, _, name, key) = tab.meta(s);
+        let mut item = row()
+            .key(format!("launcher-{tab:?}"))
+            .label(name)
+            .w_full()
+            .h(40.)
+            .px(12.)
+            .gap(12.)
+            .center_y()
+            .radius(6.)
+            .hover_fill(p.hover)
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                s.activate_tab(tab);
+                if tab == DrawerTab::Search {
+                    tx.focus("search-input", false);
+                }
+            })
+            .child(glyph(ic, p.fg_secondary))
+            .child(
+                text(name)
+                    .font(ui_text(13., 400., 19.))
+                    .color(p.fg_primary)
+                    .shrink()
+                    .truncate(),
+            );
+        if tab == DrawerTab::Review && s.pending_count() > 0 {
+            item = item.child(count_badge(p, s.pending_count()));
+        }
+        view = view.child(item.child(el().grow(1.)).child(kbd(p, key)));
+    }
+    view = view
+        .child(el().h(16.))
+        .child(
+            el().px(10.)
+                .h(31.)
+                .center_y()
+                .child(small(s.tr("最近文件", "Recent files"), p.fg_secondary)),
+        )
+        .child(line(p))
+        .child(el().h(4.));
+    if s.tabs.is_empty() {
+        view = view.child(
+            el().px(12.)
+                .py(12.)
+                .child(small(s.tr("暂无最近文件", "No recent files"), p.fg_muted)),
+        );
+    }
+    for (idx, tab) in s.tabs.iter().enumerate().rev() {
+        let path = tab
+            .path
+            .strip_prefix(&s.workspace_root)
+            .unwrap_or(&tab.path);
+        let mut file = row()
+            .key(format!("recent-{idx}"))
+            .label(tab.path.to_string_lossy().into_owned())
+            .w_full()
+            .h(40.)
+            .gap(10.)
+            .px(12.)
+            .center_y()
+            .radius(6.)
+            .hover_fill(p.hover)
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                s.active_tab = idx;
+                s.show_tab(DrawerTab::Files);
+                s.sync_active_tab_to_lsp("open");
+            })
+            .child(glyph(
+                if tab.highlighter.language() == LanguageId::Markdown {
+                    &i::FILE_TEXT
+                } else {
+                    &i::FILE_CODE
+                },
+                p.fg_secondary,
+            ))
+            .child(small(tab.title.clone(), p.fg_primary).shrink().truncate())
+            .child(
+                hint(
+                    path.parent().unwrap_or(Path::new("")).display().to_string(),
+                    p.fg_muted,
+                )
+                .grow(1.)
+                .shrink()
+                .truncate(),
+            );
+        if tab.doc.is_dirty() {
+            file = file.child(badge(p, "M", p.advisor));
+        }
+        if tab.highlighter.is_degraded() {
+            file = file.child(badge(p, s.tr("大文件", "Large file"), p.advisor));
+        }
+        view = view.child(file);
+    }
+    if !s.last_module_output.is_empty() {
+        view = view.child(small(s.last_module_output.clone(), p.safe));
+    }
+    view
+}
+
+fn statusbar(s: &DesktopState, p: &Palette) -> El {
+    let lite = s.mode == AppMode::LiteSingleFile;
+    let snap = &s.snapshot;
+    let (label, color) = if lite {
+        (
+            s.tr(
+                "轻量模式 · 本地直写 · 未启动 harnixd",
+                "Lite · Local file · harnixd offline",
+            )
+            .to_owned(),
+            p.safe,
+        )
+    } else if snap.connected {
+        (
+            if snap.sftp_only {
+                "SFTP".to_owned()
+            } else if snap.is_remote {
+                format!("SSH · {}", s.remote_name())
+            } else {
+                s.tr("本机 · 已连接", "Local · Connected").to_owned()
+            },
+            if snap.is_remote { p.remote } else { p.safe },
+        )
+    } else {
+        (
+            snap.status_label.clone(),
+            if snap.connecting || snap.reconnecting {
+                p.advisor
+            } else {
+                p.danger
+            },
+        )
+    };
+    let mut bar = row()
+        .w_full()
+        .h(23.)
+        .px(12.)
+        .gap(12.)
+        .center_y()
+        .fill(p.panel)
+        .child(
+            row()
+                .key("connection-status")
+                .gap(5.)
+                .center_y()
+                .on_press(|s: &mut DesktopState| {
+                    if s.mode == AppMode::FullWorkspace {
+                        s.activate_tab(DrawerTab::Remote);
+                    }
+                })
+                .child(dot(color))
+                .child(
+                    hint(label, if lite { p.fg_secondary } else { color })
+                        .shrink()
+                        .truncate(),
+                )
+                .shrink(),
+        );
+    if !lite {
+        if let Some(g) = &s.git_status {
+            bar = bar.child(
+                hint(g.branch.clone(), p.fg_secondary)
+                    .key("status-git-branch")
+                    .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Git))
+                    .shrink()
+                    .truncate(),
+            );
+        }
+        if s.pending_count() > 0 {
+            bar = bar.child(
+                hint(
+                    format!("● {} {}", s.pending_count(), s.tr("个文件待审", "pending")),
+                    p.advisor,
+                )
+                .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Review)),
+            );
+        }
+        if !s.lsp_diagnostics.is_empty() {
+            bar = bar.child(
+                hint(format!("LSP {}", s.lsp_diagnostics.len()), p.advisor)
+                    .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Lsp)),
+            );
+        }
+    }
+    bar = bar.child(
+        hint(s.status_notice.clone(), p.fg_secondary)
+            .key("status-notice")
+            .grow(1.)
+            .shrink()
+            .truncate(),
+    );
+    if let Some(tab) = s.active_tab_ref() {
+        let pos = tab.caret_pos();
+        let info = if tab.markdown_preview {
+            s.tr("预览模式", "Preview").to_owned()
+        } else {
+            format!("Ln {}, Col {} (UTF-16)", pos.line + 1, pos.column_utf16 + 1)
+        };
+        bar = bar.child(
+            text(info)
+                .font(ui_text(11., 400., 16.).mono())
+                .color(p.fg_secondary)
+                .shrink()
+                .truncate(),
+        );
+        if !p.layout.mobile {
+            use harnix_editor::{LineEnding, TextEncoding};
+            let encoding = match tab.doc.encoding() {
+                TextEncoding::Utf8 => "UTF-8",
+                TextEncoding::Utf8Bom => "UTF-8 BOM",
+                TextEncoding::Utf16LeBom => "UTF-16 LE",
+                TextEncoding::Utf16BeBom => "UTF-16 BE",
+            };
+            let eol = match tab.doc.line_ending() {
+                LineEnding::Lf => "LF",
+                LineEnding::Crlf => "CRLF",
+            };
+            bar = bar.child(hint(format!("{encoding}  ·  {eol}"), p.fg_secondary));
+        }
+    }
+    col()
+        .key("statusbar")
+        .w_full()
+        .h(p.tokens.layout.statusbar_height)
+        .child(line(p))
+        .child(bar)
+}
+
+fn ssh_panel(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle) -> El {
+    let mut panel = col().w_full().grow(1.).min_h(0.).fill(p.panel);
+    let active = s.snapshot.connected;
+    let host = if s.snapshot.is_remote {
+        s.remote_name()
+    } else {
+        s.tr("选择 SSH 主机", "Select SSH host").to_string()
+    };
+    let color = if active { p.remote } else { p.danger };
+    let mut title = row()
+        .w_full()
+        .h(42.)
+        .gap(8.)
+        .px(14.)
+        .center_y()
+        .child(glyph(&i::SERVER, color))
+        .child(
+            row()
+                .key("ssh-host-picker")
+                .center_y()
+                .gap(6.)
+                .shrink()
+                .h(30.)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| s.open_hosts(Some(tx)))
+                .child(
+                    text(host)
+                        .font(ui_text(15., 600., 21.))
+                        .color(p.fg_primary)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
+        )
+        .child(dot(color))
+        .child(
+            hint(s.snapshot.status_label.clone(), color)
+                .grow(1.)
+                .shrink()
+                .truncate(),
+        );
+    if s.snapshot.is_remote {
+        title = title.child(
+            small(
+                if active {
+                    s.tr("断开", "Disconnect")
+                } else {
+                    s.tr("连接", "Connect")
+                },
+                p.fg_secondary,
+            )
+            .key("ssh-toggle")
+            .disabled(s.snapshot.connecting || s.snapshot.reconnecting)
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                if s.snapshot.connected {
+                    s.disconnect_remote();
+                } else if let Some(client) = &s.client {
+                    client.reconnect();
+                }
+            }),
+        );
+    }
+    panel = panel.child(title);
+    if s.access.managed
+        && (!s.whole_workspace()
+            || s.access
+                .state
+                .as_ref()
+                .is_some_and(|state| state.ticket != 0))
+    {
+        if let Some(applicant) = access::applicant(s, p) {
+            panel = panel.child(
+                row()
+                    .key("ssh-lease-applicant")
+                    .w_full()
+                    .h(26.)
+                    .px(14.)
+                    .center_y()
+                    .child(applicant),
+            );
+        }
+        panel = panel.child(
+            row()
+                .key("ssh-lease-actions")
+                .w_full()
+                .h(32.)
+                .px(14.)
+                .center_y()
+                .child(access::controls(s, p, "ssh")),
+        );
+    }
+    if !p.layout.maximized {
+        panel = panel
+            .child(
+                el().px(14.).h(25.).child(
+                    small(
+                        format!(
+                            "{}    {}",
+                            s.snapshot.endpoint_label,
+                            s.workspace_root_str()
+                        ),
+                        p.fg_secondary,
+                    )
+                    .truncate(),
+                ),
+            )
+            .child(
+                row()
+                    .px(14.)
+                    .h(40.)
+                    .center_y()
+                    .gap(16.)
+                    .child(
+                        row()
+                            .key("ssh-details")
+                            .gap(6.)
+                            .center_y()
+                            .on_press(|s: &mut DesktopState| s.ssh_details = !s.ssh_details)
+                            .child(glyph(
+                                if s.ssh_details {
+                                    &i::CHEVRON_DOWN
+                                } else {
+                                    &i::CHEVRON_RIGHT
+                                },
+                                p.fg_secondary,
+                            ))
+                            .child(small(
+                                s.tr("连接详情", "Connection details"),
+                                p.fg_secondary,
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap(6.)
+                            .center_y()
+                            .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Transfer))
+                            .child(glyph(&i::TRANSFER, p.fg_secondary))
+                            .child(small(s.tr("文件传输", "Transfer"), p.fg_secondary)),
+                    ),
+            );
+        if s.ssh_details {
+            panel = panel.child(
+                col()
+                    .h(248.)
+                    .w_full()
+                    .px(12.)
+                    .child(build_drawer_remote(s, p, xs, med)),
+            );
+        }
+    }
+    panel.child(line(p)).child(terminal::view(s, p, xs, med))
+}

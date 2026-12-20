@@ -1,0 +1,301 @@
+use super::*;
+
+#[derive(Clone)]
+enum Target {
+    Command(&'static str),
+    Session(String),
+    File(PathBuf),
+    Tab(usize),
+    Line(usize),
+}
+impl Target {
+    fn run(&self, s: &mut DesktopState, tx: &mut Tx) {
+        s.command_palette_open = false;
+        s.blur_text_inputs(Some(tx));
+        match self {
+            Self::Command(id) => s.execute_command(id, Some(tx)),
+            Self::Session(id) => s.select_session(id.clone()),
+            Self::File(path) => {
+                s.open_file(path);
+                s.show_tab(DrawerTab::Files);
+            }
+            Self::Line(n) => {
+                let lh = ThemeTokens::for_kind(s.theme_kind)
+                    .typography
+                    .code_line_height;
+                if let Some(tab) = s.active_tab_mut() {
+                    tab.cursors.set_single(tab.doc.line_start_byte(n - 1));
+                    tab.markdown_preview = false;
+                    tab.ensure_caret_visible(lh, Some(tx));
+                    s.show_tab(DrawerTab::Files);
+                }
+            }
+            Self::Tab(idx) => {
+                s.active_tab = *idx;
+                s.show_tab(DrawerTab::Files);
+                s.sync_active_tab_to_lsp("open");
+            }
+        }
+    }
+}
+struct Item {
+    title: String,
+    description: String,
+    target: Target,
+}
+fn items(s: &DesktopState) -> Vec<Item> {
+    let q = s.palette_input.text.trim().to_lowercase();
+    let matches = |v: &str| v.to_lowercase().contains(&q);
+    let mut items = Vec::new();
+    if let Some(raw) = q.strip_prefix(':')
+        && let Some(tab) = s.active_tab_ref()
+    {
+        let limit = tab.doc.line_count();
+        if let Ok(n) = raw.trim().parse::<usize>()
+            && (1..=limit).contains(&n)
+        {
+            items.push(Item {
+                title: format!("{} {n}", s.tr("跳转到行", "Go to line")),
+                description: tab.title.clone(),
+                target: Target::Line(n),
+            });
+        }
+        return items;
+    }
+    if s.mode == AppMode::FullWorkspace {
+        for x in s
+            .agent_sessions
+            .iter()
+            .filter(|x| matches(&x.title))
+            .take(8)
+        {
+            items.push(Item {
+                title: x.title.clone(),
+                description: s.project(),
+                target: Target::Session(x.session_id.clone()),
+            });
+        }
+        if !q.is_empty() && q == s.session_search_input.text.trim().to_lowercase() {
+            for x in &s.session_search_hits {
+                if !items
+                    .iter()
+                    .any(|item| matches!(&item.target,Target::Session(id) if id==&x.session_id))
+                {
+                    items.push(Item {
+                        title: x.title.clone(),
+                        description: x.matched_snippet.clone(),
+                        target: Target::Session(x.session_id.clone()),
+                    });
+                }
+            }
+        }
+    }
+    for (index, tab) in s.tabs.iter().enumerate().filter(|(_, x)| matches(&x.title)) {
+        items.push(Item {
+            title: tab.title.clone(),
+            description: tab.path.display().to_string(),
+            target: Target::Tab(index),
+        });
+    }
+    if let Some(tree) = &s.workspace_tree
+        && !s.snapshot.is_remote
+    {
+        for file in tree
+            .visible_rows()
+            .iter()
+            .filter(|x| {
+                !x.is_dir && matches(&x.name) && !s.tabs.iter().any(|tab| tab.path == x.path)
+            })
+            .take(14)
+        {
+            items.push(Item {
+                title: file.name.clone(),
+                description: file
+                    .path
+                    .strip_prefix(tree.root())
+                    .unwrap_or(&file.path)
+                    .display()
+                    .to_string(),
+                target: Target::File(file.path.clone()),
+            });
+        }
+    }
+    if s.mode == AppMode::FullWorkspace {
+        for (cmd, name, key) in [
+            (
+                "view.files",
+                s.tr("打开文件与目录树", "Open files & tree"),
+                "⌘P",
+            ),
+            ("view.ssh", s.tr("SSH 终端", "SSH terminal"), "⌘⌥T"),
+            (
+                "workbench.settings",
+                s.tr("设置与扩展", "Settings & extensions"),
+                "⌘,",
+            ),
+        ] {
+            if matches(name) || matches(cmd) {
+                items.push(Item {
+                    title: name.to_string(),
+                    description: key.to_string(),
+                    target: Target::Command(cmd),
+                });
+            }
+        }
+    }
+    for cmd in s.commands.search(&q, s.locale) {
+        items.push(Item {
+            title: t(s.locale, cmd.title_key).into(),
+            description: cmd.shortcut_hint.into(),
+            target: Target::Command(cmd.id),
+        });
+    }
+    items
+}
+
+pub(super) fn key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        s.command_palette_open = false;
+        s.blur_text_inputs(Some(tx));
+        return true;
+    }
+    if !matches!(ev.key, Key::Up | Key::Down | Key::Enter) {
+        s.palette_index = 0;
+        return false;
+    }
+    let options = items(s);
+    if options.is_empty() {
+        return true;
+    }
+    let n = options.len();
+    s.palette_index = match ev.key {
+        Key::Down => (s.palette_index + 1) % n,
+        Key::Up => (s.palette_index + n - 1) % n,
+        _ => {
+            options[s.palette_index.min(n - 1)].target.run(s, tx);
+            return true;
+        }
+    };
+    tx.scroll_into_view(format!("palette-item-{}", s.palette_index));
+    true
+}
+pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
+    let mut list = scroll_column("palette-results").px(8.).py(6.);
+    let entries = items(s);
+    let current = s.palette_index.min(entries.len().saturating_sub(1));
+    if entries.is_empty() {
+        list = list.child(
+            small(
+                if s.palette_input.text.starts_with(':') {
+                    format!(
+                        "{} 1 – {}",
+                        s.tr("输入行号", "Line number"),
+                        s.active_tab_ref().map_or(1, |t| t.doc.line_count())
+                    )
+                } else {
+                    s.tr("没有匹配项", "No results").to_owned()
+                },
+                p.fg_muted,
+            )
+            .px(10.)
+            .py(14.),
+        );
+    }
+    let mut group = "";
+    for (idx, item) in entries.into_iter().enumerate() {
+        let (name, icon) = match &item.target {
+            Target::Command(_) => (s.tr("命令", "Commands"), &icons::ZAP),
+            Target::Session(_) => (s.tr("会话", "Sessions"), &icons::MESSAGE),
+            _ => (s.tr("文件", "Files"), &icons::FILE_CODE),
+        };
+        if name != group {
+            list = list.child(hint(name, p.fg_muted).px(10.).py(6.));
+            group = name;
+        }
+        list = list.child(
+            row()
+                .key(format!("palette-item-{idx}"))
+                .label(item.title.clone())
+                .w_full()
+                .h(36.)
+                .px(10.)
+                .gap(9.)
+                .center_y()
+                .radius(5.)
+                .fill(if current == idx {
+                    p.accent_soft
+                } else {
+                    p.overlay
+                })
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| item.target.run(s, tx))
+                .child(glyph(icon, p.fg_secondary))
+                .child(
+                    small(item.title, p.fg_primary)
+                        .max_w(p.layout.width.min(620.) * 0.58)
+                        .truncate(),
+                )
+                .child(el().grow(1.))
+                .child(hint(item.description, p.fg_secondary).shrink().truncate()),
+        );
+    }
+    let input = row()
+        .key("palette-input-box")
+        .w_full()
+        .h(48.)
+        .px(14.)
+        .gap(8.)
+        .center_y()
+        .child(glyph(&icons::SEARCH, p.fg_secondary))
+        .child(
+            single_line_field(
+                &s.palette_input,
+                ui_text(14., 400., 22.),
+                "palette-input",
+                s.tr("搜索会话、文件或命令", "Search sessions, files or commands"),
+                p,
+                |s| &mut s.palette_input,
+            )
+            .shrink()
+            .on_input_key(key),
+        )
+        .child(kbd(p, "Esc").on_press(|s: &mut DesktopState, tx: &mut Tx| {
+            s.command_palette_open = false;
+            s.blur_text_inputs(Some(tx));
+        }));
+    let modal = col()
+        .key("command-palette-modal")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .max_h(480.)
+        .radius(10.)
+        .fill(p.overlay)
+        .border(1., p.border_strong)
+        .shadow(18., 48., Color::BLACK.alpha(0.4))
+        .child(input)
+        .child(line(p))
+        .child(list);
+    col()
+        .key("command-palette-backdrop")
+        .w_full()
+        .h_full()
+        .absolute(0., 0.)
+        .px(((p.layout.width - 620.) / 2.).max(12.))
+        .py(48.)
+        .child(
+            el().absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(if s.theme_kind == ThemeKind::Dark {
+                    0.56
+                } else {
+                    0.28
+                }))
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.command_palette_open = false;
+                    s.blur_text_inputs(Some(tx));
+                }),
+        )
+        .child(modal)
+}

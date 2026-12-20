@@ -2158,6 +2158,7 @@ async fn post_via_curl_bytes(
 ) -> Result<Vec<u8>, ProviderError> {
     let tmp_guard = write_private_temp_body(body)?;
     let mut child = Command::new("curl")
+        .kill_on_drop(true)
         .args([
             "-sS",
             "-i",
@@ -2240,6 +2241,7 @@ where
 {
     let tmp_guard = write_private_temp_body(body)?;
     let mut child = Command::new("curl")
+        .kill_on_drop(true)
         .args([
             "-sS",
             "-N",

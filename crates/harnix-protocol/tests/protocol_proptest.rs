@@ -12,6 +12,31 @@ use harnix_protocol::{
 use proptest::prelude::*;
 use prost::Message;
 
+#[test]
+fn lsp_index_status_keeps_unknown_distinct_from_ready() {
+    use harnix_protocol::LspQueryResp;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct PreviousReply {
+        #[prost(string, tag = "1")]
+        hover_markdown: String,
+        #[prost(bool, tag = "8")]
+        restarted: bool,
+    }
+    let old = PreviousReply {
+        hover_markdown: "文档".into(),
+        restarted: true,
+    };
+    let mut reply = LspQueryResp::decode(old.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(reply.indexing, None);
+    for status in [Some(false), Some(true)] {
+        reply.indexing = status;
+        let bytes = reply.encode_to_vec();
+        assert_eq!(PreviousReply::decode(bytes.as_slice()).unwrap(), old);
+        assert_eq!(LspQueryResp::decode(bytes.as_slice()).unwrap(), reply);
+    }
+}
+
 fn arb_payload() -> impl Strategy<Value = control_envelope::Payload> {
     prop_oneof![
         (any::<u64>(), any::<u64>()).prop_map(|(seq, client_time_ms)| {

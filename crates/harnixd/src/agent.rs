@@ -654,10 +654,11 @@ impl AgentManager {
         }
     }
 
-    pub async fn handle_session_turn(
+    pub(crate) async fn handle_session_turn(
         &self,
         req: &harnix_protocol::AgentSessionTurnReq,
         events: &EventLog,
+        permit: Option<crate::access::Write>,
     ) -> Result<harnix_protocol::AgentSessionTurnResp, String> {
         let rt = self.get_or_open(&req.workspace_root).await?;
         let api_key_override = (!req.api_key_override.trim().is_empty())
@@ -702,7 +703,7 @@ impl AgentManager {
             proxy_offline_only: req.proxy_offline_only,
         };
 
-        match rt.start_session_turn(turn_req).await {
+        match rt.start_session_turn_with_guard(turn_req, permit).await {
             Ok((session_id, task_id)) => {
                 events.record(
                     "agent_session_turn",
@@ -1329,3 +1330,5 @@ fn map_agent_config(cfg: &AgentConfig) -> AgentRuntimeConfig {
         ..Default::default()
     }
 }
+
+mod provider_check;

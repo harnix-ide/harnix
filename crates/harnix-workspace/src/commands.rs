@@ -22,6 +22,54 @@ impl CommandRegistry {
         let mut reg = Self::default();
         for spec in [
             CommandSpec {
+                id: "file.delete",
+                title_key: TextKey::DeleteFile,
+                shortcut_hint: "",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "file.move",
+                title_key: TextKey::MoveFile,
+                shortcut_hint: "",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "file.new_dir",
+                title_key: TextKey::NewFolder,
+                shortcut_hint: "",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "file.new",
+                title_key: TextKey::NewFile,
+                shortcut_hint: "Cmd/Ctrl+N",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "file.open_folder",
+                title_key: TextKey::OpenFolder,
+                shortcut_hint: "Cmd/Ctrl+Alt+O",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "file.open",
+                title_key: TextKey::OpenFile,
+                shortcut_hint: "Cmd/Ctrl+O",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "file.save_all",
+                title_key: TextKey::SaveAll,
+                shortcut_hint: "Cmd/Ctrl+Alt+S",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "file.save_as",
+                title_key: TextKey::SaveAs,
+                shortcut_hint: "Cmd/Ctrl+Shift+S",
+                source_module: "core",
+            },
+            CommandSpec {
                 id: "file.save",
                 title_key: TextKey::SaveFile,
                 shortcut_hint: "Cmd/Ctrl+S",
@@ -88,6 +136,24 @@ impl CommandRegistry {
                 source_module: "core",
             },
             CommandSpec {
+                id: "lsp.completion",
+                title_key: TextKey::LspCompletionCmd,
+                shortcut_hint: "Ctrl+Space",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "lsp.signature",
+                title_key: TextKey::LspSignatureCmd,
+                shortcut_hint: "Ctrl+Shift+Space",
+                source_module: "core",
+            },
+            CommandSpec {
+                id: "lsp.format",
+                title_key: TextKey::LspFormatCmd,
+                shortcut_hint: "Cmd/Ctrl+Shift+I",
+                source_module: "core",
+            },
+            CommandSpec {
                 id: "lsp.goto_definition",
                 title_key: TextKey::LspGotoDefinitionCmd,
                 shortcut_hint: "F12",
@@ -96,7 +162,7 @@ impl CommandRegistry {
             CommandSpec {
                 id: "lsp.hover",
                 title_key: TextKey::LspHoverCmd,
-                shortcut_hint: "Cmd/Ctrl+K",
+                shortcut_hint: "",
                 source_module: "core",
             },
             CommandSpec {
@@ -126,13 +192,13 @@ impl CommandRegistry {
             CommandSpec {
                 id: "config.inspect",
                 title_key: TextKey::ConfigInspectCmd,
-                shortcut_hint: "Cmd/Ctrl+,",
+                shortcut_hint: "",
                 source_module: "core",
             },
             CommandSpec {
                 id: "remote.connect",
                 title_key: TextKey::RemoteConnectCmd,
-                shortcut_hint: "Cmd/Ctrl+Shift+R",
+                shortcut_hint: "",
                 source_module: "core",
             },
             CommandSpec {
@@ -144,7 +210,7 @@ impl CommandRegistry {
             CommandSpec {
                 id: "remote.transfer",
                 title_key: TextKey::RemoteTransferCmd,
-                shortcut_hint: "",
+                shortcut_hint: "Cmd/Ctrl+Alt+F",
                 source_module: "core",
             },
             CommandSpec {
@@ -156,7 +222,7 @@ impl CommandRegistry {
             CommandSpec {
                 id: "agent.toggle_view",
                 title_key: TextKey::AgentToggleViewCmd,
-                shortcut_hint: "Cmd/Ctrl+Shift+A",
+                shortcut_hint: "",
                 source_module: "core",
             },
             CommandSpec {

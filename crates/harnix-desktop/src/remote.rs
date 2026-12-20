@@ -402,11 +402,11 @@ where
     F: FnMut(MuxStream) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    if target.host.trim().is_empty() {
+    if target.host.trim().is_empty() || target.host.starts_with('-') {
         return Err(RemoteConnectError {
             stage: RemoteStage::ProbeDaemon,
             kind: RemoteErrorKind::Unreachable,
-            message: "远程主机别名或地址不能为空".to_string(),
+            message: "请填写有效的 SSH 主机别名或地址".to_string(),
             raw_stderr: String::new(),
         });
     }
@@ -595,6 +595,61 @@ pub fn compute_file_sha256(path: &Path) -> io::Result<(String, u64)> {
     Ok((hex, total))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransferAction {
+    Run,
+    Pause,
+    Cancel,
+}
+
+pub struct TransferControl {
+    pub action: tokio::sync::watch::Sender<TransferAction>,
+    pub progress: tokio::sync::watch::Receiver<(u64, u64)>,
+}
+#[derive(Clone)]
+pub(crate) struct TransferWorker {
+    action: tokio::sync::watch::Receiver<TransferAction>,
+    progress: tokio::sync::watch::Sender<(u64, u64)>,
+}
+
+pub(crate) fn transfer_channel() -> (TransferControl, TransferWorker) {
+    let (action, rx) = tokio::sync::watch::channel(TransferAction::Run);
+    let (tx, progress) = tokio::sync::watch::channel((0, 0));
+    (
+        TransferControl { action, progress },
+        TransferWorker {
+            action: rx,
+            progress: tx,
+        },
+    )
+}
+
+impl TransferWorker {
+    pub(crate) async fn cancelled(&mut self) {
+        let _ = self
+            .action
+            .wait_for(|action| *action == TransferAction::Cancel)
+            .await;
+    }
+
+    // 在分片之间暂停，不中断正在写入的帧。
+    async fn proceed(&mut self, bytes: u64, total: u64) -> bool {
+        self.progress.send_replace((bytes, total));
+        loop {
+            let action = *self.action.borrow_and_update();
+            match action {
+                TransferAction::Run => return true,
+                TransferAction::Cancel => return false,
+                TransferAction::Pause => {
+                    if self.action.changed().await.is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 通过 `harnixd` 统一 `StreamKind::FileTransfer` 上传本地文件，支持 64KB 分片、断点续传与 SHA-256 校验。
 pub async fn upload_file_stream(
     mux: &MuxClient,
@@ -602,6 +657,17 @@ pub async fn upload_file_stream(
     workspace_root: &str,
     rel_path: &str,
     transfer_id: &str,
+) -> Result<FileTransferDone, String> {
+    upload_with_progress(mux, local_path, workspace_root, rel_path, transfer_id, None).await
+}
+
+pub(crate) async fn upload_with_progress(
+    mux: &MuxClient,
+    local_path: &Path,
+    workspace_root: &str,
+    rel_path: &str,
+    transfer_id: &str,
+    mut worker: Option<TransferWorker>,
 ) -> Result<FileTransferDone, String> {
     let (sha256, total_bytes) =
         compute_file_sha256(local_path).map_err(|e| format!("读取本地源文件失败: {e}"))?;
@@ -643,6 +709,19 @@ pub async fn upload_file_stream(
     let mut offset = resp.resume_offset;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        if let Some(w) = &mut worker
+            && !w.proceed(offset, total_bytes).await
+        {
+            let cancel = FileTransferChunk {
+                offset,
+                cancel: true,
+                ..Default::default()
+            };
+            write_frame(&mut stream, &cancel, &mut wbuf)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Err("上传已取消".into());
+        }
         let n = f
             .read(&mut buf)
             .map_err(|e| format!("读取上传分片失败: {e}"))?;
@@ -679,6 +758,17 @@ pub async fn download_file_stream(
     rel_path: &str,
     local_dest: &Path,
     transfer_id: &str,
+) -> Result<FileTransferDone, String> {
+    download_with_progress(mux, workspace_root, rel_path, local_dest, transfer_id, None).await
+}
+
+pub(crate) async fn download_with_progress(
+    mux: &MuxClient,
+    workspace_root: &str,
+    rel_path: &str,
+    local_dest: &Path,
+    transfer_id: &str,
+    mut worker: Option<TransferWorker>,
 ) -> Result<FileTransferDone, String> {
     if let Some(parent) = local_dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建本地目标目录失败: {e}"))?;
@@ -733,7 +823,13 @@ pub async fn download_file_stream(
         .and_then(|()| file.seek(io::SeekFrom::Start(resp.resume_offset)))
         .map_err(|e| format!("定位本地续传偏移失败: {e}"))?;
 
+    let mut received = resp.resume_offset;
     loop {
+        if let Some(w) = &mut worker
+            && !w.proceed(received, resp.total_bytes).await
+        {
+            return Err("下载已取消，已保留暂存文件供续传".into());
+        }
         let ch: FileTransferChunk = read_frame(&mut stream, &mut rbuf)
             .await
             .map_err(|e| format!("读取下载分片失败: {e}"))?
@@ -745,6 +841,7 @@ pub async fn download_file_stream(
             file.write_all(&ch.data)
                 .map_err(|e| format!("写入本地暂存文件失败: {e}"))?;
         }
+        received = received.saturating_add(ch.data.len() as u64);
         if ch.eof {
             break;
         }
@@ -953,6 +1050,24 @@ pub async fn handle_reverse_port_forward_stream(mut inbound: MuxStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transfer_reports_progress_and_obeys_pause_resume_and_cancel() {
+        let (control, mut worker) = transfer_channel();
+        control.action.send_replace(TransferAction::Pause);
+        let mut pending = Box::pin(worker.proceed(65536, 100000));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                pending.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        assert_eq!(*control.progress.borrow(), (65536, 100000));
+        control.action.send_replace(TransferAction::Run);
+        assert!(pending.await);
+        control.action.send_replace(TransferAction::Cancel);
+        assert!(!worker.proceed(70000, 100000).await);
+    }
 
     #[test]
     fn ssh_args_enforce_strict_host_key_checking() {

@@ -60,6 +60,26 @@ impl Keymap {
     pub fn default_platform() -> Self {
         let mut map = HashMap::new();
         map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('n')),
+            "file.new",
+        );
+        map.insert(
+            KeyChord::new(true, false, true, KeyCode::Char('o')),
+            "file.open_folder",
+        );
+        map.insert(
+            KeyChord::new(true, false, false, KeyCode::Char('o')),
+            "file.open",
+        );
+        map.insert(
+            KeyChord::new(true, false, true, KeyCode::Char('s')),
+            "file.save_all",
+        );
+        map.insert(
+            KeyChord::new(true, true, false, KeyCode::Char('s')),
+            "file.save_as",
+        );
+        map.insert(
             KeyChord::new(true, false, false, KeyCode::Char('s')),
             "file.save",
         );
@@ -133,8 +153,18 @@ impl Keymap {
         );
         map.insert(
             KeyChord::new(true, false, false, KeyCode::Char(',')),
-            "config.inspect",
+            "workbench.settings",
         );
+        for (key, shift, alt, command) in [
+            ('k', false, false, "workbench.command_palette"),
+            ('p', false, false, "view.files"),
+            ('i', true, false, "lsp.format"),
+            ('r', true, false, "agent.review_drawer"),
+            ('t', false, true, "view.ssh"),
+            ('f', false, true, "remote.transfer"),
+        ] {
+            map.insert(KeyChord::new(true, shift, alt, KeyCode::Char(key)), command);
+        }
         Self { bindings: map }
     }
 

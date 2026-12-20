@@ -1,5 +1,6 @@
 //! Harnix 无头服务端核心逻辑：运行目录建锁、令牌鉴权、协议分发与 M2 后端服务托管。
 
+mod access;
 pub mod agent;
 pub mod events;
 pub mod forward;
@@ -72,6 +73,7 @@ struct ServerState {
     had_client: AtomicBool,
     exit_with_clients: bool,
     exit_notify: Notify,
+    access: Arc<access::Access>,
     pty: PtyManager,
     lsp: Arc<LspManager>,
     events: EventLog,
@@ -164,6 +166,7 @@ pub async fn run_daemon_until(
         had_client: AtomicBool::new(false),
         exit_with_clients: config.exit_with_clients,
         exit_notify: Notify::new(),
+        access: Arc::default(),
         pty: PtyManager::new(),
         lsp: Arc::clone(&lsp),
         events: EventLog::new(),
@@ -263,6 +266,8 @@ where
 {
     let authenticated = Arc::new(AtomicBool::new(false));
     let fwds = Arc::clone(&state.forwards);
+    let access = state.access.clone();
+    access.connect(conn_id);
     let res = serve_connection_duplex(io, move |mut stream, srv_handle| {
         let st = Arc::clone(&state);
         let conn_auth = Arc::clone(&authenticated);
@@ -280,6 +285,22 @@ where
             };
             match kind {
                 StreamKind::Control => {}
+                StreamKind::Workspace => {
+                    if conn_auth.load(Ordering::SeqCst) {
+                        st.access.serve(conn_id, stream, rbuf, wbuf).await;
+                    }
+                    return;
+                }
+                StreamKind::ProviderCheck => {
+                    if !conn_auth.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Ok(Some(req)) = read_frame(&mut stream, &mut rbuf).await {
+                        let resp = st.agent.check_provider(req).await;
+                        let _ = write_frame(&mut stream, &resp, &mut wbuf).await;
+                    }
+                    return;
+                }
                 StreamKind::Pty => {
                     if !conn_auth.load(Ordering::SeqCst) {
                         let deny = PtyOpenResp {
@@ -294,7 +315,7 @@ where
                         let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
                         return;
                     }
-                    handle_pty_stream(stream, st, rbuf, wbuf).await;
+                    handle_pty_stream(stream, st, conn_id, rbuf, wbuf).await;
                     return;
                 }
                 StreamKind::FileTransfer => {
@@ -309,8 +330,16 @@ where
                         let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
                         return;
                     }
-                    handle_file_transfer_stream(stream, &st.events, &st.priority_gate, rbuf, wbuf)
-                        .await;
+                    handle_file_transfer_stream(
+                        stream,
+                        &st.events,
+                        &st.priority_gate,
+                        &st.access,
+                        conn_id,
+                        rbuf,
+                        wbuf,
+                    )
+                    .await;
                     return;
                 }
                 StreamKind::PortForward => {
@@ -320,6 +349,18 @@ where
                             error_message: "端口转发流尚未通过控制通道鉴权".to_string(),
                         };
                         let _ = write_frame(&mut stream, &deny, &mut wbuf).await;
+                        return;
+                    }
+                    if let Err(error_message) = st.access.check_auxiliary(conn_id) {
+                        let _ = write_frame(
+                            &mut stream,
+                            &PortForwardOpenResp {
+                                accepted: false,
+                                error_message,
+                            },
+                            &mut wbuf,
+                        )
+                        .await;
                         return;
                     }
                     handle_port_forward_stream(stream, rbuf, wbuf).await;
@@ -403,7 +444,7 @@ where
             while let Ok(Some(env)) = read_frame::<_, ControlEnvelope>(&mut stream, &mut rbuf).await
             {
                 let _hp = st.priority_gate.enter_high();
-                let reply_payload = dispatch_control_payload(&st, env.payload).await;
+                let reply_payload = dispatch_control_payload(&st, conn_id, env.payload).await;
                 if matches!(reply_payload, DispatchReply::Skip) {
                     continue;
                 }
@@ -422,6 +463,7 @@ where
         }
     })
     .await;
+    access.disconnect(conn_id);
     fwds.unregister_mux(conn_id).await;
     res
 }
@@ -435,10 +477,80 @@ enum DispatchReply {
     Skip,
 }
 
+fn write_permission(
+    st: &ServerState,
+    client: u64,
+    payload: Option<&control_envelope::Payload>,
+) -> Result<Option<access::Write>, String> {
+    use control_envelope::Payload as P;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let root = match payload {
+        P::FsWriteReq(r) => {
+            return st
+                .access
+                .begin(
+                    client,
+                    &r.workspace_root,
+                    &[PathBuf::from(r.rel_path.trim())],
+                    true,
+                )
+                .map(Some);
+        }
+        P::PtyKillReq(r) => {
+            let Some(cwd) = st.pty.workspace(r.session_id) else {
+                return Ok(None);
+            };
+            return st.access.whole(client, &cwd, true).map(Some);
+        }
+        P::GitActionReq(r) if !matches!(r.action.as_str(), "log" | "branches") => &r.workspace_root,
+        P::LspDocSyncReq(r) => {
+            return st
+                .access
+                .begin(
+                    client,
+                    &r.workspace_root,
+                    &[PathBuf::from(&r.file_path)],
+                    false,
+                )
+                .map(Some);
+        }
+        P::ConfigInspectReq(r) if r.set_trust => &r.workspace_root,
+        P::PortForwardReq(r) if r.action != "list" => {
+            st.access.check_auxiliary(client)?;
+            return Ok(None);
+        }
+        P::AgentRunReq(r) => &r.workspace_root,
+        P::AgentCancelReq(r) => &r.workspace_root,
+        P::AgentPatchDecisionReq(r) => &r.workspace_root,
+        P::AgentGrantDecisionReq(r) => &r.workspace_root,
+        P::AgentAuditExportReq(r) => &r.workspace_root,
+        P::AgentRollbackReq(r) => &r.workspace_root,
+        P::AgentSessionTurnReq(r) => &r.workspace_root,
+        P::AgentProviderConfigReq(r) if r.save || r.save_roles => &r.workspace_root,
+        P::AgentSessionDeleteReq(r) => &r.workspace_root,
+        P::AgentMcpUpsertReq(r) => &r.workspace_root,
+        P::AgentMcpTrustReq(r) => &r.workspace_root,
+        P::AgentMcpDeleteReq(r) => &r.workspace_root,
+        P::AgentSessionCompactReq(r) => &r.workspace_root,
+        P::AgentSessionBranchReq(r) => &r.workspace_root,
+        _ => return Ok(None),
+    };
+    st.access.whole(client, root, true).map(Some)
+}
+
 async fn dispatch_control_payload(
     st: &Arc<ServerState>,
+    conn_id: u64,
     payload: Option<control_envelope::Payload>,
 ) -> DispatchReply {
+    let permit = match write_permission(st, conn_id, payload.as_ref()) {
+        Ok(permit) => permit,
+        Err(reason) => {
+            return DispatchReply::Send(Box::new(error_payload("WORKSPACE_READ_ONLY", reason)));
+        }
+    };
     let reply = match payload {
         Some(control_envelope::Payload::Ping(PingReq { seq, .. })) => {
             control_envelope::Payload::Pong(PongResp {
@@ -585,7 +697,7 @@ async fn dispatch_control_payload(
             }
         }
         Some(control_envelope::Payload::AgentSessionTurnReq(req)) => {
-            match st.agent.handle_session_turn(&req, &st.events).await {
+            match st.agent.handle_session_turn(&req, &st.events, permit).await {
                 Ok(resp) => control_envelope::Payload::AgentSessionTurnResp(resp),
                 Err(msg) => error_payload("AGENT_SESSION_TURN_FAILED", msg),
             }
@@ -716,6 +828,7 @@ fn handle_config_inspect(req: &ConfigInspectReq) -> control_envelope::Payload {
 async fn handle_pty_stream(
     mut stream: harnix_protocol::MuxStream,
     st: Arc<ServerState>,
+    conn_id: u64,
     mut rbuf: Vec<u8>,
     mut wbuf: Vec<u8>,
 ) {
@@ -724,7 +837,14 @@ async fn handle_pty_stream(
         _ => return,
     };
 
-    let (session, mut resp) = match st.pty.open_or_reattach(&req) {
+    let opened = if req.session_id == 0 {
+        st.access
+            .whole(conn_id, &req.workspace_root, true)
+            .and_then(|_permit| st.pty.open_or_reattach(&req))
+    } else {
+        st.pty.open_or_reattach(&req)
+    };
+    let (session, mut resp) = match opened {
         Ok(res) => res,
         Err(msg) => {
             let err_resp = PtyOpenResp {
@@ -769,46 +889,49 @@ async fn handle_pty_stream(
         return;
     }
 
-    loop {
-        tokio::select! {
-            inbound = read_frame::<_, PtyFrame>(&mut stream, &mut rbuf) => {
-                match inbound {
-                    Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Input(data)) })) => {
+    // 输出和键盘输入可以同时到来，保留每个方向正在读写的半帧。
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let receive = async {
+        while let Ok(Some(frame)) = read_frame::<_, PtyFrame>(&mut reader, &mut rbuf).await {
+            match frame.payload {
+                Some(pty_frame::Payload::Input(data)) => {
+                    if let Ok(_permit) = st.access.whole(conn_id, &session.cwd, false) {
                         let _ = session.write_input(&data);
                     }
-                    Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Resize(sz)) })) => {
+                }
+                Some(pty_frame::Payload::Resize(sz)) => {
+                    if let Ok(_permit) = st.access.whole(conn_id, &session.cwd, false) {
                         let _ = session.resize(sz.cols, sz.rows);
                     }
-                    Ok(Some(PtyFrame { payload: Some(pty_frame::Payload::Detach(true)) })) => {
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
                 }
-            }
-            ev = rx.recv() => {
-                match ev {
-                    Ok(PtyEvent::Output(bytes)) => {
-                        st.priority_gate.yield_for_high().await;
-                        let frame = PtyFrame {
-                            payload: Some(pty_frame::Payload::Output(bytes)),
-                        };
-                        if write_frame(&mut stream, &frame, &mut wbuf).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(PtyEvent::Exited(code)) => {
-                        let frame = PtyFrame {
-                            payload: Some(pty_frame::Payload::Exit(code)),
-                        };
-                        let _ = write_frame(&mut stream, &frame, &mut wbuf).await;
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
+                Some(pty_frame::Payload::Detach(true)) => break,
+                _ => {}
             }
         }
+    };
+    let send = async {
+        loop {
+            let payload = match rx.recv().await {
+                Ok(PtyEvent::Output(bytes)) => {
+                    st.priority_gate.yield_for_high().await;
+                    pty_frame::Payload::Output(bytes)
+                }
+                Ok(PtyEvent::Exited(code)) => pty_frame::Payload::Exit(code),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let exited = matches!(payload, pty_frame::Payload::Exit(_));
+            let frame = PtyFrame {
+                payload: Some(payload),
+            };
+            if write_frame(&mut writer, &frame, &mut wbuf).await.is_err() || exited {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = receive => {}
+        _ = send => {}
     }
     session.detach_client();
 }

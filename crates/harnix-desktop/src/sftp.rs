@@ -27,6 +27,7 @@ fn sftp_base_args(target: &RemoteTarget) -> Vec<String> {
         args.push("-F".to_string());
         args.push(cfg.to_string_lossy().into_owned());
     }
+    args.extend(target.extra_ssh_args.iter().cloned());
     args
 }
 
@@ -35,13 +36,24 @@ fn sftp_quote(path: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+fn sftp_destination(host: &str) -> String {
+    let (user, addr) = host.rsplit_once('@').map_or(("", host), |(_, addr)| {
+        (&host[..host.len() - addr.len()], addr)
+    });
+    if addr.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("{user}[{addr}]")
+    } else {
+        host.to_owned()
+    }
+}
+
 fn run_sftp_batch(target: &RemoteTarget, script: &str) -> Result<String, String> {
-    if target.host.trim().is_empty() {
+    if target.host.trim().is_empty() || target.host.starts_with('-') {
         return Err("SSH 主机不能为空".to_string());
     }
     let mut cmd = Command::new("sftp");
     cmd.args(sftp_base_args(target))
-        .arg(&target.host)
+        .arg(sftp_destination(&target.host))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
