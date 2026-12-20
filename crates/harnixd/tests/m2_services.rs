@@ -666,6 +666,16 @@ while True:
         send_msg({"jsonrpc":"2.0", "id":mid, "result":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"newText":"   "}]})
     elif method == "textDocument/rename":
         uri = (params.get("textDocument") or {}).get("uri", last_doc_uri)
+        if params.get("newName") == "outside":
+            uri = (Path.cwd().parent / "other.rs").as_uri()
+        if params.get("newName") == "stale":
+            send_msg({"jsonrpc":"2.0", "id":mid,"result":{"documentChanges":[
+                {"textDocument":{"uri":uri,"version":999}, "edits":[]}]}})
+            continue
+        if params.get("newName") == "moveFile":
+            send_msg({"jsonrpc":"2.0", "id":mid,"result":{"documentChanges":[
+                {"kind":"rename","oldUri":uri,"newUri":uri+"2"}]}})
+            continue
         send_msg({"jsonrpc": "2.0", "id": mid, "result": {"changes": {uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": params.get("newName", "x")}]}}})
     elif method == "textDocument/codeAction":
         send_msg({"jsonrpc": "2.0", "id": mid, "result": [{"title": "Apply mock fix"}]})
@@ -839,6 +849,39 @@ while True:
         }
     }
 
+    fs::write(ws_a.join("lib.rs"), "fn a() {}\n").unwrap();
+    for name in ["renamed", "outside", "stale", "moveFile"] {
+        let result = rpc(
+            &mut ctrl,
+            &mut id,
+            control_envelope::Payload::LspQueryReq(LspQueryReq {
+                workspace_root: ws_a.to_string_lossy().into_owned(),
+                language: "rust".into(),
+                kind: "rename_preview".into(),
+                file_path: "lib.rs".into(),
+                line: 0,
+                col_utf16: 3,
+                query: name.into(),
+            }),
+        )
+        .await;
+        if name == "renamed" {
+            let control_envelope::Payload::LspQueryResp(resp) = result else {
+                panic!("预览失败 {result:?}")
+            };
+            assert_eq!(resp.edits[0].file_path, "lib.rs");
+        } else {
+            assert!(
+                matches!(result, control_envelope::Payload::Error(_)),
+                "{name}: {result:?}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(ws_a.join("lib.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+    }
+
     // 强杀 ws_a 的 LSP 进程，验证崩溃自动重启并重放已打开文档 (FR-C9)
     assert!(
         Command::new("kill")
@@ -968,6 +1011,50 @@ async fn lsp_real_gopls_cross_file_navigation() {
         .unwrap()
         .completions;
     let format = service.query(&query("formatting")).await.unwrap();
+    service
+        .doc_sync(&LspDocSyncReq {
+            workspace_root: workspace_root.clone(),
+            language: "go".into(),
+            action: "close".into(),
+            file_path: "math.go".into(),
+            version: 2,
+            text: String::new(),
+        })
+        .await
+        .unwrap();
+    let rename = service
+        .query(&LspQueryReq {
+            query: "Double".into(),
+            ..query("rename_preview")
+        })
+        .await
+        .unwrap();
+    // 部分版本的 gopls 还会更新导出函数的说明注释。
+    let changes: Vec<_> = rename
+        .edits
+        .iter()
+        .map(|e| (e.file_path.as_str(), e.start_line, e.start_col_utf16))
+        .collect();
+    let mut expected = vec![("main.go", 3, column), ("main.go", 4, 5), ("math.go", 3, 5)];
+    if changes.contains(&("math.go", 2, 3)) {
+        expected.insert(2, ("math.go", 2, 3));
+    }
+    assert_eq!(changes, expected);
+    assert_eq!(rename.rename_files.len(), 2);
+    assert_eq!(
+        rename.rename_files[1].disk.as_ref().unwrap().content,
+        library.as_bytes()
+    );
+    assert!(
+        rename.rename_files[0]
+            .disk
+            .as_ref()
+            .unwrap()
+            .content
+            .is_empty()
+    );
+    assert!(rename.edits.iter().all(|e| e.new_text == "Double"));
+    assert_eq!(fs::read_to_string(ws.join("math.go")).unwrap(), library);
     service.shutdown_all().await;
     assert!(
         format.edits.iter().any(|e| e.file_path == "main.go"),

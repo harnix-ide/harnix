@@ -1,6 +1,7 @@
 //! 工作区隔离的异步 LSP 客户端与监管器（FR-C6–C9 / D42 / D65 / NFR-P6）。
 
 mod assistance;
+mod rename;
 
 use std::collections::HashMap;
 use std::fs;
@@ -334,6 +335,10 @@ impl LspManager {
             ..Default::default()
         };
 
+        if req.kind == "rename_preview" && resp.indexing == Some(true) {
+            return Err("正在建立索引，请稍后再试".into());
+        }
+
         // 索引期间的悬停请求可能占满整个超时时间，先让界面提示稍后再试。
         if req.kind == "diagnostics"
             || (matches!(req.kind.as_str(), "hover" | "completion" | "signature")
@@ -413,8 +418,18 @@ impl LspManager {
                     .ok_or("格式化结果有无效的编辑区间")?;
             }
             "formatting" => {}
-            "rename" => {
-                resp.edits = parse_workspace_edit(&val);
+            "rename" | "rename_preview" => {
+                let preview = req.kind == "rename_preview";
+                if preview && resp.indexing == Some(true) {
+                    return Err("正在建立索引，请稍后再试".into());
+                }
+                let (edits, files) = rename::parse(&instance, &val, preview).await?;
+                resp.edits = edits;
+                resp.rename_files = files;
+                if preview {
+                    resp.elapsed_ms = t0.elapsed().as_millis() as u64;
+                    return Ok(resp);
+                }
             }
             "code_action" => {
                 resp.action_titles = parse_code_action_titles(&val);
@@ -496,7 +511,10 @@ impl LspManager {
                     )
                     .await
             }
-            "rename" => {
+            "rename" | "rename_preview" => {
+                if req.query.trim().is_empty() || req.query.contains(['\n', '\r', '\0']) {
+                    return Err("新名称为空或包含无效字符".into());
+                }
                 instance
                     .request(
                         "textDocument/rename",
@@ -827,6 +845,7 @@ async fn spawn_lsp_instance(
             },
             "workspace": {
                 "workspaceFolders": true,
+                "workspaceEdit": { "documentChanges": true },
                 "configuration": true
             }
         }
@@ -1106,29 +1125,6 @@ fn parse_workspace_symbols(val: &Value) -> Vec<LspSymbol> {
         .collect()
 }
 
-fn parse_workspace_edit(val: &Value) -> Vec<LspTextEdit> {
-    let mut out = Vec::new();
-    if let Some(changes) = val.get("changes").and_then(|v| v.as_object()) {
-        for (uri, edits_val) in changes {
-            let file_path = uri_to_path_str(uri);
-            if let Some(arr) = edits_val.as_array() {
-                push_text_edits(&file_path, arr, &mut out);
-            }
-        }
-    }
-    if let Some(doc_changes) = val.get("documentChanges").and_then(|v| v.as_array()) {
-        for item in doc_changes {
-            if let Some(uri) = item.pointer("/textDocument/uri").and_then(|v| v.as_str())
-                && let Some(arr) = item.get("edits").and_then(|v| v.as_array())
-            {
-                let file_path = uri_to_path_str(uri);
-                push_text_edits(&file_path, arr, &mut out);
-            }
-        }
-    }
-    out
-}
-
 fn parse_text_edit(file_path: &str, edit: &Value) -> Option<LspTextEdit> {
     let coordinate =
         |point: &str, name: &str| u32::try_from(edit["range"][point][name].as_u64()?).ok();
@@ -1140,13 +1136,6 @@ fn parse_text_edit(file_path: &str, edit: &Value) -> Option<LspTextEdit> {
         end_col_utf16: coordinate("end", "character")?,
         new_text: edit["newText"].as_str()?.into(),
     })
-}
-
-fn push_text_edits(file_path: &str, arr: &[Value], out: &mut Vec<LspTextEdit>) {
-    out.extend(
-        arr.iter()
-            .filter_map(|edit| parse_text_edit(file_path, edit)),
-    );
 }
 
 fn parse_code_action_titles(val: &Value) -> Vec<String> {

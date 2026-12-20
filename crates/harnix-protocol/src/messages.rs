@@ -529,6 +529,17 @@ pub struct LspQueryReq {
     pub query: String,
 }
 
+/// 重命名预览的文件基线。已打开的文件只传缓冲区摘要和磁盘元数据。
+#[derive(Clone, PartialEq, Message)]
+pub struct LspRenameFile {
+    #[prost(string, tag = "1")]
+    pub rel_path: String,
+    #[prost(message, optional, tag = "2")]
+    pub disk: Option<FsReadResp>,
+    #[prost(string, tag = "3")]
+    pub open_sha256: String,
+}
+
 /// LSP 查询响应。
 #[derive(Clone, PartialEq, Message)]
 pub struct LspQueryResp {
@@ -555,6 +566,8 @@ pub struct LspQueryResp {
     pub completions: Vec<LspCompletion>,
     #[prost(message, optional, tag = "11")]
     pub signature: Option<LspSignature>,
+    #[prost(message, repeated, tag = "12")]
+    pub rename_files: Vec<LspRenameFile>,
 }
 
 /// 持久化 PTY 会话元信息。

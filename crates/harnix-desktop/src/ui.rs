@@ -49,6 +49,7 @@ mod files;
 mod hosts;
 mod icons;
 mod lsp;
+mod rename;
 use lsp::build_drawer_lsp;
 mod palette;
 mod provider_check;
@@ -299,6 +300,7 @@ pub enum DrawerTab {
 pub struct DesktopState {
     access: access::Access,
     assist: assist::Assist,
+    rename: rename::Rename,
     files: files::FileState,
     recovery: Option<recovery::Recovery>,
     last_view: Option<(u64, bool, bool)>,
@@ -587,6 +589,7 @@ impl DesktopState {
             lsp_symbols: Vec::new(),
             lsp_matches: lsp::Matches::default(),
             assist: assist::Assist::default(),
+            rename: rename::Rename::default(),
             lsp_indexing: None,
             lsp_last_ms: 0,
             lsp_doc_version: 0,
@@ -686,6 +689,7 @@ impl DesktopState {
 
     fn text_inputs_focused(&self) -> bool {
         self.palette_input.focused
+            || self.rename.input.focused
             || self.find_input.focused
             || self.replace_input.focused
             || self.search_input.focused
@@ -717,6 +721,7 @@ impl DesktopState {
 
     fn blur_text_inputs(&mut self, tx: Option<&mut Tx>) {
         self.palette_input.focused = false;
+        self.rename.input.focused = false;
         self.find_input.focused = false;
         self.replace_input.focused = false;
         self.search_input.focused = false;
@@ -1107,6 +1112,7 @@ impl DesktopState {
                 let query = self.search_input.text.clone();
                 self.trigger_lsp_query("workspace_symbol", query);
             }
+            "lsp.rename" => self.open_rename(tx),
             "lsp.completion" | "lsp.signature" | "lsp.format" => {
                 self.blur_text_inputs(tx);
                 self.show_tab(DrawerTab::Files);
@@ -1337,37 +1343,28 @@ impl DesktopState {
     }
 
     fn sync_active_tab_to_lsp(&mut self, action: &str) {
-        if !self.can_edit() {
-            return;
-        }
-        if self.mode != AppMode::FullWorkspace || !self.snapshot.connected {
-            return;
-        }
-        let Some(client) = &self.client else {
+        self.sync_tab_to_lsp(self.active_tab, action);
+    }
+
+    fn sync_tab_to_lsp(&mut self, index: usize, action: &str) {
+        let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        if !self.can_edit_path(&tab.path)
+            || self.mode != AppMode::FullWorkspace
+            || !self.snapshot.connected
+        {
             return;
-        };
+        }
+        let Some(client) = &self.client else { return };
         let Some(lang) = Self::lsp_language_for_path(&tab.path) else {
             return;
         };
-        if action != "open" && !self.lsp_synced_tabs.contains(&tab.path) {
-            self.lsp_doc_version += 1;
-            self.lsp_synced_tabs.insert(tab.path.clone());
-            client.request_lsp_doc_sync(LspDocSyncReq {
-                workspace_root: self.workspace_root_str(),
-                language: lang.to_string(),
-                file_path: tab.path.to_string_lossy().into_owned(),
-                action: "open".to_string(),
-                version: self.lsp_doc_version,
-                text: tab.doc.export_string(),
-            });
-            return;
-        }
-        if action == "open" {
-            self.lsp_synced_tabs.insert(tab.path.clone());
-        }
+        let action = if self.lsp_synced_tabs.insert(tab.path.clone()) {
+            "open"
+        } else {
+            action
+        };
         self.lsp_doc_version += 1;
         client.request_lsp_doc_sync(LspDocSyncReq {
             workspace_root: self.workspace_root_str(),
@@ -7301,6 +7298,7 @@ fn key_to_chord(ev: &KeyEvent) -> Option<KeyChord> {
         Key::End => KeyCode::End,
         Key::PageUp => KeyCode::PageUp,
         Key::PageDown => KeyCode::PageDown,
+        Key::Function(2) => KeyCode::F2,
         Key::Function(12) => KeyCode::F12,
         _ => return None,
     };
@@ -7310,6 +7308,9 @@ fn key_to_chord(ev: &KeyEvent) -> Option<KeyChord> {
 fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.files.pending.is_some() {
         return files::key(s, ev, tx);
+    }
+    if matches!(s.dialog, Some(conversation::Dialog::Rename)) {
+        return rename::key(s, ev, tx);
     }
     if matches!(s.dialog, Some(conversation::Dialog::Hosts)) {
         return s.host_key(ev, tx);
@@ -7767,6 +7768,13 @@ fn poll_connection(s: &mut DesktopState, mut focus: Option<&mut Tx>) -> bool {
         let events = client.drain_events();
         if let Some(latest) = latest {
             if !latest.connected {
+                if matches!(s.dialog, Some(conversation::Dialog::Rename)) {
+                    s.rename = rename::Rename::default();
+                    s.dialog = None;
+                    s.status_notice = s
+                        .tr("连接已断开，重命名已取消", "Disconnected. Rename canceled.")
+                        .into();
+                }
                 s.access.reset();
                 if s.agent_running {
                     s.agent_running = false;

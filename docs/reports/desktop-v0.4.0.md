@@ -13,6 +13,7 @@
 | 代码补全 | 输入 `.` 或 `::`，也可以按 Ctrl+Space。用上下键选择，按 Tab 或回车接受，也可以直接点候选。按 Esc 取消。 |
 | 参数提示 | 输入 `(` 或 `,`，也可以按 Ctrl+Shift+Space。提示框显示函数签名、当前参数和说明。 |
 | 格式化当前文件 | 按 Cmd/Ctrl+Shift+I，或在命令面板选择“格式化当前文件”。支持一次撤销全部格式调整，确认后手动保存。 |
+| 跨文件重命名 | 把单个光标放在名称上，按 F2 或选择“重命名符号”。输入新名称后按回车预览，检查文件、行号和列号，点“应用修改”。按 Esc 可取消。 |
 | 系统占用了快捷键 | 在命令面板搜索“代码补全”或“显示参数提示”。 |
 
 当前只对可写、单光标、没有选区且不超过 2 MiB 的代码文件提供补全。每次最多列出 100 条前缀匹配的候选。仅替换当前行的一段文本，跳过代码片段、跨行替换和需要额外修改其他位置的候选。补全可一步撤销，不自动保存。
@@ -33,6 +34,15 @@
 - 本机 Rust 项目中，用格式化命令把 `fn main(){` 改成 `fn main() {`。在 Ubuntu 的 Go 项目中，用快捷键整理 `size.go` 里一个函数的多处空格，与 `gofmt` 的输出一致。两端都能一步撤销。另用 SSH 读回远端文件，与格式化前逐字节比较，磁盘未被改写。
 - 如果语言服务器返回其他文件的路径、越界或重叠区间，或把表情的 UTF-16 代理对拆开，整批格式化都会取消。撤销和重做后，工作台会把新内容同步给语言服务器。
 
+### 2026-12-21 跨文件重命名
+
+- [本机 Rust 联调](../../crates/harnix-desktop/src/ui/tests_v3/navigation.rs)从 `main.rs` 的 `nav::twice(21)` 发起重命名，预览后取消，确认未打开 `lib.rs`。再次预览并应用后，定义和调用都变成 `double`。原标签仍处于选中状态。每个文件都能一次撤销，磁盘原文未变。
+- macOS 桌面端通过 SSH 连接 Ubuntu，在 390 像素宽的窗口里只打开 `main.go`，将 `Twice` 改为 `Double`。预览列出两个文件。确认后，两处调用、`math.go` 中的定义和说明注释共四处更新，分别撤销成功。操作前后从远端读取两个文件的 SHA-256，结果一致。联调使用临时项目和测试程序。
+- [Go 服务端测试](../../crates/harnixd/tests/m2_services.rs)覆盖了一个版本差异。`gopls` 0.16.1 对未打开的文件返回版本号 0。服务端仅在 Go 文件未打开时将这个值视为磁盘版本，已打开的文件仍核对文档版本。
+- [桌面回归测试](../../crates/harnix-desktop/src/ui/rename/tests.rs)覆盖了保留未保存草稿、取消后收到旧响应、子目录失去写权限、文件冲突、范围越界和重叠。预览后文件内容或修改位置变化时整批取消。
+
+目前只支持把原名称直接替换为新名称。需要同时移动文件、改写其他代码或修改工作区外文件时，整批取消。单文件上限 2 MiB，整批预览上限 8 MiB，最多 10000 处。应用只改编辑器中的文本，检查后可用“全部保存”写回磁盘。
+
 ### Rust 索引和跳转计时
 
 旧测试把第一次找到定义当成预热结束。一次追踪中，第 9 次查询已经返回目标，第 33 次查询后才收到 `quiescent=true`。两次偶发失败没有保留当时的原始响应，无法断定都由索引未完成引起。
@@ -47,6 +57,7 @@
 cargo test -p harnix-desktop --lib tests_v3::navigation -- --nocapture
 cargo test -p harnix-desktop --lib lsp_
 cargo test -p harnix-desktop --lib formatting_rejects
+cargo test -p harnix-desktop --lib rename::tests
 cargo test -p harnix-editor --test editor_invariants
 cargo test -p harnixd --test m25_dogfood dogfood_real_rust -- --nocapture
 cargo test -p harnixd --test m2_services lsp_ -- --nocapture
@@ -57,10 +68,10 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 ### 整仓验证
 
-2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features` 和 `git diff --check` 均通过。Cargo 汇总 175 个通过、0 个失败，包含 79 个桌面端单元测试。启动测量脚本的两项 Python 测试也通过。
+2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features` 和 `git diff --check` 均通过。Cargo 汇总 178 个通过、0 个失败，包含 82 个桌面端单元测试。启动测量脚本的两项 Python 测试也通过。
 
 macOS 没有安装 Go，整仓统计里包含一个提前返回的 Go 用例。该用例已用 Ubuntu 上的 Go 和 `gopls` 单独跑通。另从 macOS 桌面端通过 SSH 完成了上述远端操作。复测结束后已关闭临时服务，清理两端的临时项目和测试工具。
 
 ### 还要验证
 
-接下来在实际项目中验证 Rust 和 Go 的跨文件重命名、诊断与快速修复，再测 TypeScript、JavaScript 和 Python。第 10 到 12 项按发布计划依次推进。
+接下来在实际项目中验证 Rust 和 Go 的诊断与快速修复，再测 TypeScript、JavaScript 和 Python。第 10 到 12 项按发布计划依次推进。

@@ -45,11 +45,16 @@ impl Assist {
     }
 
     pub(super) fn begin(&mut self, tab: &TabDoc, automatic: bool) -> Option<u64> {
-        self.close();
+        let ticket = self.next_ticket();
         self.anchor = Some(Anchor::capture(tab)?);
         self.automatic = automatic;
+        Some(ticket)
+    }
+
+    pub(super) fn next_ticket(&mut self) -> u64 {
+        self.close();
         self.ticket = self.ticket.wrapping_add(1);
-        Some(self.ticket)
+        self.ticket
     }
 
     fn current(&self, s: &DesktopState) -> bool {
@@ -155,6 +160,10 @@ impl DesktopState {
         ticket: u64,
         result: Result<Box<LspQueryResp>, String>,
     ) {
+        if self.rename.pending == Some(ticket) {
+            self.receive_rename(result);
+            return;
+        }
         if ticket != self.assist.ticket || !self.assist.current(self) {
             return;
         }

@@ -619,6 +619,7 @@ pub(super) fn inline(source: &str, p: &Palette) -> El {
 }
 
 pub(super) enum Dialog {
+    Rename,
     Hosts,
     Help,
     Rewind {
@@ -659,6 +660,7 @@ pub(super) fn shortcuts(s: &DesktopState, p: &Palette) -> El {
         ("@", s.tr("引用工作区文件", "Mention a workspace file")),
         ("⌘S", s.tr("保存当前文件", "Save file")),
         ("⌘F", s.tr("查找与替换", "Find and replace")),
+        ("F2", t(s.locale, TextKey::LspRenameCmd)),
         ("⌥↓", s.tr("多光标向下扩展", "Add cursor below")),
         ("⌘W", s.tr("关闭当前标签", "Close tab")),
         ("/compact", s.tr("压缩历史对话", "Compact conversation")),
@@ -688,6 +690,7 @@ pub(super) fn shortcuts(s: &DesktopState, p: &Palette) -> El {
 impl Dialog {
     pub(super) fn view(&self, s: &DesktopState, p: &Palette) -> El {
         let title = match self {
+            Self::Rename => return rename::view(s, p),
             Self::Hosts => return hosts::view(s, p),
             Self::Help => s.tr("快捷键与斜杠命令", "Shortcuts and slash commands"),
             Self::Rewind { .. } => s.tr("回退与分叉", "Rewind and fork"),
@@ -731,7 +734,7 @@ impl Dialog {
             && !s.snapshot.sftp_only
             && !s.agent_running;
         match self {
-            Self::Hosts => unreachable!(),
+            Self::Hosts | Self::Rename => unreachable!(),
             Self::Help => body = body.child(shortcuts(s, p)),
             Self::Rewind { index, snapshot } => {
                 let index = *index;

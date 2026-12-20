@@ -188,9 +188,18 @@ pub(super) fn overlay(s: &DesktopState, p: &Palette) -> El {
     )
 }
 fn dialog(p: &Palette, body: El) -> El {
+    modal(p, "file-dialog", body, cancel)
+}
+
+pub(super) fn modal(
+    p: &Palette,
+    key: &'static str,
+    body: El,
+    close: fn(&mut DesktopState, &mut Tx),
+) -> El {
     col()
-        .key("file-dialog")
-        .modal_tx(false, cancel)
+        .key(key)
+        .modal_tx(false, close)
         .absolute(0., 0.)
         .w_full()
         .h_full()
@@ -208,7 +217,7 @@ fn dialog(p: &Palette, body: El) -> El {
                 .child(body),
         )
 }
-fn button(p: &Palette, key: &str, name: &str) -> El {
+pub(super) fn button(p: &Palette, key: &str, name: &str) -> El {
     el().key(key.to_string())
         .label(name.to_string())
         .h(30.)

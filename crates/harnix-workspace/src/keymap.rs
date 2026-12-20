@@ -27,6 +27,7 @@ pub enum KeyCode {
     End,
     PageUp,
     PageDown,
+    F2,
     F12,
 }
 
@@ -134,6 +135,10 @@ impl Keymap {
         map.insert(
             KeyChord::new(true, true, false, KeyCode::Char('o')),
             "search.workspace_symbol",
+        );
+        map.insert(
+            KeyChord::new(false, false, false, KeyCode::F2),
+            "lsp.rename",
         );
         map.insert(
             KeyChord::new(false, false, false, KeyCode::F12),

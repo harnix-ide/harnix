@@ -148,6 +148,12 @@ impl CommandRegistry {
                 source_module: "core",
             },
             CommandSpec {
+                id: "lsp.rename",
+                title_key: TextKey::LspRenameCmd,
+                shortcut_hint: "F2",
+                source_module: "core",
+            },
+            CommandSpec {
                 id: "lsp.format",
                 title_key: TextKey::LspFormatCmd,
                 shortcut_hint: "Cmd/Ctrl+Shift+I",

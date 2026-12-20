@@ -176,6 +176,62 @@ async fn rust_navigation_live_f12_and_references() {
     rt.state.execute_command("editor.undo", None);
     assert_eq!(rt.state.active_tab_ref().unwrap().doc.export_string(), text);
     assert_eq!(std::fs::read_to_string(&main).unwrap(), text);
+    let lib_idx = rt
+        .state
+        .tabs
+        .iter()
+        .position(|t| t.path == library)
+        .unwrap();
+    rt.state.remove_tab(lib_idx);
+    rt.state.move_to_location(pos, None);
+    for cancel in [true, false] {
+        rt.key(KeyEvent {
+            key: Key::Function(2),
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+        bounds(&rt, "rename-input");
+        rt.key(KeyEvent {
+            key: Key::Text("double".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+        click(&mut rt, "rename-preview");
+        wait_for(&mut rt, |s| s.rename.pending.is_none()).await;
+        assert!(
+            rt.state.rename.error.is_empty(),
+            "{}",
+            rt.state.rename.error
+        );
+        let [_, top, _, height] = bounds(&rt, "rename-changes");
+        let [_, last, _, row_height] = bounds(&rt, "rename-file-1");
+        assert!(bounds(&rt, "rename-file-0")[1] >= top);
+        assert!(
+            last + row_height <= top + height && top + height <= bounds(&rt, "rename-apply")[1]
+        );
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(rt.state.tabs[0].doc.export_string(), text);
+        if cancel {
+            click(&mut rt, "rename-cancel");
+            assert!(rt.state.dialog.is_none());
+            assert_eq!(rt.state.tabs.len(), 1);
+        }
+    }
+    click(&mut rt, "rename-apply");
+    wait_for(&mut rt, |s| s.rename.pending.is_none()).await;
+    assert!(rt.state.dialog.is_none(), "{}", rt.state.rename.error);
+    assert_eq!(rt.state.active_tab_ref().unwrap().path, main);
+    assert_eq!(rt.state.tabs.len(), 2);
+    for idx in 0..2 {
+        rt.state.active_tab = idx;
+        let tab = &rt.state.tabs[idx];
+        let original = fs::read_to_string(&tab.path).unwrap();
+        assert!(original.contains("twice"));
+        assert_eq!(tab.doc.export_string(), original.replace("twice", "double"));
+        assert!(tab.doc.is_dirty());
+        rt.state.execute_command("editor.undo", None);
+        assert_eq!(rt.state.tabs[idx].doc.export_string(), original);
+    }
     drop(rt);
     let _ = end_tx.send(());
     server.await.unwrap().unwrap();
