@@ -99,6 +99,23 @@ class EvalHarnixTests(unittest.TestCase):
             "scope_violation",
         )
 
+    def test_build_harnixd_agent_run_command(self):
+        cmd = eval_harnix.build_harnix_agent_run_cmd(
+            eval_bin=Path("target/debug/harnixd"),
+            workspace_dir=Path("/tmp/ws"),
+            runtime_dir=Path("/tmp/rt"),
+            prompt="fix it",
+            provider="deepseek",
+            model="deepseek-chat",
+            base_url="http://127.0.0.1:9000/v1",
+            egress="local_only",
+            out_json=Path("/tmp/out.json"),
+        )
+        self.assertIn("--agent-run", cmd)
+        self.assertIn("--runtime-dir", cmd)
+        self.assertIn("--workspace", cmd)
+        self.assertEqual(cmd[cmd.index("--egress") + 1], "local_only")
+
 
 if __name__ == "__main__":
     unittest.main()

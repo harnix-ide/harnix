@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-21。基线提交：`0884db9`（已保留并提交上一轮的按需磁盘 LSP 检查、诊断修复草稿、离线 Cargo 只读缓存、取消跳过未执行工具与对照题脚本）。
+更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`（本批补齐第二批 Agent 实质性能力并完成实测）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。没有真实模型实测数据时，绝不宣称已达到其他 Agent 的水平。
 
@@ -77,9 +77,21 @@ python3 experiments/agent-self-development/eval_harnix.py \
 
 **本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均通过；整仓测试 **195 通过、0 失败、0 忽略**（含 `harnix-agent` 28 项、`harnix-desktop` 87 项，真实 macOS Seatbelt 与 `rust-analyzer` 均实际运行）；`experiments/agent-self-development` **5 项 Python 单测通过**。未调用真实云端模型，不声称已完成真实模型验收。
 
-### 第二批（待真实模型验收后按失败原因推进）
+### 第二批（已完成并实测）
 
-1. 用真实模型跑完 `type`、`utf16`、`crlf` 并补跨文件重构、长会话中断恢复和 SSH 远端任务三类新题。
-2. 补齐 `harnixd` 无头评测子命令，让 `eval_harnix.py --runner harnix` 可直接通过真实 `harnixd` + 真实沙箱 + 真实 LSP 批量跑分。
-3. 根据真实模型失败样本继续优化工具提示词、跨文件批量补丁预览、按 hunk 接受/拒绝和多文件冲突恢复。
+1. **顾问模式同文件补丁叠放、按 hunk 勾选和一键撤销**：
+   - 顾问模式下同一任务对同一文件连续编辑时，合并进同一个待审补丁（保留最初 `base_sha256`；抵消回磁盘原文时消耗旧令牌并标记 `reverted`；其余合并因 `new_sha256` 变更让旧 HMAC 令牌自然失效，并签发新令牌）。`fs_read` 对已有待审补丁的文件返回 `[待审预览 ...]` 视图。
+   - `AgentPatchDecisionReq` 新增 proto3 字段 `accepted_hunks`（空数组仍表示整份应用）；`apply_selected_hunks` 保留 CRLF 与无尾换行；部分应用标记为 `partially_applied` 并写入审计。
+   - 桌面审阅面板在多 hunk 时于 `@@` 标题提供勾选框（`hunk-{id}-{idx}`），并新增“撤销最近改动”（`review-undo-last-btn`）打开最近快照回滚确认框。
+2. **项目级代码理解**：新增只读工具 `project_context`（识别 Cargo 工作区成员、入口、内部/反向依赖、`tests/*.rs` 和推荐离线测试命令，并探测 `go.mod` / `package.json` / `pyproject.toml`）；`lsp_navigate` 扩展支持 `implementation`、`incoming_calls` 和 `outgoing_calls`（服务端已通过真实 `rust-analyzer` 实测）。
+3. **Token 预算校准与无损去重**：新增 `estimate_message_tokens` / `estimate_messages_tokens`，压缩前取上次服务端真实 `input_tokens` 与本地估算的较大值（压缩后重置）；`build_active_context_messages` 折叠被后续写入或覆盖范围读取取代的大体积旧 `fs_read` 输出（不改写持久化 `all_messages`）。
+4. **无头评测入口与回放冒烟**：`harnixd` 新增 `--agent-run` CLI 模式（接真实 `LspManager`、`AgentManager` 与 OS 沙箱，遵守 D60 `egress_mode`，仅从环境变量读密钥并输出 `TaskProvenance` JSON）。`eval_harnix.py` 默认调用 `target/debug/harnixd`，并新增 `--runner harnix-replay`（严格标为 `script_replay`，不代表真实模型）。
+
+**本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1）**：`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **199 通过、0 失败、0 忽略**（含 `harnix-agent` 30 项、`harnix-desktop` 88 项；`lsp_implementation_and_call_hierarchy_and_headless_run` 单独 `--nocapture` 确认真实 `rust-analyzer` 执行通过且无跳过）。`experiments/agent-self-development` **6 项 Python 单测通过**；`eval_harnix.py --runner harnix-replay --cases type utf16 crlf` 端到端冒烟 **3/3 通过**（9 次工具调用 0 失败，耗时 10170 ms，严格标为 `script_replay`）。本批修复了 2 个实测暴露的问题：`tool_propose_patch` 叠放时提前按 `(task_id, patch_id)` 占消费位导致新令牌被拦，以及 `harnix-replay` 的 `crlf` 回放替换串不唯一。未调用真实云端模型，不声称已完成真实模型验收。
+
+### 后续推进（按用户优先级）
+
+1. **本地模型支持按用户要求向后放，当前不做**；优先推进不依赖本机推理服务的实质性 Agent 能力与云端真实模型验收。
+2. 在用户配置云端密钥并显式授权 `--allow-external` 后，用 `eval_harnix.py --runner harnix` 跑完 `type`、`utf16`、`crlf` 并补跨文件重构、长会话中断恢复和 SSH 远端任务三类新题。
+3. 根据真实模型失败样本继续优化工具提示词、跨文件批量补丁预览和多文件冲突恢复。
 4. 在桌面端完成 Go 诊断与 Agent 修复、Rust/Go 原生快速修复以及 TS/JS/Python 代码智能验收。

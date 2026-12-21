@@ -32,8 +32,9 @@ cargo build -p harnix-desktop -p harnixd
 | 在一条命令运行时点停止 | 测试用可暂停的沙箱替身控制时序。停止后同一批的下一次编辑未执行，文件保持原样，没有创建快照。重新打开会话仍能查看工具结果。 |
 
 | 第一批自主能力增强（2026-12-21） | 已验证沙箱命令超时终止、取消信号 `kill` 中断、实时输出回调与 24 KiB 头尾截断；`task_plan` 计划持久化与 `plan_updated`；重复失败第 2 次提示、第 3 次 `loop_guard_triggered` 熔断；`ContextTooLong` 紧急压缩自动重试；`fs_find`、`fs_search` 的 `files_only`/`context_lines`、`fs_edit` 批量原子 `edits` 与候选行提示、LCS 多 hunk diff；遗留 `running` 会话修正为 `interrupted`；桌面端 390px/1280px 渲染计划卡片、实时输出、实时 Token 与回退模型。细节见 [Agent 能力差距清单与路线图](agent-capability-roadmap.md)。 |
+| 第二批核心能力与无头回放（2026-12-21） | 已验证顾问模式同文件补丁叠放与 `reverted`、`fs_read` 待审预览、按 hunk 勾选并部分应用（保留 CRLF 与无尾换行）、审阅面板一键撤销最近改动；`project_context` 项目结构工具与 `lsp_navigate` 的 `implementation` / `incoming_calls` / `outgoing_calls`（真实 `rust-analyzer` 实测通过）；Token 真实用量校准与过期大体积 `fs_read` 无损折叠；`harnixd --agent-run` 无头入口与 `eval_harnix.py --runner harnix-replay --cases type utf16 crlf` 三题端到端冒烟 **3/3 通过**（9 次工具调用 0 失败，耗时 10170 ms，严格标为 `script_replay`）。 |
 
-修复联调用的独立副本没有引入外部测试依赖，因此只有 5 项单元测试。另一次离线复测使用原工作区依赖，才包含第 6 项。2026-12-21 只读检查本机环境：Harnix 配了 DeepSeek 但无凭据文件或环境变量，本地无推理服务运行，Codex CLI（0.178.0）未获显式外发授权未发起请求。因此以上均明确属于模拟接口/工具回放或单元测试，尚未完成真实模型验收，也未验证远端 Go 项目中的 Agent 修复或语言服务的原生快速修复。
+修复联调用的独立副本没有引入外部测试依赖，因此只有 5 项单元测试。另一次离线复测使用原工作区依赖，才包含第 6 项。2026-12-21 只读检查本机环境：Harnix 配了 DeepSeek 但无凭据文件或环境变量，本地无推理服务运行，Codex CLI（0.178.0）未获显式外发授权未发起请求。按用户最新指示，**本地模型支持向后放、当前不做**，继续优先 Agent 实质性功能。因此以上均明确属于模拟接口/工具回放或单元测试，尚未完成真实模型验收，也未验证远端 Go 项目中的 Agent 修复或语言服务的原生快速修复。
 
 ## 复测
 
@@ -42,7 +43,9 @@ cargo test -p harnix-desktop --lib diagnostic -- --nocapture
 cargo test -p harnixd --test m4b2b_tools_context -- --nocapture
 cargo test -p harnix-agent --lib agent_runs_harnix_core_offline -- --nocapture
 cargo test -p harnixd --test m4b1_daily_driver -- --nocapture
+cargo build -p harnixd --bin harnixd
 python3 -B -m unittest discover -s experiments/agent-self-development -v
+python3 experiments/agent-self-development/eval_harnix.py --runner harnix-replay --cases type utf16 crlf
 python3 experiments/agent-self-development/eval_harnix.py --runner check-env
 ```
 

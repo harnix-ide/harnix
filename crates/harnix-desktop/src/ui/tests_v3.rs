@@ -764,3 +764,53 @@ fn live_plan_output_usage_fallback_and_interrupted_notice_render() {
     assert!(rect(&rt, "agent-plan-card").is_some());
     assert!(!rt.state.agent_running);
 }
+
+#[test]
+fn review_panel_supports_per_hunk_toggle_and_undo_last_change() {
+    use harnix_protocol::{AgentPendingPatch, AgentShadowSnapshot, AgentStatusResp};
+    let mut s = state();
+    s.show_tab(DrawerTab::Review);
+    s.agent_active_task_id = "t-hunk".into();
+    s.agent_status = Some(AgentStatusResp {
+        pending_patches: vec![AgentPendingPatch {
+            patch_id: "p-multi".into(),
+            task_id: "t-hunk".into(),
+            rel_path: "src/lib.rs".into(),
+            summary: "two hunks".into(),
+            unified_diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,3 +2,3 @@\n a\n-old1\n+new1\n@@ -40,3 +40,3 @@\n z\n-old2\n+new2\n".into(),
+            approval_token: "1:tok".into(),
+            status: "pending".into(),
+            ..Default::default()
+        }],
+        snapshots: vec![AgentShadowSnapshot {
+            id: "snap-0007".into(),
+            label: "auto-exec".into(),
+            created_ms: 123,
+            git_commit: "abc123".into(),
+        }],
+        ..Default::default()
+    });
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "hunk-p-multi-0").is_some());
+    assert!(rect(&rt, "hunk-p-multi-1").is_some());
+    assert!(rect(&rt, "review-undo-last-btn").is_some());
+
+    // 取消勾选第一个 hunk，仅保留 hunk 1
+    click(&mut rt, "hunk-p-multi-0");
+    assert!(
+        rt.state
+            .unchecked_hunks
+            .get("p-multi")
+            .is_some_and(|set| set.contains(&0))
+    );
+    let patch = &rt.state.agent_status.as_ref().unwrap().pending_patches[0];
+    assert_eq!(
+        review::selected_hunk_indices_for_test(&rt.state, patch),
+        vec![1]
+    );
+
+    // 点击“撤销最近改动”应弹出 Rollback 确认框
+    click(&mut rt, "review-undo-last-btn");
+    assert!(rect(&rt, "restore-snapshot").is_some());
+}

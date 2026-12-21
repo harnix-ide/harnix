@@ -671,3 +671,169 @@ async fn cancel_during_command_skips_queued_edit() {
     assert!(result.tool_records[1].is_error && result.tool_records[1].output.contains("未执行"));
     assert!(result.snapshot_ids.is_empty());
 }
+
+#[tokio::test]
+async fn lsp_implementation_and_call_hierarchy_and_headless_run() {
+    use harnix_agent::DataEgressMode;
+    use harnixd::agent::{HeadlessAgentRunOptions, run_headless_agent_task};
+    use serde_json::json;
+
+    let root = unique_test_dir("call-hier");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("proj");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    )
+    .unwrap();
+    let code = r#"pub trait Greeter {
+    fn greet(&self) -> &'static str;
+}
+
+pub struct Bot;
+
+impl Greeter for Bot {
+    fn greet(&self) -> &'static str {
+        helper()
+    }
+}
+
+fn helper() -> &'static str {
+    "hi"
+}
+
+pub fn entry(b: &Bot) -> &'static str {
+    b.greet()
+}
+"#;
+    fs::write(ws.join("src/lib.rs"), code).unwrap();
+
+    // 1. D60 local_only 阻断外部 URL 的无头运行验证 + 本机模拟回环写 JSON
+    let (url, _reqs) = spawn_mock_llm_capture(vec![(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".into(),
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"headless ok"},"finish_reason":"stop"}]})
+        ),
+    )])
+    .await;
+    let out_json = root.join("prov.json");
+    let prov = run_headless_agent_task(HeadlessAgentRunOptions {
+        workspace_root: ws.clone(),
+        runtime_dir: root.join("rt"),
+        prompt: "smoke".into(),
+        provider: "custom".into(),
+        model: "mock".into(),
+        base_url: Some(url),
+        api_key_env: None,
+        egress_mode: DataEgressMode::LocalOnly,
+        mode: harnix_agent::ExecutionMode::Execute,
+        role: "implementer".into(),
+        max_steps: Some(2),
+        out_path: Some(out_json.clone()),
+    })
+    .await
+    .expect("headless run");
+    assert_eq!(prov.status, "completed");
+    assert!(out_json.is_file());
+
+    let blocked = run_headless_agent_task(HeadlessAgentRunOptions {
+        workspace_root: ws.clone(),
+        runtime_dir: root.join("rt2"),
+        prompt: "smoke".into(),
+        provider: "deepseek".into(),
+        model: "deepseek-chat".into(),
+        base_url: Some("https://api.deepseek.com/v1".into()),
+        api_key_env: None,
+        egress_mode: DataEgressMode::LocalOnly,
+        mode: harnix_agent::ExecutionMode::Execute,
+        role: "implementer".into(),
+        max_steps: Some(1),
+        out_path: None,
+    })
+    .await
+    .expect("returns provenance with error");
+    assert_eq!(blocked.status, "failed");
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("local_only")
+    );
+
+    // 2. 真实 rust-analyzer 测试 implementation / incoming_calls / outgoing_calls
+    if !Command::new(harnixd::lsp::default_rust_analyzer_path())
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        println!("缺少 rust-analyzer，跳过调用链与实现查询测试");
+        return;
+    }
+    let greet_decl_line = 2usize; // fn greet(&self)
+    let greet_decl_col = 8usize;
+    let greet_impl_line = 8usize;
+    let greet_impl_col = 8usize;
+    let helper_line = 13usize;
+    let helper_col = 4usize;
+
+    let (url_lsp, _) = spawn_mock_llm_capture(vec![
+        tool_step(
+            "imp",
+            "lsp_navigate",
+            json!({"kind":"implementation","path":"src/lib.rs","line":greet_decl_line,"column":greet_decl_col}),
+        ),
+        tool_step(
+            "in",
+            "lsp_navigate",
+            json!({"kind":"incoming_calls","path":"src/lib.rs","line":helper_line,"column":helper_col}),
+        ),
+        tool_step(
+            "out",
+            "lsp_navigate",
+            json!({"kind":"outgoing_calls","path":"src/lib.rs","line":greet_impl_line,"column":greet_impl_col}),
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".into(),
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})
+            ),
+        ),
+    ])
+    .await;
+    let lsp_prov = run_headless_agent_task(HeadlessAgentRunOptions {
+        workspace_root: ws,
+        runtime_dir: root.join("rt-lsp"),
+        prompt: "inspect call hierarchy".into(),
+        provider: "custom".into(),
+        model: "mock".into(),
+        base_url: Some(url_lsp),
+        api_key_env: None,
+        egress_mode: DataEgressMode::LocalOnly,
+        mode: harnix_agent::ExecutionMode::Execute,
+        role: "implementer".into(),
+        max_steps: Some(5),
+        out_path: None,
+    })
+    .await
+    .expect("lsp call hierarchy");
+    assert_eq!(lsp_prov.tool_records.len(), 3);
+    assert!(
+        lsp_prov.tool_records[0].output.contains("src/lib.rs:8:"),
+        "implementation={}",
+        lsp_prov.tool_records[0].output
+    );
+    assert!(
+        lsp_prov.tool_records[1].output.contains("greet"),
+        "incoming_calls={}",
+        lsp_prov.tool_records[1].output
+    );
+    assert!(
+        lsp_prov.tool_records[2].output.contains("helper"),
+        "outgoing_calls={}",
+        lsp_prov.tool_records[2].output
+    );
+}

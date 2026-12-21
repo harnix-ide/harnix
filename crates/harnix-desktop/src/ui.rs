@@ -341,6 +341,7 @@ pub struct DesktopState {
     terminal_max: bool,
     session_patch_ids: HashSet<String>,
     unchecked_patches: HashSet<String>,
+    unchecked_hunks: HashMap<String, HashSet<usize>>,
     collapsed_patches: HashSet<String>,
     diff_wrap: bool,
     diff_split: bool,
@@ -549,6 +550,7 @@ impl DesktopState {
             terminal_max: false,
             session_patch_ids: HashSet::new(),
             unchecked_patches: HashSet::new(),
+            unchecked_hunks: HashMap::new(),
             collapsed_patches: HashSet::new(),
             diff_wrap: true,
             diff_split: true,
@@ -1651,6 +1653,7 @@ impl DesktopState {
         self.agent_active_session_id.clear();
         self.agent_active_task_id.clear();
         self.session_patch_ids.clear();
+        self.unchecked_hunks.clear();
         self.context_tokens = 0;
         self.expanded_steps.clear();
         self.overlay_open = false;
@@ -2002,6 +2005,7 @@ impl DesktopState {
         self.agent_active_session_id = val["session_id"].as_str().unwrap_or_default().to_string();
         self.agent_active_task_id.clear();
         self.expanded_steps.clear();
+        self.unchecked_hunks.clear();
         self.session_patch_ids = val["patch_ids"]
             .as_array()
             .into_iter()

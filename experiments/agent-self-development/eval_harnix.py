@@ -320,6 +320,121 @@ def run_codex_case(case: str, model: str | None = None, timeout_secs: int = 300)
         )
 
 
+def build_harnix_agent_run_cmd(
+    *,
+    eval_bin: Path,
+    workspace_dir: Path,
+    runtime_dir: Path,
+    prompt: str,
+    provider: str,
+    model: str,
+    base_url: str,
+    egress: str,
+    out_json: Path,
+    api_key_env: str = "",
+) -> list[str]:
+    """组装调用 `harnixd --agent-run` 的命令行参数。"""
+    cmd = [
+        str(eval_bin),
+        "--agent-run",
+        "--runtime-dir",
+        str(runtime_dir),
+        "--workspace",
+        str(workspace_dir),
+        "--prompt",
+        prompt,
+        "--provider",
+        provider,
+        "--model",
+        model,
+        "--base-url",
+        base_url,
+        "--egress",
+        egress,
+        "--mode",
+        "execute",
+        "--out",
+        str(out_json),
+    ]
+    if api_key_env:
+        cmd.extend(["--api-key-env", api_key_env])
+    return cmd
+
+
+def _start_replay_mock_server(case: str):
+    """为 `harnix-replay` 起一个本机回环模拟 SSE 服务（绝不代表真实模型能力）。"""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    good, bad, _ = bench.CASES[case]
+    if case == "crlf":
+        # crlf 的原串仅 "body" 在源码里出现多处，回放脚本须给出唯一上下文。
+        old_text = "let body = if chunk.ends_with('\\n') {\n                body\n            }"
+        new_text = (
+            "let body = if chunk.ends_with('\\n') {\n"
+            "                body.trim_suffix('\\r')\n"
+            "            }"
+        )
+    else:
+        old_text, new_text = bad, good
+    steps = [
+        ("r1", "fs_read", {"path": "src/lib.rs", "start_line": 1, "end_line": 200}),
+        (
+            "e1",
+            "fs_edit",
+            {"path": "src/lib.rs", "old_text": old_text, "new_text": new_text, "summary": f"replay fix {case}"},
+        ),
+        ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--offline", "--lib"]}),
+    ]
+    state = {"idx": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            idx = state["idx"]
+            state["idx"] += 1
+            if idx < len(steps):
+                cid, name, args = steps[idx]
+                payload = {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": cid,
+                                        "type": "function",
+                                        "function": {
+                                            "name": name,
+                                            "arguments": json.dumps(args, ensure_ascii=False),
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            else:
+                payload = {"choices": [{"delta": {"content": "replay done"}}]}
+            body = f"data: {json.dumps(payload, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}/v1"
+
+
 def run_harnix_case(
     *,
     case: str,
@@ -332,7 +447,7 @@ def run_harnix_case(
     eval_bin: Path,
     timeout_secs: int = 300,
 ) -> TrialMetrics:
-    """调用 Harnix 自带的无头评测可执行文件运行单道对照题。"""
+    """调用 `harnixd --agent-run` 无头入口运行单道对照题。"""
     if mode not in VALID_MODES:
         raise ValueError(f"非法模式: {mode}")
     if mode == "real_model" and not _is_loopback_url(base_url) and not allow_external:
@@ -350,27 +465,22 @@ def run_harnix_case(
 
     with tempfile.TemporaryDirectory(prefix=f"harnix-eval-{case}-") as tmp:
         project_dir = Path(tmp) / "project"
+        runtime_dir = Path(tmp) / "rt"
         prompt = bench.prepare(case, project_dir)
         out_json = Path(tmp) / "provenance.json"
-        cmd = [
-            str(eval_bin),
-            "--workspace",
-            str(project_dir),
-            "--prompt",
-            prompt,
-            "--provider",
-            provider,
-            "--model",
-            model,
-            "--base-url",
-            base_url,
-            "--egress",
-            "cloud_direct" if (allow_external and not _is_loopback_url(base_url)) else "local_only",
-            "--out",
-            str(out_json),
-        ]
-        if api_key_env:
-            cmd.extend(["--api-key-env", api_key_env])
+        egress = "cloud_direct" if (allow_external and not _is_loopback_url(base_url)) else "local_only"
+        cmd = build_harnix_agent_run_cmd(
+            eval_bin=eval_bin,
+            workspace_dir=project_dir,
+            runtime_dir=runtime_dir,
+            prompt=prompt,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            egress=egress,
+            out_json=out_json,
+            api_key_env=api_key_env,
+        )
         t0 = time.monotonic()
         status = "completed"
         err = ""
@@ -411,9 +521,9 @@ def main() -> None:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
         "--runner",
-        choices=["check-env", "codex", "harnix", "report"],
+        choices=["check-env", "codex", "harnix", "harnix-replay", "report"],
         default="check-env",
-        help="执行模式：检查可用环境 / 跑 Codex 对照 / 跑 Harnix 评测 / 汇总已有 JSON",
+        help="执行模式：检查可用环境 / 跑 Codex 对照 / 跑 Harnix 评测 / 本机回放冒烟 / 汇总已有 JSON",
     )
     cli.add_argument("--cases", nargs="+", choices=list(DEFAULT_CASES), default=list(DEFAULT_CASES))
     cli.add_argument("--mode", choices=list(VALID_MODES), default="real_model")
@@ -422,7 +532,7 @@ def main() -> None:
     cli.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
     cli.add_argument("--api-key-env", default="")
     cli.add_argument("--allow-external", action="store_true")
-    cli.add_argument("--eval-bin", type=Path, default=Path("target/debug/harnix-agent-eval"))
+    cli.add_argument("--eval-bin", type=Path, default=Path("target/debug/harnixd"))
     cli.add_argument("--input-json", type=Path, help="report 子命令输入的 JSON 文件")
     cli.add_argument("--out-json", type=Path, help="保存结构化结果 JSON 的路径")
     cli.add_argument("--timeout-secs", type=int, default=300)
@@ -468,6 +578,25 @@ def main() -> None:
             results.append(
                 run_codex_case(case, model=args.model or None, timeout_secs=args.timeout_secs)
             )
+        elif args.runner == "harnix-replay":
+            server, url = _start_replay_mock_server(case)
+            try:
+                results.append(
+                    run_harnix_case(
+                        case=case,
+                        mode="script_replay",
+                        provider="custom",
+                        model="script-replay",
+                        base_url=url,
+                        api_key_env="",
+                        allow_external=False,
+                        eval_bin=args.eval_bin,
+                        timeout_secs=args.timeout_secs,
+                    )
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
         else:
             results.append(
                 run_harnix_case(

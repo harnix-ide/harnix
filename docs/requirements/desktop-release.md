@@ -46,9 +46,9 @@
 
 ### v0.4.0 小范围测试
 
-第 9 项已在本机 Rust 项目和 SSH 远端 Go 项目中验证定义、引用、悬停、纯文本补全、参数提示、当前文件格式化和跨文件符号重命名。Rust 已打通从报错到 Agent 修复草稿、定位代码、单文件符号大纲、修改和复测的流程。第 12 项已完成长命令超时与中断、实时输出、任务计划卡片、重复失败熔断、`ContextTooLong` 紧急压缩重试、实时 Token 与回退模型显示，以及中断会话恢复提示。操作方式和测试范围见 [v0.4.0 验证记录](../reports/desktop-v0.4.0.md) 和 [Agent 专项路线图](../reports/agent-capability-roadmap.md)。
+第 9 项已在本机 Rust 项目和 SSH 远端 Go 项目中验证定义、引用、悬停、纯文本补全、参数提示、当前文件格式化和跨文件符号重命名。Rust 已打通从报错到 Agent 修复草稿、定位代码、单文件符号大纲、实现与调用层级、修改和复测的流程。第 12 项已完成长命令超时与中断、实时输出、任务计划卡片、重复失败熔断、`ContextTooLong` 紧急压缩重试、顾问模式同文件补丁叠放与按 hunk 勾选接受、审阅面板一键撤销最近改动、Token 用量校准与旧 `fs_read` 无损折叠、`harnixd --agent-run` 无头评测入口、实时 Token 与回退模型显示，以及中断会话恢复提示。操作方式和测试范围见 [v0.4.0 验证记录](../reports/desktop-v0.4.0.md) 和 [Agent 专项路线图](../reports/agent-capability-roadmap.md)。
 
-优先用 Harnix 开发 Harnix。下一步用真实模型完成 [Agent 自用任务](../reports/agent-self-development.md)，记录独立完成率、人工纠正次数、耗时和越权情况，按失败原因修复。第 9 项还要验证 Go 的诊断与 Agent 修复、Rust 和 Go 语言服务提供的快速修复，再测 TypeScript、JavaScript 和 Python。
+优先用 Harnix 开发 Harnix（按当前安排，本地模型支持向后放）。下一步在用户配置云端密钥并授权后用真实模型完成 [Agent 自用任务](../reports/agent-self-development.md)，记录独立完成率、人工纠正次数、耗时和越权情况，按失败原因修复。第 9 项还要验证 Go 的诊断与 Agent 修复、Rust 和 Go 语言服务提供的快速修复，再测 TypeScript、JavaScript 和 Python。
 
 | 顺序 | 功能 | 验收场景 |
 | --- | --- | --- |

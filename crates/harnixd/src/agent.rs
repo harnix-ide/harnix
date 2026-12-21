@@ -233,7 +233,28 @@ impl AgentLspBridge for DaemonLspBridge {
         line: u32,
         column: u32,
     ) -> BoxFuture<'a, Result<String, String>> {
-        Box::pin(self.inspect(workspace_root, rel_path, kind, line, column))
+        Box::pin(async move {
+            if matches!(kind, "incoming_calls" | "outgoing_calls") {
+                let lang = infer_language_from_path(rel_path).ok_or("文件类型没有配置语言服务")?;
+                let rows = self
+                    .disk
+                    .inspect_call_hierarchy(
+                        &workspace_root.display().to_string(),
+                        rel_path,
+                        lang,
+                        kind == "incoming_calls",
+                        line,
+                        column,
+                    )
+                    .await?;
+                if rows.is_empty() {
+                    return Ok("工作区内未找到调用关系".into());
+                }
+                return Ok(report_rows(rows));
+            }
+            self.inspect(workspace_root, rel_path, kind, line, column)
+                .await
+        })
     }
 
     fn query_symbols<'a>(
@@ -470,12 +491,13 @@ impl AgentManager {
     ) -> Result<AgentPatchDecisionResp, String> {
         let rt = self.get_or_open(&req.workspace_root).await?;
         match rt
-            .decide_patch(
+            .decide_patch_with_hunks(
                 &req.patch_id,
                 req.approved,
                 req.is_trusted_input,
                 &req.approval_token,
                 &req.dirty_files,
+                &req.accepted_hunks,
             )
             .await
         {
@@ -1449,6 +1471,91 @@ fn map_agent_config(cfg: &AgentConfig) -> AgentRuntimeConfig {
         degrade_policy: DegradePolicy::FailClosed,
         ..Default::default()
     }
+}
+
+/// 无头 Agent 运行参数（供 `harnixd --agent-run` 与评测脚本复用真实沙箱/LSP）。
+#[derive(Debug, Clone)]
+pub struct HeadlessAgentRunOptions {
+    pub workspace_root: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub prompt: String,
+    pub provider: String,
+    pub model: String,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub egress_mode: DataEgressMode,
+    pub mode: harnix_agent::ExecutionMode,
+    pub role: String,
+    pub max_steps: Option<u32>,
+    pub out_path: Option<PathBuf>,
+}
+
+/// 在无头进程中拉起真实 `LspManager` 与 `AgentManager` 执行一次完整任务并输出 `TaskProvenance`。
+pub async fn run_headless_agent_task(
+    opts: HeadlessAgentRunOptions,
+) -> Result<harnix_agent::TaskProvenance, String> {
+    let api_key_override = opts
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|var| std::env::var(var).ok())
+        .filter(|v| !v.trim().is_empty());
+
+    let lsp = Arc::new(LspManager::new());
+    let mgr = AgentManager::new(opts.runtime_dir, Arc::clone(&lsp));
+    let ws_str = opts.workspace_root.display().to_string();
+    let rt = mgr.get_or_open(&ws_str).await?;
+
+    let (session_id, task_id) = rt
+        .start_session_turn(harnix_agent::SessionTurnRequest {
+            workspace_root: opts.workspace_root.clone(),
+            session_id: None,
+            prompt: opts.prompt,
+            mode: opts.mode,
+            role: if opts.role.trim().is_empty() {
+                "implementer".to_string()
+            } else {
+                opts.role
+            },
+            active_file: None,
+            provider_override: (!opts.provider.trim().is_empty()).then_some(opts.provider),
+            model_override: (!opts.model.trim().is_empty()).then_some(opts.model),
+            base_url_override: opts.base_url.filter(|s| !s.trim().is_empty()),
+            api_key_override,
+            egress_mode_override: Some(opts.egress_mode),
+            extra_instruction_files: Vec::new(),
+            dirty_files: Vec::new(),
+            max_steps: opts.max_steps,
+            implementer_model: None,
+            enable_package_proxy: false,
+            proxy_offline_only: true,
+        })
+        .await?;
+
+    let prov = loop {
+        if let Ok(sess) = rt.load_session(&session_id)
+            && sess.status != "running"
+            && let Ok(p) = rt.load_provenance(&task_id)
+        {
+            break p;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    if let Some(out_path) = opts.out_path {
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let encoded = serde_json::to_vec_pretty(&prov)
+            .map_err(|e| format!("序列化 TaskProvenance 失败: {e}"))?;
+        std::fs::write(&out_path, encoded)
+            .map_err(|e| format!("写入评测结果 `{}` 失败: {e}", out_path.display()))?;
+    }
+
+    rt.shutdown().await;
+    lsp.shutdown_all().await;
+    Ok(prov)
 }
 
 mod provider_check;

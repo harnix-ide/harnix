@@ -50,8 +50,45 @@ fn stats(p: &Palette, add: usize, del: usize) -> El {
         .child(hint(format!("+{add}"), p.safe))
         .child(hint(format!("−{del}"), p.danger))
 }
+fn hunk_count(diff: &str) -> usize {
+    diff.lines().filter(|l| l.starts_with("@@ ")).count()
+}
+
+fn selected_hunk_indices(s: &DesktopState, patch: &Patch) -> Vec<u32> {
+    let total = hunk_count(&patch.unified_diff);
+    if total == 0 {
+        return Vec::new();
+    }
+    let Some(unchecked) = s.unchecked_hunks.get(&patch.patch_id) else {
+        return Vec::new();
+    };
+    if unchecked.is_empty() {
+        return Vec::new();
+    }
+    (0..total)
+        .filter(|idx| !unchecked.contains(idx))
+        .map(|idx| idx as u32)
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn selected_hunk_indices_for_test(s: &DesktopState, patch: &Patch) -> Vec<u32> {
+    selected_hunk_indices(s, patch)
+}
+
 fn selected(s: &DesktopState, patch: &Patch) -> bool {
-    patch.status == "pending" && !s.unchecked_patches.contains(&patch.patch_id)
+    if patch.status != "pending" || s.unchecked_patches.contains(&patch.patch_id) {
+        return false;
+    }
+    let total = hunk_count(&patch.unified_diff);
+    if total <= 1 {
+        return true;
+    }
+    let unchecked_cnt = s
+        .unchecked_hunks
+        .get(&patch.patch_id)
+        .map_or(0, |set| set.iter().filter(|&&i| i < total).count());
+    unchecked_cnt < total
 }
 
 pub(super) fn changes(s: &DesktopState, p: &Palette, patches: &[&Patch]) -> El {
@@ -176,11 +213,18 @@ fn buttons(s: &DesktopState, p: &Palette, patches: &[&Patch], dock: bool) -> El 
             if approved { "approve" } else { "reject" }
         ));
         if enabled {
-            // 点击时重新核对 ID 和令牌，避免刷新后误批新补丁。
+            // 点击时重新核对 ID、令牌和勾选的差异块，避免刷新后误批新补丁。
             let selection: Vec<_> = patches
                 .iter()
                 .filter(|x| selected(s, x))
-                .map(|x| (x.patch_id.clone(), x.approval_token.clone()))
+                .map(|x| {
+                    let hunks = if approved {
+                        selected_hunk_indices(s, x)
+                    } else {
+                        Vec::new()
+                    };
+                    (x.patch_id.clone(), x.approval_token.clone(), hunks)
+                })
                 .collect();
             button = button.on_press(move |s: &mut DesktopState| {
                 if !s.whole_workspace() || !s.snapshot.connected || s.snapshot.sftp_only {
@@ -188,7 +232,7 @@ fn buttons(s: &DesktopState, p: &Palette, patches: &[&Patch], dock: bool) -> El 
                 }
                 let Some(client) = &s.client else { return };
                 let current = session_patches(s);
-                for (id, token) in &selection {
+                for (id, token, accepted_hunks) in &selection {
                     if !current
                         .iter()
                         .any(|x| &x.patch_id == id && &x.approval_token == token && selected(s, x))
@@ -206,6 +250,7 @@ fn buttons(s: &DesktopState, p: &Palette, patches: &[&Patch], dock: bool) -> El 
                         } else {
                             Vec::new()
                         },
+                        accepted_hunks: accepted_hunks.clone(),
                     });
                 }
             });
@@ -522,7 +567,12 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
         list = list.child(card);
     }
     root = root.child(list.child(extras.key("review-extras")));
-    if !patches.is_empty() {
+    let last_snapshot_id = s
+        .agent_status
+        .as_ref()
+        .and_then(|st| st.snapshots.last())
+        .map(|snap| snap.id.clone());
+    if !patches.is_empty() || last_snapshot_id.is_some() {
         let n = patches.iter().filter(|x| selected(s, x)).count();
         let status = format!(
             "{} {n}  ·  {} {}  ·  HMAC",
@@ -530,6 +580,29 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
             s.tr("待审", "Pending"),
             patches.len()
         );
+        let mut footer_actions = row().w_full().gap(7.).center_y();
+        if !patches.is_empty() {
+            footer_actions = footer_actions.child(buttons(s, p, &patches, false));
+        }
+        if let Some(snap_id) = last_snapshot_id {
+            footer_actions = footer_actions.child(el().grow(1.)).child(
+                el().key("review-undo-last-btn")
+                    .h(30.)
+                    .px(8.)
+                    .radius(5.)
+                    .border(1., p.border_strong)
+                    .fill(p.canvas)
+                    .center()
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.dialog = Some(conversation::Dialog::Rollback(snap_id.clone()));
+                    })
+                    .child(small(
+                        s.tr("撤销最近改动", "Undo last change"),
+                        p.fg_secondary,
+                    )),
+            );
+        }
         root = root.child(line(p)).child(
             col()
                 .w_full()
@@ -544,7 +617,7 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
                         .child(glyph(&i::SHIELD_CHECK, p.fg_secondary))
                         .child(hint(status, p.fg_secondary)),
                 )
-                .child(buttons(s, p, &patches, false)),
+                .child(footer_actions),
         );
     }
     root
@@ -559,6 +632,12 @@ pub(super) fn diff(
     split: bool,
 ) -> El {
     let expanded = s.expanded_review_patches.contains(id);
+    let mut unchecked_key: Vec<usize> = s
+        .unchecked_hunks
+        .get(id)
+        .map(|set| set.iter().copied().collect())
+        .unwrap_or_default();
+    unchecked_key.sort_unstable();
     memo(
         format!("diff-{id}"),
         (
@@ -569,6 +648,7 @@ pub(super) fn diff(
             expanded,
             s.theme_kind as u8,
             s.locale as u8,
+            unchecked_key,
         ),
         || render_diff(s, p, id, path, source, split),
     )
@@ -718,6 +798,8 @@ fn render_diff(
     let mut index = 0;
     let mut folded = false;
     let mut emitted = 0;
+    let total_hunks = hunk_count(source);
+    let mut hunk_idx = 0usize;
     while index < len {
         let line = rows[index];
         if !expanded && emitted >= 64 {
@@ -725,13 +807,58 @@ fn render_diff(
             break;
         }
         if line.old.is_none() && line.new.is_none() {
-            lines = lines.child(
-                hint(line.raw, p.fg_muted).w_full().px(10.).py(6.).fill(c(p
-                    .tokens
-                    .colors
-                    .surface
-                    .fold)),
-            );
+            if total_hunks >= 2 {
+                let current_hunk = hunk_idx;
+                let patch_key = id.to_string();
+                let is_checked = s
+                    .unchecked_hunks
+                    .get(id)
+                    .is_none_or(|set| !set.contains(&current_hunk));
+                let mut cb = el()
+                    .key(format!("hunk-{id}-{current_hunk}"))
+                    .label(format!("hunk {current_hunk}"))
+                    .size(13., 13.)
+                    .radius(3.)
+                    .border(1., p.accent)
+                    .center()
+                    .on_press(move |s: &mut DesktopState| {
+                        let entry = s.unchecked_hunks.entry(patch_key.clone()).or_default();
+                        if !entry.remove(&current_hunk) {
+                            entry.insert(current_hunk);
+                        }
+                    });
+                if is_checked {
+                    cb = cb.fill(p.accent).child(glyph(&i::CHECK, p.canvas));
+                }
+                lines = lines.child(
+                    row()
+                        .w_full()
+                        .px(10.)
+                        .py(6.)
+                        .gap(6.)
+                        .center_y()
+                        .fill(c(p.tokens.colors.surface.fold))
+                        .child(cb)
+                        .child(hint(line.raw, p.fg_muted).grow(1.).truncate())
+                        .child(hint(
+                            if is_checked {
+                                s.tr("纳入批准", "Included")
+                            } else {
+                                s.tr("已跳过", "Skipped")
+                            },
+                            if is_checked { p.accent } else { p.fg_muted },
+                        )),
+                );
+            } else {
+                lines = lines.child(
+                    hint(line.raw, p.fg_muted).w_full().px(10.).py(6.).fill(c(p
+                        .tokens
+                        .colors
+                        .surface
+                        .fold)),
+                );
+            }
+            hunk_idx += 1;
             index += 1;
             continue;
         }

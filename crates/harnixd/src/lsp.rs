@@ -484,8 +484,9 @@ impl LspManager {
                     )
                     .await
             }
-            "definition" | "completion" | "signature" => {
+            "definition" | "implementation" | "completion" | "signature" => {
                 let method = match req.kind.as_str() {
+                    "implementation" => "textDocument/implementation",
                     "completion" => "textDocument/completion",
                     "signature" => "textDocument/signatureHelp",
                     _ => "textDocument/definition",

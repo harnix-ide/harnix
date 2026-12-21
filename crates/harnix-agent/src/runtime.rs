@@ -1814,7 +1814,9 @@ impl AgentRuntime {
         let mut fallback_idx = 0usize;
         let mut step_budget_warned = false;
         let mut token_budget_warned = false;
+        let mut last_prompt_tokens: u64 = 0;
         let mut consecutive_same_failure: HashMap<String, u32> = HashMap::new();
+        let context_window_tokens = prepared.provider_cfg.capabilities.context_window as u64;
         let context_char_budget =
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
         let mut local_compaction = session_opt.as_deref().and_then(|s| s.compaction.clone());
@@ -1857,13 +1859,16 @@ impl AgentRuntime {
                     session_id,
                     &prov.messages,
                     &touched_snapshot,
+                    context_window_tokens,
                     context_char_budget,
+                    last_prompt_tokens,
                     &mut local_compaction,
                     &mut active_resilient,
                 )
                 .await
                 && let Some(sess) = session_opt.as_deref_mut()
             {
+                last_prompt_tokens = 0;
                 sess.compaction = local_compaction.clone();
                 sess.updated_ms = now_unix_ms();
                 let _ = self.save_session(sess);
@@ -2120,6 +2125,9 @@ impl AgentRuntime {
                 );
             }
 
+            if resp.usage.input_tokens > 0 {
+                last_prompt_tokens = resp.usage.input_tokens;
+            }
             prov.total_input_tokens = prov
                 .total_input_tokens
                 .saturating_add(resp.usage.input_tokens);
@@ -2473,7 +2481,21 @@ impl AgentRuntime {
                     .get("end_line")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
-                match self.tool_fs_read_range(rel, start_line, end_line) {
+                let pending = self.pending_patch_content(task_id, rel).await;
+                let res = if let Some((ref pid, ref content)) = pending {
+                    let body = format_numbered_lines(
+                        rel.trim(),
+                        content,
+                        start_line,
+                        end_line,
+                        400,
+                        64 * 1024,
+                    );
+                    Ok(format!("// [待审预览 {pid}，尚未写入磁盘]\n{body}"))
+                } else {
+                    self.tool_fs_read_range(rel, start_line, end_line)
+                };
+                match res {
                     Ok(content) => ToolExecutionRecord {
                         call_id: call_id.to_string(),
                         tool_name: tool_name.to_string(),
@@ -2571,6 +2593,29 @@ impl AgentRuntime {
                         tool_name: tool_name.to_string(),
                         arguments: args.clone(),
                         output: msg,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
+            "project_context" => {
+                let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
+                match self.tool_project_context(rel) {
+                    Ok(out) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: out,
                         is_error: false,
                         sandbox_backend: None,
                         exit_code: None,
@@ -2706,9 +2751,11 @@ impl AgentRuntime {
                     .get("summary")
                     .and_then(Value::as_str)
                     .unwrap_or("局部精确编辑");
+                let pending = self.pending_patch_content(task_id, rel_path).await;
+                let base_override = pending.as_ref().map(|(_, content)| content.as_str());
                 let computed = if let Some(edits_arr) = args.get("edits").and_then(Value::as_array)
                 {
-                    self.compute_batch_edit_content(rel_path, edits_arr)
+                    self.compute_batch_edit_content(rel_path, edits_arr, base_override)
                 } else {
                     let old_text = args.get("old_text").and_then(Value::as_str).unwrap_or("");
                     let new_text = args["new_text"].as_str().expect("已校验 new_text");
@@ -2721,6 +2768,7 @@ impl AgentRuntime {
                         old_text,
                         new_text,
                         replace_all,
+                        base_override,
                     )
                 };
                 match computed {
@@ -3024,6 +3072,23 @@ impl AgentRuntime {
         }
     }
 
+    async fn pending_patch_content(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+    ) -> Option<(String, String)> {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() {
+            return None;
+        }
+        let patches = self.pending_patches.lock().await;
+        patches
+            .iter()
+            .rev()
+            .find(|p| p.task_id == task_id && p.rel_path == rel && p.status == "pending")
+            .map(|p| (p.patch_id.clone(), p.new_content.clone()))
+    }
+
     #[cfg(test)]
     fn compute_exact_edit_content(
         &self,
@@ -3031,7 +3096,7 @@ impl AgentRuntime {
         old_text: &str,
         new_text: &str,
     ) -> Result<String, String> {
-        self.compute_exact_edit_content_with_options(rel_path, old_text, new_text, false)
+        self.compute_exact_edit_content_with_options(rel_path, old_text, new_text, false, None)
     }
 
     fn compute_exact_edit_content_with_options(
@@ -3040,6 +3105,7 @@ impl AgentRuntime {
         old_text: &str,
         new_text: &str,
         replace_all: bool,
+        base_override: Option<&str>,
     ) -> Result<String, String> {
         let rel = rel_path.trim().replace('\\', "/");
         if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
@@ -3050,9 +3116,14 @@ impl AgentRuntime {
                 "fs_edit 的 old_text 不能为空（创建新文件请用 fs_propose_patch）".to_string(),
             );
         }
-        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&rel))
-            .ok_or_else(|| format!("文件不存在或越界: `{rel}`"))?;
-        let current = fs::read_to_string(&target).map_err(|e| format!("读取失败: {e}"))?;
+        let current = match base_override {
+            Some(buf) => buf.to_string(),
+            None => {
+                let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&rel))
+                    .ok_or_else(|| format!("文件不存在或越界: `{rel}`"))?;
+                fs::read_to_string(&target).map_err(|e| format!("读取失败: {e}"))?
+            }
+        };
         apply_edit_to_text(&rel, &current, old_text, new_text, replace_all)
     }
 
@@ -3060,6 +3131,7 @@ impl AgentRuntime {
         &self,
         rel_path: &str,
         edits: &[Value],
+        base_override: Option<&str>,
     ) -> Result<String, String> {
         let rel = rel_path.trim().replace('\\', "/");
         if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
@@ -3068,9 +3140,14 @@ impl AgentRuntime {
         if edits.is_empty() {
             return Err("fs_edit 的 edits 数组不能为空".to_string());
         }
-        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&rel))
-            .ok_or_else(|| format!("文件不存在或越界: `{rel}`"))?;
-        let mut current = fs::read_to_string(&target).map_err(|e| format!("读取失败: {e}"))?;
+        let mut current = match base_override {
+            Some(buf) => buf.to_string(),
+            None => {
+                let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&rel))
+                    .ok_or_else(|| format!("文件不存在或越界: `{rel}`"))?;
+                fs::read_to_string(&target).map_err(|e| format!("读取失败: {e}"))?
+            }
+        };
         for (idx, item) in edits.iter().enumerate() {
             let old_text = item
                 .get("old_text")
@@ -3527,8 +3604,19 @@ impl AgentRuntime {
             return bridge.query_diagnostics(root, rel).await;
         }
         let kind = args["kind"].as_str().ok_or("缺少查询类型")?;
-        if !matches!(kind, "definition" | "references" | "hover") {
-            return Err("只支持 definition、references 和 hover".into());
+        if !matches!(
+            kind,
+            "definition"
+                | "references"
+                | "hover"
+                | "implementation"
+                | "incoming_calls"
+                | "outgoing_calls"
+        ) {
+            return Err(
+                "只支持 definition、references、hover、implementation、incoming_calls 和 outgoing_calls"
+                    .into(),
+            );
         }
         let position = |k: &str| {
             args[k]
@@ -3866,6 +3954,171 @@ impl AgentRuntime {
         }
     }
 
+    fn tool_project_context(&self, rel_path: &str) -> Result<String, String> {
+        let root = &self.workspace_canon;
+        let filter = rel_path.trim().replace('\\', "/");
+        if filter.starts_with('/') || filter.contains("..") {
+            return Err(format!("非法相对路径: `{filter}`"));
+        }
+
+        let mut langs = Vec::new();
+        if root.join("Cargo.toml").is_file() {
+            langs.push("Rust (Cargo)");
+        }
+        if root.join("go.mod").is_file() {
+            langs.push("Go (go.mod)");
+        }
+        if root.join("package.json").is_file() || root.join("tsconfig.json").is_file() {
+            langs.push("TypeScript/JavaScript");
+        }
+        if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() {
+            langs.push("Python");
+        }
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "工作区类型：{}\n",
+            if langs.is_empty() {
+                "未知".to_string()
+            } else {
+                langs.join(", ")
+            }
+        ));
+
+        let root_cargo = root.join("Cargo.toml");
+        if !root_cargo.is_file() {
+            return Ok(out.trim_end().to_string());
+        }
+        let manifest_text = fs::read_to_string(&root_cargo).unwrap_or_default();
+        let member_dirs = parse_cargo_workspace_members(root, &manifest_text);
+        if member_dirs.is_empty() {
+            if let Some(pkg) = parse_cargo_package_info(root, Path::new(".")) {
+                out.push_str(&format!("单包 crate：{}\n", pkg.name));
+                if !pkg.tests.is_empty() {
+                    out.push_str(&format!("集成测试：{}\n", pkg.tests.join(", ")));
+                }
+                out.push_str(&format!(
+                    "建议命令：cargo test --offline -p {} --lib\n",
+                    pkg.name
+                ));
+            }
+            return Ok(out.trim_end().to_string());
+        }
+
+        let mut crates = Vec::new();
+        for dir in member_dirs {
+            let rel = dir
+                .strip_prefix(root)
+                .unwrap_or(&dir)
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            if let Some(info) = parse_cargo_package_info(&dir, Path::new(&rel)) {
+                crates.push(info);
+            }
+        }
+        let known_names: HashSet<String> = crates.iter().map(|c| c.name.clone()).collect();
+        let mut rev_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for c in &crates {
+            for dep in &c.local_deps {
+                if known_names.contains(dep) {
+                    rev_deps
+                        .entry(dep.clone())
+                        .or_default()
+                        .push(c.name.clone());
+                }
+            }
+        }
+
+        if filter.is_empty() || filter == "." {
+            out.push_str(&format!("Cargo 工作区成员（{} 个）：\n", crates.len()));
+            for c in &crates {
+                let deps: Vec<&str> = c
+                    .local_deps
+                    .iter()
+                    .filter(|d| known_names.contains(*d))
+                    .map(String::as_str)
+                    .collect();
+                let deps_str = if deps.is_empty() {
+                    "无内部依赖".to_string()
+                } else {
+                    format!("依赖 [{}]", deps.join(", "))
+                };
+                let tests_str = if c.tests.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | 测试 [{}]", c.tests.join(", "))
+                };
+                out.push_str(&format!(
+                    "- {} ({}) · 入口 [{}] · {deps_str}{tests_str}\n",
+                    c.name,
+                    c.rel_dir,
+                    c.entries.join(", ")
+                ));
+            }
+            return Ok(out.trim_end().to_string());
+        }
+
+        let target_crate = crates
+            .iter()
+            .filter(|c| filter == c.rel_dir || filter.starts_with(&format!("{}/", c.rel_dir)))
+            .max_by_key(|c| c.rel_dir.len());
+        let Some(pkg) = target_crate else {
+            out.push_str(&format!(
+                "路径 `{filter}` 不属于任何已知 Cargo 成员，请传 crates/<name>/... 或留空查看总览。"
+            ));
+            return Ok(out.trim_end().to_string());
+        };
+        let dependents = rev_deps.get(&pkg.name).cloned().unwrap_or_default();
+        out.push_str(&format!("所属 crate：{} ({})\n", pkg.name, pkg.rel_dir));
+        out.push_str(&format!("入口：{}\n", pkg.entries.join(", ")));
+        let local_deps: Vec<&str> = pkg
+            .local_deps
+            .iter()
+            .filter(|d| known_names.contains(*d))
+            .map(String::as_str)
+            .collect();
+        out.push_str(&format!(
+            "直接依赖：{}\n",
+            if local_deps.is_empty() {
+                "无".to_string()
+            } else {
+                local_deps.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "反向依赖（影响面）：{}\n",
+            if dependents.is_empty() {
+                "无".to_string()
+            } else {
+                dependents.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "本包集成测试：{}\n",
+            if pkg.tests.is_empty() {
+                "无".to_string()
+            } else {
+                pkg.tests.join(", ")
+            }
+        ));
+        let mut cmds = vec![format!("cargo test --offline -p {} --lib", pkg.name)];
+        for test_name in pkg.tests.iter().take(3) {
+            cmds.push(format!(
+                "cargo test --offline -p {} --test {test_name}",
+                pkg.name
+            ));
+        }
+        for dep in dependents.iter().take(2) {
+            cmds.push(format!("cargo test --offline -p {dep} --lib"));
+        }
+        out.push_str("建议针对性验证命令：\n");
+        for cmd in cmds {
+            out.push_str(&format!("- {cmd}\n"));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
     async fn tool_propose_patch(
         &self,
         task_id: &str,
@@ -3893,11 +4146,78 @@ impl AgentRuntime {
         } else {
             String::new()
         };
-        let base_sha256 = sha256_hex(old_content.as_bytes());
+        let disk_base_sha256 = sha256_hex(old_content.as_bytes());
         let new_sha256 = sha256_hex(new_content.as_bytes());
         let unified_diff = build_simple_unified_diff(&rel, &old_content, new_content);
         let trigger_warning = detect_human_exec_trigger(&rel).map(ToOwned::to_owned);
 
+        let existing_idx = {
+            let patches = self.pending_patches.lock().await;
+            patches
+                .iter()
+                .rposition(|p| p.task_id == task_id && p.rel_path == rel && p.status == "pending")
+        };
+
+        if let Some(idx) = existing_idx {
+            let mut patches = self.pending_patches.lock().await;
+            let patch_id = patches[idx].patch_id.clone();
+            let base_sha256 = patches[idx].base_sha256.clone();
+            // 如果抵消回磁盘原文则消耗旧令牌并标记 reverted；否则新内容哈希变更会自动让旧 HMAC 令牌失效，不占消费位。
+            if new_sha256 == base_sha256 {
+                self.token_mgr.lock().await.consume(task_id, &patch_id);
+                patches[idx].status = "reverted".to_string();
+                patches[idx].new_content = new_content.to_string();
+                patches[idx].new_sha256 = new_sha256;
+                patches[idx].unified_diff = String::new();
+                patches[idx].summary = format!("{summary}（已抵消回磁盘原文）");
+                patches[idx].approval_token.clear();
+                let updated = patches[idx].clone();
+                drop(patches);
+                self.emit_event(
+                    task_id,
+                    "patch_reverted",
+                    &format!("待审改动已抵消: {rel}"),
+                    &json!({"patch_id": updated.patch_id, "rel_path": updated.rel_path}),
+                );
+                return Ok(updated);
+            }
+            let payload =
+                canonical_patch_payload(task_id, &patch_id, &rel, &base_sha256, &new_sha256);
+            let (token, expires_at_ms) = self
+                .token_mgr
+                .lock()
+                .await
+                .issue(task_id, &patch_id, &payload, 3_600_000);
+            patches[idx].summary = summary.to_string();
+            patches[idx].unified_diff = unified_diff;
+            patches[idx].new_content = new_content.to_string();
+            patches[idx].new_sha256 = new_sha256;
+            patches[idx].human_exec_trigger_warning = trigger_warning.clone();
+            patches[idx].approval_token = token;
+            patches[idx].expires_at_ms = expires_at_ms;
+            let updated = patches[idx].clone();
+            drop(patches);
+
+            let _ = self.audit.lock().await.append(
+                "patch_proposed",
+                task_id,
+                json!({
+                    "patch_id": patch_id,
+                    "rel_path": rel,
+                    "stacked": true,
+                    "human_exec_trigger": trigger_warning,
+                }),
+            );
+            self.emit_event(
+                task_id,
+                "patch_proposed",
+                &format!("已合并待审补丁: {rel}"),
+                &json!({"patch_id": updated.patch_id, "rel_path": updated.rel_path, "stacked": true}),
+            );
+            return Ok(updated);
+        }
+
+        let base_sha256 = disk_base_sha256;
         let patch_id = format!(
             "patch-{}-{}",
             now_unix_ms(),
@@ -3952,6 +4272,27 @@ impl AgentRuntime {
         is_trusted_input: bool,
         approval_token: &str,
         dirty_files: &[String],
+    ) -> Result<(PendingPatch, Option<ShadowSnapshot>), String> {
+        self.decide_patch_with_hunks(
+            patch_id,
+            approved,
+            is_trusted_input,
+            approval_token,
+            dirty_files,
+            &[],
+        )
+        .await
+    }
+
+    /// 审批待审补丁并支持按 hunk 索引部分接受（`accepted_hunks` 为空时应用整份补丁）。
+    pub async fn decide_patch_with_hunks(
+        &self,
+        patch_id: &str,
+        approved: bool,
+        is_trusted_input: bool,
+        approval_token: &str,
+        dirty_files: &[String],
+        accepted_hunks: &[u32],
     ) -> Result<(PendingPatch, Option<ShadowSnapshot>), String> {
         let mut patches = self.pending_patches.lock().await;
         let idx = patches
@@ -4029,6 +4370,22 @@ impl AgentRuntime {
             ));
         }
 
+        let total_hunks = patch_snapshot
+            .unified_diff
+            .lines()
+            .filter(|l| l.starts_with("@@ "))
+            .count();
+        let (target_content, is_partial) = if accepted_hunks.is_empty() {
+            (patch_snapshot.new_content.clone(), false)
+        } else {
+            let applied =
+                apply_selected_hunks(&cur_content, &patch_snapshot.unified_diff, accepted_hunks)?;
+            let mut uniq = accepted_hunks.to_vec();
+            uniq.sort_unstable();
+            uniq.dedup();
+            (applied, uniq.len() < total_hunks)
+        };
+
         // 所有前置校验通过，正式消耗审批令牌并生成外部快照 + 原子落盘
         self.token_mgr
             .lock()
@@ -4045,11 +4402,15 @@ impl AgentRuntime {
             fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
         }
         let tmp = target.with_extension("harnix.patch.tmp");
-        fs::write(&tmp, patch_snapshot.new_content.as_bytes())
-            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+        fs::write(&tmp, target_content.as_bytes()).map_err(|e| format!("写入临时文件失败: {e}"))?;
         fs::rename(&tmp, &target).map_err(|e| format!("原子落盘失败: {e}"))?;
 
-        patches[idx].status = "applied".to_string();
+        patches[idx].status = if is_partial {
+            "partially_applied"
+        } else {
+            "applied"
+        }
+        .to_string();
         let updated = patches[idx].clone();
         drop(patches);
 
@@ -4066,14 +4427,29 @@ impl AgentRuntime {
                 "rel_path": updated.rel_path,
                 "snapshot_id": snap.id,
                 "human_exec_trigger": updated.human_exec_trigger_warning,
+                "accepted_hunks": accepted_hunks,
+                "partial": is_partial,
             }),
         );
         let _ = self.audit.lock().await.flush_checkpoint();
         self.emit_event(
             &updated.task_id,
             "patch_applied",
-            &format!("已落地 {} (快照 {})", updated.rel_path, snap.id),
-            &json!({ "patch_id": updated.patch_id, "snapshot_id": snap.id }),
+            &format!(
+                "{} {} (快照 {})",
+                if is_partial {
+                    "已部分落地"
+                } else {
+                    "已落地"
+                },
+                updated.rel_path,
+                snap.id
+            ),
+            &json!({
+                "patch_id": updated.patch_id,
+                "snapshot_id": snap.id,
+                "partial": is_partial,
+            }),
         );
         Ok((updated, Some(snap)))
     }
@@ -4329,7 +4705,9 @@ impl AgentRuntime {
         session_id: Option<&str>,
         all_messages: &[ChatMessage],
         touched_files: &[String],
+        context_window_tokens: u64,
         context_char_budget: usize,
+        last_prompt_tokens: u64,
         compaction: &mut Option<CompactionState>,
         resilient: &mut ResilientProvider,
     ) -> bool {
@@ -4338,10 +4716,10 @@ impl AgentRuntime {
         }
         let mut changed = false;
         let active = build_active_context_messages(all_messages, compaction.as_ref());
-        let active_chars = estimate_messages_chars(&active);
+        let effective_tokens = last_prompt_tokens.max(estimate_messages_tokens(&active));
 
         // 第一阶段（批处理固化裁剪点，保护 Prompt Cache）：超过 65% 时尝试折叠老旧大工具输出
-        if active_chars > (context_char_budget * 65) / 100 {
+        if effective_tokens.saturating_mul(100) > context_window_tokens.saturating_mul(65) {
             let tail_start =
                 find_safe_tail_start(all_messages, 4, (context_char_budget / 4).max(1024));
             let sys_offset = usize::from(
@@ -4398,8 +4776,12 @@ impl AgentRuntime {
 
         // 第二阶段：裁剪后仍超 75%，调用模型生成结构化摘要（失败自动走本地确定性兜底）
         let active_after = build_active_context_messages(all_messages, compaction.as_ref());
-        let after_chars = estimate_messages_chars(&active_after);
-        if after_chars > (context_char_budget * 75) / 100 {
+        let after_tokens = if changed {
+            estimate_messages_tokens(&active_after)
+        } else {
+            last_prompt_tokens.max(estimate_messages_tokens(&active_after))
+        };
+        if after_tokens.saturating_mul(100) > context_window_tokens.saturating_mul(75) {
             let sys_offset = usize::from(
                 all_messages
                     .first()
@@ -4892,14 +5274,24 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "project_context".to_string(),
+            description: "只读分析工作区项目结构、crate 内部依赖、反向影响面、集成测试清单和推荐验证命令".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "可选相对文件路径，用于查所属 crate、反向依赖和对应测试命令" }
+                }
+            }),
+        },
+        ToolSpec {
             name: "lsp_navigate".into(),
             description:
-                "在已保存的源文件中查符号定义、引用（含声明）或悬停文档。行、UTF-16 列均从 1 开始。"
+                "在已保存的源文件中查符号定义、引用（含声明）、悬停文档、接口实现或调用链。行、UTF-16 列均从 1 开始。"
                     .into(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "kind":{"type":"string","enum":["definition","references","hover"]},
+                    "kind":{"type":"string","enum":["definition","references","hover","implementation","incoming_calls","outgoing_calls"]},
                     "path":{"type":"string","description":"工作区内的相对路径"},
                     "line":{"type":"integer","minimum":1},
                     "column":{"type":"integer","minimum":1}
@@ -5479,6 +5871,12 @@ fn missing_text(id: &str, tool: &str, args: &Value, field: &str) -> ToolExecutio
 }
 
 fn pending_note(patch: &PendingPatch) -> String {
+    if patch.status == "reverted" {
+        return format!(
+            "待审补丁 {}（文件 {}）已抵消回磁盘原文，无待审批改动。",
+            patch.patch_id, patch.rel_path
+        );
+    }
     let op = if patch.summary.starts_with("[删除请求]") {
         "[删除请求] "
     } else {
@@ -5718,6 +6116,319 @@ fn rewind_session_messages(session: &mut AgentSession, target_message_index: usi
     session.updated_ms = now_ms;
 }
 
+fn estimate_text_tokens(text: &str) -> u64 {
+    let mut ascii_bytes = 0u64;
+    let mut non_ascii_chars = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    // 经验估算：ASCII 约 4 字节/token，中日韩等非 ASCII 字符约 1.6 token/字符。
+    ascii_bytes.div_ceil(4) + (non_ascii_chars * 8).div_ceil(5)
+}
+
+/// 估算单条消息的中英文混合 Token 消耗。
+pub fn estimate_message_tokens(msg: &ChatMessage) -> u64 {
+    msg.content
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } | ContentBlock::Reasoning { text } => {
+                estimate_text_tokens(text)
+            }
+            ContentBlock::ToolResult { content, .. } => estimate_text_tokens(content) + 4,
+            ContentBlock::ToolCall {
+                name, arguments, ..
+            } => estimate_text_tokens(name) + estimate_text_tokens(&arguments.to_string()) + 8,
+            ContentBlock::ImageRef { .. } => 256,
+        })
+        .sum()
+}
+
+/// 估算消息列表的总 Token 消耗。
+pub fn estimate_messages_tokens(msgs: &[ChatMessage]) -> u64 {
+    msgs.iter().map(estimate_message_tokens).sum::<u64>() + (msgs.len() as u64) * 3
+}
+
+/// 解析 Cargo workspace 成员目录列表（兼容 `["crates/*"]` 简易通配）。
+fn parse_cargo_workspace_members(root: &Path, manifest_text: &str) -> Vec<PathBuf> {
+    let mut in_workspace = false;
+    let mut collecting_members = false;
+    let mut raw_members = Vec::new();
+    for line in manifest_text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_workspace = trimmed == "[workspace]";
+            collecting_members = false;
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("members")
+            && let Some((_, rhs)) = rest.split_once('=')
+        {
+            collecting_members = true;
+            for item in rhs.split(',') {
+                let clean = item
+                    .trim()
+                    .trim_matches(|c| matches!(c, '[' | ']' | '"' | '\''));
+                if !clean.is_empty() {
+                    raw_members.push(clean.to_string());
+                }
+            }
+            if rhs.contains(']') {
+                collecting_members = false;
+            }
+        } else if collecting_members {
+            for item in trimmed.split(',') {
+                let clean = item
+                    .trim()
+                    .trim_matches(|c| matches!(c, '[' | ']' | '"' | '\''));
+                if !clean.is_empty() {
+                    raw_members.push(clean.to_string());
+                }
+            }
+            if trimmed.contains(']') {
+                collecting_members = false;
+            }
+        }
+    }
+
+    let mut dirs = Vec::new();
+    for entry in raw_members {
+        if let Some(prefix) = entry.strip_suffix("/*") {
+            let parent = root.join(prefix);
+            if let Ok(rd) = fs::read_dir(parent) {
+                for item in rd.flatten() {
+                    let p = item.path();
+                    if p.is_dir() && p.join("Cargo.toml").is_file() {
+                        dirs.push(p);
+                    }
+                }
+            }
+        } else {
+            let p = root.join(&entry);
+            if p.is_dir() && p.join("Cargo.toml").is_file() {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+struct CargoPkgInfo {
+    name: String,
+    rel_dir: String,
+    entries: Vec<String>,
+    local_deps: Vec<String>,
+    tests: Vec<String>,
+}
+
+fn parse_cargo_package_info(dir: &Path, rel_dir: &Path) -> Option<CargoPkgInfo> {
+    let text = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+    let mut section = String::new();
+    let mut name = String::new();
+    let mut local_deps = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        if section == "package"
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "name"
+        {
+            name = v.trim().trim_matches(['"', '\'']).to_string();
+        } else if (section == "dependencies" || section == "dev-dependencies")
+            && let Some((k, v)) = trimmed.split_once('=')
+            && v.contains("path")
+        {
+            local_deps.push(k.trim().to_string());
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for cand in ["src/lib.rs", "src/main.rs"] {
+        if dir.join(cand).is_file() {
+            entries.push(cand.to_string());
+        }
+    }
+    let mut tests = Vec::new();
+    let tests_dir = dir.join("tests");
+    if tests_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(tests_dir)
+    {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|ext| ext == "rs")
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            {
+                tests.push(stem.to_string());
+            }
+        }
+    }
+    tests.sort();
+    local_deps.sort();
+    local_deps.dedup();
+    Some(CargoPkgInfo {
+        name,
+        rel_dir: rel_dir.display().to_string().replace('\\', "/"),
+        entries,
+        local_deps,
+        tests,
+    })
+}
+
+struct ParsedHunk {
+    old_start: usize,
+    old_count: usize,
+    ops: Vec<(char, String)>,
+}
+
+/// 解析 unified diff 并只应用 `selected` 指定的 0-based hunk 索引（保留其余原文与原换行符）。
+pub fn apply_selected_hunks(
+    base: &str,
+    unified_diff: &str,
+    selected: &[u32],
+) -> Result<String, String> {
+    if selected.is_empty() {
+        return Err("未选中任何差异块（accepted_hunks 不能为空）".to_string());
+    }
+    let mut hunks: Vec<ParsedHunk> = Vec::new();
+    let mut current: Option<ParsedHunk> = None;
+    for raw in unified_diff.split_inclusive('\n') {
+        let bare = raw.trim_end_matches('\n').trim_end_matches('\r');
+        if (bare.starts_with("--- ") || bare.starts_with("+++ ")) && current.is_none() {
+            continue;
+        }
+        if bare.starts_with("@@ ") {
+            if let Some(prev) = current.take() {
+                hunks.push(prev);
+            }
+            let Some(old_spec) = bare.split_whitespace().nth(1) else {
+                return Err(format!("无法解析差异块头: {bare}"));
+            };
+            let old_part = old_spec.trim_start_matches('-');
+            let (s_str, c_str) = old_part.split_once(',').unwrap_or((old_part, "1"));
+            let old_num = s_str
+                .parse::<usize>()
+                .map_err(|_| format!("差异块起始行非法: {bare}"))?;
+            let old_count = c_str
+                .parse::<usize>()
+                .map_err(|_| format!("差异块行数非法: {bare}"))?;
+            let old_start = if old_count == 0 {
+                old_num
+            } else {
+                old_num.saturating_sub(1)
+            };
+            current = Some(ParsedHunk {
+                old_start,
+                old_count,
+                ops: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(hunk) = current.as_mut() {
+            if bare.starts_with("\\ No newline") {
+                if let Some((_, last_line)) = hunk.ops.last_mut()
+                    && last_line.ends_with('\n')
+                {
+                    last_line.pop();
+                }
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix(' ') {
+                hunk.ops.push((' ', rest.to_string()));
+            } else if let Some(rest) = raw.strip_prefix('-') {
+                hunk.ops.push(('-', rest.to_string()));
+            } else if let Some(rest) = raw.strip_prefix('+') {
+                hunk.ops.push(('+', rest.to_string()));
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        hunks.push(last);
+    }
+    if hunks.is_empty() {
+        return Err("补丁中未包含任何差异块".to_string());
+    }
+
+    let mut chosen = HashSet::new();
+    for &idx in selected {
+        let i = idx as usize;
+        if i >= hunks.len() {
+            return Err(format!(
+                "差异块索引 {idx} 超出范围（总计 {} 块）",
+                hunks.len()
+            ));
+        }
+        chosen.insert(i);
+    }
+
+    let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(base.len());
+    let mut cursor = 0usize;
+    for (h_idx, hunk) in hunks.iter().enumerate() {
+        let start = hunk.old_start.min(base_lines.len());
+        if start < cursor {
+            return Err("补丁差异块顺序重叠，已中止部分应用".to_string());
+        }
+        for line in &base_lines[cursor..start] {
+            out.push_str(line);
+        }
+        let end = start.saturating_add(hunk.old_count);
+        if end > base_lines.len() {
+            return Err(format!("差异块 #{h_idx} 超出文件末尾"));
+        }
+        let expected_old: Vec<&str> = hunk
+            .ops
+            .iter()
+            .filter(|(k, _)| *k != '+')
+            .map(|(_, l)| l.as_str())
+            .collect();
+        if expected_old.len() != hunk.old_count
+            || expected_old
+                .iter()
+                .zip(&base_lines[start..end])
+                .any(|(a, b)| a != b)
+        {
+            return Err(format!(
+                "差异块 #{h_idx} 与当前文件内容不匹配，已中止部分应用"
+            ));
+        }
+        if chosen.contains(&h_idx) {
+            for (kind, line) in &hunk.ops {
+                if *kind != '-' {
+                    out.push_str(line);
+                }
+            }
+        } else {
+            for line in &base_lines[start..end] {
+                out.push_str(line);
+            }
+        }
+        cursor = end;
+    }
+    for line in &base_lines[cursor..] {
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
 fn estimate_message_chars(msg: &ChatMessage) -> usize {
     msg.content
         .iter()
@@ -5842,7 +6553,112 @@ pub fn build_active_context_messages(
     } else {
         out.extend(all_messages[start..].iter().cloned());
     }
+    dedup_superseded_fs_reads(&mut out);
     out
+}
+
+/// 在发给模型的活跃上下文中，折叠已被后续编辑或重读覆盖的旧 `fs_read` 大输出（不改动落盘历史）。
+fn dedup_superseded_fs_reads(messages: &mut [ChatMessage]) {
+    #[derive(Clone)]
+    struct CallMeta {
+        tool: String,
+        path: String,
+        start: usize,
+        end: usize,
+    }
+    let mut call_map: HashMap<String, CallMeta> = HashMap::new();
+    let mut reads: Vec<(usize, usize, String, usize, usize)> = Vec::new();
+    let mut invalidations: Vec<(usize, String, bool, usize, usize)> = Vec::new();
+
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        for (blk_idx, block) in msg.content.iter().enumerate() {
+            match block {
+                ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    if let Some(raw_path) = arguments.get("path").and_then(Value::as_str) {
+                        let norm = raw_path.trim().replace('\\', "/");
+                        let start = arguments
+                            .get("start_line")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as usize;
+                        let end = arguments
+                            .get("end_line")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(usize::MAX as u64)
+                            as usize;
+                        call_map.insert(
+                            id.clone(),
+                            CallMeta {
+                                tool: name.clone(),
+                                path: norm,
+                                start,
+                                end,
+                            },
+                        );
+                    }
+                }
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } => {
+                    if *is_error {
+                        continue;
+                    }
+                    let Some(meta) = call_map.get(tool_call_id) else {
+                        continue;
+                    };
+                    match meta.tool.as_str() {
+                        "fs_read" => {
+                            if content.len() > 512 {
+                                reads.push((
+                                    msg_idx,
+                                    blk_idx,
+                                    meta.path.clone(),
+                                    meta.start,
+                                    meta.end,
+                                ));
+                            }
+                            invalidations.push((
+                                msg_idx,
+                                meta.path.clone(),
+                                false,
+                                meta.start,
+                                meta.end,
+                            ));
+                        }
+                        "fs_edit" | "fs_propose_patch" | "fs_delete" => {
+                            invalidations.push((msg_idx, meta.path.clone(), true, 0, usize::MAX));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (r_msg, r_blk, r_path, r_start, r_end) in reads {
+        let superseded = invalidations
+            .iter()
+            .any(|(i_msg, i_path, is_write, i_s, i_e)| {
+                *i_msg > r_msg
+                    && *i_path == r_path
+                    && (*is_write || (*i_s <= r_start && *i_e >= r_end))
+            });
+        if superseded
+            && let Some(ContentBlock::ToolResult { content, .. }) =
+                messages[r_msg].content.get_mut(r_blk)
+        {
+            *content = format!(
+                "[已由后续操作覆盖: fs_read {r_path}，原 {} 字节]",
+                content.len()
+            );
+        }
+    }
 }
 
 fn is_dangerous_git_env_key(key: &str) -> bool {
@@ -7075,6 +7891,242 @@ mod tests {
         assert_eq!(done_sess.status, "completed", "{:?}", done_sess.error);
         assert!(done_sess.compaction.is_some());
         rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn advisor_patch_stacking_revert_and_partial_hunk_apply() {
+        let root = temp_test_dir("stack-hunk");
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let lines: String = (0..50).map(|i| format!("let x{i} = {i};\n")).collect();
+        let file = ws.join("src/lib.rs");
+        fs::write(&file, &lines).unwrap();
+
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            state.clone(),
+            state.join("ckpt.json"),
+            AgentRuntimeConfig::default(),
+        )
+        .unwrap();
+        let mut prov = TaskProvenance {
+            task_id: "t-adv".into(),
+            workspace_root: ws.display().to_string(),
+            role: "implementer".into(),
+            prompt: "stack".into(),
+            model_binding: ModelBinding {
+                provider: "ollama".into(),
+                model: "test".into(),
+                source_layer: "test".into(),
+                fallbacks: vec![],
+                warnings: vec![],
+            },
+            egress_mode: DataEgressMode::LocalOnly,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            status: "running".into(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+        };
+
+        // 1. Advisor 模式连续编辑同一文件两处远离的行：应合并为 1 个待审补丁且有 2 个 hunk
+        let e1 = rt
+            .execute_agent_tool(
+                "t-adv",
+                None,
+                ExecutionMode::Advisor,
+                "c1",
+                "fs_edit",
+                &json!({"path":"src/lib.rs","old_text":"let x5 = 5;\n","new_text":"let x5 = 500;\n"}),
+                &AgentRuntimeConfig::default(),
+                &[],
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(!e1.is_error, "{}", e1.output);
+        let tok1 = rt.pending_patches.lock().await[0].approval_token.clone();
+
+        // fs_read 应返回待审预览视图
+        let read_preview = rt
+            .execute_agent_tool(
+                "t-adv",
+                None,
+                ExecutionMode::Advisor,
+                "r1",
+                "fs_read",
+                &json!({"path":"src/lib.rs","start_line":1,"end_line":10}),
+                &AgentRuntimeConfig::default(),
+                &[],
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(read_preview.output.contains("[待审预览"));
+        assert!(read_preview.output.contains("let x5 = 500;"));
+
+        let e2 = rt
+            .execute_agent_tool(
+                "t-adv",
+                None,
+                ExecutionMode::Advisor,
+                "c2",
+                "fs_edit",
+                &json!({"path":"src/lib.rs","old_text":"let x40 = 40;\n","new_text":"let x40 = 400;\n"}),
+                &AgentRuntimeConfig::default(),
+                &[],
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(!e2.is_error, "{}", e2.output);
+        let patch = {
+            let list = rt.pending_patches.lock().await;
+            assert_eq!(list.len(), 1, "同文件多轮编辑应合并进同一个待审补丁");
+            list[0].clone()
+        };
+        assert_ne!(patch.approval_token, tok1, "合并更新必须刷新 HMAC 令牌");
+        assert_eq!(patch.unified_diff.matches("@@ ").count(), 2);
+
+        // 旧令牌不可再批准，新令牌只应用第 0 个 hunk
+        assert!(
+            rt.decide_patch_with_hunks(&patch.patch_id, true, true, &tok1, &[], &[0])
+                .await
+                .is_err()
+        );
+        let (applied, snap) = rt
+            .decide_patch_with_hunks(
+                &patch.patch_id,
+                true,
+                true,
+                &patch.approval_token,
+                &[],
+                &[0],
+            )
+            .await
+            .expect("partial hunk apply");
+        assert_eq!(applied.status, "partially_applied");
+        assert!(snap.is_some());
+        let disk_after = fs::read_to_string(&file).unwrap();
+        assert!(disk_after.contains("let x5 = 500;\n"));
+        assert!(disk_after.contains("let x40 = 40;\n"));
+
+        // 2. 叠放改回磁盘原文时自动标记 reverted
+        let p_rev1 = rt
+            .tool_propose_patch("t-rev", "src/lib.rs", "temp\n", "change")
+            .await
+            .unwrap();
+        let p_rev2 = rt
+            .tool_propose_patch("t-rev", "src/lib.rs", &disk_after, "revert")
+            .await
+            .unwrap();
+        assert_eq!(p_rev1.patch_id, p_rev2.patch_id);
+        assert_eq!(p_rev2.status, "reverted");
+
+        // 3. CRLF 与无尾换行部分 hunk 应用
+        let crlf_old = "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl\r\nm\r\nn\r\no\r\np\r\nq\r\nr\r\ns\r\nt\r\nu\r\nv\r\nw\r\nx";
+        let crlf_new = crlf_old.replace("b\r\n", "B\r\n").replace("w\r\n", "W\r\n");
+        let diff = build_simple_unified_diff("c.txt", crlf_old, &crlf_new);
+        let only_second = apply_selected_hunks(crlf_old, &diff, &[1]).expect("hunk 1");
+        assert!(only_second.contains("b\r\n") && only_second.contains("W\r\n"));
+        assert!(!only_second.ends_with('\n'));
+        assert!(apply_selected_hunks(crlf_old, &diff, &[9]).is_err());
+
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_context_token_estimator_and_superseded_read_dedup() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let root = temp_test_dir("proj-ctx");
+        let rt = AgentRuntime::open(
+            repo.to_path_buf(),
+            root.join("state"),
+            root.join("ckpt.json"),
+            AgentRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        let overview = rt.tool_project_context("").expect("overview");
+        assert!(overview.contains("harnix-agent") && overview.contains("harnixd"));
+        let detail = rt
+            .tool_project_context("crates/harnix-agent/src/runtime.rs")
+            .expect("detail");
+        assert!(detail.contains("所属 crate：harnix-agent"));
+        assert!(detail.contains("harnixd"));
+        assert!(detail.contains("cargo test --offline -p harnix-agent --lib"));
+
+        // 中英文 Token 估算
+        let en = ChatMessage::text(ChatRole::User, "hello world ".repeat(20));
+        let zh = ChatMessage::text(ChatRole::User, "你好世界测试".repeat(20));
+        assert!(estimate_message_tokens(&zh) > estimate_message_tokens(&en));
+
+        // 过期 fs_read 在活跃视图自动折叠，原消息不变
+        let big = "L".repeat(1200);
+        let raw_msgs = vec![
+            ChatMessage::text(ChatRole::System, "SYS"),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "r1".into(),
+                    name: "fs_read".into(),
+                    arguments: json!({"path":"src/a.rs"}),
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    tool_call_id: "r1".into(),
+                    content: big.clone(),
+                    is_error: false,
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "e1".into(),
+                    name: "fs_edit".into(),
+                    arguments: json!({"path":"src/a.rs","old_text":"a","new_text":"b"}),
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    tool_call_id: "e1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            },
+        ];
+        let active = build_active_context_messages(&raw_msgs, None);
+        let ContentBlock::ToolResult { content, .. } = &active[2].content[0] else {
+            panic!("expected tool result");
+        };
+        assert!(content.contains("已由后续操作覆盖"), "{content}");
+        let ContentBlock::ToolResult { content: orig, .. } = &raw_msgs[2].content[0] else {
+            panic!("expected orig tool result");
+        };
+        assert_eq!(orig.len(), 1200);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

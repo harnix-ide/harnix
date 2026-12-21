@@ -667,6 +667,7 @@ async fn m4a_gate3_trigger_highlight_hmac_approval_dirty_guard_and_rollback() {
             is_trusted_input: false,
             approval_token: src_patch.approval_token.clone(),
             dirty_files: Vec::new(),
+            accepted_hunks: Vec::new(),
         }),
     )
     .await;
@@ -685,6 +686,7 @@ async fn m4a_gate3_trigger_highlight_hmac_approval_dirty_guard_and_rollback() {
             is_trusted_input: true,
             approval_token: "9999999999999:forged".to_string(),
             dirty_files: Vec::new(),
+            accepted_hunks: Vec::new(),
         }),
     )
     .await;
@@ -703,6 +705,7 @@ async fn m4a_gate3_trigger_highlight_hmac_approval_dirty_guard_and_rollback() {
             is_trusted_input: true,
             approval_token: src_patch.approval_token.clone(),
             dirty_files: vec!["src/lib.rs".to_string()],
+            accepted_hunks: Vec::new(),
         }),
     )
     .await;
@@ -723,6 +726,7 @@ async fn m4a_gate3_trigger_highlight_hmac_approval_dirty_guard_and_rollback() {
             is_trusted_input: true,
             approval_token: src_patch.approval_token.clone(),
             dirty_files: Vec::new(),
+            accepted_hunks: Vec::new(),
         }),
     )
     .await;

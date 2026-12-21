@@ -106,10 +106,117 @@ impl LspManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn inspect_call_hierarchy(
+        &self,
+        workspace_root: &str,
+        rel_path: &str,
+        language: &str,
+        incoming: bool,
+        line: u32,
+        col_utf16: u32,
+    ) -> Result<Vec<String>, String> {
+        let lang = LspLanguage::parse(language)?;
+        let (inst, _, _) = self.ensure_instance(workspace_root, lang).await?;
+        let channel = inst.inspection.as_ref().ok_or("未启用磁盘查询")?;
+        let mut serial = channel.serial.lock().await;
+        let path = inst.workspace_root.join(rel_path);
+        let contents = read_source(&inst.workspace_root, &path).await?;
+        let text = contents.trim_start_matches('\u{feff}');
+        validate_position(text, line, col_utf16)?;
+        *serial += 1;
+        let version = *serial;
+        let uri = path_to_uri(&path)?;
+        inst.notify(
+            "textDocument/didOpen",
+            json!({"textDocument":{
+                "uri":uri,"languageId":lang.language_id(),"version":version,"text":text
+            }}),
+        )
+        .await?;
+        let timeout = Duration::from_millis(inst.policy.request_timeout_ms.max(500));
+        let query = async {
+            let mut indexing = inst.indexing.subscribe();
+            if lang == LspLanguage::Rust || *indexing.borrow() == Some(true) {
+                tokio::time::timeout(
+                    timeout.max(Duration::from_secs(20)),
+                    indexing.wait_for(|s| *s == Some(false)),
+                )
+                .await
+                .map_err(|_| "索引尚未就绪，无法确认结果，请稍后重试")?
+                .map_err(|_| "语言服务已退出")?;
+            }
+            let prepared = inst
+                .request(
+                    "textDocument/prepareCallHierarchy",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line, "character": col_utf16 },
+                    }),
+                )
+                .await?;
+            let Some(item) = prepared.as_array().and_then(|arr| arr.first()) else {
+                return Ok::<Value, String>(Value::Array(Vec::new()));
+            };
+            let method = if incoming {
+                "callHierarchy/incomingCalls"
+            } else {
+                "callHierarchy/outgoingCalls"
+            };
+            inst.request(method, json!({ "item": item })).await
+        }
+        .await;
+        inst.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
+            .await?;
+        let val = query?;
+        if contents != read_source(&inst.workspace_root, &path).await? {
+            return Err("检查期间文件已变化，请重新读取".into());
+        }
+        let field = if incoming { "from" } else { "to" };
+        let mut rows = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for entry in arr {
+                let Some(sym) = entry.get(field) else {
+                    continue;
+                };
+                let name = sym.get("name").and_then(Value::as_str).unwrap_or("?");
+                let kind =
+                    lsp_symbol_kind_label(sym.get("kind").and_then(Value::as_u64).unwrap_or(0));
+                let uri_str = sym.get("uri").and_then(Value::as_str).unwrap_or("");
+                let target_path = Url::parse(uri_str)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .and_then(|p| {
+                        p.strip_prefix(&inst.workspace_root)
+                            .ok()
+                            .map(|r| r.display().to_string().replace('\\', "/"))
+                    });
+                let Some(rel_target) = target_path else {
+                    continue;
+                };
+                let start = sym
+                    .pointer("/selectionRange/start")
+                    .or_else(|| sym.pointer("/range/start"));
+                let line_1 = start
+                    .and_then(|s| s.get("line"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                let col_1 = start
+                    .and_then(|s| s.get("character"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                rows.push(format!("[{kind}] {name} -> {rel_target}:{line_1}:{col_1}"));
+            }
+        }
+        Ok(rows)
+    }
+
     pub(crate) async fn inspect(&self, req: &LspQueryReq) -> Result<LspQueryResp, String> {
         if !matches!(
             req.kind.as_str(),
-            "diagnostics" | "definition" | "references" | "hover"
+            "diagnostics" | "definition" | "references" | "hover" | "implementation"
         ) {
             return Err("不支持此查询".into());
         }

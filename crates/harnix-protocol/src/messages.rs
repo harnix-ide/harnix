@@ -1173,6 +1173,8 @@ pub struct AgentPatchDecisionReq {
     pub approval_token: String,
     #[prost(string, repeated, tag = "6")]
     pub dirty_files: Vec<String>,
+    #[prost(uint32, repeated, tag = "7")]
+    pub accepted_hunks: Vec<u32>,
 }
 
 #[derive(Clone, PartialEq, Message)]

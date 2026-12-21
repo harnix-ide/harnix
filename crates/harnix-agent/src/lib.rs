@@ -37,7 +37,8 @@ pub use runtime::{
     AgentSessionSummary, AgentStatusSnapshot, BoxFuture, CompactionState, ExecutionMode,
     PendingGrantRequest, PendingPatch, PlanStep, RoleRoutingEntry, SessionBranchAction,
     SessionSearchHit, SessionTurnRequest, TaskProvenance, ToolExecutionRecord, TurnCheckpoint,
-    build_role_routing_snapshot, expand_at_mentions,
+    apply_selected_hunks, build_role_routing_snapshot, estimate_message_tokens,
+    estimate_messages_tokens, expand_at_mentions,
 };
 pub use sandbox::{
     ALLOWED_PACKAGE_DOMAINS, CommandOutput, CommandOutputCallback, CommandRunOptions,
