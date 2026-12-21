@@ -170,6 +170,7 @@ pub struct AgentConfig {
     pub task_max_steps: u32,
     pub task_token_budget: u64,
     pub ignore_same_model_review_warning: bool,
+    pub require_verification_before_finish: bool,
     pub checkpoint_interval: u64,
 }
 
@@ -189,6 +190,7 @@ impl Default for AgentConfig {
             task_max_steps: 24,
             task_token_budget: 500_000,
             ignore_same_model_review_warning: false,
+            require_verification_before_finish: false,
             checkpoint_interval: 1000,
         }
     }
@@ -305,6 +307,7 @@ impl HarnixConfig {
                         "task_max_steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 24 },
                         "task_token_budget": { "type": "integer", "minimum": 1000, "maximum": 10000000, "default": 500000 },
                         "ignore_same_model_review_warning": { "type": "boolean", "default": false },
+                        "require_verification_before_finish": { "type": "boolean", "default": false },
                         "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 }
                     }
                 }
@@ -842,11 +845,20 @@ mod tests {
             role_fallbacks,
             task_token_budget: 250_000,
             ignore_same_model_review_warning: true,
+            require_verification_before_finish: true,
             ..AgentConfig::default()
         };
         let cfg_path = save_user_agent_config(&user_dir, &saved_agent).expect("save user agent");
         assert!(cfg_path.is_file());
         let reloaded = load_resolved_config(Some(&user_dir), &ws_dir);
+        assert!(
+            reloaded
+                .diagnostics
+                .iter()
+                .all(|d| !d.path.starts_with("agent.")),
+            "{:?}",
+            reloaded.diagnostics
+        );
         assert_eq!(reloaded.effective.agent.default_provider, "deepseek");
         assert_eq!(reloaded.effective.agent.default_model, "deepseek-chat");
         assert_eq!(reloaded.effective.agent.egress_mode, "cloud_direct");
@@ -873,6 +885,7 @@ mod tests {
         );
         assert_eq!(reloaded.effective.agent.task_token_budget, 250_000);
         assert!(reloaded.effective.agent.ignore_same_model_review_warning);
+        assert!(reloaded.effective.agent.require_verification_before_finish);
 
         let _ = fs::remove_dir_all(&root);
     }

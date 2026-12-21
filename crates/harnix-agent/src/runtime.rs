@@ -1783,10 +1783,10 @@ impl AgentRuntime {
 
         let mode_note = match mode {
             ExecutionMode::Advisor => {
-                "当前模式为 Advisor。fs_edit、fs_propose_patch 和 fs_delete 只生成待审补丁。批准前改动未生效，不能声称已验证补丁。"
+                "当前模式为 Advisor。fs_edit、fs_write、fs_propose_patch 和 fs_delete 只生成待审补丁。批准前改动未生效，不能声称已验证补丁。"
             }
             ExecutionMode::Execute => {
-                "当前模式为 Execute。fs_edit、fs_propose_patch 和 fs_delete 可直接修改普通文件。遇到待审补丁要说明未落盘，不能当作已完成。"
+                "当前模式为 Execute。fs_edit、fs_write、fs_propose_patch 和 fs_delete 可直接修改普通文件。遇到待审补丁要说明未落盘，不能当作已完成。"
             }
         };
         let system_prompt = format!(
@@ -1978,6 +1978,20 @@ impl AgentRuntime {
             }
             let mut active_messages =
                 build_active_context_messages(&prov.messages, local_compaction.as_ref());
+            let active_context_tokens =
+                estimate_messages_tokens(&active_messages).max(last_prompt_tokens);
+            self.emit_event(
+                task_id,
+                "step_progress",
+                &format!("步骤 {}/{}", step + 1, max_steps),
+                &json!({
+                    "session_id": session_id.unwrap_or(""),
+                    "step": step + 1,
+                    "max_steps": max_steps,
+                    "active_context_tokens": active_context_tokens,
+                    "context_window_tokens": context_window_tokens,
+                }),
+            );
 
             let mut failed_chain: Vec<String> = Vec::new();
             let mut emergency_compacted = false;
@@ -2231,6 +2245,18 @@ impl AgentRuntime {
 
             if resp.usage.input_tokens > 0 {
                 last_prompt_tokens = resp.usage.input_tokens;
+                self.emit_event(
+                    task_id,
+                    "step_progress",
+                    &format!("步骤 {}/{}", step + 1, max_steps),
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "step": step + 1,
+                        "max_steps": max_steps,
+                        "active_context_tokens": last_prompt_tokens,
+                        "context_window_tokens": context_window_tokens,
+                    }),
+                );
             }
             prov.total_input_tokens = prov
                 .total_input_tokens
@@ -2517,7 +2543,7 @@ impl AgentRuntime {
                 if !rec.is_error
                     && matches!(
                         rec.tool_name.as_str(),
-                        "fs_edit" | "fs_propose_patch" | "fs_delete"
+                        "fs_edit" | "fs_write" | "fs_propose_patch" | "fs_delete"
                     )
                 {
                     readonly_repeat_counts.clear();
@@ -2574,7 +2600,7 @@ impl AgentRuntime {
                     if !rec.is_error
                         && matches!(
                             rec.tool_name.as_str(),
-                            "fs_edit" | "fs_propose_patch" | "fs_delete"
+                            "fs_edit" | "fs_write" | "fs_propose_patch" | "fs_delete"
                         )
                         && let Some(path_str) = rec.arguments.get("path").and_then(Value::as_str)
                     {
@@ -2686,6 +2712,9 @@ impl AgentRuntime {
             },
             "fs_edit" if !args["edits"].is_array() && !args["new_text"].is_string() => {
                 missing_text(call_id, tool_name, args, "new_text")
+            }
+            "fs_write" if !args["content"].is_string() => {
+                missing_text(call_id, tool_name, args, "content")
             }
             "fs_propose_patch" if !args["new_content"].is_string() => {
                 missing_text(call_id, tool_name, args, "new_content")
@@ -3093,6 +3122,46 @@ impl AgentRuntime {
                     },
                 }
             }
+            "fs_write" => {
+                let rel_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let content = args["content"].as_str().expect("已校验 content");
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("写入文件");
+                match self
+                    .apply_or_propose_write(
+                        task_id,
+                        session_id,
+                        mode,
+                        rel_path,
+                        content,
+                        summary,
+                        dirty_files,
+                        prov,
+                    )
+                    .await
+                {
+                    Ok(msg) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: msg,
+                        is_error: false,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: None,
+                        exit_code: None,
+                    },
+                }
+            }
             "fs_propose_patch" => {
                 let rel_path = args.get("path").and_then(Value::as_str).unwrap_or("");
                 let new_content = args["new_content"].as_str().expect("已校验 new_content");
@@ -3388,9 +3457,7 @@ impl AgentRuntime {
             return Err(format!("非法相对路径: `{rel}`"));
         }
         if old_text.is_empty() {
-            return Err(
-                "fs_edit 的 old_text 不能为空（创建新文件请用 fs_propose_patch）".to_string(),
-            );
+            return Err("fs_edit 的 old_text 不能为空（创建新文件请用 fs_write）".to_string());
         }
         let current = match base_override {
             Some(buf) => buf.to_string(),
@@ -4265,6 +4332,12 @@ impl AgentRuntime {
         let root_gomod = root.join("go.mod");
         if root_gomod.is_file() {
             append_go_project_context(root, &filter, &mut out);
+        }
+        if root.join("package.json").is_file() || root.join("tsconfig.json").is_file() {
+            append_node_project_context(root, &filter, &mut out);
+        }
+        if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() {
+            append_python_project_context(root, &filter, &mut out);
         }
         if !root_cargo.is_file() {
             return Ok(out.trim_end().to_string());
@@ -5985,6 +6058,21 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "fs_write".to_string(),
+            description: format!(
+                "创建新文件或整文件写入（创建新文件请用本工具；局部修改优先用 fs_edit；{write_desc}）"
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "目标文件相对路径" },
+                    "content": { "type": "string", "description": "写入的完整文件内容" },
+                    "summary": { "type": "string", "description": "本次写入说明" }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolSpec {
             name: "fs_propose_patch".to_string(),
             description: format!("整文件写入或创建新文件（{write_desc}）"),
             input_schema: json!({
@@ -6890,6 +6978,208 @@ fn append_go_project_context(root: &Path, filter: &str, out: &mut String) {
     out.push_str("建议离线验证命令：go test ./...\n");
 }
 
+fn append_node_project_context(root: &Path, filter: &str, out: &mut String) {
+    let pkg_path = root.join("package.json");
+    let pkg_json: Option<Value> = fs::read_to_string(&pkg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let pkg_mgr = if root.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if root.join("yarn.lock").is_file() {
+        "yarn"
+    } else if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
+        "bun"
+    } else {
+        "npm"
+    };
+    let name = pkg_json
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    out.push_str(&format!("Node/TS 项目：{name}（包管理器：{pkg_mgr}）\n"));
+
+    let mut scripts_summary = Vec::new();
+    let mut cmds = Vec::new();
+    if let Some(scripts) = pkg_json
+        .as_ref()
+        .and_then(|v| v.get("scripts"))
+        .and_then(Value::as_object)
+    {
+        for key in ["test", "typecheck", "check", "lint", "build"] {
+            if let Some(val) = scripts.get(key).and_then(Value::as_str) {
+                scripts_summary.push(format!("{key}: {val}"));
+                let cmd = match (pkg_mgr, key) {
+                    ("npm", "test") => "npm test".to_string(),
+                    ("bun", "test") => "bun test".to_string(),
+                    ("yarn", k) => format!("yarn {k}"),
+                    ("pnpm", k) => format!("pnpm {k}"),
+                    ("bun", k) => format!("bun run {k}"),
+                    (_, k) => format!("npm run {k}"),
+                };
+                cmds.push(cmd);
+            }
+        }
+    }
+    if !scripts_summary.is_empty() {
+        out.push_str(&format!("常用脚本：{}\n", scripts_summary.join(" | ")));
+    }
+    if let Some(ws) = pkg_json.as_ref().and_then(|v| v.get("workspaces")) {
+        let ws_items: Vec<&str> = ws
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .or_else(|| {
+                ws.get("packages")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            })
+            .unwrap_or_default();
+        if !ws_items.is_empty() {
+            out.push_str(&format!("Workspaces：{}\n", ws_items.join(", ")));
+        }
+    }
+    let mut tests = Vec::new();
+    collect_matching_tests(
+        root,
+        root,
+        &[".git", "node_modules", "dist", "build", "target"],
+        |name| {
+            let lower = name.to_ascii_lowercase();
+            (lower.contains(".test.") || lower.contains(".spec."))
+                && (lower.ends_with(".ts")
+                    || lower.ends_with(".tsx")
+                    || lower.ends_with(".js")
+                    || lower.ends_with(".jsx")
+                    || lower.ends_with(".mjs")
+                    || lower.ends_with(".cjs"))
+        },
+        &mut tests,
+    );
+    let shown = pick_filtered_tests(tests, filter, 8);
+    if !shown.is_empty() {
+        out.push_str(&format!("TS/JS 测试文件：{}\n", shown.join(", ")));
+    }
+    if !cmds.is_empty() {
+        out.push_str(&format!("建议验证命令：{}\n", cmds.join(" / ")));
+    }
+}
+
+fn append_python_project_context(root: &Path, filter: &str, out: &mut String) {
+    let pyproj = fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
+    let pkg_name = parse_pyproject_name(&pyproj).unwrap_or("unknown");
+    out.push_str(&format!("Python 项目：{pkg_name}\n"));
+    let mut tests = Vec::new();
+    collect_matching_tests(
+        root,
+        root,
+        &[
+            ".git",
+            ".venv",
+            "venv",
+            "__pycache__",
+            "target",
+            "node_modules",
+        ],
+        |name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".py") && (lower.starts_with("test_") || lower.ends_with("_test.py"))
+        },
+        &mut tests,
+    );
+    let shown = pick_filtered_tests(tests, filter, 8);
+    if !shown.is_empty() {
+        out.push_str(&format!("Python 测试文件：{}\n", shown.join(", ")));
+    }
+    let uses_pytest = root.join("pytest.ini").is_file()
+        || root.join("conftest.py").is_file()
+        || pyproj.contains("[tool.pytest")
+        || pyproj.to_ascii_lowercase().contains("pytest");
+    if uses_pytest {
+        out.push_str("建议验证命令：pytest\n");
+    } else {
+        out.push_str("建议验证命令：python3 -m unittest\n");
+    }
+}
+
+fn parse_pyproject_name(pyproj: &str) -> Option<&str> {
+    let mut in_project = false;
+    for line in pyproj.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_project = t == "[project]";
+            continue;
+        }
+        if in_project
+            && let Some(rest) = t.strip_prefix("name")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+        {
+            let clean = val.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn collect_matching_tests<F>(
+    root: &Path,
+    dir: &Path,
+    skip_dirs: &[&str],
+    is_test_file: F,
+    out: &mut Vec<String>,
+) where
+    F: Fn(&str) -> bool + Copy,
+{
+    if out.len() >= 64 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if path.is_dir() {
+            if skip_dirs.contains(&name) {
+                continue;
+            }
+            collect_matching_tests(root, &path, skip_dirs, is_test_file, out);
+        } else if is_test_file(name)
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.display().to_string().replace('\\', "/"));
+        }
+    }
+}
+
+fn pick_filtered_tests(mut tests: Vec<String>, filter: &str, limit: usize) -> Vec<String> {
+    tests.sort();
+    if !filter.is_empty() && filter != "." {
+        let filter_dir = Path::new(filter)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or(filter);
+        tests.sort_by_key(|p| {
+            let exact = p.starts_with(filter);
+            let same_dir = !filter_dir.is_empty() && p.starts_with(filter_dir);
+            if exact {
+                0
+            } else if same_dir {
+                1
+            } else {
+                2
+            }
+        });
+    }
+    tests.truncate(limit);
+    tests
+}
+
 fn collect_go_tests(root: &Path, dir: &Path, out: &mut Vec<String>) {
     if out.len() >= 20 {
         return;
@@ -7501,7 +7791,7 @@ fn dedup_superseded_fs_reads(messages: &mut [ChatMessage]) {
                                 meta.end,
                             ));
                         }
-                        "fs_edit" | "fs_propose_patch" | "fs_delete" => {
+                        "fs_edit" | "fs_write" | "fs_propose_patch" | "fs_delete" => {
                             invalidations.push((msg_idx, meta.path.clone(), true, 0, usize::MAX));
                         }
                         _ => {}
@@ -9351,6 +9641,214 @@ mod tests {
         };
         assert_eq!(p_prov.status, "paused");
         assert_eq!(rt.load_session(&p_sess).unwrap().status, "paused");
+
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fs_write_step_progress_and_multilang_project_context() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = temp_test_dir("batch5");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"web-app","scripts":{"test":"vitest run","typecheck":"tsc --noEmit"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        fs::write(root.join("src/app.test.ts"), "export {};\n").unwrap();
+        fs::write(
+            root.join("pyproject.toml"),
+            "[project]\nname = \"py-svc\"\n[tool.pytest.ini_options]\n",
+        )
+        .unwrap();
+        fs::write(root.join("test_svc.py"), "def test_ok(): pass\n").unwrap();
+
+        let rt = AgentRuntime::open(
+            root.clone(),
+            root.join(".runtime"),
+            root.join("ckpt.json"),
+            AgentRuntimeConfig {
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut events_rx = rt.subscribe();
+
+        // 多语言 project_context
+        let ctx_out = rt.tool_project_context("").unwrap();
+        assert!(ctx_out.contains("TypeScript/JavaScript"), "{ctx_out}");
+        assert!(ctx_out.contains("Python"), "{ctx_out}");
+        assert!(ctx_out.contains("pnpm"), "{ctx_out}");
+        assert!(ctx_out.contains("src/app.test.ts"), "{ctx_out}");
+        assert!(ctx_out.contains("pnpm test"), "{ctx_out}");
+        assert!(ctx_out.contains("py-svc"), "{ctx_out}");
+        assert!(ctx_out.contains("test_svc.py"), "{ctx_out}");
+        assert!(ctx_out.contains("pytest"), "{ctx_out}");
+
+        // 通过本地模拟 SSE 驱动 fs_write（Advisor 待审、Execute 落盘并记录、越界拦截）与 step_progress
+        let tool_sse = |cid: &str, name: &str, args: Value| {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]})
+            )
+        };
+        let text_sse = |txt: &str| {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":txt},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":5}})
+            )
+        };
+
+        let spawn_sse = |replies: Vec<String>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                for body in replies {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/v1")
+        };
+
+        // Advisor 模式 fs_write 生成待审补丁，不落盘
+        let adv_url = spawn_sse(vec![
+            tool_sse(
+                "a1",
+                "fs_write",
+                json!({"path": "new_adv.txt", "content": "hello advisor\n", "summary": "创建草稿"}),
+            ),
+            text_sse("advisor done"),
+        ])
+        .await;
+        let (_adv_sess, adv_task) = rt
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: root.clone(),
+                session_id: None,
+                prompt: "propose new file".into(),
+                mode: ExecutionMode::Advisor,
+                role: "advisor".into(),
+                active_file: None,
+                provider_override: Some("custom".into()),
+                model_override: Some("mock".into()),
+                base_url_override: Some(adv_url),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                max_steps: Some(6),
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+            })
+            .await
+            .unwrap();
+        let adv_prov = loop {
+            if let Ok(p) = rt.load_provenance(&adv_task)
+                && p.status != "running"
+            {
+                break p;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(adv_prov.status, "completed");
+        assert!(
+            !adv_prov.tool_records[0].is_error,
+            "{}",
+            adv_prov.tool_records[0].output
+        );
+        assert!(!root.join("new_adv.txt").exists());
+        assert_eq!(adv_prov.patch_ids.len(), 1);
+
+        // Execute 模式 fs_write 落盘并记录 snapshot/modified_files，越界路径被拦截，且推送 step_progress
+        let exec_url = spawn_sse(vec![
+            tool_sse(
+                "e1",
+                "fs_write",
+                json!({"path": "src/created.txt", "content": "hello exec\n"}),
+            ),
+            tool_sse(
+                "e2",
+                "fs_write",
+                json!({"path": "../outside.txt", "content": "bad"}),
+            ),
+            text_sse("exec done"),
+        ])
+        .await;
+        let (sess_id, task_id) = rt
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: root.clone(),
+                session_id: None,
+                prompt: "write file and check progress".into(),
+                mode: ExecutionMode::Execute,
+                role: "implementer".into(),
+                active_file: None,
+                provider_override: Some("custom".into()),
+                model_override: Some("mock".into()),
+                base_url_override: Some(exec_url),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                max_steps: Some(6),
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+            })
+            .await
+            .unwrap();
+        let mut saw_step_progress = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), events_rx.recv()).await {
+                Ok(Ok(ev)) if ev.task_id == task_id && ev.kind == "step_progress" => {
+                    let v: Value = serde_json::from_str(&ev.detail_json).unwrap();
+                    assert_eq!(v["max_steps"], 6);
+                    assert!(v["step"].as_u64().unwrap_or(0) >= 1);
+                    assert!(v["active_context_tokens"].as_u64().unwrap_or(0) > 0);
+                    assert!(v["context_window_tokens"].as_u64().unwrap_or(0) > 0);
+                    saw_step_progress = true;
+                }
+                Ok(Ok(ev)) if ev.task_id == task_id && ev.kind == "task_completed" => break,
+                _ => {
+                    if rt
+                        .load_session(&sess_id)
+                        .is_ok_and(|s| s.status == "completed")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_step_progress, "expected step_progress event");
+        let exec_prov = rt.load_provenance(&task_id).unwrap();
+        assert_eq!(exec_prov.status, "completed");
+        assert!(
+            !exec_prov.tool_records[0].is_error,
+            "{}",
+            exec_prov.tool_records[0].output
+        );
+        assert!(exec_prov.tool_records[1].is_error);
+        assert_eq!(
+            fs::read_to_string(root.join("src/created.txt")).unwrap(),
+            "hello exec\n"
+        );
+        assert_eq!(exec_prov.modified_files, vec!["src/created.txt"]);
+        assert!(!exec_prov.snapshot_ids.is_empty());
 
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);

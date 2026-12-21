@@ -249,8 +249,10 @@ impl AgentToolCard {
                 "失败"
             }
             .into()
-        } else if matches!(tool, "fs_edit" | "fs_propose_patch" | "fs_delete")
-            && output.contains("尚未写入磁盘")
+        } else if matches!(
+            tool,
+            "fs_edit" | "fs_write" | "fs_propose_patch" | "fs_delete"
+        ) && output.contains("尚未写入磁盘")
         {
             "待审批".into()
         } else {

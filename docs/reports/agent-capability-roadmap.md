@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`、`a757129`、`bd9ac4a`（已完成第四批优雅暂停与一键继续、验证护栏与摘要、干净标签自动重载和多文件对照题）。
+更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`、`a757129`、`bd9ac4a`、`783af11`（已完成第五批：本机安装 Go 1.27.5 / `gopls` v0.25.0 并跑通真实 Go 闭环、实时步数与上下文窗口水位、`require_verification_before_finish` 设置开关、`fs_write` 与 TS/JS、Python `project_context`）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。没有真实模型实测数据时，绝不宣称已达到其他 Agent 的水平。
 
@@ -123,9 +123,25 @@ python3 experiments/agent-self-development/eval_harnix.py \
 
 **本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1）**：`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **212 通过、0 失败、0 忽略**（含 `harnix-agent` 33 项、`harnix-desktop` 94 项、`m4b2b_tools_context` 7 项）。`experiments/agent-self-development` **6 项 Python 单测通过**（含 `multifile` 故障必败与双文件修复必过）；`eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile` 端到端冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 15456 ms，严格标为 `script_replay`）。未调用真实云端模型，不声称已完成真实模型验收。
 
+### 第五批（已完成并实测）
+
+1. **本机安装 Go 与真实 `gopls` 闭环实测**：
+   - 使用官方 darwin-amd64 预编译包安装 `go 1.27.5` 到 `/Users/xdo/.local/go`，通过 `go install golang.org/x/tools/gopls@latest` 安装 `gopls v0.25.0`，均已软链到 `/usr/local/bin`（`default_gopls_path()` 自动发现）。
+   - 既有 `lsp_real_gopls_cross_file_navigation` 实际运行通过且无跳过；新增 `lsp_real_gopls_quick_fix`（真实 `gopls` 返回 `Organize Imports`，应用后移除未使用 `"fmt"` 并确认诊断归零）与 `go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair`（真实 `gopls` 诊断 -> `fs_edit` 修复 -> 复检 -> 真实 macOS Seatbelt 沙箱内 `go test ./...` 退出码 0，标记 `verified`）。
+2. **实时步数进度、上下文窗口水位与一键压缩**：
+   - `AgentRuntime::run_turn_core` 在每步模型调用前与收到真实 `usage.input_tokens` 后推送 `step_progress` 事件（含 `step`、`max_steps`、`active_context_tokens`、`context_window_tokens`）。
+   - 桌面端运行态横幅显示 `步骤 X/Y`，顶部新增 `ctx-window-pill`（按 `<65%` / `65%-84%` / `>=85%` 着色），任务空闲时点击直接触发会话压缩，收到 `context_compacted` 时重置占用。
+3. **验证护栏全链路配置与桌面设置开关**：
+   - `require_verification_before_finish`（默认 `false`）已打通 `harnix-workspace` `AgentConfig` 与 JSON Schema、`harnix-protocol` `AgentProviderConfigReq/Resp`、`harnixd` `handle_provider_config`/`map_agent_config` 及桌面端设置页开关（`settings-require-verification-toggle`）。
+4. **专用 `fs_write` 工具与多语言 `project_context`**：
+   - 新增专用 `fs_write`（`path` / `content` / `summary`，保留 `fs_propose_patch` 向下兼容），复用 `apply_or_propose_write` 完整保留 Advisor 补丁叠放、Execute 外部快照、脏缓冲保护、工作区越界拦截与 `modified_files` 追踪；桌面工具卡片同步高亮。
+   - `project_context` 新增 TS/JS（`package.json` 脚本、lockfile 包管理器、`workspaces`、`*.test.*`/`*.spec.*`）和 Python（`pyproject.toml` 项目名、`test_*.py`/`*_test.py`、`pytest` 或 `unittest` 命令）识别。
+
+**本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1，Go 1.27.5，`gopls` v0.25.0）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均通过；`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **217 通过、0 失败、0 忽略**（零跳过；含 `harnix-agent` 34 项、`harnix-desktop` 96 项、`harnix-workspace` 7 项、`m2_services` 11 项、`m4b2b_tools_context` 8 项）。`lsp_real_gopls_cross_file_navigation`、`lsp_real_gopls_quick_fix`、`go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair` 均实跑通过且无跳过。`experiments/agent-self-development` **6 项 Python 单测通过**；`eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile` 端到端冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 28134 ms，严格标为 `script_replay`）。未调用真实云端模型，不声称已完成真实模型验收。
+
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；优先推进不依赖本机推理服务的实质性 Agent 能力与云端真实模型验收。
 2. 在用户配置云端密钥并显式授权 `--allow-external` 后，用 `eval_harnix.py --runner harnix` 跑完 `type`、`utf16`、`crlf`、`multifile` 并补长会话中断恢复和 SSH 远端任务两类新题。
-3. 在装有 Go/`gopls` 的环境复测真实 Go 诊断、原生快速修复与 Agent 修复闭环，之后推进 TS/JS/Python 代码智能验收。
+3. 真实 Go/`gopls` 闭环已在本机通过，下一步推进 TypeScript/JavaScript 与 Python 代码智能（LSP）实测验收。
 4. 根据真实模型失败样本继续优化工具提示词、跨文件自动打开快速修复与多文件任务调度体验。

@@ -1109,3 +1109,70 @@ fn clean_open_tabs_reload_from_disk_while_dirty_tabs_stay_intact() {
     assert!(s.tabs[1].doc.is_dirty());
     assert!(s.tabs[1].doc.export_string().contains("// unsaved"));
 }
+
+#[test]
+fn step_progress_and_context_window_pill_render_and_compact() {
+    use harnix_protocol::AgentStreamEvent;
+    let mut s = state();
+    s.agent_running = true;
+    s.agent_active_task_id = "t-step".into();
+    s.agent_active_session_id = "s-step".into();
+    let mut rt = runtime(s, 1280.);
+    rt.update(|s, _| {
+        s.handle_client_event(ClientEvent::AgentStream(AgentStreamEvent {
+            task_id: "t-step".into(),
+            kind: "step_progress".into(),
+            delta: "步骤 2/24".into(),
+            detail_json: r#"{"step":2,"max_steps":24,"active_context_tokens":72000,"context_window_tokens":100000}"#.into(),
+            timestamp_ms: 1,
+        }));
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.agent_current_step, 2);
+    assert_eq!(rt.state.agent_current_max_steps, 24);
+    assert_eq!(rt.state.agent_active_context_tokens, 72000);
+    assert_eq!(rt.state.agent_context_window_tokens, 100000);
+    assert!(rect(&rt, "ctx-window-pill").is_some());
+
+    // 运行中点击仅提示等待，不误发压缩请求
+    click(&mut rt, "ctx-window-pill");
+    assert!(rt.state.status_notice.contains("运行中"));
+
+    // 结束后点击提示/触发压缩（无 client 时验证状态切换），context_compacted 重置占用
+    rt.update(|s, _| {
+        s.handle_client_event(ClientEvent::AgentStream(AgentStreamEvent {
+            task_id: "t-step".into(),
+            kind: "context_compacted".into(),
+            delta: "已压缩".into(),
+            detail_json: r#"{"summary":"ok"}"#.into(),
+            timestamp_ms: 2,
+        }));
+        s.handle_client_event(ClientEvent::AgentStream(AgentStreamEvent {
+            task_id: "t-step".into(),
+            kind: "task_completed".into(),
+            delta: "done".into(),
+            detail_json: r#"{}"#.into(),
+            timestamp_ms: 3,
+        }));
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.agent_current_step, 0);
+    assert_eq!(rt.state.agent_active_context_tokens, 0);
+}
+
+#[test]
+fn settings_require_verification_toggle_updates_state() {
+    let mut s = state();
+    s.open_settings(SettingsSection::Models);
+    let mut rt = Runtime::new(s, view_desktop, (1280., 1600.), Env::new(true, 1.));
+    rt.on_key = Some(on_key);
+    rt.frame(0.);
+    let r = rect(&rt, "settings-require-verification-toggle").expect("toggle visible");
+    assert!(!rt.state.agent_require_verification_before_finish);
+    click(&mut rt, "settings-require-verification-toggle");
+    assert!(
+        rt.state.agent_require_verification_before_finish,
+        "rect before/after={r:?} / {:?}",
+        rect(&rt, "settings-require-verification-toggle")
+    );
+}

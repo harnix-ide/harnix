@@ -439,6 +439,7 @@ pub struct DesktopState {
     pub agent_task_max_steps_input: TextEdit,
     pub agent_task_token_budget_input: TextEdit,
     pub agent_ignore_same_model_warning: bool,
+    pub agent_require_verification_before_finish: bool,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
     pub session_search_input: TextEdit,
     pub session_search_hits: Vec<AgentSessionSearchHitProto>,
@@ -465,6 +466,10 @@ pub struct DesktopState {
     pub agent_actual_source_layer: String,
     pub agent_turn_input_tokens: u64,
     pub agent_turn_output_tokens: u64,
+    pub agent_current_step: u32,
+    pub agent_current_max_steps: u32,
+    pub agent_active_context_tokens: u64,
+    pub agent_context_window_tokens: u64,
     pub agent_status: Option<AgentStatusResp>,
     pub agent_audit_report: Option<AgentAuditVerifyResp>,
     pub agent_provenance: Vec<AgentProvenanceSummary>,
@@ -657,6 +662,7 @@ impl DesktopState {
             agent_task_max_steps_input: TextEdit::new("24"),
             agent_task_token_budget_input: TextEdit::new("500000"),
             agent_ignore_same_model_warning: false,
+            agent_require_verification_before_finish: false,
             agent_sessions: Vec::new(),
             session_search_input: TextEdit::new(""),
             session_search_hits: Vec::new(),
@@ -682,6 +688,10 @@ impl DesktopState {
             agent_actual_source_layer: String::new(),
             agent_turn_input_tokens: 0,
             agent_turn_output_tokens: 0,
+            agent_current_step: 0,
+            agent_current_max_steps: 0,
+            agent_active_context_tokens: 0,
+            agent_context_window_tokens: 0,
             agent_status: None,
             agent_audit_report: None,
             agent_provenance: Vec::new(),
@@ -1713,6 +1723,10 @@ impl DesktopState {
         self.agent_actual_source_layer.clear();
         self.agent_turn_input_tokens = 0;
         self.agent_turn_output_tokens = 0;
+        self.agent_current_step = 0;
+        self.agent_current_max_steps = 0;
+        self.agent_active_context_tokens = 0;
+        self.agent_context_window_tokens = 0;
         self.agent_last_warnings.clear();
         self.agent_prompt_input = TextEdit::new("");
         self.agent_running = false;
@@ -1806,6 +1820,7 @@ impl DesktopState {
                 task_max_steps: 0,
                 task_token_budget: 0,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
+                require_verification_before_finish: self.agent_require_verification_before_finish,
             });
         }
     }
@@ -1866,6 +1881,7 @@ impl DesktopState {
                 task_max_steps: max_steps,
                 task_token_budget: token_budget,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
+                require_verification_before_finish: self.agent_require_verification_before_finish,
             });
         }
     }
@@ -2070,6 +2086,10 @@ impl DesktopState {
         };
         self.agent_active_session_id = val["session_id"].as_str().unwrap_or_default().to_string();
         self.agent_active_task_id.clear();
+        self.agent_current_step = 0;
+        self.agent_current_max_steps = 0;
+        self.agent_active_context_tokens = 0;
+        self.agent_context_window_tokens = 0;
         self.expanded_steps.clear();
         self.unchecked_hunks.clear();
         self.session_patch_ids = val["patch_ids"]
@@ -2798,6 +2818,8 @@ impl DesktopState {
                         self.agent_active_tool_output.clear();
                         self.agent_turn_input_tokens = 0;
                         self.agent_turn_output_tokens = 0;
+                        self.agent_current_step = 0;
+                        self.agent_current_max_steps = 0;
                         if let Ok(detail) =
                             serde_json::from_str::<serde_json::Value>(&ev.detail_json)
                         {
@@ -2831,6 +2853,36 @@ impl DesktopState {
                                 .context_tokens
                                 .saturating_add(in_tok)
                                 .saturating_add(out_tok);
+                            if let Some(active) = detail["active_context_tokens"].as_u64()
+                                && active > 0
+                            {
+                                self.agent_active_context_tokens = active;
+                            }
+                            if let Some(win) = detail["context_window_tokens"].as_u64()
+                                && win > 0
+                            {
+                                self.agent_context_window_tokens = win;
+                            }
+                        }
+                    }
+                    "step_progress" => {
+                        if let Ok(detail) =
+                            serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                        {
+                            if let Some(cur) = detail["step"].as_u64() {
+                                self.agent_current_step = cur as u32;
+                            }
+                            if let Some(max) = detail["max_steps"].as_u64() {
+                                self.agent_current_max_steps = max as u32;
+                            }
+                            if let Some(active) = detail["active_context_tokens"].as_u64() {
+                                self.agent_active_context_tokens = active;
+                            }
+                            if let Some(win) = detail["context_window_tokens"].as_u64()
+                                && win > 0
+                            {
+                                self.agent_context_window_tokens = win;
+                            }
                         }
                     }
                     "plan_updated" => {
@@ -2917,6 +2969,7 @@ impl DesktopState {
                         self.trigger_git_status();
                     }
                     "context_compacted" => {
+                        self.agent_active_context_tokens = 0;
                         let summary = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
                             .ok()
                             .and_then(|v| v["summary"].as_str().map(str::to_string))
@@ -2975,6 +3028,8 @@ impl DesktopState {
                             self.turn.finish(&ev.kind, &ev.delta);
                         }
                         self.agent_running = false;
+                        self.agent_current_step = 0;
+                        self.agent_current_max_steps = 0;
                         self.agent_active_tool_label.clear();
                         self.agent_active_tool_output.clear();
                         let mut modified_files: Vec<String> = Vec::new();
@@ -3153,6 +3208,8 @@ impl DesktopState {
                         TextEdit::new(resp.task_token_budget.to_string());
                 }
                 self.agent_ignore_same_model_warning = resp.ignore_same_model_review_warning;
+                self.agent_require_verification_before_finish =
+                    resp.require_verification_before_finish;
                 self.agent_role_binding_inputs.clear();
                 self.agent_role_fallback_inputs.clear();
                 for role in &resp.roles {
@@ -4443,6 +4500,24 @@ fn build_settings_page(
                     style_sm_med,
                 ))
                 .child(setting_row(
+                    "mod-require-verification",
+                    "执行模式修改后必须先跑验证",
+                    "开启后，若修改了文件但未跑测试/检查，Agent 结束前会自动提醒补跑一次验证",
+                    setting_toggle(
+                        "settings-require-verification-toggle",
+                        s.agent_require_verification_before_finish,
+                        p,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.agent_require_verification_before_finish =
+                                !s.agent_require_verification_before_finish;
+                        },
+                    ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
                     "mod-save-roles",
                     "保存角色模型路由与预算配置",
                     "写入用户目录 config.toml，支持跨模型备用链（FR-F25）与同模型提醒",
@@ -5649,17 +5724,27 @@ fn build_center_agent(
         || !s.agent_pending_tool_cards.is_empty()
     {
         let status_label = if s.agent_running {
+            let step_prefix = if s.agent_current_step > 0 && s.agent_current_max_steps > 0 {
+                format!(
+                    "{} {}/{} · ",
+                    s.tr("步骤", "Step"),
+                    s.agent_current_step,
+                    s.agent_current_max_steps
+                )
+            } else {
+                String::new()
+            };
             if !s.agent_active_tool_label.is_empty() {
                 format!(
-                    "{} · {}",
+                    "{step_prefix}{} · {}",
                     s.tr("正在执行", "Running"),
                     s.agent_active_tool_label
                 )
             } else if s.agent_pending_tool_cards.is_empty() {
-                "正在执行中…".to_string()
+                format!("{step_prefix}正在执行中…")
             } else {
                 format!(
-                    "正在执行中 · 已执行 {} 个工具",
+                    "{step_prefix}正在执行中 · 已执行 {} 个工具",
                     s.agent_pending_tool_cards.len()
                 )
             }

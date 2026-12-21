@@ -1645,3 +1645,200 @@ async fn lsp_real_rust_analyzer_quick_fix() {
     let _ = end.send(());
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn lsp_real_gopls_quick_fix() {
+    use harnix_protocol::control_envelope::Payload as P;
+    if ![("go", "version"), ("gopls", "version")]
+        .iter()
+        .all(|(bin, arg)| {
+            Command::new(bin)
+                .arg(arg)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+    {
+        println!("跳过 Go 快速修复实测，未找到可用的 go 和 gopls");
+        return;
+    }
+
+    let dir = unique_test_dir("gopls-quickfix");
+    let _clean = DirCleanup(dir.clone());
+    let rt = dir.join("rt");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("go.mod"),
+        "module example.org/quickfix\n\ngo 1.22\n",
+    )
+    .unwrap();
+    let main = ws.join("main.go");
+    let src = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\t_ = 1\n}\n";
+    fs::write(&main, src).unwrap();
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
+    let mut seq = 0;
+    let ws_str = ws.display().to_string();
+    let main_str = main.display().to_string();
+    assert!(matches!(
+        rpc(
+            &mut client,
+            &mut seq,
+            P::LspDocSyncReq(LspDocSyncReq {
+                workspace_root: ws_str.clone(),
+                language: "go".into(),
+                file_path: main_str.clone(),
+                action: "open".into(),
+                version: 1,
+                text: src.into(),
+            })
+        )
+        .await,
+        P::LspDocSyncResp(r) if r.ok
+    ));
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut saw_diag = false;
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "go".into(),
+                kind: "diagnostics".into(),
+                file_path: main_str.clone(),
+                line: 2,
+                col_utf16: 8,
+                query: String::new(),
+            }),
+        )
+        .await
+            && !resp.diagnostics.is_empty()
+        {
+            saw_diag = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(saw_diag, "gopls 应上报未使用 fmt 导入的诊断");
+
+    let mut found_action = None;
+    let mut last_actions = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "go".into(),
+                kind: "code_action".into(),
+                file_path: main_str.clone(),
+                line: 2,
+                col_utf16: 8,
+                query: String::new(),
+            }),
+        )
+        .await
+        {
+            last_actions = resp.code_actions.clone();
+            if let Some(act) = resp
+                .code_actions
+                .into_iter()
+                .find(|a| !a.edits.is_empty() && a.edits.iter().all(|e| e.file_path == main_str))
+            {
+                found_action = Some(act);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let act = found_action
+        .unwrap_or_else(|| panic!("gopls 应返回带真实编辑的快速修复，实际返回: {last_actions:?}"));
+    println!(
+        "gopls quick fix action: {} ({} edits)",
+        act.title,
+        act.edits.len()
+    );
+
+    // 按行/UTF-16 列倒序应用编辑到 main.go
+    let mut edits = act.edits;
+    edits.sort_by_key(|a| std::cmp::Reverse((a.start_line, a.start_col_utf16)));
+    let mut updated = src.to_string();
+    for e in edits {
+        let line_byte = |txt: &str, target_line: u32, col_utf16: u32| -> usize {
+            let mut cur_line = 0u32;
+            let mut line_start = 0usize;
+            for (idx, b) in txt.bytes().enumerate() {
+                if cur_line == target_line {
+                    break;
+                }
+                if b == b'\n' {
+                    cur_line += 1;
+                    line_start = idx + 1;
+                }
+            }
+            let slice = &txt[line_start..];
+            let mut u16_acc = 0u32;
+            for (off, ch) in slice.char_indices() {
+                if ch == '\n' || u16_acc >= col_utf16 {
+                    return line_start + off;
+                }
+                u16_acc += ch.len_utf16() as u32;
+            }
+            txt.len()
+        };
+        let start = line_byte(&updated, e.start_line, e.start_col_utf16);
+        let end_pos = line_byte(&updated, e.end_line, e.end_col_utf16);
+        updated.replace_range(start..end_pos, &e.new_text);
+    }
+    assert!(
+        !updated.contains("\"fmt\""),
+        "应用快速修复后应移除未使用的 fmt 导入，实际文本:\n{updated}"
+    );
+
+    assert!(matches!(
+        rpc(
+            &mut client,
+            &mut seq,
+            P::LspDocSyncReq(LspDocSyncReq {
+                workspace_root: ws_str.clone(),
+                language: "go".into(),
+                file_path: main_str.clone(),
+                action: "change".into(),
+                version: 2,
+                text: updated,
+            })
+        )
+        .await,
+        P::LspDocSyncResp(r) if r.ok
+    ));
+
+    let clear_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut cleared = false;
+    while tokio::time::Instant::now() < clear_deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "go".into(),
+                kind: "diagnostics".into(),
+                file_path: main_str.clone(),
+                line: 0,
+                col_utf16: 0,
+                query: String::new(),
+            }),
+        )
+        .await
+            && resp.diagnostics.is_empty()
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(cleared, "应用快速修复后诊断应归零");
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}

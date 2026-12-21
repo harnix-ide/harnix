@@ -1648,6 +1648,8 @@ pub struct AgentProviderConfigReq {
     pub task_token_budget: u64,
     #[prost(bool, tag = "12")]
     pub ignore_same_model_review_warning: bool,
+    #[prost(bool, tag = "13")]
+    pub require_verification_before_finish: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1674,6 +1676,8 @@ pub struct AgentProviderConfigResp {
     pub task_token_budget: u64,
     #[prost(bool, tag = "11")]
     pub ignore_same_model_review_warning: bool,
+    #[prost(bool, tag = "12")]
+    pub require_verification_before_finish: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

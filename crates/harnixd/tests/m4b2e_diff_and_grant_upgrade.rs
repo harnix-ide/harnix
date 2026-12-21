@@ -337,6 +337,7 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
             task_max_steps: 0,
             task_token_budget: 0,
             ignore_same_model_review_warning: false,
+            require_verification_before_finish: false,
         }),
     )
     .await

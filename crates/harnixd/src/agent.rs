@@ -1053,6 +1053,7 @@ impl AgentManager {
                 agent_cfg.task_token_budget = req.task_token_budget.clamp(1_000, 10_000_000);
             }
             agent_cfg.ignore_same_model_review_warning = req.ignore_same_model_review_warning;
+            agent_cfg.require_verification_before_finish = req.require_verification_before_finish;
         }
         if req.save || req.save_roles {
             let udir = user_dir
@@ -1150,6 +1151,7 @@ impl AgentManager {
             task_max_steps: agent_cfg.task_max_steps,
             task_token_budget: agent_cfg.task_token_budget,
             ignore_same_model_review_warning: agent_cfg.ignore_same_model_review_warning,
+            require_verification_before_finish: agent_cfg.require_verification_before_finish,
         })
     }
 
@@ -1589,6 +1591,7 @@ fn map_agent_config(cfg: &AgentConfig) -> AgentRuntimeConfig {
         task_max_steps: cfg.task_max_steps,
         task_token_budget: cfg.task_token_budget,
         ignore_same_model_review_warning: cfg.ignore_same_model_review_warning,
+        require_verification_before_finish: cfg.require_verification_before_finish,
         checkpoint_interval: cfg.checkpoint_interval,
         degrade_policy: DegradePolicy::FailClosed,
         ..Default::default()

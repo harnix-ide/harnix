@@ -92,6 +92,68 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
                     .color(p.fg_secondary),
                 ),
         );
+        if s.agent_context_window_tokens > 0 && l.stage > 520. {
+            let pct = ((s.agent_active_context_tokens.saturating_mul(100))
+                / s.agent_context_window_tokens.max(1))
+            .min(100);
+            let ctx_color = if pct >= 85 {
+                p.danger
+            } else if pct >= 65 {
+                p.advisor
+            } else {
+                p.accent
+            };
+            row = row.child(
+                rune::row()
+                    .key("ctx-window-pill")
+                    .label(s.tr(
+                        "当前上下文窗口占用，点击压缩历史",
+                        "Active context window usage, click to compact",
+                    ))
+                    .px(8.)
+                    .h(26.)
+                    .center_y()
+                    .gap(5.)
+                    .radius(6.)
+                    .border(
+                        1.,
+                        if pct >= 65 {
+                            ctx_color
+                        } else {
+                            p.border_subtle
+                        },
+                    )
+                    .fill(p.panel)
+                    .hover_border(p.border_strong)
+                    .on_press(|s: &mut DesktopState| {
+                        if s.agent_running {
+                            s.status_notice = s
+                                .tr(
+                                    "任务运行中，请等待本轮结束或暂停后再压缩上下文",
+                                    "Task is running; wait or pause before compacting context",
+                                )
+                                .to_string();
+                        } else if !s.whole_workspace() {
+                            s.readonly_notice();
+                        } else if s.agent_active_session_id.is_empty() {
+                            s.status_notice = s
+                                .tr(
+                                    "当前尚无已保存会话，发送消息后可压缩上下文",
+                                    "No active session yet; send a message before compacting",
+                                )
+                                .to_string();
+                        } else {
+                            s.trigger_session_compact("");
+                        }
+                    })
+                    .child(dot(ctx_color))
+                    .child(
+                        text(format!("{} {pct}%", s.tr("上下文", "Ctx")))
+                            .font(ui_text(11., 400., 16.).mono())
+                            .color(if pct >= 65 { ctx_color } else { p.fg_secondary }),
+                    ),
+            );
+        }
     }
     let label = if s.drawer_open {
         s.tr("收起抽屉", "Close panel")

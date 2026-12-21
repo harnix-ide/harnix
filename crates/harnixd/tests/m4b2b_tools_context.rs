@@ -1413,3 +1413,128 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
     let _ = end.send(());
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair() {
+    if ![("go", "version"), ("gopls", "version")]
+        .iter()
+        .all(|(bin, arg)| {
+            std::process::Command::new(bin)
+                .arg(arg)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+    {
+        println!("跳过真实 gopls + 沙箱 go test 闭环，未找到可用的 go 和 gopls");
+        return;
+    }
+
+    let root = unique_test_dir("real-gopls-agent");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join(".harnix")).unwrap();
+    fs::write(
+        ws.join(".harnix/config.toml"),
+        "[workspace]\ntrusted = true\n",
+    )
+    .unwrap();
+    fs::write(ws.join("go.mod"), "module example.org/realgo\n\ngo 1.22\n").unwrap();
+    fs::write(
+        ws.join("math.go"),
+        "package realgo\n\nfunc Add(a, b int) int {\n\treturn \"bad\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("math_test.go"),
+        "package realgo\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(\"unexpected sum\")\n\t}\n}\n",
+    )
+    .unwrap();
+
+    use serde_json::json;
+    let sse = |body: serde_json::Value| {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string(),
+            format!("data: {body}\n\ndata: [DONE]\n\n"),
+        )
+    };
+    let tool = |cid: &str, name: &str, args: serde_json::Value| {
+        sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]
+        }))
+    };
+    let (url, _) = spawn_mock_llm_capture(vec![
+        tool("p1", "project_context", json!({})),
+        tool("d1", "lsp_diagnostics", json!({"path":"math.go"})),
+        tool(
+            "e1",
+            "fs_edit",
+            json!({"path":"math.go","old_text":"\treturn \"bad\"\n","new_text":"\treturn a + b\n","summary":"fix return type"}),
+        ),
+        tool("d2", "lsp_diagnostics", json!({"path":"math.go"})),
+        tool(
+            "t1",
+            "proc_exec",
+            json!({"program":"go","args":["test","./..."],"timeout_secs":120}),
+        ),
+        sse(json!({"choices":[{"delta":{"content":"real go fixed and verified"},"finish_reason":"stop"}]})),
+    ])
+    .await;
+
+    let prov = harnixd::agent::run_headless_agent_task(harnixd::agent::HeadlessAgentRunOptions {
+        workspace_root: ws.clone(),
+        runtime_dir: root.join("rt-agent"),
+        prompt: "inspect, fix go compile error, and run go test".into(),
+        provider: "custom".into(),
+        model: "mock-real-go".into(),
+        base_url: Some(url),
+        api_key_env: None,
+        egress_mode: harnix_agent::DataEgressMode::LocalOnly,
+        mode: harnix_agent::ExecutionMode::Execute,
+        role: "implementer".into(),
+        max_steps: Some(8),
+        out_path: None,
+        require_verification: false,
+    })
+    .await
+    .expect("real gopls agent repair");
+
+    assert_eq!(prov.status, "completed");
+    assert_eq!(prov.tool_records.len(), 5, "{:?}", prov.tool_records);
+    let ctx_out = &prov.tool_records[0].output;
+    assert!(ctx_out.contains("Go (go.mod)"), "{ctx_out}");
+    assert!(ctx_out.contains("math_test.go"), "{ctx_out}");
+    assert!(ctx_out.contains("go test ./..."), "{ctx_out}");
+    assert!(
+        prov.tool_records[1].is_error || prov.tool_records[1].output.contains("cannot use"),
+        "d1={}",
+        prov.tool_records[1].output
+    );
+    assert!(
+        prov.tool_records[1].output.contains("string")
+            || prov.tool_records[1].output.contains("cannot use"),
+        "d1={}",
+        prov.tool_records[1].output
+    );
+    assert!(
+        !prov.tool_records[2].is_error,
+        "e1={}",
+        prov.tool_records[2].output
+    );
+    assert!(
+        !prov.tool_records[3].is_error,
+        "d2={}",
+        prov.tool_records[3].output
+    );
+    assert_eq!(
+        prov.tool_records[4].exit_code,
+        Some(0),
+        "go test output: {}",
+        prov.tool_records[4].output
+    );
+    assert_eq!(prov.modified_files, vec!["math.go"]);
+    assert_eq!(prov.verification_status, "verified");
+    assert_eq!(
+        prov.last_verification_command.as_deref(),
+        Some("go test ./...")
+    );
+}

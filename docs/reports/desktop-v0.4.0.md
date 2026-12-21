@@ -69,14 +69,14 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 ### 2026-12-21 用 Agent 开发 Harnix
 
-本机桌面端能从真实的 Rust 类型错误生成修复草稿，保留原有输入。服务端用一份有意写错类型的 `harnix-core` 副本，验证了从诊断、查定义和引用、悬停文档、`lsp_symbols(path)` 单文件大纲到修改、运行测试的流程。前四批 Agent 与代码智能能力均已落地：包括沙箱长命令控制、`task_plan`、重复失败与重复只读熔断、`ContextTooLong` 恢复、优雅暂停与一键继续草稿、可选自动验证护栏与验证摘要、干净标签自动重载、`fs_find`/`fs_edit` 批量原子编辑、多 hunk diff、同文件补丁叠放与按 hunk 勾选、跨文件原子批量补丁与三方合并冲突刷新、审阅冲突总览条与全选/折叠、真实 `rust-analyzer` 原生快速修复（`Cmd/Ctrl+.` 与诊断面板入口，单步撤销不改盘）、Go 离线沙箱隔离与模拟 `gopls` 诊断/快速修复/Agent 修复闭环、`project_context`、`lsp_navigate` 实现与调用层级、`harnixd --agent-run` 与 `harnix-replay` 四题（含 `multifile`）4/4 冒烟。工具选择由脚本回放，真实模型验收阻塞原因与能力差距清单见 [Agent 专项路线图](agent-capability-roadmap.md)，复测命令见 [Agent 自用记录](agent-self-development.md)。
+本机桌面端能从真实的 Rust 类型错误生成修复草稿，保留原有输入。服务端用一份有意写错类型的 `harnix-core` 副本，验证了从诊断、查定义和引用、悬停文档、`lsp_symbols(path)` 单文件大纲到修改、运行测试的流程。前五批 Agent 与代码智能能力均已落地：包括沙箱长命令控制、`task_plan`、重复失败与重复只读熔断、`ContextTooLong` 恢复、优雅暂停与一键继续草稿、可选自动验证护栏（含桌面端设置开关）与验证摘要、实时步数进度与 `ctx-window-pill` 上下文水位一键压缩、干净标签自动重载、`fs_find`/`fs_write`/`fs_edit` 批量原子编辑、多 hunk diff、同文件补丁叠放与按 hunk 勾选、跨文件原子批量补丁与三方合并冲突刷新、审阅冲突总览条与全选/折叠、真实 `rust-analyzer` 与真实 `gopls` 原生快速修复（`Cmd/Ctrl+.` 与诊断面板入口）、Go 离线沙箱隔离与真实 `gopls` 诊断/修复/Seatbelt `go test ./...` 闭环、`project_context`（Rust/Go/TS/JS/Python）、`lsp_navigate` 实现与调用层级、`harnixd --agent-run` 与 `harnix-replay` 四题（含 `multifile`）4/4 冒烟。工具选择由脚本回放，真实模型验收阻塞原因与能力差距清单见 [Agent 专项路线图](agent-capability-roadmap.md)，复测命令见 [Agent 自用记录](agent-self-development.md)。
 
 ### 整仓验证
 
-2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **212 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 33 个、`harnix-desktop` 94 个、`m2_services` 10 个、`m4b2b_tools_context` 7 个）。`experiments/agent-self-development` 的 **6 项 Python 测试**（含 `multifile` 双文件对照题）和 `harnix-replay` 四题冒烟（4/4，`script_replay`）也全部通过。
+2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1、Go 1.27.5 和 `gopls` v0.25.0，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **217 个通过、0 个失败、0 个忽略**（零跳过；含 `harnix-agent` 34 个、`harnix-desktop` 96 个、`harnix-workspace` 7 个、`m2_services` 11 个、`m4b2b_tools_context` 8 个）。`experiments/agent-self-development` 的 **6 项 Python 测试**和 `harnix-replay` 四题冒烟（4/4，14 次工具调用 0 失败，28134 ms，`script_replay`）也全部通过。
 
-macOS 没有安装 Go/`gopls`，整仓统计里包含一个提前返回的真实 `gopls` 用例；Go 诊断、快速修复和 Agent 修复已通过模拟 `gopls` 与沙箱隔离测试验证，真实 `gopls` 仍待装 Go 或 Ubuntu 环境复测。此前已在 Ubuntu 上单独跑通真实 Go 跨文件导航和 SSH 远端操作。
+真实 `gopls` 三项测试（`lsp_real_gopls_cross_file_navigation`、`lsp_real_gopls_quick_fix`、`go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair`）均已在本机实跑通过且无跳过；真实云端模型仍待配置凭据并授权外发后验收。
 
 ### 还要验证
 
-先验证真实云端模型能否独立修复 Harnix 的缺陷。再在装有 Go/`gopls` 的环境复测真实 Go 诊断、原生快速修复与 Agent 修复，之后覆盖 TypeScript、JavaScript 和 Python。
+先验证真实云端模型能否独立修复 Harnix 的缺陷。再推进 TypeScript、JavaScript 和 Python 代码智能（LSP）实测。
