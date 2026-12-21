@@ -679,6 +679,14 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
         other => panic!("unexpected: {other:?}"),
     };
     assert_eq!(status2.pending_patches.len(), 2);
+    let reqs = captured_reqs.lock().await;
+    let last = reqs.last().unwrap();
+    assert!(!last.contains("approval_token"), "审批令牌不能发给模型");
+    for patch in &status2.pending_patches {
+        assert!(!patch.approval_token.is_empty());
+        assert!(!last.contains(&patch.approval_token));
+        assert!(last.contains(&patch.patch_id));
+    }
 
     let _ = shutdown_tx.send(());
     let _ = server.await;

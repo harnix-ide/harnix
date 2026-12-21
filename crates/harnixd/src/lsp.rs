@@ -1,6 +1,7 @@
 //! 工作区隔离的异步 LSP 客户端与监管器（FR-C6–C9 / D42 / D65 / NFR-P6）。
 
 mod assistance;
+mod inspect;
 mod rename;
 
 use std::collections::HashMap;
@@ -97,6 +98,7 @@ struct LspInstance {
     next_id: AtomicU64,
     alive: AtomicBool,
     indexing: watch::Sender<Option<bool>>,
+    inspection: Option<inspect::Channel>,
     stdin: AsyncMutex<Option<ChildStdin>>,
     child: AsyncMutex<Option<Child>>,
     pending: Arc<PendingRpcMap>,
@@ -191,6 +193,7 @@ impl LspInstance {
 
 /// 工作区级 LSP 实例管理器。
 pub struct LspManager {
+    disk_only: bool,
     instances: AsyncMutex<HashMap<(PathBuf, LspLanguage), Arc<LspInstance>>>,
     restarts: AsyncMutex<HashMap<(PathBuf, LspLanguage), Arc<AtomicU32>>>,
 }
@@ -204,6 +207,7 @@ impl Default for LspManager {
 impl LspManager {
     pub fn new() -> Self {
         Self {
+            disk_only: false,
             instances: AsyncMutex::new(HashMap::new()),
             restarts: AsyncMutex::new(HashMap::new()),
         }
@@ -580,7 +584,8 @@ impl LspManager {
             inst.shutdown_clean().await;
         }
 
-        let spawned = spawn_lsp_instance(canon_root.clone(), language, policy).await?;
+        let spawned =
+            spawn_lsp_instance(canon_root.clone(), language, policy, self.disk_only).await?;
         let restart_count = if had_dead_prev {
             counter.fetch_add(1, Ordering::SeqCst) + 1
         } else {
@@ -723,6 +728,7 @@ async fn spawn_lsp_instance(
     workspace_root: PathBuf,
     language: LspLanguage,
     policy: TrustPolicy,
+    disk_only: bool,
 ) -> Result<Arc<LspInstance>, String> {
     let mut cmd = Command::new(&policy.server_bin);
     let bin_name = policy
@@ -762,6 +768,7 @@ async fn spawn_lsp_instance(
         next_id: AtomicU64::new(1),
         alive: AtomicBool::new(true),
         indexing: watch::Sender::new(None),
+        inspection: disk_only.then(inspect::Channel::default),
         stdin: AsyncMutex::new(Some(stdin)),
         child: AsyncMutex::new(Some(child)),
         pending: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -854,7 +861,19 @@ async fn spawn_lsp_instance(
     if language == LspLanguage::Rust {
         init_params["capabilities"]["experimental"] = json!({"serverStatusNotification": true});
     }
-    inst.request("initialize", init_params).await?;
+    if disk_only {
+        init_params["capabilities"]["textDocument"]["diagnostic"] =
+            json!({"dynamicRegistration":false});
+        init_params["capabilities"]["textDocument"]["publishDiagnostics"]["versionSupport"] =
+            json!(true);
+    }
+    let result = inst.request("initialize", init_params).await?;
+    if let Some(channel) = &inst.inspection {
+        channel.pull.store(
+            result["capabilities"]["diagnosticProvider"].is_object(),
+            Ordering::Relaxed,
+        );
+    }
     inst.notify("initialized", json!({})).await?;
     Ok(inst)
 }
@@ -918,49 +937,13 @@ async fn handle_lsp_inbound(inst: &Arc<LspInstance>, msg: Value) {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
                 let file_path = uri_to_path_str(uri);
-                let mut diags = Vec::new();
-                if let Some(arr) = params.get("diagnostics").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        let start = item.pointer("/range/start");
-                        let end = item.pointer("/range/end");
-                        let sev_num = item.get("severity").and_then(|v| v.as_u64()).unwrap_or(1);
-                        let severity = match sev_num {
-                            1 => "error",
-                            2 => "warning",
-                            3 => "info",
-                            _ => "hint",
-                        };
-                        diags.push(LspDiagnostic {
-                            file_path: file_path.clone(),
-                            line: start
-                                .and_then(|s| s.get("line"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as u32,
-                            col_utf16: start
-                                .and_then(|s| s.get("character"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as u32,
-                            end_line: end
-                                .and_then(|s| s.get("line"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as u32,
-                            end_col_utf16: end
-                                .and_then(|s| s.get("character"))
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as u32,
-                            severity: severity.to_string(),
-                            message: item
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            source: item
-                                .get("source")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(inst.language.as_str())
-                                .to_string(),
-                        });
-                    }
+                let Some(items) = params["diagnostics"].as_array() else {
+                    return;
+                };
+                let diags = parse_diagnostics(&file_path, inst.language, items);
+                if let Some(channel) = &inst.inspection {
+                    channel.publish(uri, &params["version"], diags);
+                    return;
                 }
                 inst.diagnostics.lock().await.insert(file_path, diags);
             }
@@ -1146,4 +1129,50 @@ fn parse_code_action_titles(val: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_diagnostics(file_path: &str, lang: LspLanguage, arr: &[Value]) -> Vec<LspDiagnostic> {
+    let mut diags = Vec::with_capacity(arr.len());
+    for item in arr {
+        let start = item.pointer("/range/start");
+        let end = item.pointer("/range/end");
+        let sev_num = item.get("severity").and_then(|v| v.as_u64()).unwrap_or(1);
+        let severity = match sev_num {
+            1 => "error",
+            2 => "warning",
+            3 => "info",
+            _ => "hint",
+        };
+        diags.push(LspDiagnostic {
+            file_path: file_path.to_string(),
+            line: start
+                .and_then(|s| s.get("line"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            col_utf16: start
+                .and_then(|s| s.get("character"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            end_line: end
+                .and_then(|s| s.get("line"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            end_col_utf16: end
+                .and_then(|s| s.get("character"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+            severity: severity.to_string(),
+            message: item
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            source: item
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or(lang.as_str())
+                .to_string(),
+        });
+    }
+    diags
 }

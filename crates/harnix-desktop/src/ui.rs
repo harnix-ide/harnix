@@ -2029,6 +2029,28 @@ impl DesktopState {
         let mut rebuilt = Vec::new();
         let mut compaction_inserted = false;
         let mut pending_cards: Vec<AgentToolCard> = Vec::new();
+        let mut records: HashMap<&str, std::collections::VecDeque<&serde_json::Value>> =
+            HashMap::new();
+        for record in val["tool_records"].as_array().into_iter().flatten() {
+            if let Some(id) = record["call_id"].as_str() {
+                records.entry(id).or_default().push_back(record);
+            }
+        }
+        // 停止或失败时可能没有模型的最后一句话，保留这一轮已经返回的工具记录。
+        let flush_tools = |cards: &mut Vec<AgentToolCard>,
+                           entries: &mut Vec<AgentTimelineEntry>| {
+            if !cards.is_empty() {
+                entries.push(AgentTimelineEntry {
+                    role_tag: self.agent_role.clone(),
+                    body: self.tr("本轮工具记录", "Tool results").into(),
+                    reasoning: String::new(),
+                    meta: self.agent_exec_mode.clone(),
+                    tool_cards: std::mem::take(cards),
+                    message_index: None,
+                    checkpoint_snapshot_id: None,
+                });
+            }
+        };
         if let Some(msgs) = val["messages"].as_array() {
             for (raw_idx, m) in msgs.iter().enumerate() {
                 if !compaction_inserted
@@ -2077,17 +2099,23 @@ impl DesktopState {
                                 } else {
                                     ""
                                 };
-                                pending_cards.push(AgentToolCard {
-                                    title: format!("工具输出{err_tag}"),
-                                    detail: content.to_string(),
-                                    expanded: false,
-                                });
+                                let record = b["tool_call_id"]
+                                    .as_str()
+                                    .and_then(|id| records.get_mut(id))
+                                    .and_then(|queue| queue.pop_front())
+                                    .unwrap_or(&serde_json::Value::Null);
+                                pending_cards.push(AgentToolCard::from_record(
+                                    record,
+                                    &format!("工具输出{err_tag}"),
+                                    content,
+                                ));
                             }
                             _ => {}
                         }
                     }
                 }
                 if role == "user" && !text_parts.is_empty() {
+                    flush_tools(&mut pending_cards, &mut rebuilt);
                     rebuilt.push(AgentTimelineEntry {
                         role_tag: "user".to_string(),
                         body: text_parts.join("\n"),
@@ -2118,6 +2146,7 @@ impl DesktopState {
                 }
             }
         }
+        flush_tools(&mut pending_cards, &mut rebuilt);
         self.agent_timeline = rebuilt;
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
@@ -2644,18 +2673,15 @@ impl DesktopState {
                         self.status_notice = ev.delta;
                     }
                     "tool_result" => {
-                        let summary = ev.delta.clone();
                         let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("output").and_then(|o| o.as_str()).map(str::to_string)
-                            })
-                            .unwrap_or(ev.detail_json);
-                        self.agent_pending_tool_cards.push(AgentToolCard {
-                            title: summary,
-                            detail,
-                            expanded: false,
-                        });
+                            .unwrap_or_default();
+                        let record = detail.get("record").unwrap_or(&detail);
+                        self.agent_pending_tool_cards
+                            .push(AgentToolCard::from_record(
+                                record,
+                                &ev.delta,
+                                &ev.detail_json,
+                            ));
                     }
                     "file_edited" => {
                         let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
@@ -2937,10 +2963,11 @@ impl DesktopState {
                 if self.agent_active_task_id != task_id {
                     return;
                 }
-                if resp.ok && self.agent_running {
-                    self.turn.finish("task_cancelled", "");
-                    self.agent_running = false;
+                // 回执只说明服务端收到了请求。等任务结束事件再允许发送下一条消息。
+                if !self.agent_running {
+                    return;
                 }
+                self.turn.stop_requested = resp.ok;
                 self.status_notice = resp.message;
                 self.trigger_agent_refresh();
             }
@@ -5121,7 +5148,7 @@ fn build_center_agent(
             turn = turn.child(summary_row);
             for (c_idx, tc) in item.tool_cards.iter().enumerate() {
                 if tc.expanded && !tc.detail.is_empty() {
-                    let preview: String = tc.detail.chars().take(1200).collect();
+                    let preview = tc.preview();
                     turn = turn.child(
                         el().key(format!("agent-tool-detail-{idx}-{c_idx}"))
                             .w_full()

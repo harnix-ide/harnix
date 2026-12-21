@@ -224,7 +224,7 @@ async fn wait_for_task_done(
     events: &Arc<tokio::sync::Mutex<Vec<AgentStreamEvent>>>,
     task_id: &str,
 ) -> AgentStreamEvent {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(ev) = events.lock().await.iter().rev().find(|ev| {
             ev.task_id == task_id
@@ -383,4 +383,280 @@ async fn m4b2b_tools_and_at_mention_e2e() {
 
     let _ = shutdown_tx.send(());
     let _ = server.await;
+}
+
+fn tool_step(id: &str, name: &str, args: serde_json::Value) -> (String, String) {
+    let call = serde_json::json!({"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}});
+    let event = serde_json::json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
+    (
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".into(),
+        format!("data: {event}\n\ndata: [DONE]\n\n"),
+    )
+}
+
+// 只回放模型的工具选择。诊断、源码定位、编辑、快照和测试全部实际执行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_repairs_harnix_core_with_live_diagnostics() {
+    use serde_json::{Value, json};
+    if !harnix_agent::default_sandbox_backend().is_available() {
+        println!("缺少可用的系统沙箱，跳过本机 Agent 修复联调");
+        return;
+    }
+    if !Command::new(harnixd::lsp::default_rust_analyzer_path())
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        println!("缺少可用的 rust-analyzer，跳过本机 Agent 修复联调");
+        return;
+    }
+    let root = unique_test_dir("self");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("core");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let src = include_str!("../../harnix-core/src/lib.rs")
+        .split_once("#[cfg(test)]\nmod property_tests")
+        .unwrap()
+        .0;
+    let good = "let mut column: u32 = 0;";
+    let bad = "let mut column: u32 = \"broken\";";
+    let file = ws.join("src/lib.rs");
+    fs::write(&file, src.replace(good, bad)).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname=\"harnix-core\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    )
+    .unwrap();
+    let (line, col) = src
+        .lines()
+        .enumerate()
+        .find_map(|(i, l)| Some((i + 1, l.find("self.line_range(")? + 6)))
+        .unwrap();
+    let pos = |kind: &str| json!({"kind":kind,"path":"src/lib.rs","line":line,"column":col});
+    let test = json!({"program":"cargo","args":["test","--offline","--lib"]});
+    let done = json!({"choices":[{"delta":{"content":"已检查"},"finish_reason":"stop"}]});
+    let (url, requests) = spawn_mock_llm_capture(vec![
+        tool_step("d1", "lsp_diagnostics", json!({"path":"src/lib.rs"})),
+        tool_step("definition", "lsp_navigate", pos("definition")),
+        tool_step("refs", "lsp_navigate", pos("references")),
+        tool_step("hover", "lsp_navigate", pos("hover")),
+        tool_step("before", "proc_exec", test.clone()),
+        tool_step(
+            "fix",
+            "fs_edit",
+            json!({"path":"src/lib.rs","old_text":bad,"new_text":good}),
+        ),
+        tool_step("d2", "lsp_diagnostics", json!({"path":"src/lib.rs"})),
+        tool_step("after", "proc_exec", test),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".into(),
+            format!("data: {done}\n\ndata: [DONE]\n\n"),
+        ),
+    ])
+    .await;
+    let (mux, mut ctrl, stop, server) = spawn_test_daemon(&root.join("rt")).await;
+    let events = subscribe_agent_events(&mux, &ws).await;
+    let mut id = 0;
+    let start = rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws.display().to_string(),
+            prompt: "修复 LineMap 的类型错误并复测".into(),
+            role: "implementer".into(),
+            mode: "execute".into(),
+            active_file: "src/lib.rs".into(),
+            provider_override: "deepseek".into(),
+            model_override: "deepseek-chat".into(),
+            base_url_override: url,
+            api_key_override: "test".into(),
+            egress_mode_override: "cloud_direct".into(),
+            enable_package_proxy: true,
+            proxy_offline_only: true,
+            max_steps: 12,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let control_envelope::Payload::AgentSessionTurnResp(turn) = start else {
+        panic!("{start:?}")
+    };
+    assert!(turn.ok, "{}", turn.message);
+    let done = wait_for_task_done(&events, &turn.task_id).await;
+    assert_eq!(done.kind, "task_completed", "{done:?}");
+    let records: Vec<Value> = events
+        .lock()
+        .await
+        .iter()
+        .filter(|e| e.kind == "tool_result")
+        .map(|ev| serde_json::from_str::<Value>(&ev.detail_json).unwrap()["record"].clone())
+        .collect();
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+    assert_eq!(records.len(), 8);
+    let out = |i: usize| records[i]["output"].as_str().unwrap();
+    for (i, r) in records.iter().enumerate() {
+        println!(
+            "{} {}",
+            r["tool_name"],
+            out(i).chars().take(270).collect::<String>()
+        );
+    }
+    assert!(
+        out(0).contains("[error] src/lib.rs:") && out(0).contains("u32"),
+        "{}",
+        out(0)
+    );
+    let decl = src
+        .lines()
+        .position(|l| l.contains("fn line_range("))
+        .unwrap()
+        + 1;
+    assert!(
+        out(1).contains(&format!("src/lib.rs:{decl}:")),
+        "{}",
+        out(1)
+    );
+    assert!(
+        out(2).contains(&format!("src/lib.rs:{line}:"))
+            && out(2).matches("src/lib.rs:").count() >= 3
+    );
+    assert!(out(3).contains("line_range"));
+    assert!(out(4).contains("E0308"));
+    assert_eq!(fs::read_to_string(file).unwrap(), src);
+    assert!(out(5).contains("快照"));
+    assert!(
+        records[6]["is_error"] == false && out(6).contains("本次语言服务未报告问题"),
+        "{}",
+        out(6)
+    );
+    assert_eq!(records[7]["exit_code"], 0, "{}", out(7));
+    assert!(out(7).contains("test result: ok"));
+    let reqs = requests.lock().await;
+    assert!(reqs[0].contains("lsp_navigate") && reqs[0].contains("当前模式为 Execute"));
+    assert!(!reqs[0].contains("当前工作在顾问模式"));
+    assert!(reqs[5].contains("E0308") && reqs[8].contains("test result: ok"));
+}
+
+// 用单线程运行时确认等待命令时仍能处理停止请求。第二个工具和命令来自同一条模型回复。
+#[tokio::test]
+async fn cancel_during_command_skips_queued_edit() {
+    use harnix_agent::{
+        AgentRuntime, AgentRuntimeConfig, CommandOutput, ExecutionMode, SandboxBackend,
+        SandboxError, SandboxPolicy, SessionTurnRequest,
+    };
+    use serde_json::json;
+    struct WaitingCommand {
+        started: tokio::sync::Notify,
+        resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl SandboxBackend for WaitingCommand {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn run(
+            &self,
+            _: &SandboxPolicy,
+            _: &Path,
+            _: &str,
+            _: &[&str],
+        ) -> Result<CommandOutput, SandboxError> {
+            self.started.notify_one();
+            let ok = self
+                .resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok();
+            Ok(CommandOutput {
+                exit_code: if ok { 0 } else { 1 },
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+    let root = unique_test_dir("cancel");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("repo");
+    fs::create_dir_all(&ws).unwrap();
+    let file = ws.join("foo.rs");
+    fs::write(&file, "fn before() {}\n").unwrap();
+    let (resume, rx) = std::sync::mpsc::channel();
+    let command = Arc::new(WaitingCommand {
+        started: tokio::sync::Notify::new(),
+        resume: std::sync::Mutex::new(rx),
+    });
+    let rt = Arc::new(
+        Arc::into_inner(
+            AgentRuntime::open(
+                ws.clone(),
+                root.join("state"),
+                root.join("checkpoint"),
+                AgentRuntimeConfig::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_sandbox_override(command.clone()),
+    );
+    let calls = json!([
+        {"index":0, "id":"check","function":{"name":"proc_exec","arguments":json!({"program":"cargo","args":["test"]}).to_string()}},
+        {"index":1, "id":"edit","function":{"name":"fs_edit","arguments":json!({"path":"foo.rs","old_text":"before","new_text":"after"}).to_string()}}
+    ]);
+    let event = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let (url, _) = spawn_mock_llm_capture(vec![(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".into(),
+        format!("data: {event}\n\ndata: [DONE]\n\n"),
+    )])
+    .await;
+    let (session_id, task_id) = rt
+        .start_session_turn(SessionTurnRequest {
+            workspace_root: ws,
+            session_id: None,
+            prompt: "检查然后编辑".into(),
+            mode: ExecutionMode::Execute,
+            role: "implementer".into(),
+            active_file: None,
+            provider_override: Some("deepseek".into()),
+            model_override: Some("deepseek-chat".into()),
+            base_url_override: Some(url),
+            api_key_override: Some("test".into()),
+            egress_mode_override: None,
+            extra_instruction_files: vec![],
+            dirty_files: vec![],
+            max_steps: Some(1),
+            implementer_model: None,
+            enable_package_proxy: false,
+            proxy_offline_only: true,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), command.started.notified())
+        .await
+        .unwrap();
+    let accepted = rt.cancel_task(&task_id).await;
+    resume.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(session) = rt.load_session(&session_id)
+                && session.status != "running"
+            {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rt.shutdown().await;
+    assert_eq!(fs::read_to_string(file).unwrap(), "fn before() {}\n");
+    assert!(accepted);
+    assert_eq!(result.status, "cancelled");
+    assert_eq!(result.tool_records.len(), 2);
+    assert_eq!(result.tool_records[0].exit_code, Some(0));
+    assert!(result.tool_records[1].is_error && result.tool_records[1].output.contains("未执行"));
+    assert!(result.snapshot_ids.is_empty());
 }

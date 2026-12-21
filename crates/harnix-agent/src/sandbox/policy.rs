@@ -179,6 +179,69 @@ pub fn build_scrubbed_env(policy: &SandboxPolicy) -> Vec<(String, String)> {
     env_pairs
 }
 
+/// 只处理显式离线的 Cargo 校验命令。测试程序自己的 --offline 参数不算。
+pub(crate) fn offline_cargo(program: &str, args: &[&str]) -> bool {
+    program == "cargo"
+        && matches!(args.first(), Some(&("test" | "check" | "build" | "clippy")))
+        && args
+            .iter()
+            .take_while(|a| **a != "--")
+            .any(|a| matches!(*a, "--offline" | "--frozen"))
+}
+
+#[cfg(unix)]
+fn isolated_cargo_home(policy: &mut SandboxPolicy, home: &Path) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::Builder::new()
+        .prefix("cargo-")
+        .tempdir_in(&policy.scratch_dir)?;
+    // 只连接下载缓存。配置、凭据、安装的程序和锁文件都不共享。
+    if let Ok(home) = home.canonicalize() {
+        for name in ["registry", "git"] {
+            let cache = home.join(name);
+            if !cache.is_dir()
+                || cache.is_symlink()
+                || cache.starts_with(&policy.workspace_root)
+                || cache.starts_with(&policy.scratch_dir)
+            {
+                continue;
+            }
+            policy.readonly_subpaths.push(cache.clone());
+            symlink(cache, temp.path().join(name))?;
+        }
+        for name in ["credentials", "credentials.toml"] {
+            policy.deny_read_paths.push(home.join(name));
+        }
+    }
+    policy.proxy_port = None;
+    policy.proxy_uds = None;
+    policy.extra_env.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "CARGO_HOME"
+                | "HTTP_PROXY"
+                | "HARNIX_PROXY_URL"
+                | "CARGO_NET_OFFLINE"
+                | "CARGO_TARGET_DIR"
+        )
+    });
+    for (key, value) in [
+        ("CARGO_HOME", temp.path().to_string_lossy().into_owned()),
+        ("CARGO_NET_OFFLINE", "true".into()),
+        (
+            "CARGO_TARGET_DIR",
+            policy
+                .workspace_root
+                .join("target")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ] {
+        policy.extra_env.push((key.into(), value));
+    }
+    Ok(temp)
+}
+
 /// 通过两档降级门控调起沙箱或返回明确拒绝（ADR 0002 / D65）。
 pub fn run_with_degrade_gate(
     backend: &dyn SandboxBackend,
@@ -189,6 +252,17 @@ pub fn run_with_degrade_gate(
     args: &[&str],
 ) -> Result<CommandOutput, SandboxError> {
     if backend.is_available() {
+        #[cfg(unix)]
+        if offline_cargo(program, args)
+            && let Some(home) = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| std::env::var_os("HOME").map(|root| PathBuf::from(root).join(".cargo")))
+        {
+            let mut isolated = policy.clone();
+            let _home = isolated_cargo_home(&mut isolated, &home)?;
+            return backend.run(&isolated, cwd, program, args);
+        }
         return backend.run(policy, cwd, program, args);
     }
 
@@ -221,5 +295,70 @@ pub fn run_with_degrade_gate(
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             })
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_is_a_cargo_flag_only_before_separator() {
+        assert!(offline_cargo(
+            "cargo",
+            &["test", "--offline", "--", "specific"]
+        ));
+        assert!(offline_cargo("cargo", &["check", "-p", "core", "--frozen"]));
+        assert!(!offline_cargo("cargo", &["test", "--", "--offline"]));
+        assert!(!offline_cargo("cargo", &["build", "--locked"]));
+        assert!(!offline_cargo("cargo", &["run", "--offline"]));
+        assert!(!offline_cargo("other", &["test", "--offline"]));
+    }
+
+    #[test]
+    fn offline_cache_keeps_host_config_credentials_and_writes_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("cargo-home");
+        let mut policy =
+            SandboxPolicy::default_for_workspace(root.join("repo"), root.join("scratch"));
+        std::fs::create_dir_all(&policy.scratch_dir).unwrap();
+        for name in ["registry", "git", "bin"] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        for name in ["config.toml", "credentials.toml", ".package-cache"] {
+            std::fs::write(home.join(name), "original").unwrap();
+        }
+        policy.proxy_port = Some(8888);
+        policy
+            .extra_env
+            .push(("HTTP_PROXY".into(), "unused".into()));
+        let isolated = isolated_cargo_home(&mut policy, &home).unwrap();
+        assert!(policy.proxy_port.is_none());
+        assert!(
+            policy
+                .deny_read_paths
+                .contains(&home.join("credentials.toml"))
+        );
+        for name in ["registry", "git"] {
+            assert!(policy.readonly_subpaths.contains(&home.join(name)));
+            assert_eq!(
+                isolated.path().join(name).canonicalize().unwrap(),
+                home.join(name)
+            );
+        }
+        assert_eq!(std::fs::read_dir(isolated.path()).unwrap().count(), 2);
+        let env: std::collections::HashMap<_, _> =
+            build_scrubbed_env(&policy).into_iter().collect();
+        assert_eq!(env["CARGO_HOME"], isolated.path().to_string_lossy());
+        assert_eq!(env["CARGO_NET_OFFLINE"], "true");
+        assert!(!env.contains_key("HTTP_PROXY"));
+        std::fs::write(isolated.path().join(".package-cache"), "private").unwrap();
+        drop(isolated);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".package-cache")).unwrap(),
+            "original"
+        );
+        assert!(home.join("registry").is_dir());
     }
 }

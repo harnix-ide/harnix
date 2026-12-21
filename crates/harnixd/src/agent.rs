@@ -16,7 +16,7 @@ use harnix_protocol::{
     AgentPendingGrant, AgentPendingPatch, AgentProvenanceReq, AgentProvenanceResp,
     AgentProvenanceSummary, AgentRoleInfo, AgentRollbackReq, AgentRollbackResp, AgentRunReq,
     AgentRunResp, AgentShadowSnapshot, AgentStatusReq, AgentStatusResp, AgentStreamEvent,
-    LspEnsureReq, LspQueryReq, MuxStream, read_frame, write_frame,
+    LspQueryReq, MuxStream, read_frame, write_frame,
 };
 use harnix_workspace::{AgentConfig, load_resolved_config};
 use tokio::sync::Mutex;
@@ -24,7 +24,103 @@ use tokio::sync::Mutex;
 use crate::events::EventLog;
 use crate::lsp::LspManager;
 
-struct DaemonLspBridge(Arc<LspManager>);
+struct DaemonLspBridge {
+    editor: Arc<LspManager>,
+    disk: LspManager,
+}
+
+impl DaemonLspBridge {
+    async fn inspect(
+        &self,
+        root: &Path,
+        rel: &str,
+        kind: &str,
+        line: u32,
+        column: u32,
+    ) -> Result<String, String> {
+        let lang = infer_language_from_path(rel).ok_or("文件类型没有配置语言服务")?;
+        let resp = self
+            .disk
+            .inspect(&LspQueryReq {
+                workspace_root: root.display().to_string(),
+                file_path: rel.into(),
+                language: lang.into(),
+                kind: kind.into(),
+                line,
+                col_utf16: column,
+                query: String::new(),
+            })
+            .await?;
+        if kind == "hover" {
+            if resp.hover_markdown.is_empty() {
+                return Ok("当前位置没有悬停文档".into());
+            }
+            return Ok(bounded_report(resp.hover_markdown));
+        }
+        let mut rows = Vec::new();
+        if kind == "diagnostics" {
+            for d in resp.diagnostics {
+                rows.push(format!(
+                    "[{}] {rel}:{}:{} {} ({})",
+                    d.severity,
+                    d.line.saturating_add(1),
+                    d.col_utf16.saturating_add(1),
+                    d.message,
+                    d.source
+                ));
+            }
+            if rows.is_empty() {
+                return Ok(format!(
+                    "已检查磁盘文件 {rel}，本次语言服务未报告问题。仍需运行相关测试。"
+                ));
+            }
+        } else {
+            for loc in resp.locations {
+                if let Some(path) = workspace_relative(root, &loc.file_path) {
+                    rows.push(format!(
+                        "{path}:{}:{}",
+                        loc.line.saturating_add(1),
+                        loc.col_utf16.saturating_add(1)
+                    ));
+                }
+            }
+            if rows.is_empty() {
+                return Ok("工作区内未找到匹配位置".into());
+            }
+        }
+        Ok(report_rows(rows))
+    }
+}
+
+fn workspace_relative<'a>(root: &Path, path: &'a str) -> Option<&'a str> {
+    let p = Path::new(path).strip_prefix(root).ok()?;
+    if p.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        p.to_str()
+    } else {
+        None
+    }
+}
+
+fn report_rows(mut rows: Vec<String>) -> String {
+    rows.sort();
+    rows.dedup();
+    if rows.len() > 80 {
+        let total = rows.len();
+        rows.truncate(80);
+        rows.push(format!("共 {total} 条，仅显示前 80 条"));
+    }
+    bounded_report(rows.join("\n"))
+}
+
+fn bounded_report(mut result: String) -> String {
+    if result.len() > 16384 {
+        result.truncate(result.floor_char_boundary(16384));
+        result.push_str("\n内容过长，已截断");
+    }
+    result
+}
 
 fn infer_language_from_path(rel_path: &str) -> Option<&'static str> {
     let lower = rel_path.trim().to_ascii_lowercase();
@@ -76,72 +172,68 @@ impl AgentLspBridge for DaemonLspBridge {
         rel_path: &'a str,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
-            let ws_str = workspace_root.display().to_string();
-            let langs: Vec<&'static str> = if let Some(lang) = infer_language_from_path(rel_path) {
-                vec![lang]
-            } else {
-                detect_workspace_languages(workspace_root)
-            };
-
-            let mut lines = Vec::new();
-            let mut last_note = None;
-            for lang in langs {
-                let ensure_res = self
-                    .0
-                    .ensure(&LspEnsureReq {
-                        workspace_root: ws_str.clone(),
-                        language: lang.to_string(),
-                    })
+            if !rel_path.is_empty() {
+                return self
+                    .inspect(workspace_root, rel_path, "diagnostics", 0, 0)
                     .await;
-                if let Err(err) = ensure_res {
-                    last_note = Some(format!("{lang}: {err}"));
-                    continue;
-                }
+            }
+            let mut rows = Vec::new();
+            let mut notes = Vec::new();
+            for lang in detect_workspace_languages(workspace_root) {
                 match self
-                    .0
+                    .editor
                     .query(&LspQueryReq {
-                        workspace_root: ws_str.clone(),
-                        language: lang.to_string(),
-                        kind: "diagnostics".to_string(),
-                        file_path: rel_path.to_string(),
-                        line: 0,
-                        col_utf16: 0,
-                        query: String::new(),
+                        workspace_root: workspace_root.display().to_string(),
+                        language: lang.into(),
+                        kind: "diagnostics".into(),
+                        ..Default::default()
                     })
                     .await
                 {
                     Ok(resp) => {
+                        if resp.indexing == Some(true) {
+                            notes.push(format!("{lang} 正在建立索引"));
+                        }
                         for d in resp.diagnostics {
-                            if !rel_path.is_empty()
-                                && !d.file_path.ends_with(rel_path)
-                                && !d.file_path.contains(rel_path)
-                            {
-                                continue;
+                            if let Some(path) = workspace_relative(workspace_root, &d.file_path) {
+                                rows.push(format!(
+                                    "[{}] {path}:{}:{} {}",
+                                    d.severity,
+                                    d.line.saturating_add(1),
+                                    d.col_utf16.saturating_add(1),
+                                    d.message
+                                ));
                             }
-                            lines.push(format!(
-                                "[{}] {}:{}:{} {}",
-                                d.severity,
-                                d.file_path,
-                                d.line + 1,
-                                d.col_utf16 + 1,
-                                d.message
-                            ));
                         }
                     }
-                    Err(err) => {
-                        last_note = Some(format!("{lang}: {err}"));
-                    }
+                    Err(e) => notes.push(format!("{lang} 无法查询 {e}")),
                 }
             }
-
-            if !lines.is_empty() {
-                Ok(lines.into_iter().take(80).collect::<Vec<_>>().join("\n"))
-            } else if let Some(note) = last_note {
-                Ok(format!("LSP 暂未就绪或无诊断（{note}）"))
-            } else {
-                Ok("当前工作区无 LSP 诊断告警".to_string())
+            let mut result =
+                "仅为编辑器诊断缓存，可能不完整。传入 path 可检查指定磁盘文件。".to_string();
+            for note in notes {
+                result.push('\n');
+                result.push_str(&note);
             }
+            if rows.is_empty() {
+                result.push_str("\n缓存中没有记录，无法确认项目是否通过检查。");
+            } else {
+                result.push('\n');
+                result.push_str(&report_rows(rows));
+            }
+            Ok(result)
         })
+    }
+
+    fn navigate<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        rel_path: &'a str,
+        kind: &'a str,
+        line: u32,
+        column: u32,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(self.inspect(workspace_root, rel_path, kind, line, column))
     }
 
     fn query_symbols<'a>(
@@ -157,7 +249,7 @@ impl AgentLspBridge for DaemonLspBridge {
 
             for lang in langs {
                 match self
-                    .0
+                    .editor
                     .query(&LspQueryReq {
                         workspace_root: ws_str.clone(),
                         language: lang.to_string(),
@@ -174,7 +266,15 @@ impl AgentLspBridge for DaemonLspBridge {
                             let loc = sym
                                 .location
                                 .as_ref()
-                                .map(|l| format!("{}:{}", l.file_path, l.line + 1))
+                                .and_then(|l| {
+                                    workspace_relative(workspace_root, &l.file_path).map(|p| {
+                                        format!(
+                                            "{p}:{}:{}",
+                                            l.line.saturating_add(1),
+                                            l.col_utf16.saturating_add(1)
+                                        )
+                                    })
+                                })
                                 .unwrap_or_default();
                             let container = if sym.container.is_empty() {
                                 String::new()
@@ -204,7 +304,7 @@ impl AgentLspBridge for DaemonLspBridge {
 /// 按工作区路径隔离管理的 Agent 运行时表。
 pub struct AgentManager {
     runtime_dir: PathBuf,
-    lsp_bridge: Arc<dyn AgentLspBridge>,
+    lsp_bridge: Arc<DaemonLspBridge>,
     workspaces: Mutex<HashMap<PathBuf, Arc<AgentRuntime>>>,
 }
 
@@ -212,7 +312,10 @@ impl AgentManager {
     pub fn new(runtime_dir: PathBuf, lsp: Arc<LspManager>) -> Self {
         Self {
             runtime_dir,
-            lsp_bridge: Arc::new(DaemonLspBridge(lsp)),
+            lsp_bridge: Arc::new(DaemonLspBridge {
+                editor: lsp,
+                disk: LspManager::disk_only(),
+            }),
             workspaces: Mutex::new(HashMap::new()),
         }
     }
@@ -245,7 +348,7 @@ impl AgentManager {
 
         let rt = AgentRuntime::open(canon.clone(), state_dir, ckpt_path, runtime_cfg)
             .map_err(|e| format!("初始化 Agent 运行时失败: {e}"))?;
-        rt.set_lsp_bridge(Arc::clone(&self.lsp_bridge)).await;
+        rt.set_lsp_bridge(self.lsp_bridge.clone()).await;
         guard.insert(canon, Arc::clone(&rt));
         Ok(rt)
     }
@@ -337,7 +440,7 @@ impl AgentManager {
         Ok(AgentCancelResp {
             ok: cancelled,
             message: if cancelled {
-                format!("已取消任务 {}", req.task_id)
+                "已请求停止，正在等待当前操作结束".into()
             } else {
                 format!("未找到运行中任务 {}", req.task_id)
             },
@@ -1206,6 +1309,7 @@ impl AgentManager {
     }
 
     pub async fn shutdown_all(&self) {
+        self.lsp_bridge.disk.shutdown_all().await;
         let runtimes: Vec<Arc<AgentRuntime>> =
             self.workspaces.lock().await.values().cloned().collect();
         for rt in runtimes {

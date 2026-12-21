@@ -14,6 +14,7 @@
 | 参数提示 | 输入 `(` 或 `,`，也可以按 Ctrl+Shift+Space。提示框显示函数签名、当前参数和说明。 |
 | 格式化当前文件 | 按 Cmd/Ctrl+Shift+I，或在命令面板选择“格式化当前文件”。支持一次撤销全部格式调整，确认后手动保存。 |
 | 跨文件重命名 | 把单个光标放在名称上，按 F2 或选择“重命名符号”。输入新名称后按回车预览，检查文件、行号和列号，点“应用修改”。按 Esc 可取消。 |
+| 从诊断发起 Agent 修复 | 在命令面板搜索“诊断列表”，等索引结束后刷新诊断。点“交给 Agent 修复”，确认草稿和当前模式后手动发送。 |
 | 系统占用了快捷键 | 在命令面板搜索“代码补全”或“显示参数提示”。 |
 
 当前只对可写、单光标、没有选区且不超过 2 MiB 的代码文件提供补全。每次最多列出 100 条前缀匹配的候选。仅替换当前行的一段文本，跳过代码片段、跨行替换和需要额外修改其他位置的候选。补全可一步撤销，不自动保存。
@@ -66,12 +67,16 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 缺少 `rust-analyzer` 或 Go 工具时，相关测试会打印跳过原因。要核对输出，单看测试总数无法确认真实语言服务器是否运行。
 
+### 2026-12-21 用 Agent 开发 Harnix
+
+本机桌面端能从真实的 Rust 类型错误生成修复草稿，保留原有输入。服务端用一份有意写错类型的 `harnix-core` 副本，验证了从诊断、查定义和引用到修改、运行测试的流程。工具选择由脚本回放。复测命令、停止任务时的行为、待审补丁保护和真实模型对照办法见 [Agent 自用记录](agent-self-development.md)。
+
 ### 整仓验证
 
-2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features` 和 `git diff --check` 均通过。Cargo 汇总 178 个通过、0 个失败，包含 82 个桌面端单元测试。启动测量脚本的两项 Python 测试也通过。
+2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features` 和 `git diff --check` 均通过。Cargo 汇总 190 个通过、0 个失败，包含 86 个桌面端单元测试。启动测量和 Agent 对照题的 4 项 Python 测试也通过。
 
 macOS 没有安装 Go，整仓统计里包含一个提前返回的 Go 用例。该用例已用 Ubuntu 上的 Go 和 `gopls` 单独跑通。另从 macOS 桌面端通过 SSH 完成了上述远端操作。复测结束后已关闭临时服务，清理两端的临时项目和测试工具。
 
 ### 还要验证
 
-接下来在实际项目中验证 Rust 和 Go 的诊断与快速修复，再测 TypeScript、JavaScript 和 Python。第 10 到 12 项按发布计划依次推进。
+先验证真实模型能否独立修复 Harnix 的缺陷。再测 Go 的诊断与 Agent 修复、Rust 和 Go 的原生快速修复，之后覆盖 TypeScript、JavaScript 和 Python。

@@ -548,6 +548,14 @@ fn stop_before_ack_and_old_cancel_response_are_scoped_to_their_task() {
     s.handle_client_event(ClientEvent::AgentCancelled("old".into(), cancelled.clone()));
     assert!(s.agent_running);
     s.handle_client_event(ClientEvent::AgentCancelled("current".into(), cancelled));
+    assert!(s.agent_running, "收到停止回执时，命令仍有可能在运行");
+    s.handle_client_event(ClientEvent::AgentStream(
+        harnix_protocol::AgentStreamEvent {
+            task_id: "current".into(),
+            kind: "task_cancelled".into(),
+            ..Default::default()
+        },
+    ));
     assert!(!s.agent_running);
     assert!(!s.turn.stop_requested);
 }
@@ -607,4 +615,54 @@ fn git_diff_lines_have_unique_keys_across_files_and_hunks() {
             bounds(&rt, &format!("diff-l-{path}-{hunk}-0"));
         }
     }
+}
+
+#[test]
+fn agent_command_card_keeps_command_exit_and_output_on_reload() {
+    use serde_json::json;
+    let record = json!({"call_id":"t","tool_name":"proc_exec","arguments":{"program":"cargo","args":["test","--offline","-p","harnix-core"]},"exit_code":101,"sandbox_backend":"macos-seatbelt","output":"error[E0308]: mismatched types","is_error":true});
+    let mut s = state();
+    s.handle_client_event(ClientEvent::AgentStream(
+        harnix_protocol::AgentStreamEvent {
+            kind: "tool_result".into(),
+            delta: "proc_exec -> 失败".into(),
+            detail_json: json!({"record":record}).to_string(),
+            ..Default::default()
+        },
+    ));
+    let check = |card: &AgentToolCard| {
+        assert!(
+            card.title.contains("cargo test") && card.title.contains("101"),
+            "{}",
+            card.title
+        );
+        assert!(
+            card.detail.contains("cargo test --offline -p harnix-core")
+                && card.detail.contains("E0308")
+        );
+        assert!(!card.detail.contains("call_id"));
+    };
+    check(&s.agent_pending_tool_cards[0]);
+    s.apply_loaded_session_json(&json!({"messages":[
+        {"role":"user","content":[{"type":"text","text":"运行测试"}]},
+        {"role":"assistant","content":[{"type":"tool_call","name":"proc_exec","id":"t","arguments":record["arguments"]}]},
+        {"role":"tool","content":[{"type":"tool_result","tool_call_id":"t","is_error":true,"content":record["output"]}]},
+        {"role":"assistant","content":[{"type":"text","text":"编译失败"}]}
+    ],"tool_records":[record]}).to_string());
+    check(&s.agent_timeline.last().unwrap().tool_cards[0]);
+}
+
+#[test]
+fn cancelled_tool_results_stay_with_their_turn_without_a_final_reply() {
+    use serde_json::json;
+    let record = json!({"tool_name":"fs_edit","call_id":"edit","arguments":{"path":"a.rs","new_text":"PRIVATE_CODE"},"is_error":true,"output":"用户已取消，未执行此工具。"});
+    let mut s = state();
+    s.apply_loaded_session_json(&json!({"status":"cancelled","messages":[
+        {"role":"user","content":[{"type":"text","text":"修复"}]},
+        {"role":"assistant","content":[{"type":"tool_call","name":"fs_edit","id":"edit","arguments":record["arguments"]}]},
+        {"role":"tool","content":[{"type":"tool_result","tool_call_id":"edit","is_error":true,"content":record["output"]}]}
+    ],"tool_records":[record]}).to_string());
+    let card = &s.agent_timeline.last().unwrap().tool_cards[0];
+    assert!(card.title.contains("未执行") && card.detail.contains("a.rs"));
+    assert!(!card.detail.contains("PRIVATE_CODE"));
 }

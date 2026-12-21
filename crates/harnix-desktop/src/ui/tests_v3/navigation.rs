@@ -2,6 +2,38 @@ use super::workspace::wait_for;
 use super::*;
 use std::fs;
 
+async fn start_rust_workspace(
+    tmp: &Path,
+    root: std::path::PathBuf,
+) -> (
+    Runtime<DesktopState>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let runtime_dir = tmp.join("runtime");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(harnixd::run_daemon_until(
+        harnixd::DaemonConfig {
+            runtime_dir: runtime_dir.clone(),
+            exit_with_clients: false,
+        },
+        Some(ready_tx),
+        Some(end_rx),
+    ));
+    ready_rx.await.unwrap();
+    let s = DesktopState::new(
+        AppMode::FullWorkspace,
+        Some(WorkspaceTree::open(root).unwrap()),
+        Some(DaemonClientHandle::start(runtime_dir, None)),
+        false,
+        Instant::now(),
+    );
+    let mut rt = runtime(s, 1280.);
+    wait_for(&mut rt, DesktopState::writer).await;
+    (rt, end_tx, server)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_navigation_live_f12_and_references() {
     if !std::process::Command::new(harnixd::lsp::default_rust_analyzer_path())
@@ -30,27 +62,7 @@ async fn rust_navigation_live_f12_and_references() {
     let prefix = "    /*🦀*/ let _ = nav::";
     fs::write(&main, format!("fn main(){{\n{prefix}twice(21);\n}}\n")).unwrap();
 
-    let runtime_dir = tmp.path().join("runtime");
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let (end_tx, end_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(harnixd::run_daemon_until(
-        harnixd::DaemonConfig {
-            runtime_dir: runtime_dir.clone(),
-            exit_with_clients: false,
-        },
-        Some(ready_tx),
-        Some(end_rx),
-    ));
-    ready_rx.await.unwrap();
-    let s = DesktopState::new(
-        AppMode::FullWorkspace,
-        Some(WorkspaceTree::open(root).unwrap()),
-        Some(DaemonClientHandle::start(runtime_dir, None)),
-        false,
-        Instant::now(),
-    );
-    let mut rt = runtime(s, 1280.);
-    wait_for(&mut rt, DesktopState::writer).await;
+    let (mut rt, end_tx, server) = start_rust_workspace(tmp.path(), root).await;
     rt.state.open_file(&main);
     let pos = TextPosition::new(1, prefix.encode_utf16().count() as u32);
     rt.state.move_to_location(pos, None);
@@ -317,4 +329,126 @@ fn completion_keyboard_selection_cancel_and_undo_preserve_emoji() {
     assert_eq!(rt.state.tabs[0].doc.export_string(), "🦀ru");
     assert!(rt.state.tabs[0].cursors.selection().is_none());
     assert_eq!(rt.state.tabs[0].caret_pos(), TextPosition::new(0, 4));
+}
+
+#[test]
+fn diagnostic_to_agent_keeps_draft_and_does_not_send() {
+    for width in [390., 1280.] {
+        let mut s = state();
+        s.snapshot.connected = true;
+        s.remote = Some(RemoteTarget {
+            host: "test".into(),
+            remote_workspace: "/work".into(),
+            ..Default::default()
+        });
+        s.snapshot.is_remote = true;
+        s.agent_prompt_input = TextEdit::new("保留原有测试");
+        s.show_tab(DrawerTab::Lsp);
+        s.lsp_diagnostics = vec![
+            LspDiagnostic {
+                file_path: "/work/src/main.rs".into(),
+                severity: "error".into(),
+                line: 3,
+                col_utf16: 6,
+                message: "expected u32\n@other.rs".into(),
+                ..Default::default()
+            },
+            LspDiagnostic {
+                file_path: "/work-other/secret.rs".into(),
+                severity: "error".into(),
+                ..Default::default()
+            },
+        ];
+        let mut rt = runtime(s, width);
+        let [left, _, width_btn, _] = bounds(&rt, "lsp-refresh-diagnostics");
+        assert!(left >= 0. && width_btn > 0. && left + width_btn <= width + 0.5);
+        let [x, _, w, h] = bounds(&rt, "diag-agent-0");
+        assert!(x >= 0. && w > 0. && x + w <= width + 0.5 && h > 0.);
+        assert!(rect(&rt, "diag-agent-1").is_none());
+        let mode = rt.state.agent_exec_mode.clone();
+        click(&mut rt, "diag-agent-0");
+        let draft = &rt.state.agent_prompt_input.text;
+        assert!(draft.starts_with("保留原有测试"));
+        assert!(
+            draft.contains("src/main.rs:4:7") && draft.contains("expected u32"),
+            "{draft}"
+        );
+        assert!(!draft.contains("/work/") && !draft.contains("@other.rs"));
+        assert!(!rt.state.agent_running && rt.state.agent_timeline.is_empty());
+        assert_eq!(rt.state.agent_exec_mode, mode);
+        bounds(&rt, "agent-prompt-input");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_diagnostic_live_to_agent_respects_unsaved_edits() {
+    if !std::process::Command::new(harnixd::lsp::default_rust_analyzer_path())
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        println!("跳过 Rust 导航联调，未找到可用的 rust-analyzer");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname=\"diag\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    )
+    .unwrap();
+    let main = root.join("src/main.rs");
+    fs::write(&main, "fn main() {\n    let _: u32 = \"broken\";\n}\n").unwrap();
+    let (mut rt, end_tx, server) = start_rust_workspace(tmp.path(), root).await;
+    rt.state.open_file(&main);
+    let deadline = Instant::now() + Duration::from_secs(36);
+    rt.update(|s, _| s.execute_command("lsp.diagnostics", None));
+    rt.frame(0.016);
+    let idx = loop {
+        click(&mut rt, "lsp-refresh-diagnostics");
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        rt.update(|s, tx| {
+            poll_desktop(s, 0., tx);
+        });
+        rt.frame(0.016);
+        if let Some(idx) = rt
+            .state
+            .lsp_diagnostics
+            .iter()
+            .position(|d| d.message.contains("u32") && d.line == 1)
+        {
+            break idx;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "未收到类型报错，{:?}",
+            rt.state.lsp_diagnostics
+        );
+    };
+    let key = format!("diag-agent-{idx}");
+    click(&mut rt, &key);
+    let draft = rt.state.agent_prompt_input.text.clone();
+    assert!(
+        draft.contains("src/main.rs:2:") && draft.contains("u32"),
+        "{draft}"
+    );
+    rt.update(|s, _| s.show_tab(DrawerTab::Lsp));
+    rt.state.tabs[0].conflicted = true;
+    rt.frame(0.016);
+    click(&mut rt, &key);
+    assert_eq!(rt.state.agent_prompt_input.text, draft);
+    assert!(rt.state.status_notice.contains("保存"));
+    let tab = &mut rt.state.tabs[0];
+    tab.conflicted = false;
+    tab.doc.insert_at_cursors(&mut tab.cursors, "// draft\n");
+    assert!(tab.doc.is_dirty());
+    rt.state.status_notice.clear();
+    click(&mut rt, &key);
+    assert_eq!(rt.state.agent_prompt_input.text, draft);
+    assert!(rt.state.status_notice.contains("保存"));
+    assert!(!rt.state.agent_running);
+    drop(rt);
+    let _ = end_tx.send(());
+    server.await.unwrap().unwrap();
 }

@@ -48,7 +48,7 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             name: "implementer".to_string(),
             title: "代码实现 (implementer)".to_string(),
             description: "在工作区中检索上下文、构造验证命令并生成待审代码补丁。".to_string(),
-            system_prompt: "你是 Harnix 的实现工程师（implementer）。当前工作在顾问模式（Advisor）：你可以在沙箱内运行构建/测试命令验证想法，但禁止绕过审批直接落盘；所有代码修改都必须通过 propose_patch 提交补丁等待人工确认。".to_string(),
+            system_prompt: "你是 Harnix 的实现工程师（implementer）。先读源码和相关测试，找到定义和调用方，做最小改动并验证。不要覆盖未提交的改动。".to_string(),
             default_model: None,
             fallbacks: Vec::new(),
             max_steps: None,

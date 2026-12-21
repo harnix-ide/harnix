@@ -127,3 +127,94 @@ pub(super) fn notice(s: &DesktopState, p: &Palette) -> Option<El> {
     }
     Some(panel)
 }
+
+impl AgentToolCard {
+    pub(super) fn from_record(record: &serde_json::Value, fallback: &str, raw: &str) -> Self {
+        let output = record["output"].as_str().unwrap_or(raw);
+        let Some(tool) = record["tool_name"].as_str() else {
+            return Self {
+                title: fallback.into(),
+                detail: output.into(),
+                expanded: false,
+            };
+        };
+        let args = &record["arguments"];
+        let label = if tool == "proc_exec" {
+            let program = args["program"].as_str().unwrap_or_default();
+            std::iter::once(program)
+                .chain(
+                    args["args"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|a| a.as_str()),
+                )
+                .map(|v| {
+                    if v.is_empty() || v.chars().any(char::is_whitespace) {
+                        format!("{v:?}")
+                    } else {
+                        v.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            let path = args["path"].as_str().unwrap_or_default();
+            let action = if tool == "lsp_navigate" {
+                args["kind"].as_str().unwrap_or(tool)
+            } else {
+                tool
+            };
+            format!("{action} {path}").trim_end().to_owned()
+        };
+        let status = if let Some(code) = record["exit_code"].as_i64() {
+            format!("exit {code}")
+        } else if record["is_error"].as_bool() == Some(true) {
+            if output == "用户已取消，未执行此工具。" {
+                "未执行"
+            } else {
+                "失败"
+            }
+            .into()
+        } else if matches!(tool, "fs_edit" | "fs_propose_patch" | "fs_delete")
+            && output.contains("尚未写入磁盘")
+        {
+            "待审批".into()
+        } else {
+            "完成".into()
+        };
+        let short = if label.chars().count() > 54 {
+            format!("{}…", label.chars().take(53).collect::<String>())
+        } else {
+            label.clone()
+        };
+        let backend = record["sandbox_backend"].as_str().unwrap_or_default();
+        let params = match tool {
+            "lsp_navigate" => format!("{label}:{}:{}", args["line"], args["column"]),
+            "fs_read" => match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
+                (Some(a), Some(b)) => format!("{label} · {a}–{b}"),
+                _ => label,
+            },
+            _ => label,
+        };
+        Self {
+            title: format!("{short} · {status}"),
+            detail: format!("{params}\n{backend} {status}\n\n{output}"),
+            expanded: false,
+        }
+    }
+
+    pub(super) fn preview(&self) -> String {
+        if self.detail.len() <= 8192 {
+            return self.detail.clone();
+        }
+        let first = self.detail.floor_char_boundary(4096);
+        let last = self.detail.ceil_char_boundary(self.detail.len() - 4096);
+        format!(
+            "{}\n… 中间已省略 {} 字节 …\n{}",
+            &self.detail[..first],
+            last - first,
+            &self.detail[last..]
+        )
+    }
+}
