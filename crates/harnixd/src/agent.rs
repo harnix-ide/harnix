@@ -475,6 +475,17 @@ impl AgentManager {
 
     pub async fn handle_cancel(&self, req: &AgentCancelReq) -> Result<AgentCancelResp, String> {
         let rt = self.get_or_open(&req.workspace_root).await?;
+        if req.pause_after_step {
+            let paused = rt.pause_task(&req.task_id).await;
+            return Ok(AgentCancelResp {
+                ok: paused,
+                message: if paused {
+                    "已请求安全暂停，当前步骤完成后停下等待继续".into()
+                } else {
+                    format!("未找到运行中任务 {}", req.task_id)
+                },
+            });
+        }
         let cancelled = rt.cancel_task(&req.task_id).await;
         Ok(AgentCancelResp {
             ok: cancelled,
@@ -1599,6 +1610,7 @@ pub struct HeadlessAgentRunOptions {
     pub role: String,
     pub max_steps: Option<u32>,
     pub out_path: Option<PathBuf>,
+    pub require_verification: bool,
 }
 
 /// 在无头进程中拉起真实 `LspManager` 与 `AgentManager` 执行一次完整任务并输出 `TaskProvenance`。
@@ -1617,6 +1629,9 @@ pub async fn run_headless_agent_task(
     let mgr = AgentManager::new(opts.runtime_dir, Arc::clone(&lsp));
     let ws_str = opts.workspace_root.display().to_string();
     let rt = mgr.get_or_open(&ws_str).await?;
+    if opts.require_verification {
+        rt.config.lock().await.require_verification_before_finish = true;
+    }
 
     let (session_id, task_id) = rt
         .start_session_turn(harnix_agent::SessionTurnRequest {

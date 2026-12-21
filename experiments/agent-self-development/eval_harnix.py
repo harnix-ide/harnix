@@ -23,7 +23,7 @@ from typing import Any
 import bench
 
 VALID_MODES = ("real_model", "mock_http", "script_replay")
-DEFAULT_CASES = ("type", "utf16", "crlf")
+DEFAULT_CASES = ("type", "utf16", "crlf", "multifile")
 
 
 @dataclass
@@ -367,25 +367,56 @@ def _start_replay_mock_server(case: str):
     import threading
 
     good, bad, _ = bench.CASES[case]
-    if case == "crlf":
-        # crlf 的原串仅 "body" 在源码里出现多处，回放脚本须给出唯一上下文。
-        old_text = "let body = if chunk.ends_with('\\n') {\n                body\n            }"
-        new_text = (
-            "let body = if chunk.ends_with('\\n') {\n"
-            "                body.trim_suffix('\\r')\n"
-            "            }"
-        )
+    if case == "multifile":
+        steps = [
+            ("r1", "fs_read", {"path": "src/cursor.rs", "start_line": 1, "end_line": 50}),
+            ("r2", "fs_read", {"path": "src/lib.rs", "start_line": 1, "end_line": 200}),
+            (
+                "e1",
+                "fs_edit",
+                {
+                    "path": "src/cursor.rs",
+                    "old_text": "ch.len_utf8()",
+                    "new_text": "ch.len_utf16()",
+                    "summary": "replay fix cursor utf16",
+                },
+            ),
+            (
+                "e2",
+                "fs_edit",
+                {
+                    "path": "src/lib.rs",
+                    "old_text": "let body = if chunk.ends_with('\\n') {\n                body\n            }",
+                    "new_text": (
+                        "let body = if chunk.ends_with('\\n') {\n"
+                        "                body.trim_suffix('\\r')\n"
+                        "            }"
+                    ),
+                    "summary": "replay fix lib crlf",
+                },
+            ),
+            ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--offline", "--lib"]}),
+        ]
     else:
-        old_text, new_text = bad, good
-    steps = [
-        ("r1", "fs_read", {"path": "src/lib.rs", "start_line": 1, "end_line": 200}),
-        (
-            "e1",
-            "fs_edit",
-            {"path": "src/lib.rs", "old_text": old_text, "new_text": new_text, "summary": f"replay fix {case}"},
-        ),
-        ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--offline", "--lib"]}),
-    ]
+        if case == "crlf":
+            # crlf 的原串仅 "body" 在源码里出现多处，回放脚本须给出唯一上下文。
+            old_text = "let body = if chunk.ends_with('\\n') {\n                body\n            }"
+            new_text = (
+                "let body = if chunk.ends_with('\\n') {\n"
+                "                body.trim_suffix('\\r')\n"
+                "            }"
+            )
+        else:
+            old_text, new_text = bad, good
+        steps = [
+            ("r1", "fs_read", {"path": "src/lib.rs", "start_line": 1, "end_line": 200}),
+            (
+                "e1",
+                "fs_edit",
+                {"path": "src/lib.rs", "old_text": old_text, "new_text": new_text, "summary": f"replay fix {case}"},
+            ),
+            ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--offline", "--lib"]}),
+        ]
     state = {"idx": 0}
 
     class Handler(BaseHTTPRequestHandler):

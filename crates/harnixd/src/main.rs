@@ -34,6 +34,7 @@ async fn main() {
     let mut exec_mode = "execute".to_string();
     let mut max_steps: Option<u32> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut require_verification = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -109,6 +110,10 @@ async fn main() {
                 out_path = Some(PathBuf::from(take_val("--out", i)));
                 i += 2;
             }
+            "--require-verification" => {
+                require_verification = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 print_usage(bin);
                 return;
@@ -154,6 +159,7 @@ async fn main() {
             role: "implementer".to_string(),
             max_steps,
             out_path,
+            require_verification,
         })
         .await
         {

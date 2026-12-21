@@ -389,6 +389,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
         control_envelope::Payload::AgentCancelReq(AgentCancelReq {
             workspace_root: ws.display().to_string(),
             task_id: hang_resp.task_id.clone(),
+            pause_after_step: false,
         }),
     )
     .await

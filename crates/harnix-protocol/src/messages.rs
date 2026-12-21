@@ -1168,6 +1168,8 @@ pub struct AgentCancelReq {
     pub workspace_root: String,
     #[prost(string, tag = "2")]
     pub task_id: String,
+    #[prost(bool, tag = "3")]
+    pub pause_after_step: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

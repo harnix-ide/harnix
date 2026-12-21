@@ -8,6 +8,7 @@ pub(super) struct Turn {
     pub stop_requested: bool,
     prompt: Option<String>,
     interrupted: Option<String>,
+    can_resume: bool,
 }
 
 impl Turn {
@@ -36,13 +37,22 @@ impl Turn {
             }
             "interrupted" => {
                 self.prompt = None;
+                self.can_resume = true;
                 if detail.is_empty() {
                     "上次任务意外中断，不会自动重跑命令。"
                 } else {
                     detail
                 }
             }
-            "task_cancelled" => "任务已停止。",
+            "task_paused" => {
+                self.prompt = None;
+                self.can_resume = true;
+                "任务已安全暂停，已完成的工具结果已保存。"
+            }
+            "task_cancelled" => {
+                self.can_resume = self.prompt.is_none();
+                "任务已停止。"
+            }
             _ if detail.contains("401") || detail.contains("403") => {
                 "模型拒绝了请求，请检查 API Key 和模型权限。"
             }
@@ -100,8 +110,44 @@ impl DesktopState {
         if let Some(prompt) = self.turn.prompt.take() {
             self.agent_prompt_input = TextEdit::new(&prompt);
             self.turn.interrupted = None;
+            self.turn.can_resume = false;
             tx.focus("agent-prompt-input", false);
         }
+    }
+
+    fn draft_resume_task(&mut self, tx: &mut Tx) {
+        if self.agent_running || !self.agent_prompt_input.text.is_empty() {
+            return;
+        }
+        let pending: Vec<String> = self
+            .agent_plan
+            .iter()
+            .filter(|st| matches!(st.status.as_str(), "pending" | "in_progress"))
+            .map(|st| st.title.clone())
+            .collect();
+        let draft = if pending.is_empty() {
+            "请核对当前工作区文件和已完成步骤，继续完成剩余任务并运行相关检查。".to_string()
+        } else {
+            format!(
+                "请基于已有工具结果继续未完成的计划步骤，不要重复执行已完成操作：\n{}",
+                pending
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| format!("{}. {t}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        self.agent_prompt_input = TextEdit::new(&draft);
+        self.turn.interrupted = None;
+        self.turn.can_resume = false;
+        self.status_notice = self
+            .tr(
+                "已填入继续草稿，请确认后手动发送",
+                "Resume draft prepared. Review before sending.",
+            )
+            .into();
+        tx.focus("agent-prompt-input", false);
     }
 }
 
@@ -129,6 +175,25 @@ pub(super) fn notice(s: &DesktopState, p: &Palette) -> Option<El> {
                     .fill(p.accent_soft)
                     .disabled(occupied)
                     .on_press(DesktopState::edit_failed_prompt)
+                    .child(small(label, if occupied { p.fg_muted } else { p.accent })),
+            ),
+        );
+    } else if s.turn.can_resume {
+        let occupied = !s.agent_prompt_input.text.is_empty();
+        let label = if occupied {
+            s.tr("请先处理当前草稿", "Finish the current draft first")
+        } else {
+            s.tr("继续未完成任务", "Resume task")
+        };
+        panel = panel.child(
+            row().child(
+                el().key("turn-resume-btn")
+                    .px(9.)
+                    .py(5.)
+                    .radius(5.)
+                    .fill(p.accent_soft)
+                    .disabled(occupied)
+                    .on_press(DesktopState::draft_resume_task)
                     .child(small(label, if occupied { p.fg_muted } else { p.accent })),
             ),
         );

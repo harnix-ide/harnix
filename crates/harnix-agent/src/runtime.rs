@@ -269,6 +269,8 @@ pub struct AgentRuntimeConfig {
     pub permission_rules: PermissionRules,
     pub degrade_policy: DegradePolicy,
     pub user_config_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub require_verification_before_finish: bool,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -292,6 +294,7 @@ impl Default for AgentRuntimeConfig {
             permission_rules: PermissionRules::default(),
             degrade_policy: DegradePolicy::FailClosed,
             user_config_dir: None,
+            require_verification_before_finish: false,
         }
     }
 }
@@ -381,6 +384,12 @@ pub struct TaskProvenance {
     pub finished_ms: Option<u64>,
     #[serde(default)]
     pub task_plan: Vec<PlanStep>,
+    #[serde(default)]
+    pub modified_files: Vec<String>,
+    #[serde(default)]
+    pub verification_status: String,
+    #[serde(default)]
+    pub last_verification_command: Option<String>,
 }
 
 /// 流式推送到前端的 Agent 事件。
@@ -466,6 +475,7 @@ pub struct AgentRuntime {
     pending_patches: Mutex<Vec<PendingPatch>>,
     pending_grants: Mutex<Vec<PendingGrantRequest>>,
     cancel_flags: Mutex<HashMap<String, CancelSignal>>,
+    pause_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_task_id: Mutex<Option<String>>,
     proxy: Mutex<Option<Arc<PackageCacheProxy>>>,
     mcp: Arc<McpManager>,
@@ -544,6 +554,7 @@ impl AgentRuntime {
             pending_patches: Mutex::new(Vec::new()),
             pending_grants: Mutex::new(Vec::new()),
             cancel_flags: Mutex::new(HashMap::new()),
+            pause_flags: Mutex::new(HashMap::new()),
             active_task_id: Mutex::new(None),
             proxy: Mutex::new(None),
             mcp,
@@ -1285,6 +1296,49 @@ impl AgentRuntime {
         true
     }
 
+    /// 请求在当前工具步骤完成后安全暂停，不强杀运行中的命令。
+    pub async fn pause_task(&self, task_id: &str) -> bool {
+        let entries = self.pause_flags.lock().await;
+        let Some(flag) = entries.get(task_id) else {
+            return false;
+        };
+        flag.store(true, Ordering::SeqCst);
+        true
+    }
+
+    async fn finish_paused(&self, prov: &mut TaskProvenance, session_id: Option<&str>) {
+        let task_id = prov.task_id.clone();
+        self.cancel_flags.lock().await.remove(&task_id);
+        self.pause_flags.lock().await.remove(&task_id);
+        let remaining_steps = prov
+            .task_plan
+            .iter()
+            .filter(|s| matches!(s.status.as_str(), "pending" | "in_progress"))
+            .count();
+        let message = if remaining_steps > 0 {
+            format!("任务已安全暂停，剩余 {remaining_steps} 个待办步骤。")
+        } else {
+            "任务已安全暂停，核对后可继续。".to_string()
+        };
+        prov.status = "paused".into();
+        prov.assistant_summary = message.clone();
+        prov.finished_ms = Some(now_unix_ms());
+        let _ = self.save_provenance(prov);
+        let detail = json!({
+            "session_id": session_id.unwrap_or(""),
+            "task_id": task_id,
+            "remaining_steps": remaining_steps,
+            "modified_files": prov.modified_files,
+            "verification_status": prov.verification_status,
+            "last_verification_command": prov.last_verification_command,
+        });
+        let mut audit = self.audit.lock().await;
+        let _ = audit.append("task_paused", &task_id, detail.clone());
+        let _ = audit.flush_checkpoint();
+        drop(audit);
+        self.emit_event(&task_id, "task_paused", &message, &detail);
+    }
+
     async fn finish_cancelled(
         &self,
         prov: &mut TaskProvenance,
@@ -1293,6 +1347,7 @@ impl AgentRuntime {
         let message = "任务已被用户取消";
         let task_id = &prov.task_id;
         self.cancel_flags.lock().await.remove(task_id);
+        self.pause_flags.lock().await.remove(task_id);
         prov.status = "cancelled".into();
         prov.error = Some(message.into());
         prov.finished_ms = Some(now_unix_ms());
@@ -1389,10 +1444,15 @@ impl AgentRuntime {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
+        let pause_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flags.lock().await.insert(
             task_id.clone(),
             (Arc::clone(&cancel_flag), Arc::clone(&cancel_notify)),
         );
+        self.pause_flags
+            .lock()
+            .await
+            .insert(task_id.clone(), Arc::clone(&pause_flag));
         *self.active_task_id.lock().await = Some(task_id.clone());
 
         let (expanded_prompt, referenced_paths) =
@@ -1493,6 +1553,9 @@ impl AgentRuntime {
                 created_ms: now,
                 finished_ms: None,
                 task_plan: session.task_plan.clone(),
+                modified_files: Vec::new(),
+                verification_status: "none".to_string(),
+                last_verification_command: None,
             };
 
             let res = rt
@@ -1546,10 +1609,15 @@ impl AgentRuntime {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
+        let pause_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flags.lock().await.insert(
             task_id.clone(),
             (Arc::clone(&cancel_flag), Arc::clone(&cancel_notify)),
         );
+        self.pause_flags
+            .lock()
+            .await
+            .insert(task_id.clone(), Arc::clone(&pause_flag));
         *self.active_task_id.lock().await = Some(task_id.clone());
 
         let prepared = self.prepare_turn_context(
@@ -1593,6 +1661,9 @@ impl AgentRuntime {
             created_ms,
             finished_ms: None,
             task_plan: Vec::new(),
+            modified_files: Vec::new(),
+            verification_status: "none".to_string(),
+            last_verification_command: None,
         };
         let max_steps = req
             .max_steps
@@ -1824,8 +1895,20 @@ impl AgentRuntime {
         let mut fallback_idx = 0usize;
         let mut step_budget_warned = false;
         let mut token_budget_warned = false;
+        let pause_flag = self
+            .pause_flags
+            .lock()
+            .await
+            .get(task_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let mut last_prompt_tokens: u64 = 0;
         let mut consecutive_same_failure: HashMap<String, u32> = HashMap::new();
+        let mut readonly_repeat_counts: HashMap<String, u32> = HashMap::new();
+        let mut last_write_step: Option<u32> = None;
+        let mut last_verify_step: Option<u32> = None;
+        let mut last_verify_ok: Option<bool> = None;
+        let mut verification_nudged = false;
         let context_window_tokens = prepared.provider_cfg.capabilities.context_window as u64;
         let context_char_budget =
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
@@ -1834,6 +1917,16 @@ impl AgentRuntime {
         for step in 0..max_steps {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Err(self.finish_cancelled(prov, session_id).await);
+            }
+            if pause_flag.load(Ordering::SeqCst) {
+                if let Some(sess) = session_opt.as_deref_mut() {
+                    sess.status = "paused".to_string();
+                    sess.messages = prov.messages.clone();
+                    sess.updated_ms = now_unix_ms();
+                    let _ = self.save_session(sess);
+                }
+                self.finish_paused(prov, session_id).await;
+                return Ok(());
             }
 
             if !step_budget_warned
@@ -2107,6 +2200,7 @@ impl AgentRuntime {
                             &json!({ "session_id": session_id.unwrap_or("") }),
                         );
                         self.cancel_flags.lock().await.remove(task_id);
+                        self.pause_flags.lock().await.remove(task_id);
                         return Err(final_msg);
                     }
                 }
@@ -2174,10 +2268,58 @@ impl AgentRuntime {
                 .collect();
 
             if calls.is_empty() {
-                self.cancel_flags.lock().await.remove(task_id);
                 if cancel_flag.load(Ordering::SeqCst) {
                     return Err(self.finish_cancelled(prov, session_id).await);
                 }
+                let verify_status = compute_verification_status(
+                    &prov.modified_files,
+                    last_write_step,
+                    last_verify_step,
+                    last_verify_ok,
+                );
+                prov.verification_status = verify_status.to_string();
+                if mode == ExecutionMode::Execute
+                    && cfg.require_verification_before_finish
+                    && matches!(verify_status, "unverified" | "failed")
+                    && !verification_nudged
+                    && step + 1 < max_steps
+                {
+                    verification_nudged = true;
+                    let files_list = prov.modified_files.join(", ");
+                    let reminder = if verify_status == "failed" {
+                        format!(
+                            "[自动验证提醒] 最近一次命令检查失败，且你已修改代码（{files_list}）。请先查看失败输出、修复问题并重新运行针对性检查，若确实无法运行请说明原因。"
+                        )
+                    } else {
+                        format!(
+                            "[自动验证提醒] 你已修改代码（{files_list}），但在结束前尚未运行任何验证命令。请用 proc_exec 运行针对性测试或编译检查并报告真实结果，若确实无法运行请说明原因。"
+                        )
+                    };
+                    prov.messages.push(ChatMessage {
+                        role: ChatRole::User,
+                        content: vec![ContentBlock::Text {
+                            text: reminder.clone(),
+                        }],
+                    });
+                    if let Some(sess) = session_opt.as_deref_mut() {
+                        sess.messages = prov.messages.clone();
+                        sess.updated_ms = now_unix_ms();
+                        let _ = self.save_session(sess);
+                    }
+                    self.emit_event(
+                        task_id,
+                        "verification_reminder",
+                        &reminder,
+                        &json!({
+                            "session_id": session_id.unwrap_or(""),
+                            "modified_files": prov.modified_files,
+                            "verification_status": verify_status,
+                        }),
+                    );
+                    continue;
+                }
+                self.cancel_flags.lock().await.remove(task_id);
+                self.pause_flags.lock().await.remove(task_id);
                 prov.assistant_summary = resp.text_concat();
                 prov.status = "completed".to_string();
                 prov.finished_ms = Some(now_unix_ms());
@@ -2192,6 +2334,9 @@ impl AgentRuntime {
                         "output_tokens": prov.total_output_tokens,
                         "patch_count": prov.patch_ids.len(),
                         "snapshot_count": prov.snapshot_ids.len(),
+                        "modified_files": prov.modified_files,
+                        "verification_status": prov.verification_status,
+                        "last_verification_command": prov.last_verification_command,
                     }),
                 );
                 let _ = self.audit.lock().await.flush_checkpoint();
@@ -2209,6 +2354,9 @@ impl AgentRuntime {
                         "input_tokens": prov.total_input_tokens,
                         "output_tokens": prov.total_output_tokens,
                         "mode": mode.as_str(),
+                        "modified_files": prov.modified_files,
+                        "verification_status": prov.verification_status,
+                        "last_verification_command": prov.last_verification_command,
                     }),
                 );
                 return Ok(());
@@ -2222,6 +2370,12 @@ impl AgentRuntime {
                     .get(&call_sig)
                     .copied()
                     .unwrap_or(0);
+                let is_readonly = is_readonly_agent_tool(&tool_name);
+                let prev_ro_count = if is_readonly {
+                    readonly_repeat_counts.get(&call_sig).copied().unwrap_or(0)
+                } else {
+                    0
+                };
                 // 每个调用都要有对应结果，恢复会话时模型才能分清哪些操作确实执行过。
                 let mut rec = if cancel_flag.load(Ordering::SeqCst) {
                     ToolExecutionRecord {
@@ -2265,6 +2419,38 @@ impl AgentRuntime {
                         sandbox_backend: Some("loop-guard".into()),
                         exit_code: None,
                     }
+                } else if is_readonly && prev_ro_count >= 2 {
+                    let msg = "循环保护已拦截：该只读查询已用相同参数返回过结果（工作区未变化），请直接复用已有上下文或推进修改/验证。".to_string();
+                    let _ = self.audit.lock().await.append(
+                        "loop_guard_triggered",
+                        task_id,
+                        json!({
+                            "session_id": session_id.unwrap_or(""),
+                            "tool": tool_name,
+                            "reason": "duplicate_readonly",
+                            "repeat_count": prev_ro_count,
+                        }),
+                    );
+                    self.emit_event(
+                        task_id,
+                        "loop_guard_triggered",
+                        &msg,
+                        &json!({
+                            "session_id": session_id.unwrap_or(""),
+                            "tool": tool_name,
+                            "reason": "duplicate_readonly",
+                            "repeat_count": prev_ro_count,
+                        }),
+                    );
+                    ToolExecutionRecord {
+                        call_id,
+                        tool_name,
+                        arguments,
+                        output: msg,
+                        is_error: true,
+                        sandbox_backend: Some("loop-guard".into()),
+                        exit_code: None,
+                    }
                 } else {
                     self.execute_agent_tool(
                         task_id,
@@ -2282,16 +2468,76 @@ impl AgentRuntime {
                     .await
                 };
                 if rec.is_error && rec.output != "用户已取消，未执行此工具。" {
-                    let count = consecutive_same_failure.entry(call_sig).or_insert(0);
-                    *count = count.saturating_add(1);
-                    if *count == 2 {
-                        rec.output.push_str(
-                            "\n\n[重复失败提示] 该调用使用相同参数已连续失败 2 次。不要原样重试，请先用 fs_read/fs_find 核查或更换方法。",
-                        );
+                    if rec.sandbox_backend.as_deref() != Some("loop-guard") {
+                        let count = consecutive_same_failure
+                            .entry(call_sig.clone())
+                            .or_insert(0);
+                        *count = count.saturating_add(1);
+                        if *count == 2 {
+                            rec.output.push_str(
+                                "\n\n[重复失败提示] 该调用使用相同参数已连续失败 2 次。不要原样重试，请先用 fs_read/fs_find 核查或更换方法。",
+                            );
+                        }
                     }
                 } else if !rec.is_error {
                     consecutive_same_failure.remove(&call_sig);
+                    if is_readonly {
+                        let cnt = readonly_repeat_counts.entry(call_sig).or_insert(0);
+                        *cnt = cnt.saturating_add(1);
+                    }
                 }
+                if rec.tool_name == "proc_exec"
+                    && rec.sandbox_backend.as_deref() != Some("loop-guard")
+                    && rec.output != "用户已取消，未执行此工具。"
+                {
+                    readonly_repeat_counts.clear();
+                    last_verify_step = Some(step);
+                    last_verify_ok = Some(!rec.is_error && rec.exit_code == Some(0));
+                    let prog = rec
+                        .arguments
+                        .get("program")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let args_str = rec
+                        .arguments
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    let cmd_label = format!("{prog} {args_str}").trim().to_string();
+                    if !cmd_label.is_empty() {
+                        prov.last_verification_command = Some(cmd_label);
+                    }
+                }
+                if !rec.is_error
+                    && matches!(
+                        rec.tool_name.as_str(),
+                        "fs_edit" | "fs_propose_patch" | "fs_delete"
+                    )
+                {
+                    readonly_repeat_counts.clear();
+                    if prov.snapshot_ids.len() > prev_snap_count
+                        && let Some(path_str) = rec.arguments.get("path").and_then(Value::as_str)
+                    {
+                        let rel = path_str.trim().replace('\\', "/");
+                        if !rel.is_empty() && !prov.modified_files.contains(&rel) {
+                            prov.modified_files.push(rel);
+                        }
+                        last_write_step = Some(step);
+                    }
+                }
+                prov.verification_status = compute_verification_status(
+                    &prov.modified_files,
+                    last_write_step,
+                    last_verify_step,
+                    last_verify_ok,
+                )
+                .to_string();
                 self.emit_event(
                     task_id,
                     "tool_result",
@@ -2352,15 +2598,30 @@ impl AgentRuntime {
             let _ = self.save_provenance(prov);
             if let Some(sess) = session_opt.as_deref_mut() {
                 sess.messages = prov.messages.clone();
+                if pause_flag.load(Ordering::SeqCst) && !cancel_flag.load(Ordering::SeqCst) {
+                    sess.status = "paused".to_string();
+                }
                 sess.updated_ms = now_unix_ms();
                 let _ = self.save_session(sess);
+            }
+            if pause_flag.load(Ordering::SeqCst) && !cancel_flag.load(Ordering::SeqCst) {
+                self.finish_paused(prov, session_id).await;
+                return Ok(());
             }
         }
 
         self.cancel_flags.lock().await.remove(task_id);
+        self.pause_flags.lock().await.remove(task_id);
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(self.finish_cancelled(prov, session_id).await);
         }
+        prov.verification_status = compute_verification_status(
+            &prov.modified_files,
+            last_write_step,
+            last_verify_step,
+            last_verify_ok,
+        )
+        .to_string();
         prov.status = "max_steps_reached".to_string();
         prov.assistant_summary = "已达到单任务最大步数上限，任务已停留在当前状态。".to_string();
         prov.finished_ms = Some(now_unix_ms());
@@ -2370,7 +2631,12 @@ impl AgentRuntime {
             task_id,
             "task_completed",
             &prov.assistant_summary,
-            &json!({ "session_id": session_id.unwrap_or("") }),
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "modified_files": prov.modified_files,
+                "verification_status": prov.verification_status,
+                "last_verification_command": prov.last_verification_command,
+            }),
         );
         Ok(())
     }
@@ -5454,6 +5720,51 @@ fn derive_session_title(prompt: &str) -> String {
     out
 }
 
+fn is_readonly_agent_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "fs_read"
+            | "fs_search"
+            | "fs_find"
+            | "fs_list"
+            | "lsp_diagnostics"
+            | "lsp_navigate"
+            | "lsp_symbols"
+            | "project_context"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+    )
+}
+
+fn compute_verification_status(
+    modified_files: &[String],
+    last_write_step: Option<u32>,
+    last_verify_step: Option<u32>,
+    last_verify_ok: Option<bool>,
+) -> &'static str {
+    if modified_files.is_empty() && last_verify_ok.is_none() {
+        return "none";
+    }
+    if last_verify_ok == Some(false) {
+        return "failed";
+    }
+    if let Some(ws) = last_write_step
+        && last_verify_step.is_none_or(|vs| vs < ws)
+    {
+        let only_docs = !modified_files.is_empty()
+            && modified_files
+                .iter()
+                .all(|f| f.ends_with(".md") || f.ends_with(".txt"));
+        return if only_docs { "none" } else { "unverified" };
+    }
+    if last_verify_ok == Some(true) {
+        "verified"
+    } else {
+        "none"
+    }
+}
+
 fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
     let write_desc = match mode {
         ExecutionMode::Advisor => "顾问模式：生成待审代码修改 Diff 队列，等待人工点击确认后再落盘",
@@ -7585,6 +7896,9 @@ mod tests {
                 created_ms: now_unix_ms(),
                 finished_ms: None,
                 task_plan: Vec::new(),
+                modified_files: Vec::new(),
+                verification_status: "none".to_string(),
+                last_verification_command: None,
             };
 
             // Execute 模式正常精确编辑：应创建快照并直接落盘。
@@ -7787,6 +8101,9 @@ mod tests {
                 created_ms: now_unix_ms(),
                 finished_ms: None,
                 task_plan: Vec::new(),
+                modified_files: Vec::new(),
+                verification_status: "none".to_string(),
+                last_verification_command: None,
             };
             let adv_del = runtime
                 .tool_fs_delete(
@@ -8102,6 +8419,9 @@ mod tests {
                 created_ms: now_unix_ms(),
                 finished_ms: None,
                 task_plan: Vec::new(),
+                modified_files: Vec::new(),
+                verification_status: "none".to_string(),
+                last_verification_command: None,
             };
             let plan_res = runtime
                 .execute_agent_tool(
@@ -8498,6 +8818,9 @@ mod tests {
             created_ms: now_unix_ms(),
             finished_ms: None,
             task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".into(),
+            last_verification_command: None,
         };
 
         // 1. Advisor 模式连续编辑同一文件两处远离的行：应合并为 1 个待审补丁且有 2 个 hunk
@@ -8842,6 +9165,192 @@ mod tests {
             fs::read_to_string(&f_b).unwrap(),
             "pub fn b() -> i32 { 1 }\n"
         );
+
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verification_nudge_readonly_loop_guard_and_graceful_pause() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_sse(replies: Vec<String>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                for body in replies {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/v1")
+        }
+        let tool_sse = |cid: &str, name: &str, args: serde_json::Value| {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]})
+            )
+        };
+        let text_sse = |txt: &str| {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":txt},"finish_reason":"stop"}]})
+            )
+        };
+
+        let root = temp_test_dir("verify-pause");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("src_a.rs");
+        fs::write(&file, "pub fn x() -> i32 { 1 }\n").unwrap();
+
+        let cfg = AgentRuntimeConfig {
+            require_verification_before_finish: true,
+            egress_mode: DataEgressMode::LocalOnly,
+            ..Default::default()
+        };
+        let rt = AgentRuntime::open(root.clone(), root.join(".rt"), root.join("ckpt.json"), cfg)
+            .unwrap();
+
+        // 1. 连续 3 次相同只读查询触发 duplicate_readonly 拦截，编辑后计数清零；
+        //    改完代码直接结束时触发 1 次自动验证提醒，跑通 proc_exec 后标为 verified。
+        let url = spawn_sse(vec![
+            tool_sse("r1", "fs_read", json!({"path":"src_a.rs"})),
+            tool_sse("r2", "fs_read", json!({"path":"src_a.rs"})),
+            tool_sse("r3", "fs_read", json!({"path":"src_a.rs"})),
+            tool_sse(
+                "e1",
+                "fs_edit",
+                json!({"path":"src_a.rs","old_text":"1","new_text":"2","summary":"bump"}),
+            ),
+            // 改完不验证直接声称完成 -> 触发 1 次提醒
+            text_sse("done without check"),
+            // 收到提醒后执行验证命令并再次读取 src_a.rs（计数应已清零）
+            tool_sse("r4", "fs_read", json!({"path":"src_a.rs"})),
+            tool_sse(
+                "v1",
+                "proc_exec",
+                json!({"program":"ls","args":["src_a.rs"]}),
+            ),
+            text_sse("verified done"),
+        ])
+        .await;
+
+        let (sess_id, task_id) = rt
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: root.clone(),
+                session_id: None,
+                prompt: "update and verify".into(),
+                mode: ExecutionMode::Execute,
+                role: "implementer".into(),
+                active_file: None,
+                provider_override: Some("custom".into()),
+                model_override: Some("mock".into()),
+                base_url_override: Some(url),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                max_steps: Some(12),
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+            })
+            .await
+            .unwrap();
+        let prov = loop {
+            if let Ok(s) = rt.load_session(&sess_id)
+                && s.status != "running"
+            {
+                break rt.load_provenance(&task_id).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(prov.status, "completed");
+        assert_eq!(prov.modified_files, vec!["src_a.rs".to_string()]);
+        assert_eq!(prov.verification_status, "verified");
+        assert_eq!(
+            prov.last_verification_command.as_deref(),
+            Some("ls src_a.rs")
+        );
+        // 第 3 次只读查询被 loop-guard 拦截；编辑后 r4 正常执行
+        assert!(prov.tool_records[2].is_error);
+        assert!(
+            prov.tool_records[2]
+                .output
+                .contains("已用相同参数返回过结果")
+        );
+        assert!(
+            !prov.tool_records[4].is_error,
+            "r4 should succeed after edit"
+        );
+
+        // 2. 优雅暂停：工具执行完毕后停下并保留 status = "paused"
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hit_tx, hit_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = hit_tx.send(());
+            let body = tool_sse(
+                "p1",
+                "task_plan",
+                json!({"steps":[{"title":"step A","status":"pending"}]}),
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        let (p_sess, p_task) = rt
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: root.clone(),
+                session_id: None,
+                prompt: "plan then pause".into(),
+                mode: ExecutionMode::Execute,
+                role: "implementer".into(),
+                active_file: None,
+                provider_override: Some("custom".into()),
+                model_override: Some("mock".into()),
+                base_url_override: Some(format!("http://{addr}/v1")),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                max_steps: Some(6),
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+            })
+            .await
+            .unwrap();
+        let _ = hit_rx.await;
+        assert!(rt.pause_task(&p_task).await);
+        let p_prov = loop {
+            if let Ok(s) = rt.load_session(&p_sess)
+                && s.status != "running"
+            {
+                assert_eq!(s.status, "paused");
+                break rt.load_provenance(&p_task).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(p_prov.status, "paused");
+        assert_eq!(rt.load_session(&p_sess).unwrap().status, "paused");
 
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);

@@ -497,13 +497,43 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
             })
             .child(glyph(&i::SEND, Color::WHITE))
     };
-    bottom = bottom.child(el().grow(1.)).child(sandbox).child(
-        send.size(32., 32.)
-            .center()
-            .radius(8.)
-            .disabled(!can_send)
-            .opacity(if can_send { 1. } else { 0.45 }),
-    );
+    if s.agent_running {
+        bottom = bottom.child(el().grow(1.)).child(sandbox).child(
+            row()
+                .gap(6.)
+                .center_y()
+                .child(
+                    el().key("agent-pause-btn")
+                        .label(s.tr("暂停", "Pause"))
+                        .h(32.)
+                        .px(9.)
+                        .center()
+                        .radius(8.)
+                        .border(1., p.border_strong)
+                        .fill(p.canvas)
+                        .hover_fill(p.hover)
+                        .disabled(!can_send)
+                        .opacity(if can_send { 1. } else { 0.45 })
+                        .on_press(|s: &mut DesktopState| s.trigger_agent_pause())
+                        .child(small(s.tr("暂停", "Pause"), p.fg_primary)),
+                )
+                .child(
+                    send.size(32., 32.)
+                        .center()
+                        .radius(8.)
+                        .disabled(!can_send)
+                        .opacity(if can_send { 1. } else { 0.45 }),
+                ),
+        );
+    } else {
+        bottom = bottom.child(el().grow(1.)).child(sandbox).child(
+            send.size(32., 32.)
+                .center()
+                .radius(8.)
+                .disabled(!can_send)
+                .opacity(if can_send { 1. } else { 0.45 }),
+        );
+    }
     let mut card = col()
         .key("composer-card")
         .w_full()

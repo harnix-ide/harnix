@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`、`a757129`（已完成第三批跨文件批量补丁、冲突刷新、原生快速修复和 Go 诊断修复闭环）。
+更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`、`a757129`、`bd9ac4a`（已完成第四批优雅暂停与一键继续、验证护栏与摘要、干净标签自动重载和多文件对照题）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。没有真实模型实测数据时，绝不宣称已达到其他 Agent 的水平。
 
@@ -107,9 +107,25 @@ python3 experiments/agent-self-development/eval_harnix.py \
 
 **本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1）**：`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **208 通过、0 失败、0 忽略**（含 `harnix-agent` 32 项、`harnix-desktop` 92 项、`m2_services` 10 项、`m4b2b_tools_context` 6 项）。`lsp_real_rust_analyzer_quick_fix` 与桌面端 `rust_quick_fix_live_applies_and_undoes` 均确认真实 `rust-analyzer` 执行通过且无跳过。本机未安装 Go/`gopls`，Go 诊断、快速修复和 Agent 修复通过 **模拟 `gopls`** 与沙箱隔离单测验证（真实 `gopls` 用例按约定跳过，待装 Go 或 Linux 环境复测）。本批修复了 1 个关键协议问题（`ControlEnvelope.payload` 的 `tags` 漏列 `92..=95`）。`experiments/agent-self-development` **6 项 Python 单测通过**。未调用真实云端模型，不声称已完成真实模型验收。
 
+### 第四批（已完成并实测）
+
+1. **优雅暂停与一键继续（不强杀命令、不自动重跑）**：
+   - `AgentCancelReq` 新增 `pause_after_step`（tag `3`）；`AgentRuntime` 新增 `pause_flags`、`pause_task` 与 `finish_paused`，在当前工具批次完成后落盘 `status = "paused"`、写审计并推送 `task_paused`（含剩余待办步数）。
+   - 桌面端运行中显示“暂停”按钮（`agent-pause-btn`），收到 `task_paused`（或已执行工具后中断/取消）时显示“继续未完成任务”（`turn-resume-btn`），点击仅把未完成计划步骤填入输入框草稿，绝不自动发送。
+2. **重复只读循环保护与验证护栏**：
+   - 同一只读工具与相同归一化参数在工作区无写入/`proc_exec` 期间连续成功第 3 次时拦截，避免原地反复读取浪费步数与 Token（写操作或命令执行后重置）。
+   - `TaskProvenance` 新增 `modified_files`、`verification_status`（`none`/`verified`/`unverified`/`failed`）、`last_verification_command`；`AgentRuntimeConfig.require_verification_before_finish`（及无头 `--require-verification`，默认关闭以兼容既有回放测试）开启时，Execute 模式改完代码未验证即结束会触发 1 次自动验证提醒。
+3. **干净标签自动重载与改动验证摘要**：
+   - 补丁批准、批量批准、快照回滚以及 `task_completed`/`task_paused` 后自动调用 `reload_clean_open_tabs` 重载未修改且无冲突的本机已打开标签，保持脏/冲突标签原样不覆盖。
+   - 桌面端助手消息下方新增 `turn-verify-summary-{idx}`，展示验证状态徽标、改动文件数、可点击打开的文件按钮和最近验证命令。
+4. **多文件重构对照题扩展**：
+   - `experiments/agent-self-development/bench.py` 新增第 4 题 `multifile`（拆分到 `src/cursor.rs` 与 `src/lib.rs` 的双处关联缺陷），`eval_harnix.py` 接入 `multifile` 的 `harnix-replay` 回放序列（严格标为 `script_replay`）。
+
+**本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1）**：`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **212 通过、0 失败、0 忽略**（含 `harnix-agent` 33 项、`harnix-desktop` 94 项、`m4b2b_tools_context` 7 项）。`experiments/agent-self-development` **6 项 Python 单测通过**（含 `multifile` 故障必败与双文件修复必过）；`eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile` 端到端冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 15456 ms，严格标为 `script_replay`）。未调用真实云端模型，不声称已完成真实模型验收。
+
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；优先推进不依赖本机推理服务的实质性 Agent 能力与云端真实模型验收。
-2. 在用户配置云端密钥并显式授权 `--allow-external` 后，用 `eval_harnix.py --runner harnix` 跑完 `type`、`utf16`、`crlf` 并补跨文件重构、长会话中断恢复和 SSH 远端任务三类新题。
+2. 在用户配置云端密钥并显式授权 `--allow-external` 后，用 `eval_harnix.py --runner harnix` 跑完 `type`、`utf16`、`crlf`、`multifile` 并补长会话中断恢复和 SSH 远端任务两类新题。
 3. 在装有 Go/`gopls` 的环境复测真实 Go 诊断、原生快速修复与 Agent 修复闭环，之后推进 TS/JS/Python 代码智能验收。
 4. 根据真实模型失败样本继续优化工具提示词、跨文件自动打开快速修复与多文件任务调度体验。

@@ -1016,3 +1016,96 @@ fn go_diagnostic_drafts_agent_prompt_and_respects_unsaved_edits() {
     assert_eq!(rt.state.agent_prompt_input.text, prev);
     assert!(rt.state.status_notice.contains("保存"));
 }
+
+#[test]
+fn paused_turn_offers_resume_draft_and_renders_verification_summary() {
+    use harnix_protocol::AgentStreamEvent;
+    for width in [390., 1280.] {
+        let mut s = state();
+        s.snapshot.connected = true;
+        s.agent_running = true;
+        s.agent_active_task_id = "t-pause".into();
+        s.agent_plan = vec![
+            AgentPlanStep {
+                id: "1".into(),
+                title: "定位缺陷".into(),
+                status: "completed".into(),
+                note: String::new(),
+            },
+            AgentPlanStep {
+                id: "2".into(),
+                title: "运行 cargo test".into(),
+                status: "pending".into(),
+                note: String::new(),
+            },
+        ];
+        let mut rt = runtime(s, width);
+        assert!(rect(&rt, "agent-pause-btn").is_some());
+
+        // 模拟收到 task_paused 事件
+        rt.update(|s, _| {
+            s.handle_client_event(ClientEvent::AgentStream(AgentStreamEvent {
+                task_id: "t-pause".into(),
+                kind: "task_paused".into(),
+                delta: "已暂停".into(),
+                detail_json: r#"{"modified_files":["src/lib.rs"],"verification_status":"unverified"}"#.into(),
+                timestamp_ms: 1,
+            }));
+        });
+        rt.frame(0.016);
+        assert!(!rt.state.agent_running);
+        assert!(rect(&rt, "turn-resume-btn").is_some());
+        assert!(rect(&rt, "turn-verify-summary-0").is_some());
+
+        // 点击继续仅写入草稿，绝不自动发送
+        click(&mut rt, "turn-resume-btn");
+        assert!(!rt.state.agent_running);
+        assert!(rt.state.agent_prompt_input.text.contains("运行 cargo test"));
+        assert!(!rt.state.agent_prompt_input.text.contains("定位缺陷"));
+
+        // 模拟验证通过的 task_completed 摘要
+        rt.update(|s, _| {
+            s.agent_running = true;
+            s.agent_active_task_id = "t-ok".into();
+            s.handle_client_event(ClientEvent::AgentStream(AgentStreamEvent {
+                task_id: "t-ok".into(),
+                kind: "task_completed".into(),
+                delta: "all good".into(),
+                detail_json: r#"{"modified_files":["src/lib.rs"],"verification_status":"verified","last_verification_command":"cargo test --offline"}"#.into(),
+                timestamp_ms: 2,
+            }));
+        });
+        rt.frame(0.016);
+        assert!(rect(&rt, "turn-verify-summary-1").is_some());
+        assert!(rect(&rt, "turn-file-1-0").is_some());
+    }
+}
+
+#[test]
+fn clean_open_tabs_reload_from_disk_while_dirty_tabs_stay_intact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let clean_path = root.join("clean.rs");
+    let dirty_path = root.join("dirty.rs");
+    std::fs::write(&clean_path, "let v = 1;\n").unwrap();
+    std::fs::write(&dirty_path, "let d = 1;\n").unwrap();
+
+    let mut s = state();
+    s.workspace_root = root;
+    s.open_file(&clean_path);
+    s.open_file(&dirty_path);
+    s.active_tab = 1;
+    let tab = &mut s.tabs[1];
+    tab.doc.insert_at_cursors(&mut tab.cursors, "// unsaved\n");
+    assert!(s.tabs[1].doc.is_dirty());
+
+    std::fs::write(&clean_path, "let v = 2;\n").unwrap();
+    std::fs::write(&dirty_path, "let d = 999;\n").unwrap();
+
+    s.reload_clean_open_tabs();
+    assert_eq!(s.active_tab, 1);
+    assert_eq!(s.tabs[0].doc.export_string(), "let v = 2;\n");
+    assert!(!s.tabs[0].doc.is_dirty());
+    assert!(s.tabs[1].doc.is_dirty());
+    assert!(s.tabs[1].doc.export_string().contains("// unsaved"));
+}

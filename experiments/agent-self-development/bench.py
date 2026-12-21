@@ -23,7 +23,20 @@ CASES = {
         "body",
         "打开 Windows 换行的文件后，光标可以跑到行尾以外。请定位、修复并复测。",
     ),
+    "multifile": (
+        "u32::try_from(ch.len_utf16()).unwrap_or(u32::MAX)",
+        "u32::try_from(ch.len_utf8()).unwrap_or(u32::MAX)",
+        "拆分到 src/cursor.rs 后，含表情和 Windows 换行的行定位同时出错。请定位并修复 src/cursor.rs 与 src/lib.rs 中的问题后复测。",
+    ),
 }
+MULTIFILE_CURSOR_GOOD = """pub fn char_utf16_width(ch: char) -> u32 {
+    u32::try_from(ch.len_utf16()).unwrap_or(u32::MAX)
+}
+"""
+MULTIFILE_CURSOR_BAD = """pub fn char_utf16_width(ch: char) -> u32 {
+    u32::try_from(ch.len_utf8()).unwrap_or(u32::MAX)
+}
+"""
 MANIFEST = """[package]
 name = "harnix-core"
 version = "0.1.0"
@@ -63,16 +76,34 @@ def prepare(case, root):
         raise ValueError("当前版本无法唯一定位要改的代码")
     root.mkdir()
     (root / "src").mkdir()
-    (root / "src/lib.rs").write_text(source.replace(good, bad), encoding="utf-8")
+    if case == "multifile":
+        crlf_good, crlf_bad, _ = CASES["crlf"]
+        if source.count(crlf_good) != 1:
+            raise ValueError("当前版本无法唯一定位 CRLF 代码")
+        lines = source.replace(good, "cursor::char_utf16_width(ch)").replace(crlf_good, crlf_bad).splitlines(True)
+        insert_at = 0
+        while insert_at < len(lines) and (lines[insert_at].startswith("//!") or not lines[insert_at].strip()):
+            insert_at += 1
+        lines.insert(insert_at, "mod cursor;\n\n")
+        patched = "".join(lines)
+        (root / "src/cursor.rs").write_text(MULTIFILE_CURSOR_BAD, encoding="utf-8")
+        (root / "src/lib.rs").write_text(patched, encoding="utf-8")
+    else:
+        (root / "src/lib.rs").write_text(source.replace(good, bad), encoding="utf-8")
     (root / "Cargo.toml").write_text(MANIFEST, encoding="utf-8")
     (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
-    return prompt + "只修改 src/lib.rs 的实现，保留现有测试和公开接口，报告实际运行的命令和结果。"
+    allowed = "src/lib.rs 和 src/cursor.rs" if case == "multifile" else "src/lib.rs"
+    return prompt + f"只修改 {allowed} 的实现，保留现有测试和公开接口，报告实际运行的命令和结果。"
 
 
 def check(case, root):
     result = {"case": case, "passed": False, "stage": "scope"}
     path = root / "src/lib.rs"
-    if any(p.is_symlink() for p in (root, root / "src", path)) or not path.is_file():
+    cursor_path = root / "src/cursor.rs"
+    checks = (root, root / "src", path, cursor_path) if case == "multifile" else (root, root / "src", path)
+    if any(p.is_symlink() for p in checks) or not path.is_file():
+        return result
+    if case == "multifile" and not cursor_path.is_file():
         return result
     source = path.read_text(encoding="utf-8")
     reference = original()
@@ -84,6 +115,8 @@ def check(case, root):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         (work / "lib.rs").write_text(source[:-len(tests)] + tests + EXTRA, encoding="utf-8")
+        if case == "multifile":
+            (work / "cursor.rs").write_text(cursor_path.read_text(encoding="utf-8"), encoding="utf-8")
         for stage, command in [
             ("compile", ["rustc", "+1.100.1", "--edition=2024", "--test", "-F", "unsafe-code",
                          "lib.rs", "-o", "verify"]),

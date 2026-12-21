@@ -732,6 +732,7 @@ pub fn entry(b: &Bot) -> &'static str {
         role: "implementer".into(),
         max_steps: Some(2),
         out_path: Some(out_json.clone()),
+        require_verification: false,
     })
     .await
     .expect("headless run");
@@ -751,6 +752,7 @@ pub fn entry(b: &Bot) -> &'static str {
         role: "implementer".into(),
         max_steps: Some(1),
         out_path: None,
+        require_verification: false,
     })
     .await
     .expect("returns provenance with error");
@@ -817,6 +819,7 @@ pub fn entry(b: &Bot) -> &'static str {
         role: "implementer".into(),
         max_steps: Some(5),
         out_path: None,
+        require_verification: false,
     })
     .await
     .expect("lsp call hierarchy");
@@ -1028,6 +1031,7 @@ while True:
         role: "implementer".into(),
         max_steps: Some(6),
         out_path: None,
+        require_verification: false,
     })
     .await
     .expect("go agent repair");
@@ -1236,6 +1240,175 @@ async fn batch_patch_decision_and_rebase_rpc_e2e() {
     assert!(!batch.snapshot_id.is_empty());
     assert_eq!(fs::read_to_string(&f_a).unwrap(), "ONE\n2\n3\n4\nFIVE\n");
     assert_eq!(fs::read_to_string(&f_b).unwrap(), "new-b\n");
+
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
+    use harnix_protocol::{AgentCancelReq, AgentSessionGetReq};
+    use serde_json::json;
+
+    let root = unique_test_dir("pause-verify-e2e");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("ws");
+    let rt = root.join("rt");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("demo.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+    let sse = |body: serde_json::Value| {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string(),
+            format!("data: {body}\n\ndata: [DONE]\n\n"),
+        )
+    };
+    let tool = |cid: &str, name: &str, args: serde_json::Value| {
+        sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]
+        }))
+    };
+
+    // 1. headless require_verification: 改完未测提醒 1 次 -> 执行 ls -> 返回 verified
+    let (v_url, _) = spawn_mock_llm_capture(vec![
+        tool(
+            "e1",
+            "fs_edit",
+            json!({"path":"demo.rs","old_text":"1","new_text":"9","summary":"update"}),
+        ),
+        sse(json!({"choices":[{"delta":{"content":"done early"},"finish_reason":"stop"}]})),
+        tool(
+            "p1",
+            "proc_exec",
+            json!({"program":"ls","args":["demo.rs"]}),
+        ),
+        sse(json!({"choices":[{"delta":{"content":"verified"},"finish_reason":"stop"}]})),
+    ])
+    .await;
+    let prov = harnixd::agent::run_headless_agent_task(harnixd::agent::HeadlessAgentRunOptions {
+        workspace_root: ws.clone(),
+        runtime_dir: root.join("rt-verify"),
+        prompt: "update demo.rs".into(),
+        provider: "custom".into(),
+        model: "mock".into(),
+        base_url: Some(v_url),
+        api_key_env: None,
+        egress_mode: harnix_agent::DataEgressMode::LocalOnly,
+        mode: harnix_agent::ExecutionMode::Execute,
+        role: "implementer".into(),
+        max_steps: Some(8),
+        out_path: None,
+        require_verification: true,
+    })
+    .await
+    .expect("headless verify");
+    assert_eq!(prov.status, "completed");
+    assert_eq!(prov.modified_files, vec!["demo.rs".to_string()]);
+    assert_eq!(prov.verification_status, "verified");
+
+    // 2. AgentCancelReq { pause_after_step: true } 端到端优雅暂停
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (hit_tx, hit_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let _ = sock.read(&mut buf).await;
+        let _ = hit_tx.send(());
+        let body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tp","type":"function","function":{"name":"task_plan","arguments":json!({"steps":[{"title":"next step","status":"pending"}]}).to_string()}}]}}]})
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
+    let ws_str = ws.display().to_string();
+    let mut seq = 1u64;
+    async fn call(
+        ctrl: &mut MuxStream,
+        seq: &mut u64,
+        p: control_envelope::Payload,
+    ) -> control_envelope::Payload {
+        let env = ControlEnvelope {
+            id: *seq,
+            payload: Some(p),
+        };
+        *seq += 1;
+        write_frame(ctrl, &env, &mut Vec::new()).await.unwrap();
+        let resp: ControlEnvelope = read_frame(ctrl, &mut Vec::new()).await.unwrap().unwrap();
+        resp.payload.unwrap()
+    }
+    let control_envelope::Payload::AgentSessionTurnResp(turn) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            prompt: "pause me".into(),
+            mode: "execute".into(),
+            role: "implementer".into(),
+            provider_override: "custom".into(),
+            model_override: "mock".into(),
+            base_url_override: format!("http://{addr}/v1"),
+            egress_mode_override: "local_only".into(),
+            max_steps: 5,
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!("expected turn resp");
+    };
+    assert!(turn.ok);
+    let _ = hit_rx.await;
+    let control_envelope::Payload::AgentCancelResp(cancel) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentCancelReq(AgentCancelReq {
+            workspace_root: ws_str.clone(),
+            task_id: turn.task_id.clone(),
+            pause_after_step: true,
+        }),
+    )
+    .await
+    else {
+        panic!("expected cancel resp");
+    };
+    assert!(cancel.ok && cancel.message.contains("暂停"));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let control_envelope::Payload::AgentSessionGetResp(get) = call(
+            &mut client,
+            &mut seq,
+            control_envelope::Payload::AgentSessionGetReq(AgentSessionGetReq {
+                workspace_root: ws_str.clone(),
+                session_id: turn.session_id.clone(),
+            }),
+        )
+        .await
+        else {
+            panic!("expected get resp");
+        };
+        if get.ok {
+            let v: serde_json::Value = serde_json::from_str(&get.session_json).unwrap();
+            if v["status"] != "running" {
+                assert_eq!(v["status"], "paused");
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for paused status"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 
     let _ = end.send(());
     server.await.unwrap().unwrap();

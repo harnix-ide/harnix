@@ -34,6 +34,7 @@ cargo build -p harnix-desktop -p harnixd
 | 第一批自主能力增强（2026-12-21） | 已验证沙箱命令超时终止、取消信号 `kill` 中断、实时输出回调与 24 KiB 头尾截断；`task_plan` 计划持久化与 `plan_updated`；重复失败第 2 次提示、第 3 次 `loop_guard_triggered` 熔断；`ContextTooLong` 紧急压缩自动重试；`fs_find`、`fs_search` 的 `files_only`/`context_lines`、`fs_edit` 批量原子 `edits` 与候选行提示、LCS 多 hunk diff；遗留 `running` 会话修正为 `interrupted`；桌面端 390px/1280px 渲染计划卡片、实时输出、实时 Token 与回退模型。细节见 [Agent 能力差距清单与路线图](agent-capability-roadmap.md)。 |
 | 第二批核心能力与无头回放（2026-12-21） | 已验证顾问模式同文件补丁叠放与 `reverted`、`fs_read` 待审预览、按 hunk 勾选并部分应用（保留 CRLF 与无尾换行）、审阅面板一键撤销最近改动；`project_context` 项目结构工具与 `lsp_navigate` 的 `implementation` / `incoming_calls` / `outgoing_calls`（真实 `rust-analyzer` 实测通过）；Token 真实用量校准与过期大体积 `fs_read` 无损折叠；`harnixd --agent-run` 无头入口与 `eval_harnix.py --runner harnix-replay --cases type utf16 crlf` 三题端到端冒烟 **3/3 通过**（9 次工具调用 0 失败，耗时 10170 ms，严格标为 `script_replay`）。 |
 | 第三批批量补丁、快速修复与 Go 闭环（2026-12-21） | 已验证跨文件原子批量补丁审批（单次快照与整批回滚）、三方合并冲突刷新与审阅面板冲突总览/全选/折叠；真实 `rust-analyzer` 原生快速修复（服务端 `lsp_real_rust_analyzer_quick_fix` 与桌面端 `rust_quick_fix_live_applies_and_undoes` 均通过且无跳过，单步撤销不自动写盘）；Go 离线沙箱缓存隔离、`project_context` Go 解析与模拟 `gopls` 诊断/快速修复/Agent 修复闭环。 |
+| 第四批暂停继续、验证护栏与多文件题（2026-12-21） | 已验证 `pause_after_step` 安全暂停与 `task_paused` 持久化、桌面端“暂停”与“继续未完成任务”草稿（不自动重跑）、重复只读第 3 次 `duplicate_readonly` 拦截、Execute 模式改动追踪与可选自动验证提醒（`--require-verification`）、干净标签自动重载不覆盖脏草稿、消息卡片验证摘要；新增 `multifile` 双文件对照题，`eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile` 冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 15456 ms，严格标为 `script_replay`）。 |
 
 修复联调用的独立副本没有引入外部测试依赖，因此只有 5 项单元测试。另一次离线复测使用原工作区依赖，才包含第 6 项。2026-12-21 只读检查本机环境：Harnix 配了 DeepSeek 但无凭据文件或环境变量，本地无推理服务运行，Codex CLI（0.178.0）未获显式外发授权未发起请求。按用户最新指示，**本地模型支持向后放、当前不做**，继续优先 Agent 实质性功能。本机未安装 Go/`gopls`，因此 Go 诊断、快速修复和 Agent 修复目前仅经模拟 `gopls` 与沙箱隔离测试验证，真实 `gopls` 仍待装 Go 或 Linux 环境复测。以上 Agent 流程均明确属于模拟接口/工具回放或单元测试，尚未完成真实云端模型验收。
 
@@ -46,7 +47,7 @@ cargo test -p harnix-agent --lib agent_runs_harnix_core_offline -- --nocapture
 cargo test -p harnixd --test m4b1_daily_driver -- --nocapture
 cargo build -p harnixd --bin harnixd
 python3 -B -m unittest discover -s experiments/agent-self-development -v
-python3 experiments/agent-self-development/eval_harnix.py --runner harnix-replay --cases type utf16 crlf
+python3 experiments/agent-self-development/eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile
 python3 experiments/agent-self-development/eval_harnix.py --runner check-env
 ```
 
@@ -56,7 +57,7 @@ python3 experiments/agent-self-development/eval_harnix.py --runner check-env
 
 ## 和其他 Agent 做同题对照
 
-[对照脚本](../../experiments/agent-self-development/bench.py)用本仓库的 `harnix-core` 生成独立项目。三题分别是编译错误 `type`、表情后的光标位置 `utf16` 和 Windows 换行 `crlf`。每次准备一份新目录，只把该目录和脚本输出的任务说明交给被测 Agent。
+[对照脚本](../../experiments/agent-self-development/bench.py)用本仓库的 `harnix-core` 生成独立项目。四题分别是编译错误 `type`、表情后的光标位置 `utf16`、Windows 换行 `crlf` 和双文件关联修复 `multifile`。每次准备一份新目录，只把该目录和脚本输出的任务说明交给被测 Agent。
 
 ```sh
 trial=$(mktemp -d)

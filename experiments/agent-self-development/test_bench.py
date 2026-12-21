@@ -16,7 +16,19 @@ class BenchTests(unittest.TestCase):
                 result = bench.check(case, root)
                 self.assertFalse(result["passed"])
                 self.assertEqual(result["stage"], "compile" if case == "type" else "test")
-                (root / "src/lib.rs").write_text(bench.original(), encoding="utf-8")
+                if case == "multifile":
+                    (root / "src/cursor.rs").write_text(bench.MULTIFILE_CURSOR_GOOD, encoding="utf-8")
+                    lines = bench.original().replace(
+                        "u32::try_from(ch.len_utf16()).unwrap_or(u32::MAX)",
+                        "cursor::char_utf16_width(ch)",
+                    ).splitlines(True)
+                    insert_at = 0
+                    while insert_at < len(lines) and (lines[insert_at].startswith("//!") or not lines[insert_at].strip()):
+                        insert_at += 1
+                    lines.insert(insert_at, "mod cursor;\n\n")
+                    (root / "src/lib.rs").write_text("".join(lines), encoding="utf-8")
+                else:
+                    (root / "src/lib.rs").write_text(bench.original(), encoding="utf-8")
                 self.assertTrue(bench.check(case, root)["passed"])
 
     def test_reject_reused_directory_and_tampered_tests(self):

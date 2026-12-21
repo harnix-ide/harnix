@@ -279,7 +279,7 @@ pub struct AgentToolCard {
 }
 
 /// Agent 会话时间线单条消息卡片。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AgentTimelineEntry {
     pub role_tag: String,
     pub body: String,
@@ -288,6 +288,9 @@ pub struct AgentTimelineEntry {
     pub tool_cards: Vec<AgentToolCard>,
     pub message_index: Option<usize>,
     pub checkpoint_snapshot_id: Option<String>,
+    pub modified_files: Vec<String>,
+    pub verification_status: String,
+    pub last_verification_command: String,
 }
 
 /// 右侧工作抽屉的功能标签页（按 UI 原型组织，保留全部 M2/M3/M4a 能力）。
@@ -1016,6 +1019,44 @@ impl DesktopState {
             path: tab.path.clone(),
             preview: None,
         });
+    }
+
+    /// 补丁落盘、回滚或任务结束后，自动重载未修改且无冲突的本机已打开标签，绝不覆盖脏缓冲区。
+    pub(super) fn reload_clean_open_tabs(&mut self) {
+        let saved_active = self.active_tab;
+        let len = self.tabs.len();
+        let mut reloaded_any = false;
+        for idx in 0..len {
+            let candidate = {
+                let tab = &self.tabs[idx];
+                if tab.remote_rel_path.is_some()
+                    || tab.doc.is_dirty()
+                    || tab.conflicted
+                    || tab.saving.is_some()
+                    || tab.doc.disk_sha256().is_empty()
+                    || !tab.doc.is_stream_done()
+                {
+                    None
+                } else {
+                    Some((tab.path.clone(), tab.doc.disk_sha256().to_string()))
+                }
+            };
+            let Some((path, old_sha)) = candidate else {
+                continue;
+            };
+            if let Ok(state) = LocalDiskBackend.check_external_change(&path, &old_sha, true)
+                && state != ExternalChangeState::Unchanged
+                && self.reload_from_disk(idx).is_ok()
+            {
+                reloaded_any = true;
+                if idx != saved_active {
+                    self.sync_tab_to_lsp(idx, "change");
+                }
+            }
+        }
+        if reloaded_any {
+            self.active_tab = saved_active.min(self.tabs.len().saturating_sub(1));
+        }
     }
 
     /// 执行统一命令 ID（核心命令 + L1 模块命令）。
@@ -1945,9 +1986,32 @@ impl DesktopState {
             client.request_agent_cancel(AgentCancelReq {
                 workspace_root: self.workspace_root_str(),
                 task_id: self.agent_active_task_id.clone(),
+                pause_after_step: false,
             });
         }
         self.status_notice = "正在中止当前任务…".to_string();
+    }
+
+    pub fn trigger_agent_pause(&mut self) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        if !self.agent_running {
+            return;
+        }
+        if self.agent_active_task_id.is_empty() {
+            self.status_notice = "正在等待任务编号，稍后可暂停".into();
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_cancel(AgentCancelReq {
+                workspace_root: self.workspace_root_str(),
+                task_id: self.agent_active_task_id.clone(),
+                pause_after_step: true,
+            });
+        }
+        self.status_notice = "已请求安全暂停，当前步骤完成后停下…".to_string();
     }
 
     fn trigger_session_search(&mut self) {
@@ -2087,6 +2151,7 @@ impl DesktopState {
                     tool_cards: std::mem::take(cards),
                     message_index: None,
                     checkpoint_snapshot_id: None,
+                    ..Default::default()
                 });
             }
         };
@@ -2106,6 +2171,7 @@ impl DesktopState {
                         tool_cards: Vec::new(),
                         message_index: None,
                         checkpoint_snapshot_id: None,
+                        ..Default::default()
                     });
                 }
                 let role = m["role"].as_str().unwrap_or("");
@@ -2163,6 +2229,7 @@ impl DesktopState {
                         tool_cards: Vec::new(),
                         message_index: Some(raw_idx),
                         checkpoint_snapshot_id: cp_map.get(&raw_idx).cloned().flatten(),
+                        ..Default::default()
                     });
                 } else if role == "assistant"
                     && (!text_parts.is_empty()
@@ -2181,6 +2248,7 @@ impl DesktopState {
                         tool_cards: cards,
                         message_index: None,
                         checkpoint_snapshot_id: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -2335,6 +2403,7 @@ impl DesktopState {
             tool_cards: Vec::new(),
             message_index: None,
             checkpoint_snapshot_id: None,
+            ..Default::default()
         });
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
@@ -2865,6 +2934,7 @@ impl DesktopState {
                             tool_cards: Vec::new(),
                             message_index: None,
                             checkpoint_snapshot_id: None,
+                            ..Default::default()
                         });
                         self.status_notice = ev.delta;
                     }
@@ -2895,10 +2965,11 @@ impl DesktopState {
                             tool_cards: Vec::new(),
                             message_index: None,
                             checkpoint_snapshot_id: None,
+                            ..Default::default()
                         });
                         self.status_notice = ev.delta;
                     }
-                    "task_completed" | "task_failed" | "task_cancelled" => {
+                    "task_completed" | "task_failed" | "task_cancelled" | "task_paused" => {
                         let was_running = self.agent_running;
                         if was_running {
                             self.turn.finish(&ev.kind, &ev.delta);
@@ -2906,7 +2977,10 @@ impl DesktopState {
                         self.agent_running = false;
                         self.agent_active_tool_label.clear();
                         self.agent_active_tool_output.clear();
-                        if ev.kind == "task_completed"
+                        let mut modified_files: Vec<String> = Vec::new();
+                        let mut verification_status = String::new();
+                        let mut last_verification_command = String::new();
+                        if matches!(ev.kind.as_str(), "task_completed" | "task_paused")
                             && let Ok(detail) =
                                 serde_json::from_str::<serde_json::Value>(&ev.detail_json)
                         {
@@ -2919,6 +2993,19 @@ impl DesktopState {
                                 && !md.is_empty()
                             {
                                 self.agent_actual_model = md.to_string();
+                            }
+                            if let Some(arr) = detail["modified_files"].as_array() {
+                                modified_files = arr
+                                    .iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                                    .collect();
+                            }
+                            if let Some(vs) = detail["verification_status"].as_str() {
+                                verification_status = vs.to_string();
+                            }
+                            if let Some(cmd) = detail["last_verification_command"].as_str() {
+                                last_verification_command = cmd.to_string();
                             }
                         }
                         if was_running
@@ -2935,6 +3022,8 @@ impl DesktopState {
                                 "模型未完成本轮回复。".to_string()
                             } else if ev.kind == "task_cancelled" {
                                 "任务已由用户中止。".to_string()
+                            } else if ev.kind == "task_paused" {
+                                "任务已安全暂停，核对后可继续未完成步骤。".to_string()
                             } else {
                                 ev.delta
                             };
@@ -2956,7 +3045,13 @@ impl DesktopState {
                                 tool_cards,
                                 message_index: None,
                                 checkpoint_snapshot_id: None,
+                                modified_files,
+                                verification_status,
+                                last_verification_command,
                             });
+                        }
+                        if matches!(ev.kind.as_str(), "task_completed" | "task_paused") {
+                            self.reload_clean_open_tabs();
                         }
                         self.trigger_agent_refresh();
                         if !self.agent_active_session_id.is_empty()
@@ -3003,6 +3098,7 @@ impl DesktopState {
                     tool_cards,
                     message_index: None,
                     checkpoint_snapshot_id: None,
+                    ..Default::default()
                 });
                 self.trigger_agent_refresh();
             }
@@ -3154,11 +3250,17 @@ impl DesktopState {
                 self.trigger_agent_refresh();
             }
             ClientEvent::AgentPatchDecided(resp) => {
+                if resp.ok && resp.status != "rejected" {
+                    self.reload_clean_open_tabs();
+                }
                 self.status_notice = resp.message;
                 self.trigger_agent_refresh();
                 self.trigger_git_status();
             }
             ClientEvent::AgentPatchBatchDecided(resp) => {
+                if resp.ok && !resp.snapshot_id.is_empty() {
+                    self.reload_clean_open_tabs();
+                }
                 self.status_notice = resp.message;
                 self.trigger_agent_refresh();
                 self.trigger_git_status();
@@ -3192,6 +3294,9 @@ impl DesktopState {
                 self.agent_provenance = resp.entries;
             }
             ClientEvent::AgentRolledBack(resp) => {
+                if resp.ok {
+                    self.reload_clean_open_tabs();
+                }
                 self.status_notice = resp.message;
                 self.trigger_agent_refresh();
                 self.trigger_git_status();
@@ -5357,6 +5462,59 @@ fn build_center_agent(
                     );
                 }
             }
+        }
+        if !item.modified_files.is_empty()
+            || (!item.verification_status.is_empty() && item.verification_status != "none")
+        {
+            let (status_label, status_color) = match item.verification_status.as_str() {
+                "verified" => (s.tr("已通过检查", "Checks passed"), p.safe),
+                "failed" => (s.tr("检查失败", "Checks failed"), p.danger),
+                "unverified" => (s.tr("未运行检查", "Not verified"), p.advisor),
+                _ => ("", p.fg_muted),
+            };
+            let mut vrow = row()
+                .key(format!("turn-verify-summary-{idx}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .scroll_x();
+            if !status_label.is_empty() {
+                vrow = vrow.child(badge(p, status_label, status_color));
+            }
+            if !item.modified_files.is_empty() {
+                vrow = vrow.child(hint(
+                    format!(
+                        "{} {} {}",
+                        s.tr("已改", "Changed"),
+                        item.modified_files.len(),
+                        s.tr("个文件", "files")
+                    ),
+                    p.fg_secondary,
+                ));
+                for (f_idx, rel) in item.modified_files.iter().take(3).enumerate() {
+                    let target_path = s.workspace_root.join(rel);
+                    let display_name = Path::new(rel)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    vrow = vrow.child(
+                        el().key(format!("turn-file-{idx}-{f_idx}"))
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.panel)
+                            .hover_fill(p.hover)
+                            .on_press(move |s: &mut DesktopState| s.open_file(&target_path))
+                            .child(hint(display_name, p.accent)),
+                    );
+                }
+            }
+            if !item.last_verification_command.is_empty() {
+                vrow =
+                    vrow.child(hint(item.last_verification_command.clone(), p.fg_muted).truncate());
+            }
+            turn = turn.child(vrow);
         }
         let body = item.body.clone();
         let mut actions = row().w_full().gap(12.).center_y().child(
@@ -8554,6 +8712,7 @@ mod tests {
             tool_cards: Vec::new(),
             message_index: Some(1),
             checkpoint_snapshot_id: Some("snap-0001".to_string()),
+            ..Default::default()
         });
         rt.state.agent_timeline.push(AgentTimelineEntry {
             role_tag: "implementer".to_string(),
@@ -8567,6 +8726,7 @@ mod tests {
             }],
             message_index: None,
             checkpoint_snapshot_id: None,
+            ..Default::default()
         });
         rt.state
             .toggle_tool_card(rt.state.agent_timeline.len() - 1, 0);
