@@ -160,6 +160,12 @@ impl CommandRegistry {
                 source_module: "core",
             },
             CommandSpec {
+                id: "lsp.quick_fix",
+                title_key: TextKey::LspQuickFixCmd,
+                shortcut_hint: "Cmd/Ctrl+.",
+                source_module: "core",
+            },
+            CommandSpec {
                 id: "lsp.goto_definition",
                 title_key: TextKey::LspGotoDefinitionCmd,
                 shortcut_hint: "F12",

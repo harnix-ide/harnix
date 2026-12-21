@@ -232,25 +232,50 @@ fn buttons(s: &DesktopState, p: &Palette, patches: &[&Patch], dock: bool) -> El 
                 }
                 let Some(client) = &s.client else { return };
                 let current = session_patches(s);
-                for (id, token, accepted_hunks) in &selection {
-                    if !current
-                        .iter()
-                        .any(|x| &x.patch_id == id && &x.approval_token == token && selected(s, x))
-                    {
-                        continue;
-                    }
-                    client.request_agent_patch_decision(AgentPatchDecisionReq {
+                let valid: Vec<_> = selection
+                    .iter()
+                    .filter(|(id, token, _)| {
+                        current.iter().any(|x| {
+                            &x.patch_id == id && &x.approval_token == token && selected(s, x)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if valid.is_empty() {
+                    return;
+                }
+                let dirty_files = if approved {
+                    s.dirty_tab_paths()
+                } else {
+                    Vec::new()
+                };
+                if valid.len() >= 2 {
+                    client.request_agent_patch_batch_decision(AgentPatchBatchDecisionReq {
                         workspace_root: s.workspace_root_str(),
-                        patch_id: id.clone(),
+                        items: valid
+                            .into_iter()
+                            .map(
+                                |(patch_id, approval_token, accepted_hunks)| AgentPatchBatchItem {
+                                    patch_id,
+                                    approval_token,
+                                    accepted_hunks,
+                                },
+                            )
+                            .collect(),
                         approved,
                         is_trusted_input: true,
-                        approval_token: token.clone(),
-                        dirty_files: if approved {
-                            s.dirty_tab_paths()
-                        } else {
-                            Vec::new()
-                        },
-                        accepted_hunks: accepted_hunks.clone(),
+                        dirty_files,
+                    });
+                } else {
+                    let (patch_id, approval_token, accepted_hunks) = valid[0].clone();
+                    client.request_agent_patch_decision(AgentPatchDecisionReq {
+                        workspace_root: s.workspace_root_str(),
+                        patch_id,
+                        approved,
+                        is_trusted_input: true,
+                        approval_token,
+                        dirty_files,
+                        accepted_hunks,
                     });
                 }
             });
@@ -368,8 +393,85 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
         .iter()
         .map(|x| counts(&x.unified_diff))
         .fold((0, 0), |(a, d), (x, y)| (a + x, d + y));
+    let dirty_paths = s.dirty_tab_paths();
+    let is_patch_dirty = |rel_path: &str| {
+        let norm_rel = rel_path.replace('\\', "/");
+        dirty_paths.iter().any(|d| {
+            let dn = d.replace('\\', "/");
+            dn == norm_rel || dn.ends_with(&format!("/{norm_rel}"))
+        })
+    };
+    let conflict_count = patches
+        .iter()
+        .filter(|x| x.disk_conflicted || is_patch_dirty(&x.rel_path))
+        .count();
+    header = header.child(el().grow(1.));
+    if patches.len() >= 2 {
+        let all_ids: Vec<String> = patches.iter().map(|x| x.patch_id.clone()).collect();
+        let all_selected = patches.iter().all(|x| selected(s, x));
+        let all_collapsed = patches
+            .iter()
+            .all(|x| s.collapsed_patches.contains(&x.patch_id));
+        let sel_ids = all_ids.clone();
+        header = header
+            .child(
+                el().key("review-select-all-btn")
+                    .center()
+                    .px(7.)
+                    .h(24.)
+                    .radius(5.)
+                    .fill(p.canvas)
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        if all_selected {
+                            for id in &sel_ids {
+                                s.unchecked_patches.insert(id.clone());
+                            }
+                        } else {
+                            for id in &sel_ids {
+                                s.unchecked_patches.remove(id);
+                            }
+                        }
+                    })
+                    .child(hint(
+                        if all_selected {
+                            s.tr("取消全选", "Unselect all")
+                        } else {
+                            s.tr("全选", "Select all")
+                        },
+                        p.fg_primary,
+                    )),
+            )
+            .child(
+                el().key("review-collapse-all-btn")
+                    .center()
+                    .px(7.)
+                    .h(24.)
+                    .radius(5.)
+                    .fill(p.canvas)
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        if all_collapsed {
+                            for id in &all_ids {
+                                s.collapsed_patches.remove(id);
+                            }
+                        } else {
+                            for id in &all_ids {
+                                s.collapsed_patches.insert(id.clone());
+                            }
+                        }
+                    })
+                    .child(hint(
+                        if all_collapsed {
+                            s.tr("全部展开", "Expand all")
+                        } else {
+                            s.tr("全部折叠", "Collapse all")
+                        },
+                        p.fg_primary,
+                    )),
+            );
+    }
     header = header
-        .child(el().grow(1.))
         .child(
             el().key("diff-wrap")
                 .center()
@@ -401,6 +503,33 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
         .min_h(0.)
         .child(header.key("review-header"))
         .child(line(p).key("review-heading-line"));
+    if conflict_count > 0 {
+        root = root.child(
+            row()
+                .key("review-conflict-banner")
+                .w_full()
+                .px(11.)
+                .py(7.)
+                .gap(6.)
+                .center_y()
+                .fill(p.danger.alpha(0.14))
+                .child(glyph(&i::ALERT, p.danger))
+                .child(
+                    hint(
+                        format!(
+                            "{conflict_count} {}",
+                            s.tr(
+                                "个待审文件存在冲突或未保存修改。请先保存编辑器草稿或点击“三方合并刷新”再批准。",
+                                "pending files conflict or have unsaved edits. Save drafts or rebase before applying.",
+                            )
+                        ),
+                        p.fg_primary,
+                    )
+                    .wrap()
+                    .shrink(),
+                ),
+        );
+    }
     if let Some(risk) = patches
         .iter()
         .find(|x| !x.human_exec_trigger_warning.is_empty())
@@ -508,6 +637,34 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
                 s.tr("触发器 · 执行钩子", "Execution hook"),
                 p.danger,
             ));
+        }
+        let patch_dirty = is_patch_dirty(&patch.rel_path);
+        if patch.disk_conflicted {
+            let rebase_id = patch.patch_id.clone();
+            title = title
+                .child(badge(p, s.tr("磁盘已变化", "Disk changed"), p.danger))
+                .child(
+                    el().key(format!("review-rebase-{rebase_id}"))
+                        .px(6.)
+                        .h(22.)
+                        .radius(4.)
+                        .border(1., p.border_strong)
+                        .fill(p.canvas)
+                        .center()
+                        .hover_fill(p.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            if let Some(client) = &s.client {
+                                client.request_agent_patch_rebase(AgentPatchRebaseReq {
+                                    workspace_root: s.workspace_root_str(),
+                                    patch_id: rebase_id.clone(),
+                                    is_trusted_input: true,
+                                });
+                            }
+                        })
+                        .child(hint(s.tr("三方合并刷新", "Rebase"), p.fg_primary)),
+                );
+        } else if patch_dirty {
+            title = title.child(badge(p, s.tr("编辑器未保存", "Unsaved draft"), p.advisor));
         }
         title = title.child(stats(p, a, d).key("file-stats"));
         let mut card = col()

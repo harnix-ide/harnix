@@ -1,5 +1,8 @@
-use harnix_protocol::{LspCompletion, LspQueryReq, LspSignature};
+use super::parse_text_edit;
+use harnix_protocol::{LspCodeAction, LspCompletion, LspQueryReq, LspSignature, LspTextEdit};
 use serde_json::Value;
+use std::path::{Component, Path};
+use url::Url;
 
 fn column(pos: &Value, line: u32) -> Option<u32> {
     if pos["line"].as_u64()? != u64::from(line) {
@@ -115,4 +118,104 @@ pub(super) fn signature(result: &Value) -> Option<LspSignature> {
         parameter: parameter_label(label, &param["label"]).unwrap_or_default(),
         documentation: doc.chars().take(1024).collect(),
     })
+}
+
+const MAX_CODE_ACTION_EDITS: usize = 100;
+const MAX_CODE_ACTION_TEXT_BYTES: usize = 128 * 1024;
+
+pub(super) fn code_action_priority(item: &Value) -> (u8, u8) {
+    let pref = u8::from(!item["isPreferred"].as_bool().unwrap_or(false));
+    let kind = item["kind"].as_str().unwrap_or_default();
+    let is_fix = u8::from(!kind.starts_with("quickfix"));
+    (pref, is_fix)
+}
+
+pub(super) fn code_action(
+    workspace_root: &Path,
+    req_uri: &str,
+    req_file_path: &str,
+    item: &Value,
+) -> Option<LspCodeAction> {
+    let title = item["title"].as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let edit_obj = item.get("edit")?;
+    if !edit_obj.is_object() {
+        return None;
+    }
+    let edits = parse_workspace_edit_for_action(workspace_root, req_uri, req_file_path, edit_obj)?;
+    if edits.is_empty() {
+        return None;
+    }
+    Some(LspCodeAction {
+        title: title.chars().take(256).collect(),
+        kind: item["kind"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(64)
+            .collect(),
+        is_preferred: item["isPreferred"].as_bool().unwrap_or(false),
+        edits,
+    })
+}
+
+fn parse_workspace_edit_for_action(
+    workspace_root: &Path,
+    req_uri: &str,
+    req_file_path: &str,
+    value: &Value,
+) -> Option<Vec<LspTextEdit>> {
+    let mut out = Vec::new();
+    let mut remaining_bytes = MAX_CODE_ACTION_TEXT_BYTES;
+    let mut push_group = |uri: &str, list: &Value| -> Option<()> {
+        let path = Url::parse(uri)
+            .ok()
+            .filter(|u| u.scheme() == "file" && u.query().is_none() && u.fragment().is_none())
+            .and_then(|u| u.to_file_path().ok())?;
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let rel = canon.strip_prefix(workspace_root).ok()?;
+        if rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(name) if name != ".git"))
+        {
+            return None;
+        }
+        let target_label = if uri == req_uri {
+            req_file_path.to_string()
+        } else {
+            canon.to_str()?.to_string()
+        };
+        let arr = list.as_array()?;
+        for raw_edit in arr {
+            let edit = parse_text_edit(&target_label, raw_edit)?;
+            if edit.new_text.contains('\0') || out.len() >= MAX_CODE_ACTION_EDITS {
+                return None;
+            }
+            remaining_bytes = remaining_bytes.checked_sub(edit.new_text.len())?;
+            out.push(edit);
+        }
+        Some(())
+    };
+
+    if let Some(changes) = value.get("changes").and_then(Value::as_object) {
+        for (uri, items) in changes {
+            push_group(uri, items)?;
+        }
+        return Some(out);
+    }
+    if let Some(doc_changes) = value.get("documentChanges").and_then(Value::as_array) {
+        for change in doc_changes {
+            if change.get("kind").is_some() {
+                return None;
+            }
+            let uri = change
+                .pointer("/textDocument/uri")
+                .and_then(Value::as_str)?;
+            push_group(uri, &change["edits"])?;
+        }
+        return Some(out);
+    }
+    None
 }

@@ -164,6 +164,7 @@ impl Keymap {
             ('k', false, false, "workbench.command_palette"),
             ('p', false, false, "view.files"),
             ('i', true, false, "lsp.format"),
+            ('.', false, false, "lsp.quick_fix"),
             ('r', true, false, "agent.review_drawer"),
             ('t', false, true, "view.ssh"),
             ('f', false, true, "remote.transfer"),

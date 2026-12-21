@@ -378,6 +378,35 @@ pub(super) fn build_drawer_lsp(
             .gap(6.)
             .child(hint(location, p.fg_secondary).grow(1.).shrink().truncate());
         if rel.is_some() && s.whole_workspace() && s.snapshot.connected && !s.snapshot.sftp_only {
+            let qf_file = file.clone();
+            let qf_label = s.tr("快速修复", "Quick fix");
+            header = header.child(
+                el().key(format!("diag-quickfix-{idx}"))
+                    .label(qf_label)
+                    .px(6.)
+                    .py(2.)
+                    .radius(p.tokens.layout.radius_sm)
+                    .border(1., p.border_strong)
+                    .fill(p.canvas)
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                        s.jump_to_file_location(&qf_file, line, col_utf16, Some(tx));
+                        if s.active_tab_ref()
+                            .is_some_and(|t| t.path == Path::new(&qf_file))
+                            && s.can_edit()
+                        {
+                            s.start_assist("code_action", false);
+                        } else {
+                            s.status_notice = s
+                                .tr(
+                                    "已打开目标文件，就绪后按 Cmd/Ctrl+. 获取快速修复",
+                                    "Opened file. Press Cmd/Ctrl+. for quick fixes once ready.",
+                                )
+                                .into();
+                        }
+                    })
+                    .child(hint(qf_label, p.fg_primary)),
+            );
             let diagnostic = d.clone();
             let label = s.tr("交给 Agent 修复", "Ask Agent to fix");
             header = header.child(

@@ -1294,9 +1294,10 @@ async fn next_access(stream: &mut MuxStream) -> harnix_protocol::WorkspaceAccess
 #[tokio::test]
 async fn workspace_access_grants_only_current_request_and_refuses_stale_writes() {
     use harnix_protocol::{
-        AgentGrantDecisionReq, AgentPatchDecisionReq, AgentSessionTurnReq, FileTransferChunk,
-        FileTransferDone, FileTransferInitReq, FileTransferInitResp, FsWriteReq,
-        control_envelope::Payload as P, read_runtime_info,
+        AgentGrantDecisionReq, AgentPatchBatchDecisionReq, AgentPatchDecisionReq,
+        AgentPatchRebaseReq, AgentSessionTurnReq, FileTransferChunk, FileTransferDone,
+        FileTransferInitReq, FileTransferInitResp, FsWriteReq, control_envelope::Payload as P,
+        read_runtime_info,
     };
     let dir = unique_test_dir("handover");
     let _clean = DirCleanup(dir.clone());
@@ -1436,6 +1437,14 @@ async fn workspace_access_grants_only_current_request_and_refuses_stale_writes()
             workspace_root: root.clone(),
             ..Default::default()
         }),
+        P::AgentPatchBatchDecisionReq(AgentPatchBatchDecisionReq {
+            workspace_root: root.clone(),
+            ..Default::default()
+        }),
+        P::AgentPatchRebaseReq(AgentPatchRebaseReq {
+            workspace_root: root.clone(),
+            ..Default::default()
+        }),
         P::AgentGrantDecisionReq(AgentGrantDecisionReq {
             workspace_root: root.clone(),
             ..Default::default()
@@ -1551,6 +1560,88 @@ async fn workspace_access_switches_an_attached_terminal_without_reopening_it() {
         rpc(&mut second, &mut counter, kill()).await,
         P::PtyKillResp(_)
     ));
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn lsp_real_rust_analyzer_quick_fix() {
+    use harnix_protocol::control_envelope::Payload as P;
+    if !std::process::Command::new(harnixd::lsp::default_rust_analyzer_path())
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        println!("跳过 Rust 快速修复实测，未找到可用的 rust-analyzer");
+        return;
+    }
+    let dir = unique_test_dir("ra-quickfix");
+    let _clean = DirCleanup(dir.clone());
+    let rt = dir.join("rt");
+    let ws = dir.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"qf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let main = ws.join("src/main.rs");
+    let src = "fn main() {\n    let unused = 1;\n}\n";
+    fs::write(&main, src).unwrap();
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
+    let mut seq = 0;
+    let ws_str = ws.display().to_string();
+    let main_str = main.display().to_string();
+    assert!(matches!(
+        rpc(
+            &mut client,
+            &mut seq,
+            P::LspDocSyncReq(LspDocSyncReq {
+                workspace_root: ws_str.clone(),
+                language: "rust".into(),
+                file_path: main_str.clone(),
+                action: "open".into(),
+                version: 1,
+                text: src.into(),
+            })
+        )
+        .await,
+        P::LspDocSyncResp(r) if r.ok
+    ));
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut found_action = None;
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "rust".into(),
+                kind: "code_action".into(),
+                file_path: main_str.clone(),
+                line: 1,
+                col_utf16: 9,
+                query: String::new(),
+            }),
+        )
+        .await
+            && let Some(act) = resp.code_actions.into_iter().find(|a| {
+                !a.edits.is_empty() && (a.title.contains("unused") || a.title.contains("_"))
+            })
+        {
+            found_action = Some(act);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let act = found_action.expect("rust-analyzer 应返回带真实编辑的快速修复");
+    assert!(
+        act.edits.iter().all(|e| e.file_path == main_str),
+        "edits={:?}",
+        act.edits
+    );
     let _ = end.send(());
     server.await.unwrap().unwrap();
 }

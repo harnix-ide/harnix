@@ -7,16 +7,18 @@ use std::sync::Arc;
 use harnix_agent::crypto::sha256_hex;
 use harnix_agent::{
     AgentLspBridge, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, BoxFuture, DataEgressMode,
-    DegradePolicy, McpServerConfig, McpServerSnapshot, SessionBranchAction,
+    DegradePolicy, McpServerConfig, McpServerSnapshot, PatchBatchItem, SessionBranchAction,
 };
 use harnix_protocol::{
     AgentActiveGrant, AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq,
     AgentAuditVerifyResp, AgentCancelReq, AgentCancelResp, AgentEventsSubReq,
-    AgentGrantDecisionReq, AgentGrantDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp,
-    AgentPendingGrant, AgentPendingPatch, AgentProvenanceReq, AgentProvenanceResp,
-    AgentProvenanceSummary, AgentRoleInfo, AgentRollbackReq, AgentRollbackResp, AgentRunReq,
-    AgentRunResp, AgentShadowSnapshot, AgentStatusReq, AgentStatusResp, AgentStreamEvent,
-    LspQueryReq, MuxStream, read_frame, write_frame,
+    AgentGrantDecisionReq, AgentGrantDecisionResp, AgentPatchBatchDecisionReq,
+    AgentPatchBatchDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp,
+    AgentPatchRebaseReq, AgentPatchRebaseResp, AgentPendingGrant, AgentPendingPatch,
+    AgentProvenanceReq, AgentProvenanceResp, AgentProvenanceSummary, AgentRoleInfo,
+    AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp, AgentShadowSnapshot,
+    AgentStatusReq, AgentStatusResp, AgentStreamEvent, LspQueryReq, MuxStream, read_frame,
+    write_frame,
 };
 use harnix_workspace::{AgentConfig, load_resolved_config};
 use tokio::sync::Mutex;
@@ -533,6 +535,108 @@ impl AgentManager {
         }
     }
 
+    pub async fn handle_patch_batch_decision(
+        &self,
+        req: &AgentPatchBatchDecisionReq,
+        events: &EventLog,
+    ) -> Result<AgentPatchBatchDecisionResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let items: Vec<PatchBatchItem> = req
+            .items
+            .iter()
+            .map(|it| PatchBatchItem {
+                patch_id: it.patch_id.clone(),
+                approval_token: it.approval_token.clone(),
+                accepted_hunks: it.accepted_hunks.clone(),
+            })
+            .collect();
+        match rt
+            .decide_patches_batch(&items, req.approved, req.is_trusted_input, &req.dirty_files)
+            .await
+        {
+            Ok((_, _, blocked)) if !blocked.is_empty() => Ok(AgentPatchBatchDecisionResp {
+                ok: false,
+                applied_patch_ids: Vec::new(),
+                snapshot_id: String::new(),
+                message: format!(
+                    "批量应用已中止，未写入任何文件（冲突或未保存：{}）",
+                    blocked.join(", ")
+                ),
+                conflicted_paths: blocked,
+            }),
+            Ok((updated, snap, _)) => {
+                let ids: Vec<String> = updated.iter().map(|p| p.patch_id.clone()).collect();
+                let snap_id = snap.map(|s| s.id).unwrap_or_default();
+                events.record(
+                    "agent_patch_batch_decision",
+                    &req.workspace_root,
+                    format!(
+                        "批量补丁 {} 个 -> approved={} (snap={})",
+                        ids.len(),
+                        req.approved,
+                        snap_id
+                    ),
+                );
+                let message = if req.approved {
+                    format!("已批量落地 {} 个补丁（回滚快照 {snap_id}）", ids.len())
+                } else {
+                    format!("已批量拒绝 {} 个补丁", ids.len())
+                };
+                Ok(AgentPatchBatchDecisionResp {
+                    ok: true,
+                    applied_patch_ids: ids,
+                    snapshot_id: snap_id,
+                    conflicted_paths: Vec::new(),
+                    message,
+                })
+            }
+            Err(err) => Ok(AgentPatchBatchDecisionResp {
+                ok: false,
+                applied_patch_ids: Vec::new(),
+                snapshot_id: String::new(),
+                conflicted_paths: Vec::new(),
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_patch_rebase(
+        &self,
+        req: &AgentPatchRebaseReq,
+        events: &EventLog,
+    ) -> Result<AgentPatchRebaseResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt
+            .rebase_pending_patch(&req.patch_id, req.is_trusted_input)
+            .await
+        {
+            Ok(patch) => {
+                events.record(
+                    "agent_patch_rebase",
+                    &req.workspace_root,
+                    format!("补丁 {} 三方合并刷新 -> {}", patch.patch_id, patch.status),
+                );
+                let message = if patch.status == "reverted" {
+                    format!("合并后与当前磁盘一致，补丁已抵消（{}）", patch.rel_path)
+                } else {
+                    format!("已完成三方合并并刷新审阅令牌（{}）", patch.rel_path)
+                };
+                Ok(AgentPatchRebaseResp {
+                    ok: true,
+                    patch_id: patch.patch_id,
+                    status: patch.status,
+                    message,
+                })
+            }
+            Err(err) => Ok(AgentPatchRebaseResp {
+                ok: false,
+                patch_id: req.patch_id.clone(),
+                status: "conflict".to_string(),
+                message: err,
+            }),
+        }
+    }
+
     pub async fn handle_grant_decision(
         &self,
         req: &AgentGrantDecisionReq,
@@ -595,15 +699,22 @@ impl AgentManager {
             pending_patches: snap
                 .pending_patches
                 .into_iter()
-                .map(|p| AgentPendingPatch {
-                    patch_id: p.patch_id,
-                    task_id: p.task_id,
-                    rel_path: p.rel_path,
-                    summary: p.summary,
-                    unified_diff: p.unified_diff,
-                    human_exec_trigger_warning: p.human_exec_trigger_warning.unwrap_or_default(),
-                    approval_token: p.approval_token,
-                    status: p.status,
+                .map(|p| {
+                    let conflict = rt.patch_disk_conflict(&p);
+                    AgentPendingPatch {
+                        patch_id: p.patch_id,
+                        task_id: p.task_id,
+                        rel_path: p.rel_path,
+                        summary: p.summary,
+                        unified_diff: p.unified_diff,
+                        human_exec_trigger_warning: p
+                            .human_exec_trigger_warning
+                            .unwrap_or_default(),
+                        approval_token: p.approval_token,
+                        status: p.status,
+                        disk_conflicted: conflict.is_some(),
+                        conflict_reason: conflict.unwrap_or_default(),
+                    }
                 })
                 .collect(),
             pending_grants: snap

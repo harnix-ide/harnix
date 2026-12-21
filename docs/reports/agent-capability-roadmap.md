@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`（本批补齐第二批 Agent 实质性能力并完成实测）。
+更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`、`a757129`（已完成第三批跨文件批量补丁、冲突刷新、原生快速修复和 Go 诊断修复闭环）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。没有真实模型实测数据时，绝不宣称已达到其他 Agent 的水平。
 
@@ -89,9 +89,27 @@ python3 experiments/agent-self-development/eval_harnix.py \
 
 **本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1）**：`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **199 通过、0 失败、0 忽略**（含 `harnix-agent` 30 项、`harnix-desktop` 88 项；`lsp_implementation_and_call_hierarchy_and_headless_run` 单独 `--nocapture` 确认真实 `rust-analyzer` 执行通过且无跳过）。`experiments/agent-self-development` **6 项 Python 单测通过**；`eval_harnix.py --runner harnix-replay --cases type utf16 crlf` 端到端冒烟 **3/3 通过**（9 次工具调用 0 失败，耗时 10170 ms，严格标为 `script_replay`）。本批修复了 2 个实测暴露的问题：`tool_propose_patch` 叠放时提前按 `(task_id, patch_id)` 占消费位导致新令牌被拦，以及 `harnix-replay` 的 `crlf` 回放替换串不唯一。未调用真实云端模型，不声称已完成真实模型验收。
 
+### 第三批（已完成并实测）
+
+1. **跨文件原子批量补丁与冲突恢复**：
+   - `harnix-protocol` 新增 `AgentPendingPatch.disk_conflicted` / `conflict_reason`、`AgentPatchBatchItem`、`AgentPatchBatchDecisionReq/Resp`、`AgentPatchRebaseReq/Resp`（`ControlEnvelope.payload` tags `92..=95`）。
+   - `harnix-agent` 新增 `PendingPatch.base_content`、纯函数 `three_way_merge_text`（保留 CRLF 与无尾换行）、`patch_disk_conflict`、`rebase_pending_patch`（刷新 HMAC 令牌，抵消时标 `reverted`）和 `decide_patches_batch`（两阶段校验、单次外部快照、中途写入失败自动回滚）。
+   - `harnixd` 将两条新 RPC 纳入工作区写控制权（`write_permission`）；`handle_status` 上报磁盘冲突状态。
+   - 桌面审阅面板选中 `>=2` 个补丁时走单次批量原子 RPC，新增“全选/取消全选”（`review-select-all-btn`）、“全部折叠/展开”（`review-collapse-all-btn`）、顶部冲突总览条（`review-conflict-banner`）、单卡“磁盘已变化”/“编辑器未保存”徽标和“三方合并刷新”按钮（`review-rebase-{id}`）。
+2. **Rust / Go 原生快速修复**：
+   - `harnix-protocol` 新增 `LspCodeAction` 与 `LspQueryResp.code_actions`。
+   - `harnixd` 缓存原始诊断 `raw_diagnostics`，声明 `codeAction` 能力，请求时传入当前行相交诊断，按 `isPreferred` 与 `quickfix` 优先排序，必要时调用 `codeAction/resolve`（最多 20 条），兼容 `changes` / `documentChanges` 并拦截越界、`.git`、文件资源操作和超限编辑。
+   - `harnix-workspace` 与 `harnix-desktop` 新增 `lsp.quick_fix` 命令与 `Cmd/Ctrl+.` 快捷键、`quickfix-menu`（单步撤销、不自动写盘、拒绝跨文件未打开目标），并在诊断面板新增“快速修复”按钮（`diag-quickfix-{idx}`）。
+3. **Go 诊断、沙箱隔离与 Agent 修复**：
+   - `harnixd/src/lsp.rs` 新增 `default_gopls_path`（依次查 `GOBIN`、`GOPATH/bin`、`~/go/bin` 与系统常见目录）。
+   - `sandbox/policy.rs` 新增 `isolated_go_command` / `isolated_go_env`：对 `go test`/`build`/`vet`/`list` 隔离 `GOCACHE`、`GOTMPDIR`、`GOENV`、`GOPROXY=off`、`GOSUMDB=off`、`GOTELEMETRY=off`，存在宿主 `GOMODCACHE` 时仅只读挂载。
+   - `project_context` 支持解析 `go.mod` 模块名、`*_test.go` 并推荐离线 `go test ./...`；新增模拟 `gopls` 端到端测试跑通 `.go` 诊断、快速修复和 Agent 修复闭环。
+
+**本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1）**：`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **208 通过、0 失败、0 忽略**（含 `harnix-agent` 32 项、`harnix-desktop` 92 项、`m2_services` 10 项、`m4b2b_tools_context` 6 项）。`lsp_real_rust_analyzer_quick_fix` 与桌面端 `rust_quick_fix_live_applies_and_undoes` 均确认真实 `rust-analyzer` 执行通过且无跳过。本机未安装 Go/`gopls`，Go 诊断、快速修复和 Agent 修复通过 **模拟 `gopls`** 与沙箱隔离单测验证（真实 `gopls` 用例按约定跳过，待装 Go 或 Linux 环境复测）。本批修复了 1 个关键协议问题（`ControlEnvelope.payload` 的 `tags` 漏列 `92..=95`）。`experiments/agent-self-development` **6 项 Python 单测通过**。未调用真实云端模型，不声称已完成真实模型验收。
+
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；优先推进不依赖本机推理服务的实质性 Agent 能力与云端真实模型验收。
 2. 在用户配置云端密钥并显式授权 `--allow-external` 后，用 `eval_harnix.py --runner harnix` 跑完 `type`、`utf16`、`crlf` 并补跨文件重构、长会话中断恢复和 SSH 远端任务三类新题。
-3. 根据真实模型失败样本继续优化工具提示词、跨文件批量补丁预览和多文件冲突恢复。
-4. 在桌面端完成 Go 诊断与 Agent 修复、Rust/Go 原生快速修复以及 TS/JS/Python 代码智能验收。
+3. 在装有 Go/`gopls` 的环境复测真实 Go 诊断、原生快速修复与 Agent 修复闭环，之后推进 TS/JS/Python 代码智能验收。
+4. 根据真实模型失败样本继续优化工具提示词、跨文件自动打开快速修复与多文件任务调度体验。

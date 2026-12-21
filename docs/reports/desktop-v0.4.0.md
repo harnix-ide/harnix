@@ -69,14 +69,14 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 ### 2026-12-21 用 Agent 开发 Harnix
 
-本机桌面端能从真实的 Rust 类型错误生成修复草稿，保留原有输入。服务端用一份有意写错类型的 `harnix-core` 副本，验证了从诊断、查定义和引用、悬停文档、`lsp_symbols(path)` 单文件大纲到修改、运行测试的流程。第一批与第二批 Agent 实质性能力增强已落地（沙箱长命令超时/中断/实时输出、`task_plan`、重复失败熔断、`ContextTooLong` 恢复、`fs_find`、`fs_edit` 批量原子替换、多 hunk diff、顾问模式同文件补丁叠放与按 hunk 勾选接受、审阅面板一键撤销最近改动、`project_context`、`lsp_navigate` 实现与调用层级、Token 用量校准与旧 `fs_read` 无损折叠、`harnixd --agent-run` 与 `harnix-replay` 3/3 冒烟，以及桌面端实时状态展示）。工具选择由脚本回放，真实模型验收阻塞原因与能力差距清单见 [Agent 专项路线图](agent-capability-roadmap.md)，复测命令见 [Agent 自用记录](agent-self-development.md)。
+本机桌面端能从真实的 Rust 类型错误生成修复草稿，保留原有输入。服务端用一份有意写错类型的 `harnix-core` 副本，验证了从诊断、查定义和引用、悬停文档、`lsp_symbols(path)` 单文件大纲到修改、运行测试的流程。前三批 Agent 与代码智能能力均已落地：包括沙箱长命令控制、`task_plan`、重复失败熔断、`ContextTooLong` 恢复、`fs_find`/`fs_edit` 批量原子编辑、多 hunk diff、同文件补丁叠放与按 hunk 勾选、跨文件原子批量补丁与三方合并冲突刷新、审阅冲突总览条与全选/折叠、真实 `rust-analyzer` 原生快速修复（`Cmd/Ctrl+.` 与诊断面板入口，单步撤销不改盘）、Go 离线沙箱隔离与模拟 `gopls` 诊断/快速修复/Agent 修复闭环、`project_context`、`lsp_navigate` 实现与调用层级、`harnixd --agent-run` 与 `harnix-replay` 3/3 冒烟。工具选择由脚本回放，真实模型验收阻塞原因与能力差距清单见 [Agent 专项路线图](agent-capability-roadmap.md)，复测命令见 [Agent 自用记录](agent-self-development.md)。
 
 ### 整仓验证
 
-2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **199 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 30 个、`harnix-desktop` 88 个；`lsp_implementation_and_call_hierarchy_and_headless_run` 单独确认真实 `rust-analyzer` 已运行且无跳过）。`experiments/agent-self-development` 的 **6 项 Python 测试**（对照题 2 项 + 评测脚本 4 项）和 `harnix-replay` 三题冒烟（3/3，`script_replay`）也全部通过。
+2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **208 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 32 个、`harnix-desktop` 92 个、`m2_services` 10 个、`m4b2b_tools_context` 6 个；`lsp_real_rust_analyzer_quick_fix` 与 `rust_quick_fix_live_applies_and_undoes` 单独 `--nocapture` 确认真实 `rust-analyzer` 已运行且无跳过）。`experiments/agent-self-development` 的 **6 项 Python 测试**（对照题 2 项 + 评测脚本 4 项）和 `harnix-replay` 三题冒烟（3/3，`script_replay`）也全部通过。
 
-macOS 没有安装 Go，整仓统计里包含一个提前返回的 Go 用例。该用例已用 Ubuntu 上的 Go 和 `gopls` 单独跑通。另从 macOS 桌面端通过 SSH 完成了上述远端操作。复测结束后已关闭临时服务，清理两端的临时项目和测试工具。
+macOS 没有安装 Go/`gopls`，整仓统计里包含一个提前返回的真实 `gopls` 用例；Go 诊断、快速修复和 Agent 修复已通过模拟 `gopls` 与沙箱隔离测试验证，真实 `gopls` 仍待装 Go 或 Ubuntu 环境复测。此前已在 Ubuntu 上单独跑通真实 Go 跨文件导航和 SSH 远端操作。
 
 ### 还要验证
 
-先验证真实模型能否独立修复 Harnix 的缺陷。再测 Go 的诊断与 Agent 修复、Rust 和 Go 的原生快速修复，之后覆盖 TypeScript、JavaScript 和 Python。
+先验证真实云端模型能否独立修复 Harnix 的缺陷。再在装有 Go/`gopls` 的环境复测真实 Go 诊断、原生快速修复与 Agent 修复，之后覆盖 TypeScript、JavaScript 和 Python。

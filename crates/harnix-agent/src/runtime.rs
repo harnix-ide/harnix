@@ -313,6 +313,8 @@ pub struct PendingPatch {
     pub rel_path: String,
     pub summary: String,
     pub unified_diff: String,
+    #[serde(default)]
+    pub base_content: String,
     pub base_sha256: String,
     pub new_content: String,
     pub new_sha256: String,
@@ -320,6 +322,14 @@ pub struct PendingPatch {
     pub approval_token: String,
     pub expires_at_ms: u64,
     pub status: String,
+}
+
+/// 跨文件批量补丁审批条目。
+#[derive(Debug, Clone)]
+pub struct PatchBatchItem {
+    pub patch_id: String,
+    pub approval_token: String,
+    pub accepted_hunks: Vec<u32>,
 }
 
 /// 待审权限画像申请。
@@ -3986,6 +3996,10 @@ impl AgentRuntime {
         ));
 
         let root_cargo = root.join("Cargo.toml");
+        let root_gomod = root.join("go.mod");
+        if root_gomod.is_file() {
+            append_go_project_context(root, &filter, &mut out);
+        }
         if !root_cargo.is_file() {
             return Ok(out.trim_end().to_string());
         }
@@ -4236,6 +4250,7 @@ impl AgentRuntime {
             rel_path: rel.clone(),
             summary: summary.to_string(),
             unified_diff,
+            base_content: old_content,
             base_sha256,
             new_content: new_content.to_string(),
             new_sha256,
@@ -4452,6 +4467,341 @@ impl AgentRuntime {
             }),
         );
         Ok((updated, Some(snap)))
+    }
+
+    /// 检查待审补丁对应的磁盘文件是否已被外部修改。
+    pub fn patch_disk_conflict(&self, patch: &PendingPatch) -> Option<String> {
+        if patch.status != "pending" {
+            return None;
+        }
+        let target = self.workspace_canon.join(&patch.rel_path);
+        let cur = if target.is_file() {
+            fs::read_to_string(&target).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if sha256_hex(cur.as_bytes()) != patch.base_sha256 {
+            Some("磁盘文件在补丁生成后已被外部修改".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// 对存在磁盘冲突的待审补丁执行三方合并刷新并重新签发 HMAC 令牌。
+    pub async fn rebase_pending_patch(
+        &self,
+        patch_id: &str,
+        is_trusted_input: bool,
+    ) -> Result<PendingPatch, String> {
+        if !is_trusted_input {
+            return Err(
+                "安全拦截：刷新待审补丁必须由真实人工交互触发（is_trusted_input=true）".into(),
+            );
+        }
+        let mut patches = self.pending_patches.lock().await;
+        let idx = patches
+            .iter()
+            .position(|p| p.patch_id == patch_id)
+            .ok_or_else(|| format!("未找到待审补丁 `{patch_id}`"))?;
+        if patches[idx].status != "pending" {
+            return Err(format!(
+                "补丁 `{patch_id}` 状态为 {}，无法刷新",
+                patches[idx].status
+            ));
+        }
+        let rel = patches[idx].rel_path.clone();
+        let target = self.workspace_canon.join(&rel);
+        if let Some(parent) = target.parent()
+            && parent.exists()
+        {
+            let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+            if !canon_parent.starts_with(&self.workspace_canon) {
+                return Err(format!("安全拦截：目标路径 `{rel}` 试图指向工作区外部"));
+            }
+        }
+        let ours = if target.is_file() {
+            fs::read_to_string(&target).map_err(|e| format!("读取当前磁盘文件失败: {e}"))?
+        } else {
+            String::new()
+        };
+        let ours_sha = sha256_hex(ours.as_bytes());
+        if ours_sha == patches[idx].base_sha256 {
+            return Ok(patches[idx].clone());
+        }
+        let merged =
+            three_way_merge_text(&patches[idx].base_content, &ours, &patches[idx].new_content)
+                .map_err(|conflicts| {
+                    format!(
+                        "三方合并冲突（{}）：{}；请先处理外部修改或拒绝该补丁",
+                        rel,
+                        conflicts.join("；")
+                    )
+                })?;
+        let merged_sha = sha256_hex(merged.as_bytes());
+        let task_id = patches[idx].task_id.clone();
+        patches[idx].base_content = ours.clone();
+        patches[idx].base_sha256 = ours_sha.clone();
+        patches[idx].new_content = merged.clone();
+        patches[idx].new_sha256 = merged_sha.clone();
+        if merged_sha == ours_sha {
+            self.token_mgr.lock().await.consume(&task_id, patch_id);
+            patches[idx].unified_diff = String::new();
+            patches[idx].status = "reverted".to_string();
+            patches[idx].approval_token.clear();
+            let updated = patches[idx].clone();
+            drop(patches);
+            let _ = self.audit.lock().await.append(
+                "patch_rebased",
+                &task_id,
+                json!({ "patch_id": patch_id, "rel_path": rel, "status": "reverted" }),
+            );
+            self.emit_event(
+                &task_id,
+                "patch_reverted",
+                &format!("合并后与磁盘一致，补丁已抵消: {rel}"),
+                &json!({ "patch_id": patch_id, "rel_path": rel, "rebased": true }),
+            );
+            return Ok(updated);
+        }
+
+        let unified_diff = build_simple_unified_diff(&rel, &ours, &merged);
+        let payload = canonical_patch_payload(&task_id, patch_id, &rel, &ours_sha, &merged_sha);
+        let (token, expires_at_ms) = self
+            .token_mgr
+            .lock()
+            .await
+            .issue(&task_id, patch_id, &payload, 3_600_000);
+        patches[idx].unified_diff = unified_diff;
+        patches[idx].approval_token = token;
+        patches[idx].expires_at_ms = expires_at_ms;
+        let updated = patches[idx].clone();
+        drop(patches);
+
+        let _ = self.audit.lock().await.append(
+            "patch_rebased",
+            &task_id,
+            json!({ "patch_id": patch_id, "rel_path": rel, "status": "pending" }),
+        );
+        self.emit_event(
+            &task_id,
+            "patch_proposed",
+            &format!("已按当前磁盘内容三方合并补丁: {rel}"),
+            &json!({ "patch_id": patch_id, "rel_path": rel, "rebased": true }),
+        );
+        Ok(updated)
+    }
+
+    /// 跨文件批量原子审批或拒绝待审补丁（先全部校验，再拍单次快照并写入，失败整批回滚）。
+    /// 返回 `(已更新补丁, 批前快照, 阻断写入的脏文件或冲突文件路径列表)`。
+    pub async fn decide_patches_batch(
+        &self,
+        items: &[PatchBatchItem],
+        approved: bool,
+        is_trusted_input: bool,
+        dirty_files: &[String],
+    ) -> Result<(Vec<PendingPatch>, Option<ShadowSnapshot>, Vec<String>), String> {
+        if items.is_empty() {
+            return Err("批量操作至少需要一个待审补丁".to_string());
+        }
+        let mut seen_ids = HashSet::new();
+        for item in items {
+            if !seen_ids.insert(item.patch_id.as_str()) {
+                return Err(format!("批量请求包含重复补丁编号 `{}`", item.patch_id));
+            }
+        }
+
+        let mut patches = self.pending_patches.lock().await;
+        let mut indices = Vec::with_capacity(items.len());
+        let mut blocked_paths = Vec::new();
+        let mut planned_writes: Vec<(usize, PathBuf, String, bool)> = Vec::new();
+
+        for item in items {
+            let idx = patches
+                .iter()
+                .position(|p| p.patch_id == item.patch_id)
+                .ok_or_else(|| format!("未找到待审补丁 `{}`", item.patch_id))?;
+            let snap = &patches[idx];
+            if snap.status != "pending" {
+                return Err(format!(
+                    "补丁 `{}` 状态为 {}，不可重复审批",
+                    snap.patch_id, snap.status
+                ));
+            }
+            let payload = canonical_patch_payload(
+                &snap.task_id,
+                &snap.patch_id,
+                &snap.rel_path,
+                &snap.base_sha256,
+                &snap.new_sha256,
+            );
+            self.token_mgr.lock().await.verify(
+                is_trusted_input,
+                &snap.task_id,
+                &snap.patch_id,
+                &payload,
+                &item.approval_token,
+            )?;
+
+            if approved {
+                let norm_rel = snap.rel_path.replace('\\', "/");
+                if let Some(parent) = self.workspace_canon.join(&norm_rel).parent()
+                    && parent.exists()
+                {
+                    let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+                    if !canon_parent.starts_with(&self.workspace_canon) {
+                        return Err(format!(
+                            "安全拦截：目标路径 `{norm_rel}` 试图指向工作区外部"
+                        ));
+                    }
+                }
+                let is_dirty = dirty_files.iter().any(|d| {
+                    let dn = d.replace('\\', "/");
+                    dn == norm_rel || dn.ends_with(&format!("/{norm_rel}"))
+                });
+                let target = self.workspace_canon.join(&norm_rel);
+                let cur_content = if target.is_file() {
+                    fs::read_to_string(&target).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let is_conflicted = sha256_hex(cur_content.as_bytes()) != snap.base_sha256;
+                if is_dirty || is_conflicted {
+                    blocked_paths.push(snap.rel_path.clone());
+                    indices.push(idx);
+                    continue;
+                }
+                let total_hunks = snap
+                    .unified_diff
+                    .lines()
+                    .filter(|l| l.starts_with("@@ "))
+                    .count();
+                let (target_content, is_partial) = if item.accepted_hunks.is_empty() {
+                    (snap.new_content.clone(), false)
+                } else {
+                    let applied = apply_selected_hunks(
+                        &cur_content,
+                        &snap.unified_diff,
+                        &item.accepted_hunks,
+                    )?;
+                    let mut uniq = item.accepted_hunks.clone();
+                    uniq.sort_unstable();
+                    uniq.dedup();
+                    (applied, uniq.len() < total_hunks)
+                };
+                planned_writes.push((idx, target, target_content, is_partial));
+            }
+            indices.push(idx);
+        }
+
+        if approved && !blocked_paths.is_empty() {
+            return Ok((Vec::new(), None, blocked_paths));
+        }
+
+        if !approved {
+            let mut updated_list = Vec::with_capacity(indices.len());
+            for &idx in &indices {
+                self.token_mgr
+                    .lock()
+                    .await
+                    .consume(&patches[idx].task_id, &patches[idx].patch_id);
+                patches[idx].status = "rejected".to_string();
+                updated_list.push(patches[idx].clone());
+            }
+            drop(patches);
+            let patch_ids: Vec<String> = updated_list.iter().map(|p| p.patch_id.clone()).collect();
+            let first_task = updated_list
+                .first()
+                .map(|p| p.task_id.clone())
+                .unwrap_or_default();
+            let _ = self.audit.lock().await.append(
+                "patch_batch_rejected",
+                &first_task,
+                json!({ "patch_ids": patch_ids }),
+            );
+            let _ = self.audit.lock().await.flush_checkpoint();
+            self.emit_event(
+                &first_task,
+                "patch_rejected",
+                &format!("已批量拒绝 {} 个补丁", updated_list.len()),
+                &json!({ "patch_ids": patch_ids, "batch": true }),
+            );
+            return Ok((updated_list, None, Vec::new()));
+        }
+
+        // 所有校验通过：拍单次外部快照，消耗令牌，逐个原子写入，中途失败立即整批回滚。
+        let snap = self
+            .snapshots
+            .capture(&format!("pre-batch-{}-patches", planned_writes.len()))
+            .map_err(|e| format!("创建外部影子快照失败: {e}"))?;
+
+        let write_result: Result<(), String> = (|| {
+            for (_, target, content, _) in &planned_writes {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+                }
+                let tmp = target.with_extension("harnix.patch.tmp");
+                fs::write(&tmp, content.as_bytes())
+                    .map_err(|e| format!("写入临时文件失败 ({}): {e}", target.display()))?;
+                fs::rename(&tmp, target)
+                    .map_err(|e| format!("原子落盘失败 ({}): {e}", target.display()))?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let rollback_note = match self.snapshots.restore(&snap.id) {
+                Ok(_) => "已自动回滚至批前快照".to_string(),
+                Err(re) => format!("自动回滚失败（请手动恢复快照 {}）: {re}", snap.id),
+            };
+            return Err(format!("批量落盘中断，{rollback_note}: {err}"));
+        }
+
+        let mut updated_list = Vec::with_capacity(planned_writes.len());
+        let mut touched_tasks = HashSet::new();
+        for (idx, _, _, is_partial) in planned_writes {
+            self.token_mgr
+                .lock()
+                .await
+                .consume(&patches[idx].task_id, &patches[idx].patch_id);
+            patches[idx].status = if is_partial {
+                "partially_applied"
+            } else {
+                "applied"
+            }
+            .to_string();
+            touched_tasks.insert(patches[idx].task_id.clone());
+            updated_list.push(patches[idx].clone());
+        }
+        drop(patches);
+
+        for tid in &touched_tasks {
+            if let Ok(mut prov) = self.load_provenance(tid) {
+                prov.snapshot_ids.push(snap.id.clone());
+                let _ = self.save_provenance(&prov);
+            }
+        }
+        let patch_ids: Vec<String> = updated_list.iter().map(|p| p.patch_id.clone()).collect();
+        let first_task = updated_list
+            .first()
+            .map(|p| p.task_id.clone())
+            .unwrap_or_default();
+        let _ = self.audit.lock().await.append(
+            "patch_batch_applied",
+            &first_task,
+            json!({ "patch_ids": patch_ids, "snapshot_id": snap.id }),
+        );
+        let _ = self.audit.lock().await.flush_checkpoint();
+        self.emit_event(
+            &first_task,
+            "patch_applied",
+            &format!(
+                "已批量落地 {} 个补丁 (快照 {})",
+                updated_list.len(),
+                snap.id
+            ),
+            &json!({ "patch_ids": patch_ids, "snapshot_id": snap.id, "batch": true }),
+        );
+        Ok((updated_list, Some(snap), Vec::new()))
     }
 
     /// 审批或拒绝权限画像申请。
@@ -6044,6 +6394,216 @@ fn build_simple_unified_diff(rel_path: &str, old: &str, new: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LineEdit<'a> {
+    start: usize,
+    end: usize,
+    repl: Vec<&'a str>,
+}
+
+fn compute_line_edits<'a>(base: &[&'a str], target: &[&'a str]) -> Vec<LineEdit<'a>> {
+    let prefix = base.iter().zip(target).take_while(|(l, r)| l == r).count();
+    let suffix = base[prefix..]
+        .iter()
+        .rev()
+        .zip(target[prefix..].iter().rev())
+        .take_while(|(l, r)| l == r)
+        .count();
+    let mid_a = &base[prefix..base.len() - suffix];
+    let mid_b = &target[prefix..target.len() - suffix];
+    if mid_a.is_empty() && mid_b.is_empty() {
+        return Vec::new();
+    }
+    if mid_a.len().saturating_mul(mid_b.len()) > 2_000_000 {
+        return vec![LineEdit {
+            start: prefix,
+            end: base.len() - suffix,
+            repl: mid_b.to_vec(),
+        }];
+    }
+    let m = mid_a.len();
+    let n = mid_b.len();
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if mid_a[i] == mid_b[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let mut edits = Vec::new();
+    let mut cur: Option<LineEdit<'a>> = None;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < m && j < n {
+        if mid_a[i] == mid_b[j] {
+            if let Some(e) = cur.take() {
+                edits.push(e);
+            }
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            let e = cur.get_or_insert(LineEdit {
+                start: prefix + i,
+                end: prefix + i,
+                repl: Vec::new(),
+            });
+            e.end = prefix + i + 1;
+            i += 1;
+        } else {
+            let e = cur.get_or_insert(LineEdit {
+                start: prefix + i,
+                end: prefix + i,
+                repl: Vec::new(),
+            });
+            e.repl.push(mid_b[j]);
+            j += 1;
+        }
+    }
+    while i < m {
+        let e = cur.get_or_insert(LineEdit {
+            start: prefix + i,
+            end: prefix + i,
+            repl: Vec::new(),
+        });
+        e.end = prefix + i + 1;
+        i += 1;
+    }
+    while j < n {
+        let e = cur.get_or_insert(LineEdit {
+            start: prefix + i,
+            end: prefix + i,
+            repl: Vec::new(),
+        });
+        e.repl.push(mid_b[j]);
+        j += 1;
+    }
+    if let Some(e) = cur.take() {
+        edits.push(e);
+    }
+    edits
+}
+
+/// 纯函数三方合并文本（保留 CRLF 与无尾换行）；重叠或相邻不同修改返回可读冲突位置。
+pub fn three_way_merge_text(base: &str, ours: &str, theirs: &str) -> Result<String, Vec<String>> {
+    if ours == theirs {
+        return Ok(ours.to_string());
+    }
+    if base == ours {
+        return Ok(theirs.to_string());
+    }
+    if base == theirs {
+        return Ok(ours.to_string());
+    }
+    let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let ours_lines: Vec<&str> = ours.split_inclusive('\n').collect();
+    let theirs_lines: Vec<&str> = theirs.split_inclusive('\n').collect();
+    let ours_edits = compute_line_edits(&base_lines, &ours_lines);
+    let theirs_edits = compute_line_edits(&base_lines, &theirs_lines);
+
+    let mut merged: Vec<LineEdit<'_>> = Vec::new();
+    let mut conflicts = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ours_edits.len() && j < theirs_edits.len() {
+        let a = &ours_edits[i];
+        let b = &theirs_edits[j];
+        if a.start == b.start && a.end == b.end && a.repl == b.repl {
+            merged.push(a.clone());
+            i += 1;
+            j += 1;
+        } else if a.end < b.start {
+            merged.push(a.clone());
+            i += 1;
+        } else if b.end < a.start {
+            merged.push(b.clone());
+            j += 1;
+        } else {
+            let s = a.start.min(b.start) + 1;
+            let e = a.end.max(b.end).max(s);
+            conflicts.push(format!("第 {s}-{e} 行与当前磁盘修改冲突"));
+            i += 1;
+            j += 1;
+        }
+    }
+    while i < ours_edits.len() {
+        merged.push(ours_edits[i].clone());
+        i += 1;
+    }
+    while j < theirs_edits.len() {
+        merged.push(theirs_edits[j].clone());
+        j += 1;
+    }
+    if !conflicts.is_empty() {
+        return Err(conflicts);
+    }
+    let mut out = String::with_capacity(ours.len().max(theirs.len()));
+    let mut cursor = 0usize;
+    for edit in merged {
+        for line in &base_lines[cursor..edit.start] {
+            out.push_str(line);
+        }
+        for line in edit.repl {
+            out.push_str(line);
+        }
+        cursor = edit.end;
+    }
+    for line in &base_lines[cursor..] {
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
+fn append_go_project_context(root: &Path, filter: &str, out: &mut String) {
+    let mod_text = fs::read_to_string(root.join("go.mod")).unwrap_or_default();
+    let module_name = mod_text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("module ").map(str::trim))
+        .unwrap_or("unknown");
+    out.push_str(&format!("Go 模块：{module_name}\n"));
+    let mut go_tests = Vec::new();
+    let scan_root = if filter.is_empty() || filter == "." {
+        root.to_path_buf()
+    } else {
+        root.join(filter)
+    };
+    collect_go_tests(root, &scan_root, &mut go_tests);
+    go_tests.sort();
+    go_tests.truncate(20);
+    if !go_tests.is_empty() {
+        out.push_str(&format!("Go 测试文件：{}\n", go_tests.join(", ")));
+    }
+    out.push_str("建议离线验证命令：go test ./...\n");
+}
+
+fn collect_go_tests(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    if out.len() >= 20 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if matches!(
+                name_str.as_ref(),
+                ".git" | "vendor" | "node_modules" | "target"
+            ) {
+                continue;
+            }
+            collect_go_tests(root, &path, out);
+        } else if name_str.ends_with("_test.go")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.display().to_string().replace('\\', "/"));
+        }
+    }
 }
 
 fn session_to_index_entry(sess: &AgentSession) -> SessionIndexEntry {
@@ -8127,6 +8687,163 @@ mod tests {
         };
         assert_eq!(orig.len(), 1200);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn three_way_merge_rebase_and_atomic_batch_patch_apply() {
+        // 1. 纯函数三方合并：保留 CRLF 与无尾换行；冲突行报错
+        let base_crlf = "l1\r\nl2\r\nl3\r\nl4\r\nl5";
+        let ours_crlf = "L1\r\nl2\r\nl3\r\nl4\r\nl5";
+        let theirs_crlf = "l1\r\nl2\r\nl3\r\nl4\r\nL5";
+        let merged = three_way_merge_text(base_crlf, ours_crlf, theirs_crlf).expect("merge ok");
+        assert_eq!(merged, "L1\r\nl2\r\nl3\r\nl4\r\nL5");
+        assert!(three_way_merge_text("a\nb\nc\n", "A\nb\nc\n", "X\nb\nc\n").is_err());
+
+        // 2. 真实运行时：双文件原子批量批准 / 脏与冲突整批拒绝 / 三方合并刷新 / Go 项目上下文
+        let root = temp_test_dir("batch-rebase");
+        fs::create_dir_all(&root).unwrap();
+        let f_a = root.join("a.rs");
+        let f_b = root.join("b.rs");
+        fs::write(&f_a, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+        fs::write(&f_b, "pub fn b() -> i32 { 1 }\n").unwrap();
+        fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.24\n").unwrap();
+        fs::write(root.join("calc_test.go"), "package demo\n").unwrap();
+
+        let rt = AgentRuntime::open(
+            root.clone(),
+            root.join(".rt"),
+            root.join("ckpt.json"),
+            AgentRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        let go_ctx = rt.tool_project_context("").expect("go project context");
+        assert!(go_ctx.contains("example.com/demo"), "{go_ctx}");
+        assert!(go_ctx.contains("calc_test.go"), "{go_ctx}");
+        assert!(go_ctx.contains("go test ./..."), "{go_ctx}");
+
+        let p_a = rt
+            .tool_propose_patch("t-b", "a.rs", "line1\nline2\nline3\nline4\nTHEIRS\n", "a")
+            .await
+            .unwrap();
+        let p_b = rt
+            .tool_propose_patch("t-b", "b.rs", "pub fn b() -> i32 { 2 }\n", "b")
+            .await
+            .unwrap();
+
+        // 外部修改 a.rs 第 1 行（与补丁第 5 行互不冲突）
+        fs::write(&f_a, "OURS\nline2\nline3\nline4\nline5\n").unwrap();
+        assert!(rt.patch_disk_conflict(&p_a).is_some());
+        assert!(rt.patch_disk_conflict(&p_b).is_none());
+
+        // 批量批准遇冲突应整批中止且不写 b.rs
+        let (_, snap_none, blocked) = rt
+            .decide_patches_batch(
+                &[
+                    PatchBatchItem {
+                        patch_id: p_a.patch_id.clone(),
+                        approval_token: p_a.approval_token.clone(),
+                        accepted_hunks: vec![],
+                    },
+                    PatchBatchItem {
+                        patch_id: p_b.patch_id.clone(),
+                        approval_token: p_b.approval_token.clone(),
+                        accepted_hunks: vec![],
+                    },
+                ],
+                true,
+                true,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(snap_none.is_none());
+        assert_eq!(blocked, vec!["a.rs".to_string()]);
+        assert_eq!(
+            fs::read_to_string(&f_b).unwrap(),
+            "pub fn b() -> i32 { 1 }\n"
+        );
+
+        // 三方合并刷新 a.rs，签发新令牌且保留外部 OURS 改动
+        let p_a_rebased = rt
+            .rebase_pending_patch(&p_a.patch_id, true)
+            .await
+            .expect("rebase ok");
+        assert_ne!(p_a_rebased.approval_token, p_a.approval_token);
+        assert!(rt.patch_disk_conflict(&p_a_rebased).is_none());
+
+        // 编辑器脏缓冲区同样应阻断整批写入
+        let (_, _, dirty_blocked) = rt
+            .decide_patches_batch(
+                &[
+                    PatchBatchItem {
+                        patch_id: p_a_rebased.patch_id.clone(),
+                        approval_token: p_a_rebased.approval_token.clone(),
+                        accepted_hunks: vec![],
+                    },
+                    PatchBatchItem {
+                        patch_id: p_b.patch_id.clone(),
+                        approval_token: p_b.approval_token.clone(),
+                        accepted_hunks: vec![],
+                    },
+                ],
+                true,
+                true,
+                &["b.rs".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(dirty_blocked, vec!["b.rs".to_string()]);
+        assert_eq!(
+            fs::read_to_string(&f_a).unwrap(),
+            "OURS\nline2\nline3\nline4\nline5\n"
+        );
+
+        // 批量原子应用两文件：只创建 1 个快照，并支持整批回滚
+        let (applied, snap, blocked2) = rt
+            .decide_patches_batch(
+                &[
+                    PatchBatchItem {
+                        patch_id: p_a_rebased.patch_id.clone(),
+                        approval_token: p_a_rebased.approval_token.clone(),
+                        accepted_hunks: vec![],
+                    },
+                    PatchBatchItem {
+                        patch_id: p_b.patch_id.clone(),
+                        approval_token: p_b.approval_token.clone(),
+                        accepted_hunks: vec![],
+                    },
+                ],
+                true,
+                true,
+                &[],
+            )
+            .await
+            .expect("batch apply ok");
+        assert!(blocked2.is_empty());
+        assert_eq!(applied.len(), 2);
+        let snap = snap.expect("single batch snapshot");
+        assert_eq!(
+            fs::read_to_string(&f_a).unwrap(),
+            "OURS\nline2\nline3\nline4\nTHEIRS\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&f_b).unwrap(),
+            "pub fn b() -> i32 { 2 }\n"
+        );
+
+        rt.rollback_snapshot(&snap.id, true).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&f_a).unwrap(),
+            "OURS\nline2\nline3\nline4\nline5\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&f_b).unwrap(),
+            "pub fn b() -> i32 { 1 }\n"
+        );
+
+        rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
 }

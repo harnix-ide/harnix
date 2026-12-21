@@ -814,3 +814,205 @@ fn review_panel_supports_per_hunk_toggle_and_undo_last_change() {
     click(&mut rt, "review-undo-last-btn");
     assert!(rect(&rt, "restore-snapshot").is_some());
 }
+
+#[test]
+fn review_panel_batch_conflict_banner_and_rebase_action() {
+    use harnix_protocol::{AgentPendingPatch, AgentStatusResp};
+    for width in [390., 1280.] {
+        let mut s = state();
+        s.snapshot.connected = true;
+        s.show_tab(DrawerTab::Review);
+        s.agent_active_task_id = "t-batch".into();
+        s.agent_status = Some(AgentStatusResp {
+            pending_patches: vec![
+                AgentPendingPatch {
+                    patch_id: "p1".into(),
+                    task_id: "t-batch".into(),
+                    rel_path: "src/a.rs".into(),
+                    summary: "a".into(),
+                    unified_diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                    approval_token: "1:a".into(),
+                    status: "pending".into(),
+                    disk_conflicted: true,
+                    conflict_reason: "磁盘已变化".into(),
+                    ..Default::default()
+                },
+                AgentPendingPatch {
+                    patch_id: "p2".into(),
+                    task_id: "t-batch".into(),
+                    rel_path: "src/b.rs".into(),
+                    summary: "b".into(),
+                    unified_diff: "@@ -1 +1 @@\n-x\n+y\n".into(),
+                    approval_token: "1:b".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let mut rt = runtime(s, width);
+        assert!(rect(&rt, "review-conflict-banner").is_some());
+        assert!(rect(&rt, "review-rebase-p1").is_some());
+        assert!(rect(&rt, "review-rebase-p2").is_none());
+        assert!(rect(&rt, "review-select-all-btn").is_some());
+        assert!(rect(&rt, "review-collapse-all-btn").is_some());
+
+        click(&mut rt, "review-select-all-btn");
+        assert_eq!(rt.state.unchecked_patches.len(), 2);
+        click(&mut rt, "review-select-all-btn");
+        assert!(rt.state.unchecked_patches.is_empty());
+
+        click(&mut rt, "review-collapse-all-btn");
+        assert_eq!(rt.state.collapsed_patches.len(), 2);
+        click(&mut rt, "review-collapse-all-btn");
+        assert!(rt.state.collapsed_patches.is_empty());
+    }
+}
+
+#[test]
+fn quick_fix_menu_applies_edits_with_single_undo_and_rejects_unopened_file() {
+    use harnix_protocol::{LspCodeAction, LspQueryResp, LspTextEdit};
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.tabs.push(TabDoc::from_loaded(
+        PathBuf::from("/work/main.rs"),
+        EditorDocument::from_text("fn main() {\n    let unused = 1;\n}\n"),
+    ));
+    s.active_tab = s.tabs.len() - 1;
+    s.move_to_location(TextPosition::new(1, 9), None);
+    s.show_tab(DrawerTab::Files);
+    let mut rt = runtime(s, 1280.);
+    let path_str = rt
+        .state
+        .active_tab_ref()
+        .unwrap()
+        .path
+        .to_string_lossy()
+        .into_owned();
+    let resp = LspQueryResp {
+        code_actions: vec![
+            LspCodeAction {
+                title: "Prefix with _".into(),
+                kind: "quickfix".into(),
+                is_preferred: true,
+                edits: vec![LspTextEdit {
+                    file_path: path_str,
+                    start_line: 1,
+                    start_col_utf16: 8,
+                    end_line: 1,
+                    end_col_utf16: 14,
+                    new_text: "_unused".into(),
+                }],
+            },
+            LspCodeAction {
+                title: "Cross file fix".into(),
+                kind: "quickfix".into(),
+                is_preferred: false,
+                edits: vec![LspTextEdit {
+                    file_path: "/work/other.rs".into(),
+                    start_line: 0,
+                    start_col_utf16: 0,
+                    end_line: 0,
+                    end_col_utf16: 1,
+                    new_text: "x".into(),
+                }],
+            },
+        ],
+        ..Default::default()
+    };
+    rt.update(|s, _| {
+        s.start_assist("code_action", false);
+        let t_cur = s.assist.current_ticket_for_test();
+        s.receive_assist(t_cur, Ok(Box::new(resp.clone())));
+    });
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.assist.actions.len(),
+        2,
+        "notice={}",
+        rt.state.status_notice
+    );
+    assert!(rect(&rt, "quickfix-menu").is_some());
+    assert!(rect(&rt, "quickfix-0").is_some());
+    click(&mut rt, "quickfix-0");
+    assert!(
+        rt.state
+            .active_tab_ref()
+            .unwrap()
+            .doc
+            .export_string()
+            .contains("_unused")
+    );
+    rt.state.execute_command("editor.undo", None);
+    assert!(
+        rt.state
+            .active_tab_ref()
+            .unwrap()
+            .doc
+            .export_string()
+            .contains("let unused = 1;")
+    );
+
+    // 跨文件未打开目标应被拒绝并保留原文
+    rt.update(|s, _| {
+        s.start_assist("code_action", false);
+        let t_cur2 = s.assist.current_ticket_for_test();
+        s.receive_assist(t_cur2, Ok(Box::new(resp)));
+    });
+    rt.frame(0.016);
+    click(&mut rt, "quickfix-1");
+    assert!(rt.state.status_notice.contains("未打开"));
+    assert!(
+        rt.state
+            .active_tab_ref()
+            .unwrap()
+            .doc
+            .export_string()
+            .contains("let unused = 1;")
+    );
+}
+
+#[test]
+fn go_diagnostic_drafts_agent_prompt_and_respects_unsaved_edits() {
+    use harnix_protocol::LspDiagnostic;
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.show_tab(DrawerTab::Lsp);
+    let ws_root = s.workspace_root.clone();
+    let go_path = ws_root.join("main.go");
+    s.tabs.push(TabDoc::from_loaded(
+        go_path.clone(),
+        EditorDocument::from_text("package main\n\nfunc main() {\n\tx := 1\n}\n"),
+    ));
+    s.active_tab = s.tabs.len() - 1;
+    s.lsp_diagnostics = vec![LspDiagnostic {
+        file_path: go_path.to_string_lossy().into_owned(),
+        severity: "error".into(),
+        line: 3,
+        col_utf16: 1,
+        message: "declared and not used: x".into(),
+        source: "compiler".into(),
+        ..Default::default()
+    }];
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "diag-quickfix-0").is_some());
+    click(&mut rt, "diag-agent-0");
+    assert!(rt.state.agent_prompt_input.text.contains("main.go:4:2"));
+    assert!(
+        rt.state
+            .agent_prompt_input
+            .text
+            .contains("declared and not used: x")
+    );
+
+    // 未保存改动时应拦截再次加入草稿
+    let prev = rt.state.agent_prompt_input.text.clone();
+    let idx = rt.state.active_tab;
+    let tab = &mut rt.state.tabs[idx];
+    tab.doc.insert_at_cursors(&mut tab.cursors, "// dirty\n");
+    rt.state.show_tab(DrawerTab::Lsp);
+    rt.frame(0.016);
+    click(&mut rt, "diag-agent-0");
+    assert_eq!(rt.state.agent_prompt_input.text, prev);
+    assert!(rt.state.status_notice.contains("保存"));
+}

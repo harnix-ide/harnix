@@ -452,3 +452,72 @@ async fn rust_diagnostic_live_to_agent_respects_unsaved_edits() {
     let _ = end_tx.send(());
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_quick_fix_live_applies_and_undoes() {
+    if !std::process::Command::new(harnixd::lsp::default_rust_analyzer_path())
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        println!("跳过 Rust 快速修复桌面联调，未找到可用的 rust-analyzer");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname=\"qfui\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    )
+    .unwrap();
+    let main = root.join("src/main.rs");
+    let orig = "fn main() {\n    let unused = 1;\n}\n";
+    fs::write(&main, orig).unwrap();
+    let (mut rt, end_tx, server) = start_rust_workspace(tmp.path(), root).await;
+    rt.state.open_file(&main);
+    rt.state.move_to_location(TextPosition::new(1, 9), None);
+    let deadline = Instant::now() + Duration::from_secs(36);
+    rt.update(|s, _| s.execute_command("lsp.diagnostics", None));
+    rt.frame(0.016);
+    while Instant::now() < deadline {
+        rt.update(|s, _| s.execute_command("lsp.quick_fix", None));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        rt.update(|s, tx| {
+            poll_desktop(s, 0., tx);
+        });
+        rt.frame(0.016);
+        if !rt.state.assist.actions.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        !rt.state.assist.actions.is_empty(),
+        "未收到 rust-analyzer 快速修复: {}",
+        rt.state.status_notice
+    );
+    let idx = rt
+        .state
+        .assist
+        .actions
+        .iter()
+        .position(|a| a.title.contains("unused") || a.title.contains('_'))
+        .unwrap_or(0);
+    click(&mut rt, &format!("quickfix-{idx}"));
+    let after = rt.state.active_tab_ref().unwrap().doc.export_string();
+    assert_ne!(after, orig, "点击快速修复后缓冲区应已修改");
+    assert_eq!(
+        fs::read_to_string(&main).unwrap(),
+        orig,
+        "磁盘文件不应被自动改写"
+    );
+    rt.state.execute_command("editor.undo", None);
+    assert_eq!(
+        rt.state.active_tab_ref().unwrap().doc.export_string(),
+        orig,
+        "撤销应一步恢复原文"
+    );
+    drop(rt);
+    let _ = end_tx.send(());
+    server.await.unwrap().unwrap();
+}

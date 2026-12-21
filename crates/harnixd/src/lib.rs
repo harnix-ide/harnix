@@ -524,6 +524,8 @@ fn write_permission(
         P::AgentRunReq(r) => &r.workspace_root,
         P::AgentCancelReq(r) => &r.workspace_root,
         P::AgentPatchDecisionReq(r) => &r.workspace_root,
+        P::AgentPatchBatchDecisionReq(r) => &r.workspace_root,
+        P::AgentPatchRebaseReq(r) => &r.workspace_root,
         P::AgentGrantDecisionReq(r) => &r.workspace_root,
         P::AgentAuditExportReq(r) => &r.workspace_root,
         P::AgentRollbackReq(r) => &r.workspace_root,
@@ -646,6 +648,18 @@ async fn dispatch_control_payload(
             match st.agent.handle_patch_decision(&req, &st.events).await {
                 Ok(resp) => control_envelope::Payload::AgentPatchDecisionResp(resp),
                 Err(msg) => error_payload("AGENT_PATCH_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentPatchBatchDecisionReq(req)) => {
+            match st.agent.handle_patch_batch_decision(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentPatchBatchDecisionResp(resp),
+                Err(msg) => error_payload("AGENT_PATCH_BATCH_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentPatchRebaseReq(req)) => {
+            match st.agent.handle_patch_rebase(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentPatchRebaseResp(resp),
+                Err(msg) => error_payload("AGENT_PATCH_REBASE_FAILED", msg),
             }
         }
         Some(control_envelope::Payload::AgentGrantDecisionReq(req)) => {

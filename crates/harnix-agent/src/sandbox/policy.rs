@@ -321,6 +321,90 @@ pub(crate) fn offline_cargo(program: &str, args: &[&str]) -> bool {
             .any(|a| matches!(*a, "--offline" | "--frozen"))
 }
 
+/// 匹配沙箱内需要隔离缓存与断网的 Go 构建/测试/静态检查命令。
+pub(crate) fn isolated_go_command(program: &str, args: &[&str]) -> bool {
+    program == "go" && matches!(args.first(), Some(&("test" | "build" | "vet" | "list")))
+}
+
+#[cfg(unix)]
+fn isolated_go_env(policy: &mut SandboxPolicy) -> io::Result<tempfile::TempDir> {
+    let temp = tempfile::Builder::new()
+        .prefix("go-")
+        .tempdir_in(&policy.scratch_dir)?;
+    let gocache = temp.path().join("gocache");
+    let gotmp = temp.path().join("gotmp");
+    let fallback_modcache = temp.path().join("gomodcache");
+    let goenv = temp.path().join("goenv");
+    std::fs::create_dir_all(&gocache)?;
+    std::fs::create_dir_all(&gotmp)?;
+    std::fs::create_dir_all(&fallback_modcache)?;
+    std::fs::write(&goenv, "")?;
+
+    let host_modcache = std::env::var_os("GOMODCACHE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("GOPATH")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("pkg").join("mod"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|h| h.join("go").join("pkg").join("mod"))
+        })
+        .and_then(|p| {
+            if !p.is_dir() || p.is_symlink() {
+                return None;
+            }
+            let canon = p.canonicalize().ok()?;
+            if canon.starts_with(&policy.workspace_root) || canon.starts_with(&policy.scratch_dir) {
+                return None;
+            }
+            Some(canon)
+        });
+
+    let effective_modcache = if let Some(cache) = host_modcache {
+        policy.readonly_subpaths.push(cache.clone());
+        cache
+    } else {
+        fallback_modcache
+    };
+
+    policy.proxy_port = None;
+    policy.proxy_uds = None;
+    policy.extra_env.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "GOCACHE"
+                | "GOTMPDIR"
+                | "GOENV"
+                | "GOMODCACHE"
+                | "GOPROXY"
+                | "GOSUMDB"
+                | "GOTELEMETRY"
+                | "HTTP_PROXY"
+                | "HARNIX_PROXY_URL"
+        )
+    });
+    for (key, value) in [
+        ("GOCACHE", gocache.to_string_lossy().into_owned()),
+        ("GOTMPDIR", gotmp.to_string_lossy().into_owned()),
+        ("GOENV", goenv.to_string_lossy().into_owned()),
+        (
+            "GOMODCACHE",
+            effective_modcache.to_string_lossy().into_owned(),
+        ),
+        ("GOPROXY", "off".into()),
+        ("GOSUMDB", "off".into()),
+        ("GOTELEMETRY", "off".into()),
+    ] {
+        policy.extra_env.push((key.into(), value));
+    }
+    Ok(temp)
+}
+
 #[cfg(unix)]
 fn isolated_cargo_home(policy: &mut SandboxPolicy, home: &Path) -> io::Result<tempfile::TempDir> {
     use std::os::unix::fs::symlink;
@@ -416,6 +500,12 @@ pub fn run_with_degrade_gate_with_options(
             let _home = isolated_cargo_home(&mut isolated, &home)?;
             return backend.run_with_options(&isolated, cwd, program, args, opts);
         }
+        #[cfg(unix)]
+        if isolated_go_command(program, args) {
+            let mut isolated = policy.clone();
+            let _go_dir = isolated_go_env(&mut isolated)?;
+            return backend.run_with_options(&isolated, cwd, program, args, opts);
+        }
         return backend.run_with_options(policy, cwd, program, args, opts);
     }
 
@@ -508,6 +598,36 @@ mod tests {
             "original"
         );
         assert!(home.join("registry").is_dir());
+    }
+
+    #[test]
+    fn isolated_go_env_keeps_host_cache_readonly_and_offline() {
+        assert!(isolated_go_command("go", &["test", "./..."]));
+        assert!(isolated_go_command("go", &["build", "."]));
+        assert!(isolated_go_command("go", &["vet", "./..."]));
+        assert!(!isolated_go_command("go", &["run", "main.go"]));
+        assert!(!isolated_go_command("cargo", &["test"]));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut policy =
+            SandboxPolicy::default_for_workspace(root.join("repo"), root.join("scratch"));
+        std::fs::create_dir_all(&policy.scratch_dir).unwrap();
+        policy.proxy_port = Some(9999);
+        policy
+            .extra_env
+            .push(("HTTP_PROXY".into(), "http://127.0.0.1:9999".into()));
+        let isolated = isolated_go_env(&mut policy).unwrap();
+        assert!(policy.proxy_port.is_none());
+        let env: std::collections::HashMap<_, _> =
+            build_scrubbed_env(&policy).into_iter().collect();
+        assert_eq!(env["GOPROXY"], "off");
+        assert_eq!(env["GOSUMDB"], "off");
+        assert_eq!(env["GOTELEMETRY"], "off");
+        assert!(env["GOCACHE"].starts_with(&*isolated.path().to_string_lossy()));
+        assert!(env["GOTMPDIR"].starts_with(&*isolated.path().to_string_lossy()));
+        assert!(env["GOENV"].starts_with(&*isolated.path().to_string_lossy()));
+        assert!(!env.contains_key("HTTP_PROXY"));
     }
 
     #[test]

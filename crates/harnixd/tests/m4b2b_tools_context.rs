@@ -837,3 +837,406 @@ pub fn entry(b: &Bot) -> &'static str {
         lsp_prov.tool_records[2].output
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn go_diagnostics_quick_fix_and_agent_repair_with_mock_gopls() {
+    use harnix_protocol::{LspDocSyncReq, LspQueryReq};
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_test_dir("go-mock-repair");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("ws");
+    let rt = root.join("rt");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("go.mod"), "module example.com/demo\n\ngo 1.24\n").unwrap();
+    let main_go = ws.join("main.go");
+    let broken = "package main\n\nfunc main() {\n\tx := 1\n}\n";
+    fs::write(&main_go, broken).unwrap();
+
+    // 明确使用模拟 Go 语言服务验证 Harnix 侧诊断、quickfix 和 Agent 修复链路
+    let mock_gopls = root.join("mock_gopls.py");
+    fs::write(
+        &mock_gopls,
+        r#"#!/usr/bin/env python3
+import json, sys, urllib.parse
+
+def read_msg():
+    cl = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("ascii", "ignore").strip()
+        if not s:
+            break
+        if s.lower().startswith("content-length:"):
+            cl = int(s.split(":", 1)[1].strip())
+    if cl is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(cl).decode("utf-8"))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+
+last_text = ""
+last_uri = ""
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":{"capabilities":{"textDocumentSync":1,"codeActionProvider":{"resolveProvider":True}}}})
+    elif m == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        last_uri = td["uri"]
+        last_text = td["text"]
+        diags = []
+        if "\tx := 1" in last_text:
+            diags.append({"range":{"start":{"line":3,"character":1},"end":{"line":3,"character":2}},"severity":1,"source":"compiler","message":"declared and not used: x"})
+        send_msg({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":last_uri,"version":td["version"],"diagnostics":diags}})
+    elif m == "textDocument/didChange":
+        last_uri = msg["params"]["textDocument"]["uri"]
+        last_text = msg["params"]["contentChanges"][0]["text"]
+    elif m == "textDocument/codeAction":
+        actions = []
+        if "\tx := 1" in last_text:
+            actions.append({
+                "title": "Replace x with _",
+                "kind": "quickfix",
+                "isPreferred": True,
+                "data": {"uri": last_uri}
+            })
+        send_msg({"jsonrpc":"2.0","id":mid,"result":actions})
+    elif m == "codeAction/resolve":
+        item = msg["params"]
+        u = item["data"]["uri"]
+        item["edit"] = {"changes": {u: [{"range":{"start":{"line":3,"character":1},"end":{"line":3,"character":2}},"newText":"_"}]}}
+        send_msg({"jsonrpc":"2.0","id":mid,"result":item})
+    elif m == "shutdown":
+        send_msg({"jsonrpc":"2.0","id":mid,"result":None})
+    elif m == "exit":
+        break
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock_gopls, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(ws.join(".harnix")).unwrap();
+    fs::write(
+        ws.join(".harnix/config.toml"),
+        format!(
+            "[workspace]\ntrusted = true\n[lsp]\ngopls_path = \"{}\"\n",
+            mock_gopls.display()
+        ),
+    )
+    .unwrap();
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
+    let ws_str = ws.display().to_string();
+    let main_str = main_go.display().to_string();
+
+    // 1. 验证桌面/服务端 LSP code_action + codeAction/resolve 对 Go 文件生效
+    async fn send_go(
+        ctrl: &mut MuxStream,
+        p: control_envelope::Payload,
+    ) -> control_envelope::Payload {
+        let env = ControlEnvelope {
+            id: 1,
+            payload: Some(p),
+        };
+        write_frame(ctrl, &env, &mut Vec::new()).await.unwrap();
+        let resp: ControlEnvelope = read_frame(ctrl, &mut Vec::new()).await.unwrap().unwrap();
+        resp.payload.unwrap()
+    }
+    assert!(matches!(
+        send_go(
+            &mut client,
+            control_envelope::Payload::LspDocSyncReq(LspDocSyncReq {
+                workspace_root: ws_str.clone(),
+                language: "go".into(),
+                file_path: main_str.clone(),
+                action: "open".into(),
+                version: 1,
+                text: broken.into(),
+            })
+        )
+        .await,
+        control_envelope::Payload::LspDocSyncResp(r) if r.ok
+    ));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let control_envelope::Payload::LspQueryResp(qf_resp) = send_go(
+        &mut client,
+        control_envelope::Payload::LspQueryReq(LspQueryReq {
+            workspace_root: ws_str.clone(),
+            language: "go".into(),
+            kind: "code_action".into(),
+            file_path: main_str.clone(),
+            line: 3,
+            col_utf16: 1,
+            query: String::new(),
+        }),
+    )
+    .await
+    else {
+        panic!("expected LspQueryResp");
+    };
+    assert_eq!(qf_resp.code_actions.len(), 1);
+    assert_eq!(qf_resp.code_actions[0].title, "Replace x with _");
+    assert!(qf_resp.code_actions[0].is_preferred);
+    assert_eq!(qf_resp.code_actions[0].edits[0].new_text, "_");
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+
+    // 2. 验证 headless Agent 走模拟 gopls 完成诊断 -> 修复 -> 复检闭环
+    let sse = |body: serde_json::Value| {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string(),
+            format!("data: {body}\n\ndata: [DONE]\n\n"),
+        )
+    };
+    let tool = |cid: &str, name: &str, args: serde_json::Value| {
+        sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]
+        }))
+    };
+    let (url, _) = spawn_mock_llm_capture(vec![
+        tool("d1", "lsp_diagnostics", json!({"path":"main.go"})),
+        tool(
+            "e1",
+            "fs_edit",
+            json!({"path":"main.go","old_text":"\tx := 1\n","new_text":"\t_ = 1\n","summary":"fix unused var"}),
+        ),
+        tool("d2", "lsp_diagnostics", json!({"path":"main.go"})),
+        sse(json!({"choices":[{"delta":{"content":"go fixed"},"finish_reason":"stop"}]})),
+    ])
+    .await;
+    let prov = harnixd::agent::run_headless_agent_task(harnixd::agent::HeadlessAgentRunOptions {
+        workspace_root: ws.clone(),
+        runtime_dir: root.join("rt-agent"),
+        prompt: "fix go unused variable".into(),
+        provider: "custom".into(),
+        model: "mock-go".into(),
+        base_url: Some(url),
+        api_key_env: None,
+        egress_mode: harnix_agent::DataEgressMode::LocalOnly,
+        mode: harnix_agent::ExecutionMode::Execute,
+        role: "implementer".into(),
+        max_steps: Some(6),
+        out_path: None,
+    })
+    .await
+    .expect("go agent repair");
+    assert_eq!(prov.status, "completed");
+    assert!(
+        prov.tool_records[0]
+            .output
+            .contains("declared and not used: x"),
+        "d1={}",
+        prov.tool_records[0].output
+    );
+    assert!(
+        prov.tool_records[2].output.contains("未报告问题"),
+        "d2={}",
+        prov.tool_records[2].output
+    );
+    assert_eq!(
+        fs::read_to_string(&main_go).unwrap(),
+        "package main\n\nfunc main() {\n\t_ = 1\n}\n"
+    );
+}
+
+#[tokio::test]
+async fn batch_patch_decision_and_rebase_rpc_e2e() {
+    use harnix_protocol::{
+        AgentPatchBatchDecisionReq, AgentPatchBatchItem, AgentPatchRebaseReq, AgentStatusReq,
+    };
+    use serde_json::json;
+
+    let root = unique_test_dir("batch-rpc");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("ws");
+    let rt = root.join("rt");
+    fs::create_dir_all(&ws).unwrap();
+    let f_a = ws.join("a.txt");
+    let f_b = ws.join("b.txt");
+    fs::write(&f_a, "1\n2\n3\n4\n5\n").unwrap();
+    fs::write(&f_b, "old-b\n").unwrap();
+
+    let sse = |body: serde_json::Value| {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string(),
+            format!("data: {body}\n\ndata: [DONE]\n\n"),
+        )
+    };
+    let tool = |cid: &str, name: &str, args: serde_json::Value| {
+        sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]
+        }))
+    };
+    let (mock_url, _) = spawn_mock_llm_capture(vec![
+        tool(
+            "e1",
+            "fs_edit",
+            json!({"path":"a.txt","old_text":"5\n","new_text":"FIVE\n","summary":"edit a"}),
+        ),
+        tool(
+            "e2",
+            "fs_edit",
+            json!({"path":"b.txt","old_text":"old-b\n","new_text":"new-b\n","summary":"edit b"}),
+        ),
+        sse(json!({"choices":[{"delta":{"content":"proposed"},"finish_reason":"stop"}]})),
+    ])
+    .await;
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
+    let ws_str = ws.display().to_string();
+    let mut seq = 1u64;
+    async fn call(
+        ctrl: &mut MuxStream,
+        seq: &mut u64,
+        p: control_envelope::Payload,
+    ) -> control_envelope::Payload {
+        let env = ControlEnvelope {
+            id: *seq,
+            payload: Some(p),
+        };
+        *seq += 1;
+        write_frame(ctrl, &env, &mut Vec::new()).await.unwrap();
+        let resp: ControlEnvelope = read_frame(ctrl, &mut Vec::new()).await.unwrap().unwrap();
+        resp.payload.unwrap()
+    }
+
+    let control_envelope::Payload::AgentSessionTurnResp(turn) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            session_id: String::new(),
+            prompt: "edit two files".into(),
+            mode: "advisor".into(),
+            role: "implementer".into(),
+            provider_override: "custom".into(),
+            model_override: "mock".into(),
+            base_url_override: mock_url,
+            egress_mode_override: "local_only".into(),
+            max_steps: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!("expected turn resp");
+    };
+    assert!(turn.ok, "{}", turn.message);
+
+    // 等 Advisor 任务结束并产生 2 个待审补丁
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let patches = loop {
+        let control_envelope::Payload::AgentStatusResp(st) = call(
+            &mut client,
+            &mut seq,
+            control_envelope::Payload::AgentStatusReq(AgentStatusReq {
+                workspace_root: ws_str.clone(),
+            }),
+        )
+        .await
+        else {
+            panic!("expected status");
+        };
+        if st.pending_patches.len() == 2 && st.active_task_status != "running" {
+            break st.pending_patches;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for 2 patches");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+
+    // 外部改写 a.txt 第 1 行 -> AgentStatusResp 应标记 disk_conflicted
+    fs::write(&f_a, "ONE\n2\n3\n4\n5\n").unwrap();
+    let control_envelope::Payload::AgentStatusResp(st_conf) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentStatusReq(AgentStatusReq {
+            workspace_root: ws_str.clone(),
+        }),
+    )
+    .await
+    else {
+        panic!("expected status");
+    };
+    let pa = st_conf
+        .pending_patches
+        .iter()
+        .find(|p| p.rel_path == "a.txt")
+        .unwrap();
+    assert!(pa.disk_conflicted);
+
+    // 三方合并刷新 a.txt
+    let control_envelope::Payload::AgentPatchRebaseResp(rb) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentPatchRebaseReq(AgentPatchRebaseReq {
+            workspace_root: ws_str.clone(),
+            patch_id: pa.patch_id.clone(),
+            is_trusted_input: true,
+        }),
+    )
+    .await
+    else {
+        panic!("expected rebase resp");
+    };
+    assert!(rb.ok, "{}", rb.message);
+
+    // 刷新状态拿到新令牌并原子批量落地
+    let control_envelope::Payload::AgentStatusResp(st_ok) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentStatusReq(AgentStatusReq {
+            workspace_root: ws_str.clone(),
+        }),
+    )
+    .await
+    else {
+        panic!("expected status");
+    };
+    assert_eq!(patches.len(), 2);
+    let items: Vec<AgentPatchBatchItem> = st_ok
+        .pending_patches
+        .iter()
+        .map(|p| {
+            assert!(!p.disk_conflicted);
+            AgentPatchBatchItem {
+                patch_id: p.patch_id.clone(),
+                approval_token: p.approval_token.clone(),
+                accepted_hunks: Vec::new(),
+            }
+        })
+        .collect();
+    let control_envelope::Payload::AgentPatchBatchDecisionResp(batch) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentPatchBatchDecisionReq(AgentPatchBatchDecisionReq {
+            workspace_root: ws_str.clone(),
+            items,
+            approved: true,
+            is_trusted_input: true,
+            dirty_files: Vec::new(),
+        }),
+    )
+    .await
+    else {
+        panic!("expected batch resp");
+    };
+    assert!(batch.ok, "{}", batch.message);
+    assert_eq!(batch.applied_patch_ids.len(), 2);
+    assert!(!batch.snapshot_id.is_empty());
+    assert_eq!(fs::read_to_string(&f_a).unwrap(), "ONE\n2\n3\n4\nFIVE\n");
+    assert_eq!(fs::read_to_string(&f_b).unwrap(), "new-b\n");
+
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}

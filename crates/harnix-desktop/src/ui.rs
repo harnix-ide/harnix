@@ -14,8 +14,9 @@ use harnix_editor::{
 };
 use harnix_protocol::{
     AgentAuditExportReq, AgentAuditVerifyResp, AgentCancelReq, AgentGrantDecisionReq,
-    AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq, AgentPatchDecisionReq,
-    AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
+    AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq, AgentPatchBatchDecisionReq,
+    AgentPatchBatchItem, AgentPatchDecisionReq, AgentPatchRebaseReq, AgentProvenanceReq,
+    AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
     AgentRoleBindingProto, AgentRoleBindingUpdateProto, AgentRollbackReq, AgentSessionBranchReq,
     AgentSessionSearchHitProto, AgentSessionSummaryProto, AgentSessionTurnReq, AgentStatusResp,
     ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq, FsWriteReq, GitActionReq,
@@ -1140,12 +1141,13 @@ impl DesktopState {
                 self.trigger_lsp_query("workspace_symbol", query);
             }
             "lsp.rename" => self.open_rename(tx),
-            "lsp.completion" | "lsp.signature" | "lsp.format" => {
+            "lsp.completion" | "lsp.signature" | "lsp.format" | "lsp.quick_fix" => {
                 self.blur_text_inputs(tx);
                 self.show_tab(DrawerTab::Files);
                 let kind = match cmd_id {
                     "lsp.completion" => "completion",
                     "lsp.signature" => "signature",
+                    "lsp.quick_fix" => "code_action",
                     _ => "formatting",
                 };
                 self.start_assist(kind, false);
@@ -3155,6 +3157,15 @@ impl DesktopState {
                 self.status_notice = resp.message;
                 self.trigger_agent_refresh();
                 self.trigger_git_status();
+            }
+            ClientEvent::AgentPatchBatchDecided(resp) => {
+                self.status_notice = resp.message;
+                self.trigger_agent_refresh();
+                self.trigger_git_status();
+            }
+            ClientEvent::AgentPatchRebased(resp) => {
+                self.status_notice = resp.message;
+                self.trigger_agent_refresh();
             }
             ClientEvent::AgentGrantDecided(resp) => {
                 self.status_notice = resp.message;
@@ -8495,6 +8506,7 @@ mod tests {
                 human_exec_trigger_warning: "Cargo 构建配置（可注入 rustc-wrapper）".to_string(),
                 approval_token: "123:abc".to_string(),
                 status: "pending".to_string(),
+                ..Default::default()
             }],
             pending_grants: Vec::new(),
             active_grants: Vec::new(),

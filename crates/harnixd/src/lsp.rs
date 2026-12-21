@@ -103,6 +103,7 @@ struct LspInstance {
     child: AsyncMutex<Option<Child>>,
     pending: Arc<PendingRpcMap>,
     diagnostics: Arc<AsyncMutex<HashMap<String, Vec<LspDiagnostic>>>>,
+    raw_diagnostics: Arc<AsyncMutex<HashMap<String, Vec<Value>>>>,
     open_docs: AsyncMutex<HashMap<String, OpenDocState>>,
 }
 
@@ -301,6 +302,7 @@ impl LspManager {
             }
             "close" => {
                 instance.open_docs.lock().await.remove(&uri);
+                instance.raw_diagnostics.lock().await.remove(&uri);
                 instance
                     .notify(
                         "textDocument/didClose",
@@ -437,6 +439,30 @@ impl LspManager {
             }
             "code_action" => {
                 resp.action_titles = parse_code_action_titles(&val);
+                if let Some(arr) = val.as_array() {
+                    let mut candidates: Vec<Value> = arr
+                        .iter()
+                        .filter(|item| item.is_object())
+                        .cloned()
+                        .collect();
+                    candidates.sort_by_key(assistance::code_action_priority);
+                    for mut item in candidates.into_iter().take(20) {
+                        if item.get("edit").is_none() && item.get("data").is_some() {
+                            match instance.request("codeAction/resolve", item.clone()).await {
+                                Ok(resolved) if resolved.is_object() => item = resolved,
+                                _ => continue,
+                            }
+                        }
+                        if let Some(action) = assistance::code_action(
+                            &instance.workspace_root,
+                            &uri,
+                            &req.file_path,
+                            &item,
+                        ) {
+                            resp.code_actions.push(action);
+                        }
+                    }
+                }
             }
             other => return Err(format!("未知 LSP 查询类型: {other}")),
         }
@@ -540,13 +566,37 @@ impl LspManager {
                     .await
             }
             "code_action" => {
+                let matching_diags: Vec<Value> = instance
+                    .raw_diagnostics
+                    .lock()
+                    .await
+                    .get(uri)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|d| {
+                                let start =
+                                    d.pointer("/range/start/line")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0) as u32;
+                                let end = d
+                                    .pointer("/range/end/line")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(start as u64)
+                                    as u32;
+                                start <= req.line && req.line <= end
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 instance
                     .request(
                         "textDocument/codeAction",
                         json!({
                             "textDocument": { "uri": uri },
                             "range": { "start": pos, "end": pos },
-                            "context": { "diagnostics": [] },
+                            "context": { "diagnostics": matching_diags },
                         }),
                     )
                     .await
@@ -661,12 +711,7 @@ fn resolve_trust_policy(canon_root: &Path, language: LspLanguage) -> Result<Trus
             if let Some(custom) = resolved.effective.lsp.gopls_path {
                 PathBuf::from(custom)
             } else {
-                find_binary(&[
-                    "/opt/homebrew/bin/gopls",
-                    "/usr/local/bin/gopls",
-                    "/usr/bin/gopls",
-                ])
-                .unwrap_or_else(|| PathBuf::from("gopls"))
+                default_gopls_path()
             }
         }
         LspLanguage::TypeScript => {
@@ -704,6 +749,41 @@ fn resolve_trust_policy(canon_root: &Path, language: LspLanguage) -> Result<Trus
         request_timeout_ms: resolved.effective.lsp.request_timeout_ms,
         server_bin,
     })
+}
+
+/// 桌面启动时 PATH 可能不含 GOPATH/bin 或 Homebrew。
+pub fn default_gopls_path() -> PathBuf {
+    let name = format!("gopls{}", std::env::consts::EXE_SUFFIX);
+    if let Some(gobin) = std::env::var_os("GOBIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let p = gobin.join(&name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Some(gopath) = std::env::var_os("GOPATH")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let p = gopath.join("bin").join(&name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    if let Some(home) = std::env::home_dir() {
+        let p = home.join("go").join("bin").join(&name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    find_binary(&[
+        "/opt/homebrew/bin/gopls",
+        "/usr/local/bin/gopls",
+        "/usr/bin/gopls",
+    ])
+    .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// 桌面启动时 PATH 可能不含 Cargo 的 bin 目录。
@@ -782,6 +862,7 @@ async fn spawn_lsp_instance(
         child: AsyncMutex::new(Some(child)),
         pending: Arc::new(AsyncMutex::new(HashMap::new())),
         diagnostics: Arc::new(AsyncMutex::new(HashMap::new())),
+        raw_diagnostics: Arc::new(AsyncMutex::new(HashMap::new())),
         open_docs: AsyncMutex::new(HashMap::new()),
     });
 
@@ -857,6 +938,16 @@ async fn spawn_lsp_instance(
                     "parameterInformation": { "labelOffsetSupport": true },
                     "activeParameterSupport": true
                 }},
+                "codeAction": {
+                    "dynamicRegistration": false,
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": {
+                            "valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports"]
+                        }
+                    },
+                    "dataSupport": true,
+                    "resolveSupport": { "properties": ["edit"] }
+                },
                 "publishDiagnostics": { "relatedInformation": false }
             },
             "workspace": {
@@ -954,6 +1045,10 @@ async fn handle_lsp_inbound(inst: &Arc<LspInstance>, msg: Value) {
                     channel.publish(uri, &params["version"], diags);
                     return;
                 }
+                inst.raw_diagnostics
+                    .lock()
+                    .await
+                    .insert(uri.to_string(), items.clone());
                 inst.diagnostics.lock().await.insert(file_path, diags);
             }
         }

@@ -1,5 +1,5 @@
 use super::*;
-use harnix_protocol::{LspCompletion, LspQueryResp, LspSignature};
+use harnix_protocol::{LspCodeAction, LspCompletion, LspQueryResp, LspSignature};
 
 #[derive(PartialEq)]
 struct Anchor {
@@ -30,7 +30,9 @@ pub(super) struct Assist {
     anchor: Option<Anchor>,
     automatic: bool,
     formatting: bool,
+    code_action: bool,
     pub(super) items: Vec<LspCompletion>,
+    pub(super) actions: Vec<LspCodeAction>,
     pub(super) signature: Option<LspSignature>,
     selected: usize,
 }
@@ -39,7 +41,9 @@ impl Assist {
     pub(super) fn close(&mut self) {
         self.anchor = None;
         self.formatting = false;
+        self.code_action = false;
         self.items.clear();
+        self.actions.clear();
         self.signature = None;
         self.selected = 0;
     }
@@ -54,6 +58,11 @@ impl Assist {
     pub(super) fn next_ticket(&mut self) -> u64 {
         self.close();
         self.ticket = self.ticket.wrapping_add(1);
+        self.ticket
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_ticket_for_test(&self) -> u64 {
         self.ticket
     }
 
@@ -123,6 +132,7 @@ impl DesktopState {
             return;
         };
         self.assist.formatting = kind == "formatting";
+        self.assist.code_action = kind == "code_action";
         let pos = tab.caret_pos();
         let query = if kind == "completion" {
             let offset = tab.cursors.primary();
@@ -199,6 +209,25 @@ impl DesktopState {
             };
             return;
         }
+        if self.assist.code_action {
+            if resp.code_actions.is_empty() {
+                if !self.assist.automatic {
+                    self.status_notice = if resp.indexing == Some(true) {
+                        self.tr("正在建立索引，请稍后再试", "Indexing, try again shortly")
+                    } else {
+                        self.tr(
+                            "当前位置没有可用的快速修复",
+                            "No quick fixes available here",
+                        )
+                    }
+                    .into();
+                }
+                self.assist.close();
+                return;
+            }
+            self.assist.actions = resp.code_actions;
+            return;
+        }
         if resp.completions.is_empty() && resp.signature.is_none() {
             if !self.assist.automatic {
                 self.status_notice = if resp.indexing == Some(true) {
@@ -249,6 +278,60 @@ impl DesktopState {
             tab.sync_derived();
             tab.ensure_caret_visible(lh, Some(tx));
             self.sync_active_tab_to_lsp("change");
+        }
+    }
+
+    fn accept_code_action(&mut self, ticket: u64, index: usize, tx: &mut Tx) {
+        if ticket != self.assist.ticket || !self.assist.current(self) {
+            return;
+        }
+        let Some(action) = self.assist.actions.get(index).cloned() else {
+            return;
+        };
+        self.assist.close();
+        let lh = ThemeTokens::for_kind(self.theme_kind)
+            .typography
+            .code_line_height;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let touches_other_file = action
+            .edits
+            .iter()
+            .any(|edit| Path::new(&edit.file_path) != tab.path);
+        if touches_other_file {
+            self.status_notice = self
+                .tr(
+                    "该快速修复需修改未打开的文件，请先打开或交给 Agent 处理",
+                    "This quick fix touches another file. Open it or ask Agent.",
+                )
+                .into();
+            return;
+        }
+        match format_document(tab, action.edits) {
+            Ok(0) => {
+                self.status_notice = self
+                    .tr("快速修复未产生改动", "Quick fix made no changes")
+                    .into();
+            }
+            Ok(_) => {
+                tab.ensure_caret_visible(lh, Some(tx));
+                self.sync_active_tab_to_lsp("change");
+                self.status_notice = self
+                    .tr(
+                        "已应用快速修复（可撤销，尚未保存）",
+                        "Quick fix applied (undoable, not saved)",
+                    )
+                    .into();
+            }
+            Err(_) => {
+                self.status_notice = self
+                    .tr(
+                        "快速修复编辑范围无效，已保留原文",
+                        "Invalid quick fix edits. File unchanged.",
+                    )
+                    .into();
+            }
         }
     }
 }
@@ -310,18 +393,28 @@ pub(super) fn key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.assist.close();
         return true;
     }
-    let count = s.assist.items.len();
+    let is_actions = !s.assist.actions.is_empty();
+    let count = if is_actions {
+        s.assist.actions.len()
+    } else {
+        s.assist.items.len()
+    };
     if count > 0 && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
         let selected = s.assist.selected;
         match ev.key {
             Key::Tab | Key::Enter => {
-                s.accept_completion(s.assist.ticket, selected, tx);
+                if is_actions {
+                    s.accept_code_action(s.assist.ticket, selected, tx);
+                } else {
+                    s.accept_completion(s.assist.ticket, selected, tx);
+                }
                 return true;
             }
             Key::Up | Key::Down => {
                 s.assist.selected =
                     (selected + if ev.key == Key::Up { count - 1 } else { 1 }) % count;
-                tx.scroll_into_view(format!("completion-{}", s.assist.selected));
+                let prefix = if is_actions { "quickfix" } else { "completion" };
+                tx.scroll_into_view(format!("{prefix}-{}", s.assist.selected));
                 return true;
             }
             _ => {}
@@ -333,7 +426,7 @@ pub(super) fn key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub(super) fn view(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
     let a = &s.assist;
-    if !a.current(s) || (a.items.is_empty() && a.signature.is_none()) {
+    if !a.current(s) || (a.items.is_empty() && a.actions.is_empty() && a.signature.is_none()) {
         return None;
     }
     let lh = p.tokens.typography.code_line_height;
@@ -386,6 +479,56 @@ pub(super) fn view(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         return Some(panel);
     }
     let ticket = a.ticket;
+    if !a.actions.is_empty() {
+        let mut list = col()
+            .key("quickfix-items")
+            .w_full()
+            .max_h(176.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for (idx, action) in a.actions.iter().enumerate() {
+            let mut label = col()
+                .min_w(0.)
+                .grow(1.)
+                .child(small(&action.title, p.fg_primary).truncate());
+            if !action.kind.is_empty() {
+                label = label.child(hint(&action.kind, p.fg_secondary).truncate());
+            }
+            let mut entry = row()
+                .key(format!("quickfix-{idx}"))
+                .w_full()
+                .px(7.)
+                .py(5.)
+                .gap(8.)
+                .center_y()
+                .radius(6.)
+                .fill(if idx == a.selected {
+                    p.accent_soft
+                } else {
+                    p.overlay
+                })
+                .hover_fill(p.accent_soft)
+                .label(action.title.clone())
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.accept_code_action(ticket, idx, tx)
+                })
+                .child(label);
+            if action.is_preferred {
+                entry = entry.child(badge(p, s.tr("首选", "Preferred"), p.safe));
+            }
+            list = list.child(entry);
+        }
+        return Some(
+            card.key("quickfix-menu")
+                .child(
+                    hint(s.tr("快速修复", "Quick Fix"), p.fg_secondary)
+                        .px(7.)
+                        .py(3.),
+                )
+                .child(list),
+        );
+    }
     let mut list = col()
         .key("completion-items")
         .w_full()

@@ -16,9 +16,10 @@ use harnix_protocol::{
     AgentCancelReq, AgentCancelResp, AgentEventsSubReq, AgentGrantDecisionReq,
     AgentGrantDecisionResp, AgentMcpDeleteReq, AgentMcpDeleteResp, AgentMcpListReq,
     AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp,
-    AgentPatchDecisionReq, AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp,
-    AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp,
-    AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,
+    AgentPatchBatchDecisionReq, AgentPatchBatchDecisionResp, AgentPatchDecisionReq,
+    AgentPatchDecisionResp, AgentPatchRebaseReq, AgentPatchRebaseResp, AgentProvenanceReq,
+    AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq,
+    AgentRollbackResp, AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,
     AgentSessionCompactReq, AgentSessionCompactResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
     AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
     AgentSessionSearchReq, AgentSessionSearchResp, AgentSessionTurnReq, AgentSessionTurnResp,
@@ -172,6 +173,8 @@ pub enum ClientEvent {
     AgentRunCompleted(AgentRunResp),
     AgentCancelled(String, AgentCancelResp),
     AgentPatchDecided(AgentPatchDecisionResp),
+    AgentPatchBatchDecided(AgentPatchBatchDecisionResp),
+    AgentPatchRebased(AgentPatchRebaseResp),
     AgentGrantDecided(AgentGrantDecisionResp),
     AgentStatus(AgentStatusResp),
     AgentAuditVerified(AgentAuditVerifyResp),
@@ -231,6 +234,8 @@ enum ClientCommand {
     AgentRun(AgentRunReq),
     AgentCancel(AgentCancelReq),
     AgentPatchDecision(AgentPatchDecisionReq),
+    AgentPatchBatchDecision(AgentPatchBatchDecisionReq),
+    AgentPatchRebase(AgentPatchRebaseReq),
     AgentGrantDecision(AgentGrantDecisionReq),
     AgentStatus(AgentStatusReq),
     AgentAuditVerify(AgentAuditVerifyReq),
@@ -637,6 +642,16 @@ impl DaemonClientHandle {
 
     pub fn request_agent_patch_decision(&self, req: AgentPatchDecisionReq) {
         let _ = self.cmd_tx.send(ClientCommand::AgentPatchDecision(req));
+    }
+
+    pub fn request_agent_patch_batch_decision(&self, req: AgentPatchBatchDecisionReq) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::AgentPatchBatchDecision(req));
+    }
+
+    pub fn request_agent_patch_rebase(&self, req: AgentPatchRebaseReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentPatchRebase(req));
     }
 
     pub fn request_agent_grant_decision(&self, req: AgentGrantDecisionReq) {
@@ -1718,6 +1733,40 @@ async fn dispatch_connected_command(
                     let _ = ev_tx.send(ClientEvent::AgentPatchDecided(r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentPatchDecision", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentPatchBatchDecision(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentPatchBatchDecisionReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentPatchBatchDecisionResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentPatchBatchDecided(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentPatchBatchDecision", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentPatchRebase(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentPatchRebaseReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentPatchRebaseResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentPatchRebased(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentPatchRebase", other),
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }

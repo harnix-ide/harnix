@@ -540,6 +540,19 @@ pub struct LspRenameFile {
     pub open_sha256: String,
 }
 
+/// 代码操作（快速修复 / 重构）返回的单条可执行编辑项。
+#[derive(Clone, PartialEq, Message)]
+pub struct LspCodeAction {
+    #[prost(string, tag = "1")]
+    pub title: String,
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(bool, tag = "3")]
+    pub is_preferred: bool,
+    #[prost(message, repeated, tag = "4")]
+    pub edits: Vec<LspTextEdit>,
+}
+
 /// LSP 查询响应。
 #[derive(Clone, PartialEq, Message)]
 pub struct LspQueryResp {
@@ -568,6 +581,8 @@ pub struct LspQueryResp {
     pub signature: Option<LspSignature>,
     #[prost(message, repeated, tag = "12")]
     pub rename_files: Vec<LspRenameFile>,
+    #[prost(message, repeated, tag = "13")]
+    pub code_actions: Vec<LspCodeAction>,
 }
 
 /// 持久化 PTY 会话元信息。
@@ -1021,6 +1036,10 @@ pub struct AgentPendingPatch {
     pub approval_token: String,
     #[prost(string, tag = "8")]
     pub status: String,
+    #[prost(bool, tag = "9")]
+    pub disk_conflicted: bool,
+    #[prost(string, tag = "10")]
+    pub conflict_reason: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1188,6 +1207,66 @@ pub struct AgentPatchDecisionResp {
     #[prost(string, tag = "4")]
     pub snapshot_id: String,
     #[prost(string, tag = "5")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPatchBatchItem {
+    #[prost(string, tag = "1")]
+    pub patch_id: String,
+    #[prost(string, tag = "2")]
+    pub approval_token: String,
+    #[prost(uint32, repeated, tag = "3")]
+    pub accepted_hunks: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPatchBatchDecisionReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(message, repeated, tag = "2")]
+    pub items: Vec<AgentPatchBatchItem>,
+    #[prost(bool, tag = "3")]
+    pub approved: bool,
+    #[prost(bool, tag = "4")]
+    pub is_trusted_input: bool,
+    #[prost(string, repeated, tag = "5")]
+    pub dirty_files: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPatchBatchDecisionResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, repeated, tag = "2")]
+    pub applied_patch_ids: Vec<String>,
+    #[prost(string, tag = "3")]
+    pub snapshot_id: String,
+    #[prost(string, repeated, tag = "4")]
+    pub conflicted_paths: Vec<String>,
+    #[prost(string, tag = "5")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPatchRebaseReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub patch_id: String,
+    #[prost(bool, tag = "3")]
+    pub is_trusted_input: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentPatchRebaseResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub patch_id: String,
+    #[prost(string, tag = "3")]
+    pub status: String,
+    #[prost(string, tag = "4")]
     pub message: String,
 }
 
@@ -1851,7 +1930,7 @@ pub struct ControlEnvelope {
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -1861,19 +1940,21 @@ pub mod control_envelope {
         AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
         AgentCancelReq, AgentCancelResp, AgentGrantDecisionReq, AgentGrantDecisionResp,
         AgentMcpDeleteReq, AgentMcpDeleteResp, AgentMcpListReq, AgentMcpListResp, AgentMcpTrustReq,
-        AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp, AgentPatchDecisionReq,
-        AgentPatchDecisionResp, AgentProvenanceReq, AgentProvenanceResp, AgentProviderConfigReq,
-        AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
-        AgentSessionBranchReq, AgentSessionBranchResp, AgentSessionCompactReq,
-        AgentSessionCompactResp, AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq,
-        AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp, AgentSessionSearchReq,
-        AgentSessionSearchResp, AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq,
-        AgentStatusResp, CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq,
-        EventPollResp, FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
-        GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp,
-        LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp,
-        PingReq, PongResp, PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq,
-        PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
+        AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp, AgentPatchBatchDecisionReq,
+        AgentPatchBatchDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp,
+        AgentPatchRebaseReq, AgentPatchRebaseResp, AgentProvenanceReq, AgentProvenanceResp,
+        AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq, AgentRollbackResp,
+        AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,
+        AgentSessionCompactReq, AgentSessionCompactResp, AgentSessionDeleteReq,
+        AgentSessionDeleteResp, AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq,
+        AgentSessionListResp, AgentSessionSearchReq, AgentSessionSearchResp, AgentSessionTurnReq,
+        AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, CancelReq, ConfigInspectReq,
+        ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp, FsListReq, FsListResp,
+        FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq,
+        GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq, LspDocSyncResp, LspEnsureReq,
+        LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp, PortForwardReq,
+        PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, SearchReq, SearchResp,
+        ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -2034,6 +2115,14 @@ pub mod control_envelope {
         AgentSessionBranchReq(AgentSessionBranchReq),
         #[prost(message, tag = "91")]
         AgentSessionBranchResp(AgentSessionBranchResp),
+        #[prost(message, tag = "92")]
+        AgentPatchBatchDecisionReq(AgentPatchBatchDecisionReq),
+        #[prost(message, tag = "93")]
+        AgentPatchBatchDecisionResp(AgentPatchBatchDecisionResp),
+        #[prost(message, tag = "94")]
+        AgentPatchRebaseReq(AgentPatchRebaseReq),
+        #[prost(message, tag = "95")]
+        AgentPatchRebaseResp(AgentPatchRebaseResp),
     }
 }
 
