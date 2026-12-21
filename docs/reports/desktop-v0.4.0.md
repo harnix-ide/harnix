@@ -69,11 +69,11 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 ### 2026-12-21 用 Agent 开发 Harnix
 
-本机桌面端能从真实的 Rust 类型错误生成修复草稿，保留原有输入。服务端用一份有意写错类型的 `harnix-core` 副本，验证了从诊断、查定义和引用到修改、运行测试的流程。工具选择由脚本回放。复测命令、停止任务时的行为、待审补丁保护和真实模型对照办法见 [Agent 自用记录](agent-self-development.md)。
+本机桌面端能从真实的 Rust 类型错误生成修复草稿，保留原有输入。服务端用一份有意写错类型的 `harnix-core` 副本，验证了从诊断、查定义和引用、悬停文档、`lsp_symbols(path)` 单文件大纲到修改、运行测试的流程。第一批 Agent 自主能力增强已落地（沙箱长命令超时/中断/实时输出、`task_plan`、重复失败熔断、`ContextTooLong` 恢复、`fs_find`、`fs_edit` 批量原子替换、多 hunk diff 和桌面端实时状态展示）。工具选择由脚本回放，真实模型验收阻塞原因与能力差距清单见 [Agent 专项路线图](agent-capability-roadmap.md)，复测命令见 [Agent 自用记录](agent-self-development.md)。
 
 ### 整仓验证
 
-2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features` 和 `git diff --check` 均通过。Cargo 汇总 190 个通过、0 个失败，包含 86 个桌面端单元测试。启动测量和 Agent 对照题的 4 项 Python 测试也通过。
+2026-12-21 在 macOS x86_64 上使用 Rust 1.100.1，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 汇总 **195 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 28 个、`harnix-desktop` 87 个）。`experiments/agent-self-development` 的 **5 项 Python 测试**（对照题 2 项 + 评测脚本 3 项）也全部通过。
 
 macOS 没有安装 Go，整仓统计里包含一个提前返回的 Go 用例。该用例已用 Ubuntu 上的 Go 和 `gopls` 单独跑通。另从 macOS 桌面端通过 SSH 完成了上述远端操作。复测结束后已关闭临时服务，清理两端的临时项目和测试工具。
 

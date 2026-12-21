@@ -34,6 +34,14 @@ impl Turn {
                 self.prompt = None;
                 "连接中断，任务结果未知。请先核对会话和文件改动。"
             }
+            "interrupted" => {
+                self.prompt = None;
+                if detail.is_empty() {
+                    "上次任务意外中断，不会自动重跑命令。"
+                } else {
+                    detail
+                }
+            }
             "task_cancelled" => "任务已停止。",
             _ if detail.contains("401") || detail.contains("403") => {
                 "模型拒绝了请求，请检查 API Key 和模型权限。"

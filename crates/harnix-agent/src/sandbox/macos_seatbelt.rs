@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::sandbox::policy::{
-    CommandOutput, SandboxBackend, SandboxError, SandboxPolicy, build_scrubbed_env,
+    CommandOutput, CommandRunOptions, SandboxBackend, SandboxError, SandboxPolicy,
+    build_scrubbed_env, spawn_and_wait_cancellable,
 };
 
 const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -160,6 +161,17 @@ impl SandboxBackend for MacosSeatbeltBackend {
         program: &str,
         args: &[&str],
     ) -> Result<CommandOutput, SandboxError> {
+        self.run_with_options(policy, cwd, program, args, &CommandRunOptions::default())
+    }
+
+    fn run_with_options(
+        &self,
+        policy: &SandboxPolicy,
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        opts: &CommandRunOptions,
+    ) -> Result<CommandOutput, SandboxError> {
         let (sbpl, params) = Self::build_profile(policy)?;
 
         let mut cmd = Command::new(MACOS_SANDBOX_EXEC);
@@ -173,12 +185,7 @@ impl SandboxBackend for MacosSeatbeltBackend {
             cmd.env(k, v);
         }
 
-        let out = cmd.output()?;
-        Ok(CommandOutput {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        spawn_and_wait_cancellable(&mut cmd, opts)
     }
 }
 

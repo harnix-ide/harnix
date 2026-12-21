@@ -82,6 +82,9 @@ D16 修订为六层模型「默认沙箱+显式授予+不可逆硬阻断+分级�
 - 语言服务支持按需获取诊断时，读取本次返回的完整列表。只支持主动通知时，文件和版本号都要匹配。索引未完成、通知超时或检查期间文件变化，都不能当成检查通过。`lsp_navigate` 支持定义、引用和悬停文档，行和 UTF-16 列从 1 开始。
 - 顾问模式生成待审补丁。执行模式修改普通源码前先拍快照，遇到需审批的路径或已知的未保存文件仍转待审。模型只收到补丁编号、路径和待审状态。读取旧会话时，将能识别的完整补丁工具结果转换为同样的提示，不批量重写旧记录。
 - macOS 和 Linux 启用系统沙箱时，直接执行 `cargo test`、`cargo check`、`cargo build`、`cargo clippy` 并显式带上 `--offline` 或 `--frozen`，可只读复用本机 Cargo 的 `registry` 和 `git` 目录。每次命令单独创建临时 Cargo 主目录，不复制宿主配置和凭据。单独的包缓存锁和编译产物分别写入临时目录和工作区的 `target`。缺少依赖时返回失败，不自动联网。
-- 用户点停止后，模型请求可取消。已启动的工具返回后，剩余工具都记录为未执行。收到任务结束事件后才允许再次发送。已落盘的修改不会自动撤回。
+- 用户点停止后，模型请求可取消。运行中的沙箱命令通过安全 `spawn` + `try_wait` + `kill` 真正中断或超时终止（`proc_exec` 可传 `timeout_secs`，默认 120 秒、范围 5–600 秒），并按约 200ms 或 1 KiB 批量推送 `tool_output_delta` 实时输出。进程输出内存捕获上限为单流 2 MiB，回填模型前按头 8 KiB + 尾 16 KiB 智能截断，避免长日志撑爆上下文。
+- 收到任务结束事件后才允许再次发送；已落盘的修改不会自动撤回。历史会话若在重启或异常退出后仍停留在 `running` 且不在服务端活跃集合内，加载时自动修正为 `interrupted` 并提示用户先核对文件再继续。
+- 复杂或多文件任务可使用内置 `task_plan` 工具维护步骤状态（`pending` / `in_progress` / `completed` / `failed`），持久化进会话并通过 `plan_updated` 事件同步桌面端。运行时内置重复失败检测：同一工具与参数连续失败第 2 次附加纠偏提示，第 3 次触发 `loop_guard_triggered` 短路拦截并跳过实际执行；收到 `ContextTooLong` 错误时自动触发一次紧急压缩并重试当前步。
+- 代码定位与编辑增强：新增 `fs_find` 通配查找（忽略 `.git`、`target`、`node_modules`）；`fs_search` 支持 `files_only` 与 `context_lines`（0–5）；`lsp_symbols` 传入 `path` 时通过独立磁盘语言服务调用 `textDocument/documentSymbol` 返回单文件缩进符号大纲与行号范围；`fs_edit` 支持单文件批量 `edits` 原子替换（任一失败整批取消不拍快照，全部成功仅拍 1 次快照）及失败候选行号提示；`build_simple_unified_diff` 先裁掉公共前后缀再用 LCS 生成多 hunk unified diff（超大变更安全回退单 hunk）。
 
 [自用步骤与验收记录](../reports/agent-self-development.md)

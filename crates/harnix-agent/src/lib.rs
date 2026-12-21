@@ -35,12 +35,12 @@ pub use roles::{
 pub use runtime::{
     AgentEvent, AgentLspBridge, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, AgentSession,
     AgentSessionSummary, AgentStatusSnapshot, BoxFuture, CompactionState, ExecutionMode,
-    PendingGrantRequest, PendingPatch, RoleRoutingEntry, SessionBranchAction, SessionSearchHit,
-    SessionTurnRequest, TaskProvenance, ToolExecutionRecord, TurnCheckpoint,
+    PendingGrantRequest, PendingPatch, PlanStep, RoleRoutingEntry, SessionBranchAction,
+    SessionSearchHit, SessionTurnRequest, TaskProvenance, ToolExecutionRecord, TurnCheckpoint,
     build_role_routing_snapshot, expand_at_mentions,
 };
 pub use sandbox::{
-    ALLOWED_PACKAGE_DOMAINS, CommandOutput, DegradePolicy, PackageCacheProxy, SandboxBackend,
-    SandboxError, SandboxPolicy, ShadowSnapshot, ShadowSnapshotManager, default_sandbox_backend,
-    is_domain_allowed,
+    ALLOWED_PACKAGE_DOMAINS, CommandOutput, CommandOutputCallback, CommandRunOptions,
+    DegradePolicy, PackageCacheProxy, SandboxBackend, SandboxError, SandboxPolicy, ShadowSnapshot,
+    ShadowSnapshotManager, default_sandbox_backend, is_domain_allowed,
 };

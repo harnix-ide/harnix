@@ -11,8 +11,9 @@ pub mod snapshot;
 use std::path::Path;
 
 pub use policy::{
-    CommandOutput, DegradePolicy, SandboxBackend, SandboxError, SandboxPolicy, build_scrubbed_env,
-    is_sensitive_env_key, run_with_degrade_gate,
+    CommandOutput, CommandOutputCallback, CommandRunOptions, DegradePolicy, SandboxBackend,
+    SandboxError, SandboxPolicy, build_scrubbed_env, is_sensitive_env_key, run_with_degrade_gate,
+    run_with_degrade_gate_with_options, spawn_and_wait_cancellable,
 };
 pub use proxy::{
     ALLOWED_PACKAGE_DOMAINS, PackageCacheProxy, ProxyStatsSnapshot, is_domain_allowed,

@@ -6,7 +6,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::sandbox::policy::{
-    CommandOutput, SandboxBackend, SandboxError, SandboxPolicy, build_scrubbed_env,
+    CommandOutput, CommandRunOptions, SandboxBackend, SandboxError, SandboxPolicy,
+    build_scrubbed_env, spawn_and_wait_cancellable,
 };
 
 const LINUX_BWRAP_BIN: &str = "/usr/bin/bwrap";
@@ -103,6 +104,17 @@ impl SandboxBackend for LinuxBwrapBackend {
         program: &str,
         args: &[&str],
     ) -> Result<CommandOutput, SandboxError> {
+        self.run_with_options(policy, cwd, program, args, &CommandRunOptions::default())
+    }
+
+    fn run_with_options(
+        &self,
+        policy: &SandboxPolicy,
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        opts: &CommandRunOptions,
+    ) -> Result<CommandOutput, SandboxError> {
         if !policy.workspace_root.is_absolute() || !policy.scratch_dir.is_absolute() {
             return Err(SandboxError::PolicyInvalid(
                 "workspace_root 和 scratch_dir 必须为绝对路径".to_string(),
@@ -187,11 +199,6 @@ impl SandboxBackend for LinuxBwrapBackend {
             cmd.env(k, v);
         }
 
-        let out = cmd.output()?;
-        Ok(CommandOutput {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        spawn_and_wait_cancellable(&mut cmd, opts)
     }
 }

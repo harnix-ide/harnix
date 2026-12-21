@@ -666,3 +666,101 @@ fn cancelled_tool_results_stay_with_their_turn_without_a_final_reply() {
     assert!(card.title.contains("未执行") && card.detail.contains("a.rs"));
     assert!(!card.detail.contains("PRIVATE_CODE"));
 }
+
+#[test]
+fn live_plan_output_usage_fallback_and_interrupted_notice_render() {
+    use serde_json::json;
+    for width in [390., 1280.] {
+        let mut s = state();
+        s.agent_running = true;
+        s.agent_active_task_id = "task-live".into();
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-live".into(),
+                kind: "task_started".into(),
+                detail_json: json!({
+                    "binding": {
+                        "provider": "deepseek",
+                        "model": "deepseek-chat",
+                        "source_layer": "global"
+                    }
+                })
+                .to_string(),
+                ..Default::default()
+            },
+        ));
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-live".into(),
+                kind: "model_fallback".into(),
+                delta: "回退".into(),
+                detail_json: json!({ "to": "anthropic/claude-sonnet-4" }).to_string(),
+                ..Default::default()
+            },
+        ));
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-live".into(),
+                kind: "usage".into(),
+                detail_json: json!({ "input_tokens": 1200, "output_tokens": 300 }).to_string(),
+                ..Default::default()
+            },
+        ));
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-live".into(),
+                kind: "plan_updated".into(),
+                delta: "已更新".into(),
+                detail_json: json!({
+                    "steps": [
+                        { "id": "s1", "title": "定位报错", "status": "completed", "note": "" },
+                        { "id": "s2", "title": "运行测试", "status": "in_progress", "note": "cargo test" }
+                    ]
+                })
+                .to_string(),
+                ..Default::default()
+            },
+        ));
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-live".into(),
+                kind: "tool_call".into(),
+                delta: "调用工具 proc_exec".into(),
+                ..Default::default()
+            },
+        ));
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-live".into(),
+                kind: "tool_output_delta".into(),
+                delta: "running 6 tests\n".into(),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(s.active_role_display_model(), "anthropic/claude-sonnet-4");
+        assert_eq!(s.context_tokens, 1500);
+        let rt = runtime(s, width);
+        assert!(rect(&rt, "agent-plan-card").is_some(), "width={width}");
+        assert!(rect(&rt, "agent-plan-step-0").is_some(), "width={width}");
+        assert!(
+            rect(&rt, "agent-live-tool-output").is_some(),
+            "width={width}"
+        );
+    }
+
+    let mut restored = state();
+    restored.apply_loaded_session_json(
+        &json!({
+            "session_id": "sess-int",
+            "status": "interrupted",
+            "error": "上次任务未正常结束，请核对文件。",
+            "messages": [{"role":"user","content":[{"type":"text","text":"修复"}]}],
+            "task_plan": [{"id":"p1","title":"排查","status":"completed","note":""}]
+        })
+        .to_string(),
+    );
+    let rt = runtime(restored, 1280.);
+    assert!(rect(&rt, "turn-interrupted").is_some());
+    assert!(rect(&rt, "agent-plan-card").is_some());
+    assert!(!rt.state.agent_running);
+}

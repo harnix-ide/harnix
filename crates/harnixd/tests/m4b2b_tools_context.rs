@@ -440,6 +440,7 @@ async fn agent_repairs_harnix_core_with_live_diagnostics() {
         tool_step("definition", "lsp_navigate", pos("definition")),
         tool_step("refs", "lsp_navigate", pos("references")),
         tool_step("hover", "lsp_navigate", pos("hover")),
+        tool_step("outline", "lsp_symbols", json!({"path":"src/lib.rs"})),
         tool_step("before", "proc_exec", test.clone()),
         tool_step(
             "fix",
@@ -493,7 +494,7 @@ async fn agent_repairs_harnix_core_with_live_diagnostics() {
         .collect();
     let _ = stop.send(());
     server.await.unwrap().unwrap();
-    assert_eq!(records.len(), 8);
+    assert_eq!(records.len(), 9);
     let out = |i: usize| records[i]["output"].as_str().unwrap();
     for (i, r) in records.iter().enumerate() {
         println!(
@@ -522,20 +523,28 @@ async fn agent_repairs_harnix_core_with_live_diagnostics() {
             && out(2).matches("src/lib.rs:").count() >= 3
     );
     assert!(out(3).contains("line_range"));
-    assert!(out(4).contains("E0308"));
-    assert_eq!(fs::read_to_string(file).unwrap(), src);
-    assert!(out(5).contains("快照"));
     assert!(
-        records[6]["is_error"] == false && out(6).contains("本次语言服务未报告问题"),
+        records[4]["is_error"] == false
+            && out(4).contains("符号大纲")
+            && out(4).contains("line_range")
+            && out(4).contains("(L"),
         "{}",
-        out(6)
+        out(4)
     );
-    assert_eq!(records[7]["exit_code"], 0, "{}", out(7));
-    assert!(out(7).contains("test result: ok"));
+    assert!(out(5).contains("E0308"));
+    assert_eq!(fs::read_to_string(file).unwrap(), src);
+    assert!(out(6).contains("快照"));
+    assert!(
+        records[7]["is_error"] == false && out(7).contains("本次语言服务未报告问题"),
+        "{}",
+        out(7)
+    );
+    assert_eq!(records[8]["exit_code"], 0, "{}", out(8));
+    assert!(out(8).contains("test result: ok"));
     let reqs = requests.lock().await;
     assert!(reqs[0].contains("lsp_navigate") && reqs[0].contains("当前模式为 Execute"));
     assert!(!reqs[0].contains("当前工作在顾问模式"));
-    assert!(reqs[5].contains("E0308") && reqs[8].contains("test result: ok"));
+    assert!(reqs[6].contains("E0308") && reqs[9].contains("test result: ok"));
 }
 
 // 用单线程运行时确认等待命令时仍能处理停止请求。第二个工具和命令来自同一条模型回复。
@@ -575,6 +584,8 @@ async fn cancel_during_command_skips_queued_edit() {
                 exit_code: if ok { 0 } else { 1 },
                 stdout: String::new(),
                 stderr: String::new(),
+                timed_out: false,
+                cancelled: false,
             })
         }
     }

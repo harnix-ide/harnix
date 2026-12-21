@@ -47,6 +47,65 @@ impl LspManager {
         }
     }
 
+    pub(crate) async fn inspect_document_symbols(
+        &self,
+        workspace_root: &str,
+        rel_path: &str,
+        language: &str,
+    ) -> Result<String, String> {
+        let lang = LspLanguage::parse(language)?;
+        let (inst, _, _) = self.ensure_instance(workspace_root, lang).await?;
+        let channel = inst.inspection.as_ref().ok_or("未启用磁盘查询")?;
+        let mut serial = channel.serial.lock().await;
+        let path = inst.workspace_root.join(rel_path);
+        let contents = read_source(&inst.workspace_root, &path).await?;
+        let text = contents.trim_start_matches('\u{feff}');
+        *serial += 1;
+        let version = *serial;
+        let uri = path_to_uri(&path)?;
+        inst.notify(
+            "textDocument/didOpen",
+            json!({"textDocument":{
+                "uri":uri,"languageId":lang.language_id(),"version":version,"text":text
+            }}),
+        )
+        .await?;
+        let timeout = Duration::from_millis(inst.policy.request_timeout_ms.max(500));
+        let query = async {
+            let mut indexing = inst.indexing.subscribe();
+            if lang == LspLanguage::Rust || *indexing.borrow() == Some(true) {
+                tokio::time::timeout(
+                    timeout.max(Duration::from_secs(20)),
+                    indexing.wait_for(|s| *s == Some(false)),
+                )
+                .await
+                .map_err(|_| "索引尚未就绪，无法确认结果，请稍后重试")?
+                .map_err(|_| "语言服务已退出")?;
+            }
+            let val = inst
+                .request(
+                    "textDocument/documentSymbol",
+                    json!({ "textDocument": { "uri": uri } }),
+                )
+                .await?;
+            Ok::<Value, String>(val)
+        }
+        .await;
+        inst.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
+            .await?;
+        let val = query?;
+        if contents != read_source(&inst.workspace_root, &path).await? {
+            return Err("检查期间文件已变化，请重新读取".into());
+        }
+        let mut rows = Vec::new();
+        format_document_symbols(&val, 0, &mut rows);
+        if rows.is_empty() {
+            Ok(format!("文件 `{rel_path}` 未返回符号大纲"))
+        } else {
+            Ok(format!("// {rel_path} 符号大纲\n{}", rows.join("\n")))
+        }
+    }
+
     pub(crate) async fn inspect(&self, req: &LspQueryReq) -> Result<LspQueryResp, String> {
         if !matches!(
             req.kind.as_str(),
@@ -163,6 +222,77 @@ async fn read_source(root: &Path, path: &Path) -> Result<String, String> {
     tokio::fs::read_to_string(path)
         .await
         .map_err(|e| e.to_string())
+}
+
+fn lsp_symbol_kind_label(kind: u64) -> &'static str {
+    match kind {
+        2 => "mod",
+        3 => "ns",
+        5 => "class",
+        6 => "method",
+        7 => "prop",
+        8 => "field",
+        9 => "ctor",
+        10 => "enum",
+        11 => "trait",
+        12 => "fn",
+        13 => "var",
+        14 => "const",
+        22 => "variant",
+        23 => "struct",
+        25 => "op",
+        _ => "sym",
+    }
+}
+
+fn format_document_symbols(val: &Value, depth: usize, out: &mut Vec<String>) {
+    let Some(arr) = val.as_array() else {
+        return;
+    };
+    let indent = "  ".repeat(depth.min(6));
+    for item in arr {
+        if out.len() >= 200 {
+            out.push("... [符号超过 200 条，已截断]".to_string());
+            return;
+        }
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind_num = item.get("kind").and_then(Value::as_u64).unwrap_or(0);
+        let kind = lsp_symbol_kind_label(kind_num);
+        let range_ptr = if item.get("range").is_some() {
+            item.get("range")
+        } else {
+            item.pointer("/location/range")
+        };
+        let span = match range_ptr {
+            Some(r) => {
+                let s = r
+                    .pointer("/start/line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + 1;
+                let e = r.pointer("/end/line").and_then(Value::as_u64).unwrap_or(0) + 1;
+                if e > s {
+                    format!(" (L{s}-L{e})")
+                } else {
+                    format!(" (L{s})")
+                }
+            }
+            None => String::new(),
+        };
+        let detail = item
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 60)
+            .map(|s| format!(" : {s}"))
+            .unwrap_or_default();
+        out.push(format!("{indent}[{kind}] {name}{span}{detail}"));
+        if let Some(children) = item.get("children") {
+            format_document_symbols(children, depth + 1, out);
+        }
+    }
 }
 
 fn validate_position(text: &str, line: u32, column: u32) -> Result<(), String> {

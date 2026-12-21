@@ -1,8 +1,12 @@
 //! 沙箱策略模型、环境变量清洗、两档降级门控与后端抽象（ADR 0002 转正）。
 
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +108,122 @@ pub struct CommandOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// 沙箱命令实时流式输出回调：`(stream: "stdout"|"stderr", chunk)`。
+pub type CommandOutputCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// 沙箱命令运行时控制参数：超时、取消标记与流式输出回调。
+#[derive(Clone, Default)]
+pub struct CommandRunOptions {
+    pub timeout: Option<Duration>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub on_output: Option<CommandOutputCallback>,
+}
+
+const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// 启动子进程并支持超时终止、取消信号中断与分块流式输出（零 unsafe）。
+pub fn spawn_and_wait_cancellable(
+    cmd: &mut Command,
+    opts: &CommandRunOptions,
+) -> Result<CommandOutput, SandboxError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+    let spawn_reader = |pipe: Option<Box<dyn Read + Send>>,
+                        buf: Arc<Mutex<Vec<u8>>>,
+                        stream_name: &'static str,
+                        cb: Option<CommandOutputCallback>| {
+        std::thread::spawn(move || {
+            let Some(mut reader) = pipe else {
+                return;
+            };
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let slice = &chunk[..n];
+                        {
+                            let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.len() < MAX_CAPTURE_BYTES {
+                                let room = MAX_CAPTURE_BYTES - guard.len();
+                                guard.extend_from_slice(&slice[..slice.len().min(room)]);
+                            }
+                        }
+                        if let Some(callback) = &cb {
+                            let text = String::from_utf8_lossy(slice);
+                            callback(stream_name, &text);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    let stdout_thread = spawn_reader(
+        stdout_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+        Arc::clone(&stdout_buf),
+        "stdout",
+        opts.on_output.clone(),
+    );
+    let stderr_thread = spawn_reader(
+        stderr_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+        Arc::clone(&stderr_buf),
+        "stderr",
+        opts.on_output.clone(),
+    );
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let status = loop {
+        if let Some(flag) = &opts.cancel_flag
+            && flag.load(Ordering::SeqCst)
+        {
+            cancelled = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        if let Some(limit) = opts.timeout
+            && start.elapsed() >= limit
+        {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => std::thread::sleep(WAIT_POLL_INTERVAL),
+        }
+    };
+
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+
+    let stdout_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stderr_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    Ok(CommandOutput {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        timed_out,
+        cancelled,
+    })
 }
 
 /// 沙箱后端统一抽象，隔离底层平台实现细节。
@@ -117,6 +237,18 @@ pub trait SandboxBackend: Send + Sync {
         program: &str,
         args: &[&str],
     ) -> Result<CommandOutput, SandboxError>;
+
+    /// 支持超时、取消和实时输出的执行入口（默认转发给 `run` 保持测试替身兼容）。
+    fn run_with_options(
+        &self,
+        policy: &SandboxPolicy,
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        _opts: &CommandRunOptions,
+    ) -> Result<CommandOutput, SandboxError> {
+        self.run(policy, cwd, program, args)
+    }
 }
 
 const SENSITIVE_ENV_EXACT: &[&str] = &[
@@ -251,6 +383,27 @@ pub fn run_with_degrade_gate(
     program: &str,
     args: &[&str],
 ) -> Result<CommandOutput, SandboxError> {
+    run_with_degrade_gate_with_options(
+        backend,
+        degrade,
+        policy,
+        cwd,
+        program,
+        args,
+        &CommandRunOptions::default(),
+    )
+}
+
+/// 带超时、取消信号和流式输出回调的两档降级执行门控。
+pub fn run_with_degrade_gate_with_options(
+    backend: &dyn SandboxBackend,
+    degrade: DegradePolicy,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    opts: &CommandRunOptions,
+) -> Result<CommandOutput, SandboxError> {
     if backend.is_available() {
         #[cfg(unix)]
         if offline_cargo(program, args)
@@ -261,9 +414,9 @@ pub fn run_with_degrade_gate(
         {
             let mut isolated = policy.clone();
             let _home = isolated_cargo_home(&mut isolated, &home)?;
-            return backend.run(&isolated, cwd, program, args);
+            return backend.run_with_options(&isolated, cwd, program, args, opts);
         }
-        return backend.run(policy, cwd, program, args);
+        return backend.run_with_options(policy, cwd, program, args, opts);
     }
 
     match degrade {
@@ -283,17 +436,12 @@ pub fn run_with_degrade_gate(
                     user_approved
                 )));
             }
-            let mut cmd = std::process::Command::new(program);
+            let mut cmd = Command::new(program);
             cmd.args(args).current_dir(cwd).env_clear();
             for (k, v) in build_scrubbed_env(policy) {
                 cmd.env(k, v);
             }
-            let out = cmd.output()?;
-            Ok(CommandOutput {
-                exit_code: out.status.code().unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            })
+            spawn_and_wait_cancellable(&mut cmd, opts)
         }
     }
 }
@@ -360,5 +508,71 @@ mod tests {
             "original"
         );
         assert!(home.join("registry").is_dir());
+    }
+
+    #[test]
+    fn spawn_and_wait_handles_timeout_cancel_and_streaming() {
+        // 1. 超时终止
+        let mut timeout_cmd = Command::new("sleep");
+        timeout_cmd.arg("10");
+        let t0 = Instant::now();
+        let out = spawn_and_wait_cancellable(
+            &mut timeout_cmd,
+            &CommandRunOptions {
+                timeout: Some(Duration::from_millis(250)),
+                cancel_flag: None,
+                on_output: None,
+            },
+        )
+        .expect("timeout run");
+        assert!(out.timed_out);
+        assert!(!out.cancelled);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 2. 收到取消信号后真正中断
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_setter = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag_setter.store(true, Ordering::SeqCst);
+        });
+        let mut cancel_cmd = Command::new("sleep");
+        cancel_cmd.arg("10");
+        let t1 = Instant::now();
+        let out = spawn_and_wait_cancellable(
+            &mut cancel_cmd,
+            &CommandRunOptions {
+                timeout: Some(Duration::from_secs(10)),
+                cancel_flag: Some(flag),
+                on_output: None,
+            },
+        )
+        .expect("cancel run");
+        assert!(out.cancelled);
+        assert!(!out.timed_out);
+        assert!(t1.elapsed() < Duration::from_secs(2));
+
+        // 3. 实时流式输出回调
+        let streamed = Arc::new(Mutex::new(String::new()));
+        let streamed_cb = Arc::clone(&streamed);
+        let mut echo_cmd = Command::new("sh");
+        echo_cmd.args(["-c", "echo first; echo second >&2"]);
+        let out = spawn_and_wait_cancellable(
+            &mut echo_cmd,
+            &CommandRunOptions {
+                timeout: Some(Duration::from_secs(5)),
+                cancel_flag: None,
+                on_output: Some(Arc::new(move |_stream, chunk| {
+                    streamed_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_str(chunk);
+                })),
+            },
+        )
+        .expect("echo run");
+        assert_eq!(out.exit_code, 0);
+        let collected = streamed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(collected.contains("first") && collected.contains("second"));
     }
 }

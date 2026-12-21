@@ -186,7 +186,7 @@ impl Default for AgentConfig {
             role_fallbacks: BTreeMap::new(),
             extra_instruction_files: vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()],
             max_grants_per_task: 5,
-            task_max_steps: 16,
+            task_max_steps: 24,
             task_token_budget: 500_000,
             ignore_same_model_review_warning: false,
             checkpoint_interval: 1000,
@@ -302,7 +302,7 @@ impl HarnixConfig {
                         },
                         "extra_instruction_files": { "type": "array", "items": { "type": "string" } },
                         "max_grants_per_task": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
-                        "task_max_steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 16 },
+                        "task_max_steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 24 },
                         "task_token_budget": { "type": "integer", "minimum": 1000, "maximum": 10000000, "default": 500000 },
                         "ignore_same_model_review_warning": { "type": "boolean", "default": false },
                         "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 }

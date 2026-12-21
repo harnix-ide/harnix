@@ -26,12 +26,14 @@ cargo build -p harnix-desktop -p harnixd
 | 操作 | 结果 |
 | --- | --- |
 | 桌面端打开有类型错误的临时 Rust 项目 | 真正的语言服务报告 `src/main.rs` 第 2 行错误。刷新、生成草稿、拦住未保存和冲突文件均通过。另用模拟诊断检查 390 和 1280 像素窗口、已有草稿和工作区外路径。 |
-| 在 `harnix-core` 独立副本里把 `column` 的初始值改成字符串 | 通过本机模拟模型接口回放工具选择。服务端实际读取诊断、查询 `LineMap::line_range` 定义、引用和文档。沙箱中的 Cargo 复现 `E0308`，退出码 101。执行模式创建快照并精确替换后，源码与原版一致，诊断不再报错，5 项单元测试通过，退出码 0。 |
+| 在 `harnix-core` 独立副本里把 `column` 的初始值改成字符串 | 通过本机模拟模型接口回放工具选择。服务端实际读取诊断、查询 `LineMap::line_range` 定义、引用、悬停文档和 `lsp_symbols(path)` 单文件符号大纲（共 9 个工具调用）。沙箱中的 Cargo 复现 `E0308`，退出码 101。执行模式创建快照并精确替换后，源码与原版一致，诊断不再报错，5 项单元测试通过，退出码 0。 |
 | 桌面默认包代理开启时离线复测 | 使用完整的工作区清单、锁文件和 `harnix-core` 源码，其他成员只放空的库入口。Agent 在系统沙箱里跑通 6 项测试，含需要 proptest 的属性测试。另外在完整源码副本中用 macOS 沙箱禁止联网和写宿主缓存，独立复测也通过。 |
 | 检查待审补丁 | 核对模拟模型接口收到的实际请求，后续消息保留补丁编号，未包含审批令牌。读到旧会话中能识别的完整补丁时会过滤工具返回值。历史文件没有批量改写，已发出的请求无法撤回。 |
 | 在一条命令运行时点停止 | 测试用可暂停的沙箱替身控制时序。停止后同一批的下一次编辑未执行，文件保持原样，没有创建快照。重新打开会话仍能查看工具结果。 |
 
-修复联调用的独立副本没有引入外部测试依赖，因此只有 5 项单元测试。另一次离线复测使用原工作区依赖，才包含第 6 项。以上没有调用云端模型，也没有验证远端 Go 项目中的 Agent 修复或语言服务的原生快速修复。
+| 第一批自主能力增强（2026-12-21） | 已验证沙箱命令超时终止、取消信号 `kill` 中断、实时输出回调与 24 KiB 头尾截断；`task_plan` 计划持久化与 `plan_updated`；重复失败第 2 次提示、第 3 次 `loop_guard_triggered` 熔断；`ContextTooLong` 紧急压缩自动重试；`fs_find`、`fs_search` 的 `files_only`/`context_lines`、`fs_edit` 批量原子 `edits` 与候选行提示、LCS 多 hunk diff；遗留 `running` 会话修正为 `interrupted`；桌面端 390px/1280px 渲染计划卡片、实时输出、实时 Token 与回退模型。细节见 [Agent 能力差距清单与路线图](agent-capability-roadmap.md)。 |
+
+修复联调用的独立副本没有引入外部测试依赖，因此只有 5 项单元测试。另一次离线复测使用原工作区依赖，才包含第 6 项。2026-12-21 只读检查本机环境：Harnix 配了 DeepSeek 但无凭据文件或环境变量，本地无推理服务运行，Codex CLI（0.178.0）未获显式外发授权未发起请求。因此以上均明确属于模拟接口/工具回放或单元测试，尚未完成真实模型验收，也未验证远端 Go 项目中的 Agent 修复或语言服务的原生快速修复。
 
 ## 复测
 
@@ -41,7 +43,10 @@ cargo test -p harnixd --test m4b2b_tools_context -- --nocapture
 cargo test -p harnix-agent --lib agent_runs_harnix_core_offline -- --nocapture
 cargo test -p harnixd --test m4b1_daily_driver -- --nocapture
 python3 -B -m unittest discover -s experiments/agent-self-development -v
+python3 experiments/agent-self-development/eval_harnix.py --runner check-env
 ```
+
+`eval_harnix.py` 明确区分 `real_model`、`mock_http`、`script_replay` 三种模式，默认拒绝向非本机端点外发对照题代码（须显式传 `--allow-external`）。
 
 缺少 rust-analyzer 或系统沙箱时，相关测试会打印跳过原因。验收时要同时检查测试输出。整仓结果见 [v0.4.0 记录](desktop-v0.4.0.md#整仓验证)。
 

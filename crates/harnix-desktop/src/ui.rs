@@ -260,6 +260,15 @@ impl SettingsSection {
     }
 }
 
+/// Agent 任务计划单步（与服务端 `PlanStep` 对齐）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPlanStep {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub note: String,
+}
+
 /// Agent 时间线内可折叠工具调用摘要卡。
 #[derive(Debug, Clone)]
 pub struct AgentToolCard {
@@ -443,6 +452,14 @@ pub struct DesktopState {
     pub agent_pending_tool_cards: Vec<AgentToolCard>,
     pub agent_streaming_text: String,
     pub agent_streaming_reasoning: String,
+    pub agent_plan: Vec<AgentPlanStep>,
+    pub agent_active_tool_label: String,
+    pub agent_active_tool_output: String,
+    pub agent_actual_provider: String,
+    pub agent_actual_model: String,
+    pub agent_actual_source_layer: String,
+    pub agent_turn_input_tokens: u64,
+    pub agent_turn_output_tokens: u64,
     pub agent_status: Option<AgentStatusResp>,
     pub agent_audit_report: Option<AgentAuditVerifyResp>,
     pub agent_provenance: Vec<AgentProvenanceSummary>,
@@ -631,7 +648,7 @@ impl DesktopState {
             agent_role_binding_inputs: HashMap::new(),
             agent_role_fallback_inputs: HashMap::new(),
             agent_role_empty_input: TextEdit::new(""),
-            agent_task_max_steps_input: TextEdit::new("16"),
+            agent_task_max_steps_input: TextEdit::new("24"),
             agent_task_token_budget_input: TextEdit::new("500000"),
             agent_ignore_same_model_warning: false,
             agent_sessions: Vec::new(),
@@ -651,6 +668,14 @@ impl DesktopState {
             agent_pending_tool_cards: Vec::new(),
             agent_streaming_text: String::new(),
             agent_streaming_reasoning: String::new(),
+            agent_plan: Vec::new(),
+            agent_active_tool_label: String::new(),
+            agent_active_tool_output: String::new(),
+            agent_actual_provider: String::new(),
+            agent_actual_model: String::new(),
+            agent_actual_source_layer: String::new(),
+            agent_turn_input_tokens: 0,
+            agent_turn_output_tokens: 0,
             agent_status: None,
             agent_audit_report: None,
             agent_provenance: Vec::new(),
@@ -1634,6 +1659,14 @@ impl DesktopState {
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
         self.agent_pending_tool_cards.clear();
+        self.agent_plan.clear();
+        self.agent_active_tool_label.clear();
+        self.agent_active_tool_output.clear();
+        self.agent_actual_provider.clear();
+        self.agent_actual_model.clear();
+        self.agent_actual_source_layer.clear();
+        self.agent_turn_input_tokens = 0;
+        self.agent_turn_output_tokens = 0;
         self.agent_last_warnings.clear();
         self.agent_prompt_input = TextEdit::new("");
         self.agent_running = false;
@@ -2148,9 +2181,30 @@ impl DesktopState {
         }
         flush_tools(&mut pending_cards, &mut rebuilt);
         self.agent_timeline = rebuilt;
+        self.agent_plan = val["task_plan"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                Some(AgentPlanStep {
+                    id: item["id"].as_str().unwrap_or_default().to_string(),
+                    title: item["title"].as_str()?.to_string(),
+                    status: item["status"].as_str().unwrap_or("pending").to_string(),
+                    note: item["note"].as_str().unwrap_or_default().to_string(),
+                })
+            })
+            .collect();
+        self.agent_actual_provider = val["provider"].as_str().unwrap_or_default().to_string();
+        self.agent_actual_model = val["model"].as_str().unwrap_or_default().to_string();
+        self.agent_active_tool_label.clear();
+        self.agent_active_tool_output.clear();
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
         self.agent_pending_tool_cards.clear();
+        if val["status"].as_str() == Some("interrupted") && !self.agent_running {
+            let reason = val["error"].as_str().unwrap_or_default();
+            self.turn.finish("interrupted", reason);
+        }
     }
 
     fn try_handle_slash_command(&mut self, raw: &str) -> bool {
@@ -2342,6 +2396,12 @@ impl DesktopState {
     }
 
     fn active_role_display_model(&self) -> String {
+        if !self.agent_actual_model.is_empty() {
+            if !self.agent_actual_provider.is_empty() {
+                return format!("{}/{}", self.agent_actual_provider, self.agent_actual_model);
+            }
+            return self.agent_actual_model.clone();
+        }
         if self.agent_provider == self.agent_global_default_provider
             && self.agent_model == self.agent_global_default_model
             && let Some(r) = self.agent_roles.iter().find(|r| r.name == self.agent_role)
@@ -2658,6 +2718,74 @@ impl DesktopState {
                     self.turn.tool_started();
                 }
                 match ev.kind.as_str() {
+                    "task_started" => {
+                        self.agent_active_tool_label.clear();
+                        self.agent_active_tool_output.clear();
+                        self.agent_turn_input_tokens = 0;
+                        self.agent_turn_output_tokens = 0;
+                        if let Ok(detail) =
+                            serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                        {
+                            let binding = &detail["binding"];
+                            if let Some(pv) = binding["provider"].as_str()
+                                && !pv.is_empty()
+                            {
+                                self.agent_actual_provider = pv.to_string();
+                            }
+                            if let Some(md) = binding["model"].as_str()
+                                && !md.is_empty()
+                            {
+                                self.agent_actual_model = md.to_string();
+                            }
+                            if let Some(layer) = binding["source_layer"].as_str() {
+                                self.agent_actual_source_layer = layer.to_string();
+                            }
+                        }
+                    }
+                    "usage" => {
+                        if let Ok(detail) =
+                            serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                        {
+                            let in_tok = detail["input_tokens"].as_u64().unwrap_or(0);
+                            let out_tok = detail["output_tokens"].as_u64().unwrap_or(0);
+                            self.agent_turn_input_tokens =
+                                self.agent_turn_input_tokens.saturating_add(in_tok);
+                            self.agent_turn_output_tokens =
+                                self.agent_turn_output_tokens.saturating_add(out_tok);
+                            self.context_tokens = self
+                                .context_tokens
+                                .saturating_add(in_tok)
+                                .saturating_add(out_tok);
+                        }
+                    }
+                    "plan_updated" => {
+                        if let Ok(detail) =
+                            serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            && let Some(arr) = detail["steps"].as_array()
+                        {
+                            self.agent_plan = arr
+                                .iter()
+                                .filter_map(|item| {
+                                    Some(AgentPlanStep {
+                                        id: item["id"].as_str().unwrap_or_default().to_string(),
+                                        title: item["title"].as_str()?.to_string(),
+                                        status: item["status"]
+                                            .as_str()
+                                            .unwrap_or("pending")
+                                            .to_string(),
+                                        note: item["note"].as_str().unwrap_or_default().to_string(),
+                                    })
+                                })
+                                .collect();
+                        }
+                        self.status_notice = ev.delta;
+                    }
+                    "loop_guard_triggered" => {
+                        if !self.agent_last_warnings.contains(&ev.delta) {
+                            self.agent_last_warnings.push(ev.delta.clone());
+                        }
+                        self.status_notice = ev.delta;
+                    }
                     "text_delta" => self.agent_streaming_text.push_str(&ev.delta),
                     "reasoning_delta" => self.agent_streaming_reasoning.push_str(&ev.delta),
                     "patch_proposed" | "grant_requested" => {
@@ -2670,9 +2798,23 @@ impl DesktopState {
                         self.trigger_agent_refresh();
                     }
                     "tool_call" => {
+                        self.agent_active_tool_label = ev.delta.clone();
+                        self.agent_active_tool_output.clear();
                         self.status_notice = ev.delta;
                     }
+                    "tool_output_delta" => {
+                        self.agent_active_tool_output.push_str(&ev.delta);
+                        const MAX_LIVE_OUTPUT: usize = 4096;
+                        if self.agent_active_tool_output.len() > MAX_LIVE_OUTPUT {
+                            let drop_to = self.agent_active_tool_output.ceil_char_boundary(
+                                self.agent_active_tool_output.len() - MAX_LIVE_OUTPUT,
+                            );
+                            self.agent_active_tool_output.drain(0..drop_to);
+                        }
+                    }
                     "tool_result" => {
+                        self.agent_active_tool_label.clear();
+                        self.agent_active_tool_output.clear();
                         let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
                             .unwrap_or_default();
                         let record = detail.get("record").unwrap_or(&detail);
@@ -2721,6 +2863,16 @@ impl DesktopState {
                         self.status_notice = ev.delta;
                     }
                     "model_fallback" | "role_warning" | "budget_warning" => {
+                        if ev.kind == "model_fallback"
+                            && let Ok(detail) =
+                                serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            && let Some(to) = detail["to"].as_str()
+                            && let Some((pv, md)) = to.split_once('/')
+                        {
+                            self.agent_actual_provider = pv.to_string();
+                            self.agent_actual_model = md.to_string();
+                            self.agent_actual_source_layer = "fallback".to_string();
+                        }
                         let meta_tag = match ev.kind.as_str() {
                             "model_fallback" => "备用模型自动回退 (FR-F25)",
                             "budget_warning" => "预算阈值提示 (FR-F24)",
@@ -2746,6 +2898,23 @@ impl DesktopState {
                             self.turn.finish(&ev.kind, &ev.delta);
                         }
                         self.agent_running = false;
+                        self.agent_active_tool_label.clear();
+                        self.agent_active_tool_output.clear();
+                        if ev.kind == "task_completed"
+                            && let Ok(detail) =
+                                serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                        {
+                            if let Some(pv) = detail["provider"].as_str()
+                                && !pv.is_empty()
+                            {
+                                self.agent_actual_provider = pv.to_string();
+                            }
+                            if let Some(md) = detail["model"].as_str()
+                                && !md.is_empty()
+                            {
+                                self.agent_actual_model = md.to_string();
+                            }
+                        }
                         if was_running
                             || !self.agent_streaming_text.is_empty()
                             || !self.agent_streaming_reasoning.is_empty()
@@ -2763,14 +2932,21 @@ impl DesktopState {
                             } else {
                                 ev.delta
                             };
+                            let pv = if self.agent_actual_provider.is_empty() {
+                                self.agent_provider.as_str()
+                            } else {
+                                self.agent_actual_provider.as_str()
+                            };
+                            let md = if self.agent_actual_model.is_empty() {
+                                self.agent_model.as_str()
+                            } else {
+                                self.agent_actual_model.as_str()
+                            };
                             self.agent_timeline.push(AgentTimelineEntry {
                                 role_tag: self.agent_role.clone(),
                                 body,
                                 reasoning,
-                                meta: format!(
-                                    "{} · {}/{}",
-                                    self.agent_exec_mode, self.agent_provider, self.agent_model
-                                ),
+                                meta: format!("{} · {pv}/{md}", self.agent_exec_mode),
                                 tool_cards,
                                 message_index: None,
                                 checkpoint_snapshot_id: None,
@@ -5218,13 +5394,95 @@ fn build_center_agent(
     if let Some(notice) = interruption {
         timeline = timeline.child(notice);
     }
+    if !s.agent_plan.is_empty() {
+        let done = s
+            .agent_plan
+            .iter()
+            .filter(|step| step.status == "completed")
+            .count();
+        let total = s.agent_plan.len();
+        let mut plan_card = col()
+            .key("agent-plan-card")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(5.0)
+            .radius(p.tokens.layout.radius_sm)
+            .fill(p.panel)
+            .border(1.0, p.border_subtle)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text(format!(
+                            "{} ({done}/{total})",
+                            s.tr("任务计划", "Task plan")
+                        ))
+                        .font(style_xs)
+                        .color(p.fg_primary),
+                    )
+                    .child(el().grow(1.))
+                    .child(
+                        el().w(74.).h(4.).radius(2.).fill(p.elevated).child(
+                            el().h(4.)
+                                .w(if total > 0 {
+                                    74. * (done as f32 / total as f32)
+                                } else {
+                                    0.
+                                })
+                                .radius(2.)
+                                .fill(if done == total { p.safe } else { p.accent }),
+                        ),
+                    ),
+            );
+        for (idx, step) in s.agent_plan.iter().enumerate() {
+            let (mark, col_ref) = match step.status.as_str() {
+                "completed" => ("✓", p.safe),
+                "in_progress" => ("●", p.accent),
+                "failed" => ("!", p.danger),
+                _ => ("○", p.fg_muted),
+            };
+            let label = if step.note.is_empty() {
+                step.title.clone()
+            } else {
+                format!("{} · {}", step.title, step.note)
+            };
+            plan_card = plan_card.child(
+                row()
+                    .key(format!("agent-plan-step-{idx}"))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text(mark).font(style_xs).color(col_ref))
+                    .child(
+                        text(label)
+                            .font(style_xs)
+                            .color(if step.status == "in_progress" {
+                                p.fg_primary
+                            } else {
+                                p.fg_secondary
+                            })
+                            .wrap_anywhere(),
+                    ),
+            );
+        }
+        timeline = timeline.child(plan_card);
+    }
     if s.agent_running
         || !s.agent_streaming_text.is_empty()
         || !s.agent_streaming_reasoning.is_empty()
         || !s.agent_pending_tool_cards.is_empty()
     {
         let status_label = if s.agent_running {
-            if s.agent_pending_tool_cards.is_empty() {
+            if !s.agent_active_tool_label.is_empty() {
+                format!(
+                    "{} · {}",
+                    s.tr("正在执行", "Running"),
+                    s.agent_active_tool_label
+                )
+            } else if s.agent_pending_tool_cards.is_empty() {
                 "正在执行中…".to_string()
             } else {
                 format!(
@@ -5239,7 +5497,33 @@ fn build_center_agent(
             .key("agent-streaming-card")
             .w_full()
             .gap(8.0)
-            .child(text(status_label).font(style_xs).color(p.accent));
+            .child(text(status_label).font(style_xs).color(p.accent).truncate());
+
+        if s.agent_running && !s.agent_active_tool_output.is_empty() {
+            streaming_card = streaming_card.child(
+                col()
+                    .key("agent-live-tool-output")
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(3.0)
+                    .max_h(160.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.panel)
+                    .border(1.0, p.border_subtle)
+                    .child(
+                        text(s.tr("命令实时输出", "Live output"))
+                            .font(style_xs)
+                            .color(p.fg_muted),
+                    )
+                    .child(
+                        text(s.agent_active_tool_output.clone())
+                            .font(ui_text(11.5, 400., 17.).mono())
+                            .color(p.fg_secondary)
+                            .wrap_anywhere(),
+                    ),
+            );
+        }
 
         if !s.agent_streaming_reasoning.is_empty() {
             streaming_card = streaming_card.child(

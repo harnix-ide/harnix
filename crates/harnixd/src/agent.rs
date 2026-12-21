@@ -299,6 +299,22 @@ impl AgentLspBridge for DaemonLspBridge {
             }
         })
     }
+
+    fn query_document_symbols<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        rel_path: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let lang = infer_language_from_path(rel_path).ok_or("文件类型没有配置语言服务")?;
+            let ws_str = workspace_root.display().to_string();
+            let text = self
+                .disk
+                .inspect_document_symbols(&ws_str, rel_path, lang)
+                .await?;
+            Ok(bounded_report(text))
+        })
+    }
 }
 
 /// 按工作区路径隔离管理的 Agent 运行时表。

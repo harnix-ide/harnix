@@ -461,6 +461,14 @@ impl LspManager {
     ) -> Result<Value, String> {
         let pos = json!({ "line": req.line, "character": req.col_utf16 });
         match req.kind.as_str() {
+            "document_symbol" => {
+                instance
+                    .request(
+                        "textDocument/documentSymbol",
+                        json!({ "textDocument": { "uri": uri } }),
+                    )
+                    .await
+            }
             "formatting" => {
                 let config = load_resolved_config(None, &instance.workspace_root);
                 instance
