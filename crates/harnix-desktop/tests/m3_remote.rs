@@ -438,3 +438,356 @@ async fn ssh_single_tunnel_multiplex_reconnect_and_sftp_e2e() {
     .expect("sftp batch");
     assert_eq!(sftp_batch, vec!["src/kept.rs".to_string()]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_remote_agent_repair_reconnect_and_resume_e2e() {
+    use harnix_protocol::{AgentSessionGetReq, AgentSessionTurnReq};
+    use serde_json::json;
+
+    let Some(sshd) = LocalSshdFixture::start() else {
+        eprintln!(
+            "SKIP ssh_remote_agent_repair_reconnect_and_resume_e2e: local sshd/harnixd unavailable"
+        );
+        return;
+    };
+
+    let rt_dir = sshd.dir.join("agent_rt");
+    let ws_dir = sshd.dir.join("agent_ws");
+    fs::create_dir_all(ws_dir.join("src")).expect("ws src");
+    fs::create_dir_all(&rt_dir).expect("rt");
+    fs::write(
+        ws_dir.join("Cargo.toml"),
+        "[package]\nname = \"ssh_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(
+        ws_dir.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(2, 3), 5); }\n}\n",
+    )
+    .expect("lib.rs");
+
+    let sse = |body: serde_json::Value| format!("data: {body}\n\ndata: [DONE]\n\n");
+    let tool = |cid: &str, name: &str, args: serde_json::Value| {
+        sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]
+        }))
+    };
+    let replies = vec![
+        tool("r1", "fs_read", json!({"path":"src/lib.rs"})),
+        sse(json!({"choices":[{"delta":{"content":"first turn done"},"finish_reason":"stop"}]})),
+        tool(
+            "e1",
+            "fs_edit",
+            json!({"path":"src/lib.rs","old_text":"a - b","new_text":"a + b","summary":"fix add"}),
+        ),
+        tool(
+            "t1",
+            "proc_exec",
+            json!({"program":"cargo","args":["test","--offline","--lib"]}),
+        ),
+        sse(
+            json!({"choices":[{"delta":{"content":"repaired after reconnect"},"finish_reason":"stop"}]}),
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = listener.local_addr().expect("mock addr");
+    tokio::spawn(async move {
+        for body in replies {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let target = RemoteTarget {
+        host: sshd.host_alias.clone(),
+        remote_workspace: ws_dir.to_string_lossy().into_owned(),
+        ssh_config: Some(sshd.ssh_config.clone()),
+        remote_runtime_dir: Some(rt_dir.to_string_lossy().into_owned()),
+        remote_server_bin: Some(sshd.remote_harnixd.to_string_lossy().into_owned()),
+        extra_ssh_args: Vec::new(),
+        connect_timeout_secs: 10,
+    };
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+    let mock_url = format!("http://{mock_addr}/v1");
+
+    // Turn 1 经首条 SSH 隧道只读探索
+    let (mux1, mut ctrl1, mut tunnel1, boot1, _hello1, _) =
+        connect_remote_harnixd(&target, handle_reverse_port_forward_stream)
+            .await
+            .expect("ssh connect 1");
+    let _daemon_guard = PidKillGuard(boot1.pid);
+    let mut id1 = 0u64;
+    let t1 = match rpc(
+        &mut ctrl1,
+        &mut id1,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            session_id: String::new(),
+            prompt: "read src/lib.rs".into(),
+            mode: "execute".into(),
+            role: "implementer".into(),
+            active_file: String::new(),
+            provider_override: "custom".into(),
+            model_override: "mock".into(),
+            base_url_override: mock_url.clone(),
+            api_key_override: String::new(),
+            egress_mode_override: "local_only".into(),
+            dirty_files: Vec::new(),
+            max_steps: 4,
+            enable_package_proxy: false,
+            proxy_offline_only: true,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentSessionTurnResp(r) => r,
+        other => panic!("unexpected turn1 resp: {other:?}"),
+    };
+    assert!(t1.ok, "{}", t1.message);
+    let session_id = t1.session_id.clone();
+
+    let wait_done = async |ctrl: &mut harnix_protocol::MuxStream, id: &mut u64, sid: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let get = match rpc(
+                ctrl,
+                id,
+                control_envelope::Payload::AgentSessionGetReq(AgentSessionGetReq {
+                    workspace_root: ws_str.clone(),
+                    session_id: sid.to_string(),
+                }),
+            )
+            .await
+            {
+                control_envelope::Payload::AgentSessionGetResp(r) => r,
+                other => panic!("unexpected get resp: {other:?}"),
+            };
+            if get.ok {
+                let v: serde_json::Value = serde_json::from_str(&get.session_json).unwrap();
+                if v["status"] != "running" {
+                    return v;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for remote agent session"
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    };
+
+    let s1 = wait_done(&mut ctrl1, &mut id1, &session_id).await;
+    assert_eq!(s1["status"], "completed", "{s1}");
+
+    // 主动断开 SSH 隧道再重连，验证复用远端 harnixd 与同一会话续跑
+    drop(ctrl1);
+    drop(mux1);
+    tunnel1.close();
+
+    let (mux2, mut ctrl2, mut tunnel2, boot2, _hello2, reconnect_ms) =
+        connect_remote_harnixd(&target, handle_reverse_port_forward_stream)
+            .await
+            .expect("ssh reconnect");
+    println!(
+        "SSH_AGENT_RECONNECT_MS={reconnect_ms:.2} reused={}",
+        boot2.reused
+    );
+    assert!(boot2.reused);
+    assert_eq!(boot2.pid, boot1.pid);
+
+    let mut id2 = 0u64;
+    let t2 = match rpc(
+        &mut ctrl2,
+        &mut id2,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            session_id: session_id.clone(),
+            prompt: "fix add and run cargo test --offline".into(),
+            mode: "execute".into(),
+            role: "implementer".into(),
+            active_file: String::new(),
+            provider_override: "custom".into(),
+            model_override: "mock".into(),
+            base_url_override: mock_url,
+            api_key_override: String::new(),
+            egress_mode_override: "local_only".into(),
+            dirty_files: Vec::new(),
+            max_steps: 6,
+            enable_package_proxy: false,
+            proxy_offline_only: true,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentSessionTurnResp(r) => r,
+        other => panic!("unexpected turn2 resp: {other:?}"),
+    };
+    assert!(t2.ok, "{}", t2.message);
+    let s2 = wait_done(&mut ctrl2, &mut id2, &session_id).await;
+    assert_eq!(s2["status"], "completed", "{s2}");
+    let repaired = fs::read_to_string(ws_dir.join("src/lib.rs")).expect("read repaired");
+    assert!(repaired.contains("a + b"), "not repaired: {repaired}");
+    let last_proc = s2["tool_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|r| r["tool_name"] == "proc_exec")
+        .expect("proc_exec record");
+    assert_eq!(last_proc["exit_code"], 0, "{last_proc}");
+
+    drop(ctrl2);
+    drop(mux2);
+    tunnel2.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_remote_agent_real_deepseek_feature_e2e() {
+    if std::env::var("HARNIX_RUN_REAL_SSH_AGENT").as_deref() != Ok("1") {
+        println!("跳过真实 DeepSeek SSH 远端压测（需显式设置 HARNIX_RUN_REAL_SSH_AGENT=1）");
+        return;
+    }
+    use harnix_protocol::{AgentSessionGetReq, AgentSessionTurnReq};
+
+    let Some(sshd) = LocalSshdFixture::start() else {
+        panic!("local sshd/harnixd unavailable");
+    };
+    let cred_path = harnix_protocol::default_runtime_dir()
+        .expect("default runtime dir")
+        .parent()
+        .expect("user dir")
+        .join("credentials.json");
+    let creds: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cred_path).expect("read credentials.json"))
+            .expect("parse credentials.json");
+    let api_key = creds["deepseek"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .expect("deepseek credential missing")
+        .to_string();
+
+    let rt_dir = sshd.dir.join("real_agent_rt");
+    let ws_dir = sshd.dir.join("real_agent_ws");
+    fs::create_dir_all(ws_dir.join("src")).expect("ws src");
+    fs::create_dir_all(&rt_dir).expect("rt");
+    fs::write(
+        ws_dir.join("Cargo.toml"),
+        "[package]\nname = \"ssh_utf16\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(
+        ws_dir.join("src/lib.rs"),
+        "pub fn utf16_len_prefix(text: &str, max_chars: usize) -> usize {\n    text.chars().take(max_chars).count()\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn emoji_counts_two_utf16_units() {\n        assert_eq!(super::utf16_len_prefix(\"a😀b\", 2), 3);\n        assert_eq!(super::utf16_len_prefix(\"一二\", 2), 2);\n    }\n}\n",
+    )
+    .expect("lib.rs");
+
+    let target = RemoteTarget {
+        host: sshd.host_alias.clone(),
+        remote_workspace: ws_dir.to_string_lossy().into_owned(),
+        ssh_config: Some(sshd.ssh_config.clone()),
+        remote_runtime_dir: Some(rt_dir.to_string_lossy().into_owned()),
+        remote_server_bin: Some(sshd.remote_harnixd.to_string_lossy().into_owned()),
+        extra_ssh_args: Vec::new(),
+        connect_timeout_secs: 10,
+    };
+    let (mux, mut ctrl, mut tunnel, boot, _hello, connect_ms) =
+        connect_remote_harnixd(&target, handle_reverse_port_forward_stream)
+            .await
+            .expect("ssh connect");
+    let _daemon_guard = PidKillGuard(boot.pid);
+    let mut id = 0u64;
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+    let t0 = Instant::now();
+    let turn = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            session_id: String::new(),
+            prompt: "远端测试失败了：utf16_len_prefix 对包含非 BMP 表情的字符串返回的 UTF-16 码元长度不正确。请定位、修复 src/lib.rs 并运行 cargo test --offline 验证。".into(),
+            mode: "execute".into(),
+            role: "implementer".into(),
+            active_file: String::new(),
+            provider_override: "deepseek".into(),
+            model_override: "deepseek-reasoner".into(),
+            base_url_override: "https://api.deepseek.com".into(),
+            api_key_override: api_key,
+            egress_mode_override: "cloud_direct".into(),
+            dirty_files: Vec::new(),
+            max_steps: 12,
+            enable_package_proxy: false,
+            proxy_offline_only: true,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentSessionTurnResp(r) => r,
+        other => panic!("unexpected turn resp: {other:?}"),
+    };
+    assert!(turn.ok, "{}", turn.message);
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let sess = loop {
+        let get = match rpc(
+            &mut ctrl,
+            &mut id,
+            control_envelope::Payload::AgentSessionGetReq(AgentSessionGetReq {
+                workspace_root: ws_str.clone(),
+                session_id: turn.session_id.clone(),
+            }),
+        )
+        .await
+        {
+            control_envelope::Payload::AgentSessionGetResp(r) => r,
+            other => panic!("unexpected get resp: {other:?}"),
+        };
+        if get.ok {
+            let v: serde_json::Value = serde_json::from_str(&get.session_json).unwrap();
+            if v["status"] != "running" {
+                break v;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for real deepseek over ssh"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(sess["status"], "completed", "{sess}");
+    let tool_records = sess["tool_records"].as_array().cloned().unwrap_or_default();
+    let tool_errors = tool_records
+        .iter()
+        .filter(|r| r["is_error"].as_bool() == Some(true))
+        .count();
+    let in_tok = sess["total_input_tokens"].as_u64().unwrap_or(0);
+    let out_tok = sess["total_output_tokens"].as_u64().unwrap_or(0);
+    println!(
+        "REAL_SSH_AGENT_RESULT connect_ms={connect_ms:.2} elapsed_ms={elapsed_ms} tools={} tool_errors={} tokens={in_tok}/{out_tok}",
+        tool_records.len(),
+        tool_errors
+    );
+    let repaired = fs::read_to_string(ws_dir.join("src/lib.rs")).expect("read remote lib.rs");
+    assert!(
+        repaired.contains("len_utf16"),
+        "expected len_utf16 fix in remote file: {repaired}"
+    );
+    let status = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&ws_dir)
+        .status()
+        .expect("run cargo test");
+    assert!(status.success(), "remote cargo test failed");
+
+    drop(ctrl);
+    drop(mux);
+    tunnel.close();
+}

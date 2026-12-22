@@ -390,6 +390,8 @@ pub struct TaskProvenance {
     pub verification_status: String,
     #[serde(default)]
     pub last_verification_command: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// 流式推送到前端的 Agent 事件。
@@ -1556,6 +1558,7 @@ impl AgentRuntime {
                 modified_files: Vec::new(),
                 verification_status: "none".to_string(),
                 last_verification_command: None,
+                session_id: Some(session_id.clone()),
             };
 
             let res = rt
@@ -1664,6 +1667,7 @@ impl AgentRuntime {
             modified_files: Vec::new(),
             verification_status: "none".to_string(),
             last_verification_command: None,
+            session_id: None,
         };
         let max_steps = req
             .max_steps
@@ -8192,6 +8196,7 @@ mod tests {
                 modified_files: Vec::new(),
                 verification_status: "none".to_string(),
                 last_verification_command: None,
+                session_id: None,
             };
 
             // Execute 模式正常精确编辑：应创建快照并直接落盘。
@@ -8397,6 +8402,7 @@ mod tests {
                 modified_files: Vec::new(),
                 verification_status: "none".to_string(),
                 last_verification_command: None,
+                session_id: None,
             };
             let adv_del = runtime
                 .tool_fs_delete(
@@ -8715,6 +8721,7 @@ mod tests {
                 modified_files: Vec::new(),
                 verification_status: "none".to_string(),
                 last_verification_command: None,
+                session_id: None,
             };
             let plan_res = runtime
                 .execute_agent_tool(
@@ -9114,6 +9121,7 @@ mod tests {
             modified_files: vec![],
             verification_status: "none".into(),
             last_verification_command: None,
+            session_id: None,
         };
 
         // 1. Advisor 模式连续编辑同一文件两处远离的行：应合并为 1 个待审补丁且有 2 个 hunk

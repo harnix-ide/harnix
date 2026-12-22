@@ -734,6 +734,7 @@ pub fn entry(b: &Bot) -> &'static str {
         out_path: Some(out_json.clone()),
         require_verification: false,
         use_saved_credentials: false,
+        session_id: None,
     })
     .await
     .expect("headless run");
@@ -755,6 +756,7 @@ pub fn entry(b: &Bot) -> &'static str {
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        session_id: None,
     })
     .await
     .expect("returns provenance with error");
@@ -823,6 +825,7 @@ pub fn entry(b: &Bot) -> &'static str {
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        session_id: None,
     })
     .await
     .expect("lsp call hierarchy");
@@ -1036,6 +1039,7 @@ while True:
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        session_id: None,
     })
     .await
     .expect("go agent repair");
@@ -1304,6 +1308,7 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
         out_path: None,
         require_verification: true,
         use_saved_credentials: false,
+        session_id: None,
     })
     .await
     .expect("headless verify");
@@ -1500,6 +1505,7 @@ async fn go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair() {
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        session_id: None,
     })
     .await
     .expect("real gopls agent repair");

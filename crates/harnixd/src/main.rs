@@ -10,7 +10,7 @@ use harnixd::{DaemonConfig, ensure_daemon_running, run_daemon, run_health_check}
 
 fn print_usage(bin: &str) {
     eprintln!(
-        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode execute|advisor] [--max-steps <n>] [--out <file>] [--require-verification] [--runtime-dir <dir>]"
+        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--session-id <id>] [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode execute|advisor] [--max-steps <n>] [--out <file>] [--require-verification] [--runtime-dir <dir>]"
     );
 }
 
@@ -36,6 +36,7 @@ async fn main() {
     let mut out_path: Option<PathBuf> = None;
     let mut require_verification = false;
     let mut use_saved_credentials = false;
+    let mut session_id: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -119,6 +120,10 @@ async fn main() {
                 use_saved_credentials = true;
                 i += 1;
             }
+            "--session-id" => {
+                session_id = Some(take_val("--session-id", i));
+                i += 2;
+            }
             "-h" | "--help" => {
                 print_usage(bin);
                 return;
@@ -166,12 +171,14 @@ async fn main() {
             out_path,
             require_verification,
             use_saved_credentials,
+            session_id,
         })
         .await
         {
             Ok(prov) => {
                 println!(
-                    "status={} steps={} tools={} tokens={}/{}",
+                    "session={} status={} steps={} tools={} tokens={}/{}",
+                    prov.session_id.as_deref().unwrap_or(""),
                     prov.status,
                     prov.messages
                         .iter()

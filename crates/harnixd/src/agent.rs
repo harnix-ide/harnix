@@ -1615,6 +1615,7 @@ pub struct HeadlessAgentRunOptions {
     pub out_path: Option<PathBuf>,
     pub require_verification: bool,
     pub use_saved_credentials: bool,
+    pub session_id: Option<String>,
 }
 
 /// 在无头进程中拉起真实 `LspManager` 与 `AgentManager` 执行一次完整任务并输出 `TaskProvenance`。
@@ -1652,7 +1653,7 @@ pub async fn run_headless_agent_task(
     let (session_id, task_id) = rt
         .start_session_turn(harnix_agent::SessionTurnRequest {
             workspace_root: opts.workspace_root.clone(),
-            session_id: None,
+            session_id: opts.session_id.filter(|s| !s.trim().is_empty()),
             prompt: opts.prompt,
             mode: opts.mode,
             role: if opts.role.trim().is_empty() {

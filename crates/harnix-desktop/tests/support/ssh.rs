@@ -4,6 +4,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn unique_test_dir(label: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() % 1_000_000_000)
@@ -12,7 +15,10 @@ fn unique_test_dir(label: &str) -> PathBuf {
     let base = PathBuf::from("/tmp");
     #[cfg(not(unix))]
     let base = std::env::temp_dir();
-    base.join(format!("hx-m3e2e-{label}-{}-{nanos}", std::process::id()))
+    base.join(format!(
+        "hx-m3e2e-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ))
 }
 
 struct DirCleanup(PathBuf);

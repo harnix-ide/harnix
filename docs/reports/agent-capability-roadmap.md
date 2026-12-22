@@ -144,11 +144,15 @@ python3 experiments/agent-self-development/eval_harnix.py \
 - 已完成 `3c86e99`（DeepSeek 默认地址修正为 `https://api.deepseek.com`、`harnixd --agent-run` 支持 `--use-saved-credentials`）以及非 Git 目录 `git_status` 友好提示、评测脚本 `--save-dir` 与 `tool_errors_by_name`。
 - 两轮真实 `deepseek/deepseek-chat` 验收均为 **3/4（75.0%）** 通过（`type`/`utf16`/`multifile` 均 0 人工干预独立通过，`crlf` 均失败于额外回归测试 `editor_position_regression` 的独立末尾 `\r` 边界）。Round 2 总耗时从 72704 ms 降至 **55593 ms**，工具错误从 8 次降至 **3 次**（全部为有意复现故障的 `cargo build/test` exit 101，运行时/协议/沙箱零故障），Token 从 `179971/6156` 降至 **`151005/5410`**。
 - 同日用本机 Codex CLI（`0.178.0`，本机默认模型）完成四题横向对照：**4/4（100.0%）** 通过，总耗时 `258060 ms`，工具调用 `35 (10 失败)`，Token `773527/5551`，人工干预 `0` 次。
-- 同日排查发现 `build_openai_payload` 未在轮内回传 `reasoning_content`，补齐后（仅保留当前用户轮次内的 `reasoning_content`，跨轮自动省略）实测 **`deepseek/deepseek-reasoner`**：**4/4（100.0%）** 独立通过，总耗时 `110330 ms`，工具调用 `48 (6 失败，全为 proc_exec)`，Token `224327/11081`，人工干预 `0` 次（`multifile` 中实际触发一次重复失败循环保护并自愈通过）。详情见 [Agent 自用记录](agent-self-development.md)。
+- 同日排查发现 `build_openai_payload` 未在轮内回传 `reasoning_content`，补齐后（仅保留当前用户轮次内的 `reasoning_content`，跨轮自动省略）实测 **`deepseek/deepseek-reasoner`**：**4/4（100.0%）** 独立通过，总耗时 `110330 ms`，工具调用 `48 (6 失败，全为 proc_exec)`，Token `224327/11081`，人工干预 `0` 次（`multifile` 中实际触发一次重复失败循环保护并自愈通过）。
+- 同日完成三类进阶真实压测（`deepseek/deepseek-reasoner`，并新增 `harnixd --agent-run --session-id`、`bench.py` 第 5 题 `feature`、`harnix-resume` 和 `m3_remote` SSH Agent 测试）：
+  - 较大跨文件需求 `feature`：**通过**（`16396 ms`，6 步，7 次工具调用 0 失败，Token `43065/2981`；初跑因题目未说明禁改原 `mod tests` 触发 `scope_violation`，补充范围说明后重跑通过）。
+  - 跨进程长会话中断恢复 `harnix-resume`：**通过**（`52435 ms`，Turn 1 `max_steps_reached` 落盘，Turn 2 新进程续接同一 `session_id` 完成，共 21 步，23 次工具调用 1 失败，Token `209196/9443`）。
+  - 真实 SSH 单隧道断线重连（`SSH_AGENT_RECONNECT_MS=177.26 reused=true`）与真实 `deepseek-reasoner` 经真实 SSH 隧道修复远端工作区（`connect_ms=195.88`，`11722 ms`，6 次工具调用 0 失败，Token `16429/892`）：**均通过**。
+- 最新整仓回归（`cargo test --workspace --all-features -- --nocapture`，不设 `HARNIX_RUN_REAL_SSH_AGENT`）：32 个测试套汇总 **220 通过、0 失败、0 忽略**（仅受环境变量门控的真实外网 SSH 压测按预期跳过并已单独实测通过）。详情见 [Agent 自用记录](agent-self-development.md)。
 
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；继续优先提升真实开发任务完成效果。
-2. 补长会话中断恢复、较大跨文件需求与 SSH 远端任务对照题，进一步验证 Harnix Agent 日常开发稳定性。
-3. 真实 Go/`gopls` 闭环已在本机通过，下一步推进 TypeScript/JavaScript 与 Python 代码智能（LSP）实测验收。
-4. 根据真实模型失败样本继续优化工具提示词、跨文件自动打开快速修复与多文件任务调度体验。
+2. 真实 Go/`gopls` 闭环及三类真实压测均已通过，下一步推进 TypeScript/JavaScript 与 Python 代码智能（LSP）实测验收。
+3. 根据真实模型失败样本继续优化工具提示词、跨文件自动打开快速修复与多文件任务调度体验。

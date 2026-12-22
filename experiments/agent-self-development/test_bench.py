@@ -15,7 +15,8 @@ class BenchTests(unittest.TestCase):
                 bench.prepare(case, root)
                 result = bench.check(case, root)
                 self.assertFalse(result["passed"])
-                self.assertEqual(result["stage"], "compile" if case == "type" else "test")
+                expected_stage = "compile" if case == "type" else ("scope" if case == "feature" else "test")
+                self.assertEqual(result["stage"], expected_stage)
                 if case == "multifile":
                     (root / "src/cursor.rs").write_text(bench.MULTIFILE_CURSOR_GOOD, encoding="utf-8")
                     lines = bench.original().replace(
@@ -27,6 +28,20 @@ class BenchTests(unittest.TestCase):
                         insert_at += 1
                     lines.insert(insert_at, "mod cursor;\n\n")
                     (root / "src/lib.rs").write_text("".join(lines), encoding="utf-8")
+                elif case == "feature":
+                    (root / "src/range.rs").write_text(bench.FEATURE_RANGE_GOOD, encoding="utf-8")
+                    src = bench.original()
+                    lines = src.splitlines(True)
+                    insert_at = 0
+                    while insert_at < len(lines) and (lines[insert_at].startswith("//!") or not lines[insert_at].strip()):
+                        insert_at += 1
+                    lines.insert(insert_at, "mod range;\npub use range::TextRange;\n\n")
+                    patched = "".join(lines).replace(
+                        "#[cfg(test)]\nmod tests",
+                        "impl LineMap {\n" + bench.FEATURE_LINEMAP_METHODS + "}\n\n#[cfg(test)]\nmod tests",
+                        1,
+                    )
+                    (root / "src/lib.rs").write_text(patched, encoding="utf-8")
                 else:
                     (root / "src/lib.rs").write_text(bench.original(), encoding="utf-8")
                 self.assertTrue(bench.check(case, root)["passed"])

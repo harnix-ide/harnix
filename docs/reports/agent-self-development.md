@@ -87,7 +87,20 @@ Codex CLI 单题明细（`real_model`）：
 | `crlf` | 通过 | 73044 | 10 (3) | 199254 / 1783 |
 | `multifile` | 通过 | 69780 | 11 (3) | 247620 / 1554 |
 
-- **结论**：补齐轮内 `reasoning_content` 回传后，Harnix + `deepseek-reasoner` 在四道独立 `harnix-core` 小题上实现 **4/4（100.0%）** 通过（`multifile` 中实际触发一次重复失败循环保护并自愈完成，全程零 HTTP 400 或沙箱故障），总耗时 110.3s（约 Codex CLI 的 43%）。但四道题仍只覆盖小范围代码修复，且与 Codex CLI 底层模型不同，后续仍需补跨文件需求、长会话中断恢复和 SSH 远端任务，绝不据此夸大已超越其他编程 Agent。
+- **结论**：补齐轮内 `reasoning_content` 回传后，Harnix + `deepseek-reasoner` 在四道独立 `harnix-core` 小题上实现 **4/4（100.0%）** 通过（`multifile` 中实际触发一次重复失败循环保护并自愈完成，全程零 HTTP 400 或沙箱故障），总耗时 110.3s（约 Codex CLI 的 43%）。但与 Codex CLI 底层模型不同，不据此夸大已超越其他编程 Agent。
+
+## 进阶真实压测：跨文件需求、长会话中断恢复与 SSH 远端任务（2026-12-22，`deepseek/deepseek-reasoner`）
+
+在 `bench.py` / `eval_harnix.py` 新增第 5 题 `feature`（跨文件新增 `src/range.rs` 的 `TextRange` 并扩展 `LineMap::byte_range_of` / `slice_range`）、跨进程续跑模式 `harnix-resume`（基于 `harnixd --agent-run --session-id`），以及 `m3_remote.rs` 中的 SSH 远端 Agent 断线重连续跑测试和受环境变量门控（`HARNIX_RUN_REAL_SSH_AGENT=1`）的真实 SSH 压测：
+
+| 压测场景 | 结果 | 耗时(ms) | 步数 | 工具调用(失败) | Token(入/出) | 说明 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 较大跨文件需求（`feature`） | **通过** (`done`) | 16396 | 6 | 7 (0) | 43065 / 2981 | 一次通过隐藏回归测试 `feature_text_range_regression`（注：初跑因题目未说明禁改 `src/lib.rs` 现有 `mod tests`，模型主动加单测触发 `scope_violation`；明确新测试写进 `src/range.rs` 后重跑一次通过，且初跑亦主动跑通 `cargo test`/`clippy`/`doc`）。 |
+| 跨进程长会话中断恢复（`harnix-resume` on `feature`） | **通过** (`done`) | 52435 | 21 (3+18) | 23 (1) | 209196 / 9443 | Turn 1 在 `max_steps=3` 触发 `max_steps_reached` 落盘 `sess-1797947444673`；Turn 2 启动全新 `harnixd` 进程续接同一会话完成实现并 `verified`（唯一 1 次失败为模型自测发现自己新写单测有错并自行修复）。 |
+| 真实 SSH 单隧道断线重连（模拟 SSE） | **通过** | 9530 | - | - | - | `SSH_AGENT_RECONNECT_MS=177.26 reused=true`，断开 SSH 隧道后复用远端 `harnixd` 并续接同一会话完成修复与 `cargo test --offline`。 |
+| 真实 DeepSeek 经真实 SSH 单隧道操作远端工作区 | **通过** | 11722 | - | 6 (0) | 16429 / 892 | 建连 `195.88 ms`，真实 `deepseek-reasoner` 经本机真实 `sshd` 隧道修复远端 `utf16` 缺陷并跑通远端 `cargo test --offline`（默认 `cargo test` 跳过不外发）。 |
+
+同时修复了并发运行 `m3_remote` 测试时 `tests/support/ssh.rs` 中 `unique_test_dir` 临时目录名偶发碰撞的问题（加入 `AtomicUsize` 递增序号）。
 
 ## 复测
 

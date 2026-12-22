@@ -23,7 +23,7 @@ from typing import Any
 import bench
 
 VALID_MODES = ("real_model", "mock_http", "script_replay")
-DEFAULT_CASES = ("type", "utf16", "crlf", "multifile")
+DEFAULT_CASES = ("type", "utf16", "crlf", "multifile", "feature")
 
 
 @dataclass
@@ -337,6 +337,8 @@ def build_harnix_agent_run_cmd(
     out_json: Path,
     api_key_env: str = "",
     use_saved_credentials: bool = False,
+    session_id: str = "",
+    max_steps: int | None = None,
 ) -> list[str]:
     """组装调用 `harnixd --agent-run` 的命令行参数。"""
     cmd = [
@@ -365,6 +367,10 @@ def build_harnix_agent_run_cmd(
         cmd.extend(["--api-key-env", api_key_env])
     if use_saved_credentials:
         cmd.append("--use-saved-credentials")
+    if session_id:
+        cmd.extend(["--session-id", session_id])
+    if max_steps is not None:
+        cmd.extend(["--max-steps", str(max_steps)])
     return cmd
 
 
@@ -400,6 +406,23 @@ def _start_replay_mock_server(case: str):
                         "            }"
                     ),
                     "summary": "replay fix lib crlf",
+                },
+            ),
+            ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--offline", "--lib"]}),
+        ]
+    elif case == "feature":
+        steps = [
+            ("w1", "fs_write", {"path": "src/range.rs", "content": bench.FEATURE_RANGE_GOOD, "summary": "add TextRange"}),
+            (
+                "e1",
+                "fs_edit",
+                {
+                    "path": "src/lib.rs",
+                    "edits": [
+                        {"old_text": "/// A position in a document:", "new_text": "mod range;\npub use range::TextRange;\n\n/// A position in a document:"},
+                        {"old_text": "#[cfg(test)]\nmod tests", "new_text": "impl LineMap {\n" + bench.FEATURE_LINEMAP_METHODS + "}\n\n#[cfg(test)]\nmod tests"},
+                    ],
+                    "summary": "export TextRange and LineMap range helpers",
                 },
             ),
             ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--offline", "--lib"]}),
@@ -566,13 +589,122 @@ def run_harnix_case(
         )
 
 
+def run_harnix_resume_case(
+    *,
+    case: str,
+    mode: str,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key_env: str,
+    allow_external: bool,
+    eval_bin: Path,
+    timeout_secs: int = 300,
+    use_saved_credentials: bool = False,
+    save_dir: Path | None = None,
+    first_max_steps: int = 3,
+    second_max_steps: int = 24,
+) -> TrialMetrics:
+    """分两进程运行 `harnixd --agent-run`：Turn 1 触发步数上限中断，Turn 2 传 --session-id 跨进程续跑。"""
+    if mode not in VALID_MODES:
+        raise ValueError(f"非法模式: {mode}")
+    if mode == "real_model" and not _is_loopback_url(base_url) and not allow_external:
+        raise ValueError("安全拒绝：未传 --allow-external 时，不允许向非本机端点发送对照题代码")
+    if not eval_bin.is_file():
+        raise FileNotFoundError(f"未找到评测驱动 {eval_bin}")
+
+    env = os.environ.copy()
+    if api_key_env and api_key_env not in env:
+        raise ValueError(f"环境变量 {api_key_env} 未设置")
+
+    egress = "cloud_direct" if (allow_external and not _is_loopback_url(base_url)) else "local_only"
+    with tempfile.TemporaryDirectory(prefix=f"harnix-resume-{case}-") as tmp:
+        project_dir = Path(tmp) / "project"
+        runtime_dir = Path(tmp) / "rt"
+        prompt1 = bench.prepare(case, project_dir)
+        out1 = Path(tmp) / "turn1.provenance.json"
+        out2 = Path(tmp) / "turn2.provenance.json"
+
+        t0 = time.monotonic()
+        cmd1 = build_harnix_agent_run_cmd(
+            eval_bin=eval_bin,
+            workspace_dir=project_dir,
+            runtime_dir=runtime_dir,
+            prompt=prompt1,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            egress=egress,
+            out_json=out1,
+            api_key_env=api_key_env,
+            use_saved_credentials=use_saved_credentials,
+            max_steps=first_max_steps,
+        )
+        proc1 = subprocess.run(cmd1, env=env, text=True, capture_output=True, timeout=timeout_secs, check=False)
+        prov1: dict[str, Any] = json.loads(out1.read_text(encoding="utf-8")) if out1.is_file() else {"status": "failed", "error": (proc1.stderr or proc1.stdout)[-800:]}
+        session_id = str(prov1.get("session_id") or "")
+        if not session_id:
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            return parse_provenance_metrics(
+                case=case,
+                mode=mode,
+                provenance=prov1,
+                check_result={"passed": False, "stage": "scope", "detail": "turn1 未返回 session_id"},
+                duration_ms=duration_ms,
+            )
+
+        prompt2 = "上一轮任务中途中断。请核对当前工作区文件和已有计划，继续完成未完成的工作并运行 cargo test --offline 验证。"
+        cmd2 = build_harnix_agent_run_cmd(
+            eval_bin=eval_bin,
+            workspace_dir=project_dir,
+            runtime_dir=runtime_dir,
+            prompt=prompt2,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            egress=egress,
+            out_json=out2,
+            api_key_env=api_key_env,
+            use_saved_credentials=use_saved_credentials,
+            session_id=session_id,
+            max_steps=second_max_steps,
+        )
+        proc2 = subprocess.run(cmd2, env=env, text=True, capture_output=True, timeout=timeout_secs, check=False)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        prov2: dict[str, Any] = json.loads(out2.read_text(encoding="utf-8")) if out2.is_file() else {"status": "failed", "error": (proc2.stderr or proc2.stdout)[-800:]}
+
+        check_res = bench.check(case, project_dir)
+        if save_dir is not None:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            (save_dir / f"{case}.turn1.provenance.json").write_text(json.dumps(prov1, ensure_ascii=False, indent=2), encoding="utf-8")
+            (save_dir / f"{case}.turn2.provenance.json").write_text(json.dumps(prov2, ensure_ascii=False, indent=2), encoding="utf-8")
+            (save_dir / f"{case}.check.json").write_text(json.dumps(check_res, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        combined_prov = {
+            "model_binding": prov2.get("model_binding") or prov1.get("model_binding") or {},
+            "status": prov2.get("status") or prov1.get("status") or "failed",
+            "error": prov2.get("error") or prov1.get("error") or "",
+            "total_input_tokens": int(prov1.get("total_input_tokens") or 0) + int(prov2.get("total_input_tokens") or 0),
+            "total_output_tokens": int(prov1.get("total_output_tokens") or 0) + int(prov2.get("total_output_tokens") or 0),
+            "messages": list(prov1.get("messages") or []) + list(prov2.get("messages") or []),
+            "tool_records": list(prov1.get("tool_records") or []) + list(prov2.get("tool_records") or []),
+        }
+        return parse_provenance_metrics(
+            case=case,
+            mode=mode,
+            provenance=combined_prov,
+            check_result=check_res,
+            duration_ms=duration_ms,
+        )
+
+
 def main() -> None:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
         "--runner",
-        choices=["check-env", "codex", "harnix", "harnix-replay", "report"],
+        choices=["check-env", "codex", "harnix", "harnix-replay", "harnix-resume", "report"],
         default="check-env",
-        help="执行模式：检查可用环境 / 跑 Codex 对照 / 跑 Harnix 评测 / 本机回放冒烟 / 汇总已有 JSON",
+        help="执行模式：检查可用环境 / 跑 Codex 对照 / 跑 Harnix 评测 / 本机回放冒烟 / 跨进程续跑压测 / 汇总已有 JSON",
     )
     cli.add_argument("--cases", nargs="+", choices=list(DEFAULT_CASES), default=list(DEFAULT_CASES))
     cli.add_argument("--mode", choices=list(VALID_MODES), default="real_model")
@@ -628,6 +760,22 @@ def main() -> None:
                 raise SystemExit("安全拒绝：调用 codex 会外发独立对照题源码，请显式加 --allow-external")
             results.append(
                 run_codex_case(case, model=args.model or None, timeout_secs=args.timeout_secs)
+            )
+        elif args.runner == "harnix-resume":
+            results.append(
+                run_harnix_resume_case(
+                    case=case,
+                    mode=args.mode,
+                    provider=args.provider,
+                    model=args.model,
+                    base_url=args.base_url,
+                    api_key_env=args.api_key_env,
+                    allow_external=args.allow_external,
+                    eval_bin=args.eval_bin,
+                    timeout_secs=args.timeout_secs,
+                    use_saved_credentials=args.use_saved_credentials,
+                    save_dir=args.save_dir,
+                )
             )
         elif args.runner == "harnix-replay":
             server, url = _start_replay_mock_server(case)
