@@ -66,7 +66,17 @@ Round 2 单题明细（`real_model`）：
 | 产品 / 模型组合 | 通过/总数 | 通过率 | 总耗时(ms) | 工具调用(失败) | Token(入/出) | 人工干预 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Harnix Agent（`deepseek/deepseek-chat`，Round 2） | **3/4** | 75.0% | 55593 | 39 (3) | 151005 / 5410 | 0 |
+| Harnix Agent（`deepseek/deepseek-reasoner`） | **4/4** | 100.0% | 110330 | 48 (6) | 224327 / 11081 | 0 |
 | Codex CLI（`0.178.0`，本机默认模型） | **4/4** | 100.0% | 258060 | 35 (10) | 773527 / 5551 | 0 |
+
+`deepseek/deepseek-reasoner` 单题明细（`real_model`，已补齐 `build_openai_payload` 轮内 `reasoning_content` 回传后实测）：
+
+| 题目 | 通过 | 耗时(ms) | 步数 | 工具(失败) | Token(入/出) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `type` | 通过 | 20896 | 6 | 9 (1, `proc_exec`) | 34106 / 1454 |
+| `utf16` | 通过 | 24579 | 7 | 10 (1, `proc_exec`) | 39441 / 2506 |
+| `crlf` | 通过 | 15179 | 6 | 8 (1, `proc_exec`) | 31978 / 2174 |
+| `multifile` | 通过 | 49676 | 15 | 21 (3, `proc_exec`) | 118802 / 4947 |
 
 Codex CLI 单题明细（`real_model`）：
 
@@ -77,7 +87,7 @@ Codex CLI 单题明细（`real_model`）：
 | `crlf` | 通过 | 73044 | 10 (3) | 199254 / 1783 |
 | `multifile` | 通过 | 69780 | 11 (3) | 247620 / 1554 |
 
-- **结论**：当前 Harnix + `deepseek-chat` 在耗时、工具失败率和输入 Token 上表现较轻快（输入 Token 统计口径可能与 Codex CLI 含缓存/系统提示有差异），但在 `crlf` 边界推理上仍落后于 Codex CLI（3/4 vs 4/4）。后续可用更强模型或 `deepseek-reasoner` 复测 `crlf`，并补充跨文件需求、长会话中断恢复和 SSH 远端任务。绝不宣称已达到或超过 Codex CLI。
+- **结论**：补齐轮内 `reasoning_content` 回传后，Harnix + `deepseek-reasoner` 在四道独立 `harnix-core` 小题上实现 **4/4（100.0%）** 通过（`multifile` 中实际触发一次重复失败循环保护并自愈完成，全程零 HTTP 400 或沙箱故障），总耗时 110.3s（约 Codex CLI 的 43%）。但四道题仍只覆盖小范围代码修复，且与 Codex CLI 底层模型不同，后续仍需补跨文件需求、长会话中断恢复和 SSH 远端任务，绝不据此夸大已超越其他编程 Agent。
 
 ## 复测
 

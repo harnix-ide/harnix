@@ -906,8 +906,10 @@ impl ResilientProvider {
 // ---------------- OpenAI 兼容载荷编解码 ----------------
 
 fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
+    let last_user_idx = req.messages.iter().rposition(|m| m.role == ChatRole::User);
+    let is_reasoner = cfg.model.to_ascii_lowercase().contains("reasoner");
     let mut msgs = Vec::new();
-    for msg in &req.messages {
+    for (msg_idx, msg) in req.messages.iter().enumerate() {
         match msg.role {
             ChatRole::System | ChatRole::User => {
                 let role = if msg.role == ChatRole::System {
@@ -928,10 +930,12 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
             }
             ChatRole::Assistant => {
                 let mut text_parts = Vec::new();
+                let mut reasoning_parts = Vec::new();
                 let mut tool_calls = Vec::new();
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } => text_parts.push(text.clone()),
+                        ContentBlock::Reasoning { text } => reasoning_parts.push(text.clone()),
                         ContentBlock::ToolCall {
                             id,
                             name,
@@ -948,9 +952,7 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                                 }
                             }));
                         }
-                        ContentBlock::Reasoning { .. }
-                        | ContentBlock::ToolResult { .. }
-                        | ContentBlock::ImageRef { .. } => {}
+                        ContentBlock::ToolResult { .. } | ContentBlock::ImageRef { .. } => {}
                     }
                 }
                 let mut obj = serde_json::Map::new();
@@ -962,6 +964,19 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                 }
                 if !tool_calls.is_empty() {
                     obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
+                }
+                if last_user_idx.is_none_or(|u| msg_idx > u) {
+                    if !reasoning_parts.is_empty() {
+                        obj.insert(
+                            "reasoning_content".to_string(),
+                            Value::String(reasoning_parts.join("\n")),
+                        );
+                    } else if obj.contains_key("tool_calls") && is_reasoner {
+                        obj.insert(
+                            "reasoning_content".to_string(),
+                            Value::String(String::new()),
+                        );
+                    }
                 }
                 msgs.push(Value::Object(obj));
             }
@@ -2539,5 +2554,98 @@ mod tests {
         assert_eq!(msgs[0]["role"], "user");
         assert_eq!(msgs[0]["content"].as_array().unwrap().len(), 2);
         assert_eq!(msgs[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn openai_payload_forwards_reasoning_only_in_active_turn() {
+        let reasoner_cfg = ProviderConfig::from_preset_or_default(
+            "deepseek",
+            Some("deepseek-reasoner"),
+            None,
+            "sk-test".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::User, "old turn"),
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![
+                        ContentBlock::Reasoning {
+                            text: "old thought".to_string(),
+                        },
+                        ContentBlock::Text {
+                            text: "old reply".to_string(),
+                        },
+                    ],
+                },
+                ChatMessage::text(ChatRole::User, "current turn"),
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![
+                        ContentBlock::Reasoning {
+                            text: "active thought".to_string(),
+                        },
+                        ContentBlock::ToolCall {
+                            id: "call_1".to_string(),
+                            name: "fs_read".to_string(),
+                            arguments: json!({"path": "src/lib.rs"}),
+                        },
+                    ],
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_call_id: "call_1".to_string(),
+                        content: "fn main() {}".to_string(),
+                        is_error: false,
+                    }],
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![ContentBlock::ToolCall {
+                        id: "call_2".to_string(),
+                        name: "fs_list".to_string(),
+                        arguments: json!({}),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 256,
+            temperature: None,
+            stream: false,
+        };
+        let body = build_openai_payload(&reasoner_cfg, &req);
+        let msgs = body["messages"].as_array().expect("messages array");
+        assert!(msgs[1].get("reasoning_content").is_none());
+        assert_eq!(msgs[3]["reasoning_content"], "active thought");
+        assert_eq!(msgs[5]["reasoning_content"], "");
+
+        let chat_cfg = ProviderConfig::from_preset_or_default(
+            "deepseek",
+            Some("deepseek-chat"),
+            None,
+            "sk-test".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let chat_req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::User, "hi"),
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![ContentBlock::ToolCall {
+                        id: "call_1".to_string(),
+                        name: "fs_list".to_string(),
+                        arguments: json!({}),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 128,
+            temperature: None,
+            stream: false,
+        };
+        let chat_body = build_openai_payload(&chat_cfg, &chat_req);
+        assert!(chat_body["messages"][1].get("reasoning_content").is_none());
     }
 }
