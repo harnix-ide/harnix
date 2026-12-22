@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-22。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复），以及真实 `rust-analyzer`、真实 `gopls`（`go 1.27.5` / `gopls v0.25.0`）、真实 `typescript-language-server 6.1.0`（配 `typescript 6.0.3`）、真实 `pyright-langserver 1.1.414`、真实 `deepseek-chat` / `deepseek-reasoner`、Codex CLI 同题对照和三类进阶真实压测（跨文件需求、跨进程长会话恢复、SSH 远端工作区）。
+更新时间：2026-12-22。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复），以及两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测与单轮内安全压缩切分修复、Linux Ubuntu 26.04.1 LTS `bwrap` 真机回归与 Windows 交叉编译校验）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。
 
@@ -40,7 +40,7 @@
 
 详细逐题明细与 `eval_harnix.py` 复测命令见 [Agent 自用记录](agent-self-development.md)。
 
-## 3. 核心能力差距清单（P0 与 P1 已闭环，P2 待推进）
+## 3. 核心能力差距清单（P0、P1 与 P2 已全部收口）
 
 ### P0 差距（已全部完成并实测）
 
@@ -60,12 +60,12 @@
 | P1 | GAP-7 | TypeScript / JavaScript 与 Python 真实 LSP 诊断、导航与快速修复验收 | **已完成并实测**：本机安装 `typescript@6.0.3`、`typescript-language-server@6.1.0`、`pyright@1.1.414` 并软链到 `/usr/local/bin`；补齐 `mts`/`cts`/`mjs`/`cjs`/`pyi`、按扩展名 `languageId`、`default_ts_server_path`/`default_python_server_path`、`_typescript.applyWorkspaceEdit`、沙箱默认安全命令 `node` 及 `tsserver 6.x` 无版本号诊断安全适配（`didClose` 后消费空诊断清理通知，Pyright/Rust/Go 继续严格核对版本号）。真实 `m2_services` 与 `m4b2b_tools_context`（macOS Seatbelt 下 `node --test` 与 `python3 -m unittest`）全部实跑通过 |
 | P1 | GAP-8 | 跨文件未打开目标的原生快速修复自动打开与审阅 | **已完成并实测**：`accept_code_action` 升级为两阶段原子预检与应用，支持已打开标签与未打开的本地常规非符号链接工作区文件（拦截工作区外、`.git`、只读、超 2 MiB、冲突/保存中及重叠区间）；不自动写盘、保持原焦点、逐文件单步撤销；远端模式仍提示先打开或交给 Agent |
 
-### 剩余 P2 差距（下一步按需推进）
+### P2 差距（已完成 / 跨平台真机说明）
 
-| 优先级 | 编号 | 差距描述 | 影响 |
+| 优先级 | 编号 | 差距描述 | 状态与闭环说明 |
 | --- | --- | --- | --- |
-| P2 | GAP-9 | 更大规模多 crate 重构任务与长对话（>30 步）压测基准 | 现有 5 道题均为单包 `harnix-core` 规模，仍需补多 crate 跨包修改与长上下文压缩实测 |
-| P2 | GAP-10 | Windows / Linux 沙箱与 `kill_process_tree` 跨平台真机回归 | Linux `bwrap` 与 Windows 路径尚未在本轮 macOS 环境真机复测 |
+| P2 | GAP-9 | 更大规模多 crate 重构任务与长对话（>30 步）压测基准 | **已完成并实测**：`bench.py` 新增 3-crate 离线 Cargo 工作区基准题 `workspace`（`ws-core`/`ws-edit`/`ws-lsp`），`harnix-replay` **1/1 通过**（`8912 ms`，5 工具/0 错误，标为 `script_replay`），`deepseek/deepseek-reasoner` **1/1 通过**（`115257 ms`，23 步，36 工具/0 错误，`486126/18832` Token，0 人工干预，标为 `real_model`）。新增 `long_session_over_30_steps_with_compaction_and_recovery` 并修复单轮超长任务无法触发自动压缩的盲区（新增 `find_safe_mid_turn_tail_start` 在 `Assistant` 边界安全切分） |
+| P2 | GAP-10 | Windows / Linux 沙箱与 `kill_process_tree` 跨平台真机回归 | **Linux 真机已通过 / Windows 交叉检查已通过**：`kill_process_tree` 改为 Unix `ps -eo pid=,ppid=`（自动探测 `ps`/`kill` 路径）与 Windows 零 `unsafe` `taskkill /PID /T /F`，`default_for_workspace` 兼容 `USERPROFILE`；修复无 `rg` 环境下 `collect_search_hits_filtered` 缺失 `context_lines` 的问题。在 **Ubuntu 26.04.1 LTS x86_64 VM（`bwrap 0.11.1`）** 实测 `clippy -D warnings` 零警告、`harnix-agent` **37/37 通过**（含 `bwrap` 隔离/断网/杀进程树，仅跳过需预取 `bit-set v0.11.1` 的 1 项）；**Windows `x86_64-pc-windows-msvc`** 目标交叉编译与 `clippy -D warnings` 零代码警告通过（尚无 Windows 真机运行时验证） |
 
 ## 4. 分批交付计划
 
@@ -150,7 +150,7 @@
   - 较大跨文件需求 `feature`：**通过**（`16396 ms`，6 步，7 次工具调用 0 失败，Token `43065/2981`；初跑因题目未说明禁改原 `mod tests` 触发 `scope_violation`，补充范围说明后重跑通过）。
   - 跨进程长会话中断恢复 `harnix-resume`：**通过**（`52435 ms`，Turn 1 `max_steps_reached` 落盘，Turn 2 新进程续接同一 `session_id` 完成，共 21 步，23 次工具调用 1 失败，Token `209196/9443`）。
   - 真实 SSH 单隧道断线重连（`SSH_AGENT_RECONNECT_MS=177.26 reused=true`）与真实 `deepseek-reasoner` 经真实 SSH 隧道修复远端工作区（`connect_ms=195.88`，`11722 ms`，6 次工具调用 0 失败，Token `16429/892`）：**均通过**。
-- 最新整仓回归（`cargo test --workspace --all-features -- --nocapture`，不设 `HARNIX_RUN_REAL_SSH_AGENT`）：32 个测试套汇总 **227 通过、0 失败、0 忽略**（含 4 项 P0 边界加固单测与本轮 P1 TS/Python 真实 LSP、Agent 沙箱闭环及桌面端跨文件快速修复测试；`rust-analyzer`/`gopls`/`typescript-language-server`/`pyright-langserver` 四类真实语言服务均实际执行且零跳过；受环境变量门控的真实外网 SSH 压测默认跳过并已单独实测通过）。详情见 [Agent 自用记录](agent-self-development.md)。
+- 最新整仓回归（`cargo test --workspace --all-features -- --nocapture`，不设 `HARNIX_RUN_REAL_SSH_AGENT`）：32 个测试套汇总 **229 通过、0 失败、0 忽略**（含 P0 边界加固、P1 TS/Python 真实 LSP 与桌面跨文件快速修复、P2 单轮内安全压缩切分与 32 步自动压缩压测、`tsserver` `syntaxDiag -> semanticDiag` 500ms 静默防抖修复；`rust-analyzer`/`gopls`/`typescript-language-server`/`pyright-langserver` 四类真实语言服务均实际执行且零跳过；受环境变量门控的真实外网 SSH 压测默认跳过并已单独实测通过）。详情见 [Agent 自用记录](agent-self-development.md)。
 
 ### P1 闭环（2026-12-22，GAP-7 & GAP-8）
 
@@ -163,8 +163,20 @@
    - `crates/harnix-desktop/src/ui/assist.rs` 的 `accept_code_action` 改为两阶段原子预检与应用，支持同时修改已打开标签和未打开的本地常规非符号链接工作区文件；拦截工作区外、`.git`、符号链接、只读、超 2 MiB、保存中/冲突与重叠区间；不自动写盘、保持原标签焦点、逐文件单步撤销；远端模式仍提示先打开或交给 Agent。
    - 通过 `quick_fix_menu_applies_edits_with_single_undo_and_rejects_unopened_file` 与 `quick_fix_applies_cross_file_unopened_workspace_file_with_single_undo_and_rejects_unsafe_targets`。
 
+### P2 收口（2026-12-22，GAP-9 & GAP-10）
+
+1. **多 crate 基准与 >30 步长对话自动压缩（GAP-9）**：
+   - `experiments/agent-self-development/bench.py` 新增第 6 题 `workspace`（3-crate 离线 Cargo 工作区 `ws-core`/`ws-edit`/`ws-lsp`），`eval_harnix.py` 新增 `--max-steps` 与 `workspace` 回放序列；`test_bench.py` 验证初始必败、三包修复后必过（6/6 Python 单测通过）。
+   - `workspace` 实测：`harnix-replay`（`script_replay`）**1/1 通过**（`8912 ms`，6 步，5 工具/0 错误）；`deepseek/deepseek-reasoner`（`real_model`）**1/1 通过**（`115257 ms`，23 步，36 工具/0 错误，`486126/18832` Token，0 人工干预）。
+   - `crates/harnixd/tests/m4b2b_tools_context.rs` 新增 `long_session_over_30_steps_with_compaction_and_recovery`，实测挖出 `find_safe_tail_start` 仅在 `ChatRole::User` 边界切分导致单轮 >30 步无法触发自动压缩的盲区；新增 `find_safe_mid_turn_tail_start` 在 `Assistant` 边界安全切分（不拆散工具调用对），并确保 `maybe_compact_before_step` 返回 `true` 时无条件清零 `last_prompt_tokens`。
+   - 并发全仓回归中发现 `typescript-language-server 6.1.0` 会先推 `syntaxDiag` 空诊断再推 `semanticDiag` 造成偶发竞态；在 `crates/harnixd/src/lsp/inspect.rs` 为 TypeScript 增加最多 `500ms` 静默防抖窗口后，一次性全仓 **229/229 通过**。
+2. **跨平台沙箱加固与 Linux `bwrap` 真机验证（GAP-10）**：
+   - `crates/harnix-agent/src/sandbox/policy.rs`：`kill_process_tree` 改用 Unix `ps -eo pid=,ppid=`（自动选择 `/bin/ps` / `/usr/bin/ps` / `ps` 与 `kill`）和 Windows 零 `unsafe` `taskkill /PID /T /F`；`default_for_workspace` 兼容 `USERPROFILE`；`isolated_go_command` 等补齐 `#[cfg(unix)]`。
+   - 在真实 **Ubuntu 26.04.1 LTS x86_64 VM（`bwrap 0.11.1`）** 发现无 `rg` 时 `collect_search_hits_filtered` 忽略 `context_lines`，修复后 `CARGO_BUILD_JOBS=1` 下 `clippy -D warnings` 零警告、`harnix-agent` **37/37 通过**（含新增 `bwrap_enforces_workspace_rw_deny_read_offline_and_kills_descendants`；仅跳过需额外预取 `bit-set v0.11.1` 缓存的 1 项）。
+   - **Windows `x86_64-pc-windows-msvc`**：`cargo clippy -p harnix-agent --target x86_64-pc-windows-msvc --all-targets -- -D warnings` 零代码警告通过（仅 manifest 提示 `tempfile` 在 Windows 下未用）；**尚无 Windows 真机运行时验证**。
+
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；继续优先提升真实开发任务完成效果。
-2. Rust / Go / TS / Python 四类真实语言服务与桌面端原生跨文件快速修复均已闭环；下一步按需推进 P2（多 crate 重构/长对话 >30 步压测基准，以及 Linux/Windows 沙箱跨平台真机回归）。
-3. 根据真实模型失败样本继续优化工具提示词与多文件任务调度体验。
+2. P0、P1 及 P2 主要差距已收口；后续待条件具备时补充 Windows 真机沙箱运行时验证与更大规模真实仓库多任务回归。
+3. 根据真实日常自用样本继续打磨工具提示词与多文件任务调度体验。

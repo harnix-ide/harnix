@@ -67,7 +67,7 @@ impl SandboxPolicy {
     /// 为指定工作区构建默认安全沙箱策略：屏蔽敏感凭证路径读取并锁定高危子路径只读。
     pub fn default_for_workspace(workspace_root: PathBuf, scratch_dir: PathBuf) -> Self {
         let mut deny_read_paths = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             let h = PathBuf::from(home);
             for rel in [
                 ".ssh",
@@ -129,9 +129,20 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// 启动子进程并支持超时终止、取消信号中断与分块流式输出（零 unsafe）。
 /// 纯安全方式终止指定进程的全部后代进程（避免 `sandbox-exec`/`sh` 被杀后孙进程残留并占住管道）。
 #[cfg(unix)]
+fn pick_unix_bin(candidates: &[&str], fallback: &str) -> String {
+    candidates
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .copied()
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+#[cfg(unix)]
 fn kill_process_tree(root_pid: u32) {
-    let Ok(out) = Command::new("/bin/ps")
-        .args(["-o", "pid=,ppid="])
+    let ps_bin = pick_unix_bin(&["/bin/ps", "/usr/bin/ps"], "ps");
+    let Ok(out) = Command::new(ps_bin)
+        .args(["-eo", "pid=,ppid="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -171,7 +182,8 @@ fn kill_process_tree(root_pid: u32) {
     if descendants.is_empty() {
         return;
     }
-    let mut kill_cmd = Command::new("/bin/kill");
+    let kill_bin = pick_unix_bin(&["/bin/kill", "/usr/bin/kill"], "kill");
+    let mut kill_cmd = Command::new(kill_bin);
     kill_cmd
         .arg("-KILL")
         .stdin(Stdio::null())
@@ -183,7 +195,17 @@ fn kill_process_tree(root_pid: u32) {
     let _ = kill_cmd.status();
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_process_tree(root_pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &root_pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_process_tree(_root_pid: u32) {}
 
 pub fn spawn_and_wait_cancellable(
@@ -405,6 +427,7 @@ pub(crate) fn offline_cargo(program: &str, args: &[&str]) -> bool {
 }
 
 /// 匹配沙箱内需要隔离缓存与断网的 Go 构建/测试/静态检查命令。
+#[cfg(unix)]
 pub(crate) fn isolated_go_command(program: &str, args: &[&str]) -> bool {
     program == "go" && matches!(args.first(), Some(&("test" | "build" | "vet" | "list")))
 }
@@ -683,6 +706,7 @@ mod tests {
         assert!(home.join("registry").is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn isolated_go_env_keeps_host_cache_readonly_and_offline() {
         assert!(isolated_go_command("go", &["test", "./..."]));
@@ -713,6 +737,7 @@ mod tests {
         assert!(!env.contains_key("HTTP_PROXY"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn spawn_and_wait_handles_timeout_cancel_and_streaming() {
         // 1. 超时终止

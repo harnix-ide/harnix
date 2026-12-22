@@ -73,7 +73,12 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 ### 整仓验证
 
-2026-12-22 在 macOS x86_64 上使用 Rust 1.100.1、Go 1.27.5、`gopls` v0.25.0、Node v24.21.0、`typescript` 6.0.3、`typescript-language-server` 6.1.0 与 `pyright` 1.1.414，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **227 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 37 个、`harnix-desktop` 97 个、`harnixd` 单元 7 个、`m3_remote` 3 个、`m2_services` 13 个、`m4b2b_tools_context` 9 个；受 `HARNIX_RUN_REAL_SSH_AGENT=1` 门控的真实外网 SSH 压测默认跳过并已单独实测通过）。`experiments/agent-self-development` 的 **6 项 Python 测试**（含 `feature` 和 `harnix-resume`）也全部通过。
+2026-12-22 在 macOS x86_64 上使用 Rust 1.100.1、Go 1.27.5、`gopls` v0.25.0、Node v24.21.0、`typescript` 6.0.3、`typescript-language-server` 6.1.0 与 `pyright` 1.1.414，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --bin harnixd`、`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **229 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 38 个、`harnix-desktop` 97 个、`harnixd` 单元 7 个、`m3_remote` 3 个、`m2_services` 13 个、`m4b2b_tools_context` 10 个；受 `HARNIX_RUN_REAL_SSH_AGENT=1` 门控的真实外网 SSH 压测默认跳过并已单独实测通过）。`experiments/agent-self-development` 的 **6 项 Python 测试**（含 `feature`、`workspace` 和 `harnix-resume`）也全部通过。
+
+跨平台与 P2 验证结论：
+- **Linux Ubuntu 26.04.1 LTS x86_64 VM（`bwrap 0.11.1`，`CARGO_BUILD_JOBS=1`）**：`cargo clippy -p harnix-agent --all-targets -- -D warnings` 零警告，`harnix-agent` 单测 **37/37 通过**（含 `bwrap_enforces_workspace_rw_deny_read_offline_and_kills_descendants`、无 `rg` 下 `context_lines` 回退修复与 `mid_turn_compaction_splits_only_at_assistant_boundary`；仅跳过需额外预取 `bit-set v0.11.1` 缓存的 1 项）。
+- **Windows `x86_64-pc-windows-msvc` 目标**：`cargo clippy -p harnix-agent --target x86_64-pc-windows-msvc --all-targets -- -D warnings` 零代码警告通过（尚无 Windows 真机运行时验证）。
+- **多 crate 基准 `workspace`**：`harnix-replay`（`script_replay`）**1/1 通过**（`8912 ms`，5 工具/0 错误）；`deepseek/deepseek-reasoner`（`real_model`）**1/1 通过**（`115257 ms`，23 步，36 工具/0 错误，`486126/18832` Token，0 人工干预）。
 
 真实 `rust-analyzer`、`gopls`、`typescript-language-server`、`pyright-langserver` 四类语言服务测试均已实跑通过且无跳过（含桌面端跨文件未打开本地工作区文件的原生快速修复，以及 macOS Seatbelt 沙箱下 `go test ./...`、`node --test` 与 `python3 -m unittest` 修复闭环）。2026-12-22 真实云端模型验收与进阶压测（`real_model`）：
 - 四道基础题：`deepseek/deepseek-chat` Round 2 为 **3/4**（`55593 ms`），补齐轮内 `reasoning_content` 回传后 `deepseek/deepseek-reasoner` 为 **4/4**（`110330 ms`），Codex CLI（`0.178.0`，本机默认模型）为 **4/4**（`258060 ms`）。
@@ -81,4 +86,4 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 ### 还要验证
 
-Rust / Go / TS / Python 四类真实语言服务与桌面端跨文件原生快速修复已在本机 macOS 验证通过；下一步继续覆盖 P2 多 crate 重构、长对话（>30 步）压测基准以及 Linux/Windows 沙箱跨平台真机回归。
+macOS、Linux（Ubuntu 26.04.1 LTS `bwrap`）、Rust / Go / TS / Python 四类真实语言服务及多 crate `workspace` / 32 步单轮自动压缩均已实测通过；后续待补 Windows 真机沙箱运行时验证与更多真实日常开发任务样本。

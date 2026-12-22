@@ -17,7 +17,14 @@ class BenchTests(unittest.TestCase):
                 self.assertFalse(result["passed"])
                 expected_stage = "compile" if case == "type" else ("scope" if case == "feature" else "test")
                 self.assertEqual(result["stage"], expected_stage)
-                if case == "multifile":
+                if case == "workspace":
+                    (root / "crates/core/src/lib.rs").write_text(
+                        bench._build_workspace_core_source(bench.FEATURE_LINEMAP_METHODS),
+                        encoding="utf-8",
+                    )
+                    (root / "crates/edit/src/lib.rs").write_text(bench.WS_EDIT_GOOD, encoding="utf-8")
+                    (root / "crates/lsp/src/lib.rs").write_text(bench.WS_LSP_GOOD, encoding="utf-8")
+                elif case == "multifile":
                     (root / "src/cursor.rs").write_text(bench.MULTIFILE_CURSOR_GOOD, encoding="utf-8")
                     lines = bench.original().replace(
                         "u32::try_from(ch.len_utf16()).unwrap_or(u32::MAX)",

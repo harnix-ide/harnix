@@ -202,3 +202,105 @@ impl SandboxBackend for LinuxBwrapBackend {
         spawn_and_wait_cancellable(&mut cmd, opts)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn bwrap_enforces_workspace_rw_deny_read_offline_and_kills_descendants() {
+        let backend = LinuxBwrapBackend;
+        if !backend.is_available() {
+            println!("跳过真实 Linux bwrap 测试，当前环境不可用");
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = fs::canonicalize(temp.path()).unwrap_or_else(|_| temp.path().to_path_buf());
+        let ws = base.join("ws");
+        let scratch = base.join("scratch");
+        let hooks = ws.join(".git/hooks");
+        let secret = base.join("secret.txt");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(&secret, "TOP_SECRET_VALUE").unwrap();
+
+        let mut policy = SandboxPolicy::default_for_workspace(ws.clone(), scratch);
+        policy.deny_read_paths.push(secret.clone());
+
+        // 1. 工作区内可写
+        let ok = backend
+            .run(
+                &policy,
+                &ws,
+                "sh",
+                &["-c", "echo hello > ok.txt && cat ok.txt"],
+            )
+            .expect("workspace write");
+        assert_eq!(ok.exit_code, 0, "stderr={}", ok.stderr);
+        assert!(ok.stdout.contains("hello"));
+
+        // 2. 只读子路径不可写
+        let ro = backend
+            .run(
+                &policy,
+                &ws,
+                "sh",
+                &["-c", "echo bad > .git/hooks/pre-commit"],
+            )
+            .expect("readonly check");
+        assert_ne!(ro.exit_code, 0, "预期写入 .git/hooks 失败");
+
+        // 3. deny_read_paths 敏感文件被 /dev/null 掩蔽
+        let masked = backend
+            .run(&policy, &ws, "cat", &[secret.to_str().expect("utf8 path")])
+            .expect("deny read check");
+        assert!(
+            !masked.stdout.contains("TOP_SECRET_VALUE"),
+            "敏感文件不应被读出: {}",
+            masked.stdout
+        );
+
+        // 4. --unshare-net 阻断外网（仅回环接口或无法建立外连）
+        let net = backend
+            .run(
+                &policy,
+                &ws,
+                "python3",
+                &[
+                    "-c",
+                    "import socket,sys; s=socket.socket(); s.settimeout(1.0)\ntry:\n s.connect(('1.1.1.1', 443)); sys.exit(1)\nexcept OSError:\n sys.exit(0)",
+                ],
+            )
+            .expect("unshare net check");
+        assert_eq!(net.exit_code, 0, "外网连接应被阻断: stderr={}", net.stderr);
+
+        // 5. 超时终止并清理后代进程树，不挂死管道
+        let t0 = Instant::now();
+        let timed = backend
+            .run_with_options(
+                &policy,
+                &ws,
+                "sh",
+                &["-c", "echo bwrap_started; sleep 30 & wait"],
+                &CommandRunOptions {
+                    timeout: Some(Duration::from_millis(250)),
+                    cancel_flag: None,
+                    on_output: None,
+                },
+            )
+            .expect("bwrap timeout");
+        assert!(timed.timed_out);
+        assert!(
+            timed.stdout.contains("bwrap_started"),
+            "stdout={}",
+            timed.stdout
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "bwrap 超时命令挂起 {:?}",
+            t0.elapsed()
+        );
+    }
+}

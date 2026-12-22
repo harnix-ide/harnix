@@ -336,15 +336,28 @@ async fn wait_for_publish(
     allow_unversioned: bool,
     timeout: Duration,
 ) -> Result<Vec<LspDiagnostic>, String> {
+    let settle_window = Duration::from_millis(500).min(timeout);
     let wait = async {
+        let mut empty_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let msg = published
-                .recv()
-                .await
-                .map_err(|_| "诊断通知已过期，请重试")?;
+            let recv = if let Some(deadline) = empty_deadline {
+                match tokio::time::timeout_at(deadline, published.recv()).await {
+                    Ok(res) => res,
+                    Err(_) => return Ok(Vec::new()),
+                }
+            } else {
+                published.recv().await
+            };
+            let msg = recv.map_err(|_| "诊断通知已过期，请重试")?;
             let version_ok =
                 msg.version == Some(version) || (allow_unversioned && msg.version.is_none());
             if msg.uri != uri || !version_ok {
+                continue;
+            }
+            if allow_unversioned && msg.version.is_none() && msg.diagnostics.is_empty() {
+                // typescript-language-server 会先发 syntaxDiag 空结果再发 semanticDiag；
+                // 等一小段静默窗口，避免把中间空包误判为无错误。
+                empty_deadline = Some(tokio::time::Instant::now() + settle_window);
                 continue;
             }
             return Ok(msg.diagnostics.clone());

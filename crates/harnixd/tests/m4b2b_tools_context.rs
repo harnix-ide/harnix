@@ -1804,3 +1804,285 @@ async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
         assert_eq!(prov.verification_status, "verified");
     }
 }
+
+#[tokio::test]
+async fn long_session_over_30_steps_with_compaction_and_recovery() {
+    let root = unique_test_dir("long-30plus-compact");
+    let _cleanup = DirCleanup(root.clone());
+    let ws = root.join("ws");
+    let rt_dir = root.join("rt-agent");
+    fs::create_dir_all(ws.join(".harnix")).unwrap();
+    fs::create_dir_all(ws.join("pkg")).unwrap();
+    fs::write(
+        ws.join(".harnix/config.toml"),
+        "[workspace]\ntrusted = true\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("pyproject.toml"),
+        "[project]\nname = \"long-session-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("pkg/__init__.py"), "").unwrap();
+    fs::write(
+        ws.join("pkg/mod_a.py"),
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("pkg/mod_b.py"),
+        "def mul(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("test_mods.py"),
+        "import unittest\nfrom pkg.mod_a import add\nfrom pkg.mod_b import mul\n\nclass TestMods(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n    def test_mul(self):\n        self.assertEqual(mul(3, 4), 12)\n",
+    )
+    .unwrap();
+    // 准备多个小模块供多轮只读探索，避免触发 duplicate_readonly 熔断
+    for i in 1..=12 {
+        fs::write(
+            ws.join(format!("pkg/extra_{i}.py")),
+            format!("def helper_{i}(x: int) -> int:\n    return x + {i}\n"),
+        )
+        .unwrap();
+    }
+
+    use serde_json::json;
+    let mut steps: Vec<(serde_json::Value, Option<u64>)> = Vec::new();
+    // 步 1: 写入 4 阶段计划
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c01","type":"function","function":{"name":"task_plan","arguments":json!({
+            "steps":[
+                {"id":"1","title":"探索工作区","status":"in_progress"},
+                {"id":"2","title":"修复 mod_a","status":"pending"},
+                {"id":"3","title":"修复 mod_b","status":"pending"},
+                {"id":"4","title":"运行测试验证","status":"pending"}
+            ]
+        }).to_string()}}]}}]}),
+        Some(1200),
+    ));
+    // 步 2: 项目上下文
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c02","type":"function","function":{"name":"project_context","arguments":"{}"}}]}}]}),
+        Some(1800),
+    ));
+    // 步 3..=14: 逐个读取 extra_1..=extra_12
+    for i in 1..=12 {
+        steps.push((
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("r{i:02}"),"type":"function","function":{"name":"fs_read","arguments":json!({"path":format!("pkg/extra_{i}.py"),"start_line":1,"end_line":20}).to_string()}}]}}]}),
+            Some(2500 + (i as u64) * 200),
+        ));
+    }
+    // 步 15: 查找文件
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f01","type":"function","function":{"name":"fs_find","arguments":json!({"pattern":"*.py"}).to_string()}}]}}]}),
+        Some(6000),
+    ));
+    // 步 16: 返回高水位 usage (>75% of 128k = 96k)，触发第 17 步前的两阶段自动压缩
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s01","type":"function","function":{"name":"fs_search","arguments":json!({"query":"def add"}).to_string()}}]}}],"usage":{"prompt_tokens":105000,"completion_tokens":40}}),
+        None,
+    ));
+    // 步 17..=20: 压缩后继续读取目标与测试
+    for (cid, path) in [
+        ("t17", "pkg/mod_a.py"),
+        ("t18", "pkg/mod_b.py"),
+        ("t19", "test_mods.py"),
+        ("t20", "pyproject.toml"),
+    ] {
+        steps.push((
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":"fs_read","arguments":json!({"path":path,"start_line":1,"end_line":40}).to_string()}}]}}]}),
+            Some(4200),
+        ));
+    }
+    // 步 21: 搜索 mul
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s02","type":"function","function":{"name":"fs_search","arguments":json!({"query":"def mul"}).to_string()}}]}}]}),
+        Some(4500),
+    ));
+    // 步 22: 更新计划到修复 mod_a
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p22","type":"function","function":{"name":"task_plan","arguments":json!({
+            "steps":[
+                {"id":"1","title":"探索工作区","status":"completed"},
+                {"id":"2","title":"修复 mod_a","status":"in_progress"},
+                {"id":"3","title":"修复 mod_b","status":"pending"},
+                {"id":"4","title":"运行测试验证","status":"pending"}
+            ]
+        }).to_string()}}]}}]}),
+        Some(4600),
+    ));
+    // 步 23: 修复 mod_a
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"e23","type":"function","function":{"name":"fs_edit","arguments":json!({"path":"pkg/mod_a.py","old_text":"    return a - b\n","new_text":"    return a + b\n","summary":"fix add"}).to_string()}}]}}]}),
+        Some(4800),
+    ));
+    // 步 24: 更新计划到修复 mod_b
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p24","type":"function","function":{"name":"task_plan","arguments":json!({
+            "steps":[
+                {"id":"1","title":"探索工作区","status":"completed"},
+                {"id":"2","title":"修复 mod_a","status":"completed"},
+                {"id":"3","title":"修复 mod_b","status":"in_progress"},
+                {"id":"4","title":"运行测试验证","status":"pending"}
+            ]
+        }).to_string()}}]}}]}),
+        Some(5000),
+    ));
+    // 步 25: 修复 mod_b
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"e25","type":"function","function":{"name":"fs_edit","arguments":json!({"path":"pkg/mod_b.py","old_text":"    return a + b\n","new_text":"    return a * b\n","summary":"fix mul"}).to_string()}}]}}]}),
+        Some(5200),
+    ));
+    // 步 26..=27: 回读确认修改
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r26","type":"function","function":{"name":"fs_read","arguments":json!({"path":"pkg/mod_a.py","start_line":1,"end_line":20}).to_string()}}]}}]}),
+        Some(5300),
+    ));
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r27","type":"function","function":{"name":"fs_read","arguments":json!({"path":"pkg/mod_b.py","start_line":1,"end_line":20}).to_string()}}]}}]}),
+        Some(5400),
+    ));
+    // 步 28: 更新计划到验证
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p28","type":"function","function":{"name":"task_plan","arguments":json!({
+            "steps":[
+                {"id":"1","title":"探索工作区","status":"completed"},
+                {"id":"2","title":"修复 mod_a","status":"completed"},
+                {"id":"3","title":"修复 mod_b","status":"completed"},
+                {"id":"4","title":"运行测试验证","status":"in_progress"}
+            ]
+        }).to_string()}}]}}]}),
+        Some(5500),
+    ));
+    // 步 29: 沙箱运行 unittest 验证
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t29","type":"function","function":{"name":"proc_exec","arguments":json!({"program":"python3","args":["-m","unittest"],"timeout_secs":60}).to_string()}}]}}]}),
+        Some(5800),
+    ));
+    // 步 30: 查看目录确认无残留
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"l30","type":"function","function":{"name":"fs_list","arguments":json!({"path":"pkg","max_depth":2}).to_string()}}]}}]}),
+        Some(6000),
+    ));
+    // 步 31: 全部计划标记 completed
+    steps.push((
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p31","type":"function","function":{"name":"task_plan","arguments":json!({
+            "steps":[
+                {"id":"1","title":"探索工作区","status":"completed"},
+                {"id":"2","title":"修复 mod_a","status":"completed"},
+                {"id":"3","title":"修复 mod_b","status":"completed"},
+                {"id":"4","title":"运行测试验证","status":"completed"}
+            ]
+        }).to_string()}}]}}]}),
+        Some(6200),
+    ));
+    // 步 32: 完成总结
+    steps.push((
+        json!({"choices":[{"delta":{"content":"已完成全部 32 步跨模块修复并验证通过"},"finish_reason":"stop"}]}),
+        Some(6300),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let compaction_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_compacted_context = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let comp_clone = Arc::clone(&compaction_calls);
+    let seen_clone = Arc::clone(&saw_compacted_context);
+
+    tokio::spawn(async move {
+        let mut step_idx = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let req_str = read_full_http_request(&mut sock).await;
+            let body_part = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+            let is_compaction = !body_part.contains("\"tools\"")
+                || body_part.contains("摘要") && !body_part.contains("task_plan");
+            if body_part.contains("COMPACTED_MARKER_V1") {
+                seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let resp = if is_compaction {
+                comp_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let json_body = json!({
+                    "choices":[{"message":{"role":"assistant","content":"COMPACTED_MARKER_V1: 已完成早期 1..12 extra 模块探索，下一步需修复 pkg/mod_a.py 和 pkg/mod_b.py 并运行 unittest。"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3200,"completion_tokens":40}
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                    json_body.len()
+                )
+            } else {
+                let payload = if step_idx < steps.len() {
+                    let (mut chunk, usage_in) = steps[step_idx].clone();
+                    step_idx += 1;
+                    if let Some(in_tok) = usage_in {
+                        chunk["usage"] = json!({"prompt_tokens":in_tok,"completion_tokens":24});
+                    }
+                    chunk
+                } else {
+                    json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]})
+                };
+                let sse_body = format!("data: {payload}\n\ndata: [DONE]\n\n");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let prov = harnixd::agent::run_headless_agent_task(harnixd::agent::HeadlessAgentRunOptions {
+        workspace_root: ws.clone(),
+        runtime_dir: rt_dir,
+        prompt: "探索工作区、修复 pkg/mod_a.py 与 pkg/mod_b.py 并运行 unittest 验证".into(),
+        provider: "custom".into(),
+        model: "mock-long-32".into(),
+        base_url: Some(format!("http://{addr}")),
+        api_key_env: None,
+        egress_mode: harnix_agent::DataEgressMode::LocalOnly,
+        mode: harnix_agent::ExecutionMode::Execute,
+        role: "implementer".into(),
+        max_steps: Some(40),
+        out_path: None,
+        require_verification: false,
+        use_saved_credentials: false,
+        session_id: None,
+    })
+    .await
+    .expect("long session over 30 steps");
+
+    assert_eq!(prov.status, "completed");
+    let assistant_steps = prov
+        .messages
+        .iter()
+        .filter(|m| m.role == harnix_agent::provider::ChatRole::Assistant)
+        .count();
+    assert!(
+        assistant_steps >= 32,
+        "应至少完成 32 个助手步骤，实际={assistant_steps}"
+    );
+    assert!(
+        compaction_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "高水位上下文应触发至少 1 次阶段二摘要压缩"
+    );
+    assert!(
+        saw_compacted_context.load(std::sync::atomic::Ordering::SeqCst),
+        "压缩后的后续请求应携带压缩摘要标记"
+    );
+    assert_eq!(prov.verification_status, "verified");
+    assert!(prov.modified_files.contains(&"pkg/mod_a.py".to_string()));
+    assert!(prov.modified_files.contains(&"pkg/mod_b.py".to_string()));
+    assert!(
+        fs::read_to_string(ws.join("pkg/mod_a.py"))
+            .unwrap()
+            .contains("a + b")
+    );
+    assert!(
+        fs::read_to_string(ws.join("pkg/mod_b.py"))
+            .unwrap()
+            .contains("a * b")
+    );
+}

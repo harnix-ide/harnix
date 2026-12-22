@@ -100,6 +100,9 @@ Codex CLI 单题明细（`real_model`）：
 | 跨进程长会话中断恢复（`harnix-resume` on `feature`） | **通过** (`done`) | 52435 | 21 (3+18) | 23 (1) | 209196 / 9443 | Turn 1 在 `max_steps=3` 触发 `max_steps_reached` 落盘 `sess-1797947444673`；Turn 2 启动全新 `harnixd` 进程续接同一会话完成实现并 `verified`（唯一 1 次失败为模型自测发现自己新写单测有错并自行修复）。 |
 | 真实 SSH 单隧道断线重连（模拟 SSE） | **通过** | 9530 | - | - | - | `SSH_AGENT_RECONNECT_MS=177.26 reused=true`，断开 SSH 隧道后复用远端 `harnixd` 并续接同一会话完成修复与 `cargo test --offline`。 |
 | 真实 DeepSeek 经真实 SSH 单隧道操作远端工作区 | **通过** | 11722 | - | 6 (0) | 16429 / 892 | 建连 `195.88 ms`，真实 `deepseek-reasoner` 经本机真实 `sshd` 隧道修复远端 `utf16` 缺陷并跑通远端 `cargo test --offline`（默认 `cargo test` 跳过不外发）。 |
+| 多 crate 工作区重构（`workspace` 回放，`script_replay`） | **通过** (`done`) | 8912 | 6 | 5 (0) | 0 / 0 | 3-crate 离线工作区（`ws-core`/`ws-edit`/`ws-lsp`）固定脚本回放冒烟，不代表真实模型。 |
+| 多 crate 工作区重构（`workspace`，`real_model`） | **通过** (`done`) | 115257 | 23 | 36 (0) | 486126 / 18832 | 真实 `deepseek-reasoner` 0 人工干预、0 工具错误一次通过隐藏跨包回归测试。 |
+| 32 步单轮长对话自动压缩（`long_session_over_30_steps`） | **通过** | 3420 | 32 | - | - | 实测挖出单轮无法触发自动压缩的盲区，修复 `find_safe_mid_turn_tail_start` 后在单轮内触发阶段二摘要压缩并注入后续请求。 |
 
 同时修复了并发运行 `m3_remote` 测试时 `tests/support/ssh.rs` 中 `unique_test_dir` 临时目录名偶发碰撞的问题（加入 `AtomicUsize` 递增序号）。
 
@@ -112,7 +115,7 @@ cargo test -p harnix-agent --lib agent_runs_harnix_core_offline -- --nocapture
 cargo test -p harnixd --test m4b1_daily_driver -- --nocapture
 cargo build -p harnixd --bin harnixd
 python3 -B -m unittest discover -s experiments/agent-self-development -v
-python3 experiments/agent-self-development/eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile
+python3 experiments/agent-self-development/eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile feature workspace
 python3 experiments/agent-self-development/eval_harnix.py --runner check-env
 ```
 

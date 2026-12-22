@@ -23,7 +23,7 @@ from typing import Any
 import bench
 
 VALID_MODES = ("real_model", "mock_http", "script_replay")
-DEFAULT_CASES = ("type", "utf16", "crlf", "multifile", "feature")
+DEFAULT_CASES = ("type", "utf16", "crlf", "multifile", "feature", "workspace")
 
 
 @dataclass
@@ -410,6 +410,14 @@ def _start_replay_mock_server(case: str):
             ),
             ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--offline", "--lib"]}),
         ]
+    elif case == "workspace":
+        steps = [
+            ("p1", "project_context", {}),
+            ("e1", "fs_write", {"path": "crates/core/src/lib.rs", "content": bench._build_workspace_core_source(bench.FEATURE_LINEMAP_METHODS), "summary": "normalize reverse range in ws-core"}),
+            ("e2", "fs_write", {"path": "crates/edit/src/lib.rs", "content": bench.WS_EDIT_GOOD, "summary": "use LineMap::byte_range_of in ws-edit"}),
+            ("e3", "fs_write", {"path": "crates/lsp/src/lib.rs", "content": bench.WS_LSP_GOOD, "summary": "resolve, check overlap, and reverse apply in ws-lsp"}),
+            ("t1", "proc_exec", {"program": "cargo", "args": ["test", "--workspace", "--offline"]}),
+        ]
     elif case == "feature":
         steps = [
             ("w1", "fs_write", {"path": "src/range.rs", "content": bench.FEATURE_RANGE_GOOD, "summary": "add TextRange"}),
@@ -509,6 +517,7 @@ def run_harnix_case(
     timeout_secs: int = 300,
     use_saved_credentials: bool = False,
     save_dir: Path | None = None,
+    max_steps: int | None = None,
 ) -> TrialMetrics:
     """调用 `harnixd --agent-run` 无头入口运行单道对照题。"""
     if mode not in VALID_MODES:
@@ -544,6 +553,7 @@ def run_harnix_case(
             out_json=out_json,
             api_key_env=api_key_env,
             use_saved_credentials=use_saved_credentials,
+            max_steps=max_steps,
         )
         t0 = time.monotonic()
         status = "completed"
@@ -718,6 +728,7 @@ def main() -> None:
     cli.add_argument("--input-json", type=Path, help="report 子命令输入的 JSON 文件")
     cli.add_argument("--out-json", type=Path, help="保存结构化结果 JSON 的路径")
     cli.add_argument("--save-dir", type=Path, help="可选：保存每题 provenance.json 与 check.json 供复盘")
+    cli.add_argument("--max-steps", type=int, default=None, help="可选：覆盖 harnix 单题 max_steps")
     cli.add_argument("--timeout-secs", type=int, default=300)
     args = cli.parse_args()
 
@@ -810,6 +821,7 @@ def main() -> None:
                     timeout_secs=args.timeout_secs,
                     use_saved_credentials=args.use_saved_credentials,
                     save_dir=args.save_dir,
+                    max_steps=args.max_steps,
                 )
             )
 

@@ -1973,12 +1973,13 @@ impl AgentRuntime {
                     &mut active_resilient,
                 )
                 .await
-                && let Some(sess) = session_opt.as_deref_mut()
             {
                 last_prompt_tokens = 0;
-                sess.compaction = local_compaction.clone();
-                sess.updated_ms = now_unix_ms();
-                let _ = self.save_session(sess);
+                if let Some(sess) = session_opt.as_deref_mut() {
+                    sess.compaction = local_compaction.clone();
+                    sess.updated_ms = now_unix_ms();
+                    let _ = self.save_session(sess);
+                }
             }
             let mut active_messages =
                 build_active_context_messages(&prov.messages, local_compaction.as_ref());
@@ -3736,7 +3737,7 @@ impl AgentRuntime {
             }
         }
 
-        // 回退：无 rg 时使用内置递归检索（支持大小写、files_only 与简易 glob）
+        // 回退：无 rg 时使用内置递归检索（支持大小写、files_only、context_lines 与简易 glob）
         let mut hits = Vec::new();
         collect_search_hits_filtered(
             &self.workspace_canon,
@@ -3745,6 +3746,7 @@ impl AgentRuntime {
             trimmed_glob,
             case_sensitive,
             files_only,
+            context_lines.min(5),
             cap,
             &mut hits,
         );
@@ -5519,6 +5521,9 @@ impl AgentRuntime {
                 tail_start =
                     find_safe_tail_start(all_messages, 1, (context_char_budget / 4).max(1024));
             }
+            if tail_start <= prev_anchor {
+                tail_start = find_safe_mid_turn_tail_start(all_messages, prev_anchor, 6);
+            }
             if tail_start > prev_anchor {
                 let slice = &all_messages[prev_anchor..tail_start];
                 let prev_summary = compaction
@@ -5593,7 +5598,11 @@ impl AgentRuntime {
         let prev_anchor = compaction
             .as_ref()
             .map_or(sys_offset, |c| c.anchor_message_index);
-        let tail_start = find_safe_tail_start(all_messages, 1, (context_char_budget / 6).max(512));
+        let mut tail_start =
+            find_safe_tail_start(all_messages, 1, (context_char_budget / 6).max(512));
+        if tail_start <= prev_anchor {
+            tail_start = find_safe_mid_turn_tail_start(all_messages, prev_anchor, 2);
+        }
         if tail_start <= prev_anchor {
             return false;
         }
@@ -6439,6 +6448,7 @@ fn collect_search_hits_filtered(
     glob: &str,
     case_sensitive: bool,
     files_only: bool,
+    context_lines: usize,
     max_results: usize,
     out: &mut Vec<String>,
 ) {
@@ -6468,6 +6478,7 @@ fn collect_search_hits_filtered(
                 glob,
                 case_sensitive,
                 files_only,
+                context_lines,
                 max_results,
                 out,
             );
@@ -6481,28 +6492,45 @@ fn collect_search_hits_filtered(
                 continue;
             }
             if let Ok(text) = fs::read_to_string(&path) {
-                let mut count = 0usize;
-                for (idx, line) in text.lines().enumerate() {
+                let lines: Vec<&str> = text.lines().collect();
+                let mut matched_indices = Vec::new();
+                for (idx, line) in lines.iter().enumerate() {
                     let matched = if case_sensitive {
                         line.contains(query)
                     } else {
                         line.to_ascii_lowercase().contains(&needle_lower)
                     };
                     if matched {
-                        if files_only {
-                            count += 1;
-                        } else {
-                            out.push(format!("{rel}:{}: {line}", idx + 1));
+                        matched_indices.push(idx);
+                    }
+                }
+                if files_only {
+                    if !matched_indices.is_empty() {
+                        out.push(format!("{rel}:{}", matched_indices.len()));
+                        if out.len() >= max_results {
+                            return;
+                        }
+                    }
+                } else {
+                    let mut emitted = vec![false; lines.len()];
+                    for &hit in &matched_indices {
+                        let start = hit.saturating_sub(context_lines);
+                        let end = (hit + context_lines + 1).min(lines.len());
+                        for (idx, flag) in emitted.iter_mut().enumerate().take(end).skip(start) {
+                            if *flag {
+                                continue;
+                            }
+                            *flag = true;
+                            let sep = if matched_indices.binary_search(&idx).is_ok() {
+                                ':'
+                            } else {
+                                '-'
+                            };
+                            out.push(format!("{rel}{sep}{}{sep} {}", idx + 1, lines[idx]));
                             if out.len() >= max_results {
                                 return;
                             }
                         }
-                    }
-                }
-                if files_only && count > 0 {
-                    out.push(format!("{rel}:{count}"));
-                    if out.len() >= max_results {
-                        return;
                     }
                 }
             }
@@ -7734,6 +7762,26 @@ pub fn find_safe_tail_start(
     chosen
 }
 
+/// 当单轮超长 Agent 任务内部包含多组 `Assistant` 工具调用步骤时，
+/// 仅在 `Assistant` 消息边界切分早期步骤，绝不拆散任何 `Assistant`/`Tool` 配对。
+fn find_safe_mid_turn_tail_start(
+    messages: &[ChatMessage],
+    prev_anchor: usize,
+    keep_recent_assistant_steps: usize,
+) -> usize {
+    let assistant_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .skip(prev_anchor.saturating_add(1))
+        .filter_map(|(idx, m)| (m.role == ChatRole::Assistant).then_some(idx))
+        .collect();
+    if assistant_positions.len() > keep_recent_assistant_steps {
+        assistant_positions[assistant_positions.len() - keep_recent_assistant_steps]
+    } else {
+        prev_anchor
+    }
+}
+
 /// 按独立 `CompactionState` 拼装发往模型的活跃上下文，绝不修改磁盘原始 `all_messages`。
 pub fn build_active_context_messages(
     all_messages: &[ChatMessage],
@@ -8506,6 +8554,50 @@ mod tests {
 
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[test]
+    fn mid_turn_compaction_splits_only_at_assistant_boundary() {
+        let mut long_turn = vec![
+            ChatMessage::text(ChatRole::System, "sys"),
+            ChatMessage::text(ChatRole::User, "big task"),
+        ];
+        for i in 0..10 {
+            long_turn.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: format!("c{i}"),
+                    name: "fs_read".into(),
+                    arguments: json!({"path": format!("f{i}.rs")}),
+                }],
+            });
+            long_turn.push(ChatMessage {
+                role: ChatRole::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    tool_call_id: format!("c{i}"),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            });
+        }
+        let mid = find_safe_mid_turn_tail_start(&long_turn, 1, 6);
+        assert_eq!(mid, 2 + 4 * 2);
+        assert_eq!(long_turn[mid].role, ChatRole::Assistant);
+        let active_mid = build_active_context_messages(
+            &long_turn,
+            Some(&CompactionState {
+                anchor_message_index: mid,
+                pruned_before_index: mid,
+                summary: "sum".into(),
+                mode: "summary".into(),
+                compacted_at_ms: 0,
+                saved_chars: 100,
+            }),
+        );
+        assert_eq!(active_mid[0].role, ChatRole::System);
+        assert_eq!(active_mid[1].role, ChatRole::User);
+        assert_eq!(active_mid[2].role, ChatRole::Assistant);
+        assert_eq!(find_safe_mid_turn_tail_start(&long_turn, mid, 6), mid);
     }
 
     #[test]
