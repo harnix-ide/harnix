@@ -38,6 +38,7 @@ class EvalHarnixTests(unittest.TestCase):
         self.assertEqual(m_pass.model_steps, 2)
         self.assertEqual(m_pass.tool_calls_total, 3)
         self.assertEqual(m_pass.tool_errors, 1)
+        self.assertEqual(m_pass.tool_errors_by_name, {"fs_edit": 1})
         self.assertEqual(m_pass.tool_calls_by_name["fs_edit"], 1)
         self.assertEqual(m_pass.failure_reason, "")
 
@@ -130,6 +131,33 @@ class EvalHarnixTests(unittest.TestCase):
             use_saved_credentials=True,
         )
         self.assertIn("--use-saved-credentials", cmd_saved)
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fake_harnixd"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "out = sys.argv[sys.argv.index('--out') + 1]\n"
+                "open(out, 'w').write(json.dumps({'status': 'completed', 'messages': [], 'tool_records': [{'tool_name': 'proc_exec', 'is_error': True}]}))\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            save_dir = Path(tmp) / "saved"
+            m = eval_harnix.run_harnix_case(
+                case="type",
+                mode="mock_http",
+                provider="custom",
+                model="fake",
+                base_url="http://127.0.0.1:9999/v1",
+                api_key_env="",
+                allow_external=False,
+                eval_bin=fake_bin,
+                save_dir=save_dir,
+            )
+            self.assertEqual(m.tool_errors_by_name, {"proc_exec": 1})
+            self.assertTrue((save_dir / "type.provenance.json").is_file())
+            self.assertTrue((save_dir / "type.check.json").is_file())
 
         with self.assertRaises(ValueError):
             eval_harnix.run_harnix_case(

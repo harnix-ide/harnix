@@ -137,11 +137,16 @@ python3 experiments/agent-self-development/eval_harnix.py \
    - 新增专用 `fs_write`（`path` / `content` / `summary`，保留 `fs_propose_patch` 向下兼容），复用 `apply_or_propose_write` 完整保留 Advisor 补丁叠放、Execute 外部快照、脏缓冲保护、工作区越界拦截与 `modified_files` 追踪；桌面工具卡片同步高亮。
    - `project_context` 新增 TS/JS（`package.json` 脚本、lockfile 包管理器、`workspaces`、`*.test.*`/`*.spec.*`）和 Python（`pyproject.toml` 项目名、`test_*.py`/`*_test.py`、`pytest` 或 `unittest` 命令）识别。
 
-**本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1，Go 1.27.5，`gopls` v0.25.0）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均通过；`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **217 通过、0 失败、0 忽略**（零跳过；含 `harnix-agent` 34 项、`harnix-desktop` 96 项、`harnix-workspace` 7 项、`m2_services` 11 项、`m4b2b_tools_context` 8 项）。`lsp_real_gopls_cross_file_navigation`、`lsp_real_gopls_quick_fix`、`go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair` 均实跑通过且无跳过。`experiments/agent-self-development` **6 项 Python 单测通过**；`eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile` 端到端冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 28134 ms，严格标为 `script_replay`）。未调用真实云端模型，不声称已完成真实模型验收。
+**本批验证结果（2026-12-21，macOS x86_64，Rust 1.100.1，Go 1.27.5，`gopls` v0.25.0）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均通过；`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）32 个测试套汇总 **217 通过、0 失败、0 忽略**（零跳过；含 `harnix-agent` 34 项、`harnix-desktop` 96 项、`harnix-workspace` 7 项、`m2_services` 11 项、`m4b2b_tools_context` 8 项）。`lsp_real_gopls_cross_file_navigation`、`lsp_real_gopls_quick_fix`、`go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair` 均实跑通过且无跳过。`experiments/agent-self-development` **6 项 Python 单测通过**；`eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile` 端到端冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 28134 ms，严格标为 `script_replay`）。
+
+### 首次真实云端模型验收（2026-12-22，DeepSeek `deepseek-chat`，`real_model`）
+
+- 已完成 `3c86e99`（DeepSeek 默认地址修正为 `https://api.deepseek.com`、`harnixd --agent-run` 支持 `--use-saved-credentials`）以及非 Git 目录 `git_status` 友好提示、评测脚本 `--save-dir` 与 `tool_errors_by_name`。
+- 两轮真实 `deepseek/deepseek-chat` 验收均为 **3/4（75.0%）** 通过（`type`/`utf16`/`multifile` 均 0 人工干预独立通过，`crlf` 均失败于额外回归测试 `editor_position_regression` 的独立末尾 `\r` 边界）。Round 2 总耗时从 72704 ms 降至 **55593 ms**，工具错误从 8 次降至 **3 次**（全部为有意复现故障的 `cargo build/test` exit 101，运行时/协议/沙箱零故障），Token 从 `179971/6156` 降至 **`151005/5410`**。详细数据与 `crlf` 轨迹归因见 [Agent 自用记录](agent-self-development.md)。尚未做 Codex CLI / Claude Code 同题横向对照。
 
 ### 后续推进（按用户优先级）
 
-1. **本地模型支持按用户要求向后放，当前不做**；优先推进不依赖本机推理服务的实质性 Agent 能力与云端真实模型验收。
-2. 在用户配置云端密钥并显式授权 `--allow-external` 后，用 `eval_harnix.py --runner harnix` 跑完 `type`、`utf16`、`crlf`、`multifile` 并补长会话中断恢复和 SSH 远端任务两类新题。
+1. **本地模型支持按用户要求向后放，当前不做**；继续优先提升真实开发任务完成效果。
+2. 在用户显式授权后，用本机已装的 Codex CLI（`0.178.0`）或其他云端模型跑四道同题横向对照，并补长会话中断恢复和 SSH 远端任务两类新题。
 3. 真实 Go/`gopls` 闭环已在本机通过，下一步推进 TypeScript/JavaScript 与 Python 代码智能（LSP）实测验收。
 4. 根据真实模型失败样本继续优化工具提示词、跨文件自动打开快速修复与多文件任务调度体验。

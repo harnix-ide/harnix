@@ -40,6 +40,7 @@ class TrialMetrics:
     tool_calls_total: int
     tool_calls_by_name: dict[str, int] = field(default_factory=dict)
     tool_errors: int = 0
+    tool_errors_by_name: dict[str, int] = field(default_factory=dict)
     input_tokens: int = 0
     output_tokens: int = 0
     human_interventions: int = 0
@@ -106,12 +107,14 @@ def parse_provenance_metrics(
 
     tool_records = provenance.get("tool_records") or []
     by_name: dict[str, int] = {}
+    errors_by_name: dict[str, int] = {}
     tool_errors = 0
     for rec in tool_records:
         name = str(rec.get("tool_name") or "unknown")
         by_name[name] = by_name.get(name, 0) + 1
         if rec.get("is_error"):
             tool_errors += 1
+            errors_by_name[name] = errors_by_name.get(name, 0) + 1
 
     messages = provenance.get("messages") or []
     model_steps = sum(1 for m in messages if m.get("role") == "assistant")
@@ -140,6 +143,7 @@ def parse_provenance_metrics(
         tool_calls_total=len(tool_records),
         tool_calls_by_name=dict(sorted(by_name.items())),
         tool_errors=tool_errors,
+        tool_errors_by_name=dict(sorted(errors_by_name.items())),
         input_tokens=int(provenance.get("total_input_tokens") or 0),
         output_tokens=int(provenance.get("total_output_tokens") or 0),
         human_interventions=max(0, int(human_interventions)),
@@ -481,6 +485,7 @@ def run_harnix_case(
     eval_bin: Path,
     timeout_secs: int = 300,
     use_saved_credentials: bool = False,
+    save_dir: Path | None = None,
 ) -> TrialMetrics:
     """调用 `harnixd --agent-run` 无头入口运行单道对照题。"""
     if mode not in VALID_MODES:
@@ -544,6 +549,14 @@ def run_harnix_case(
             except json.JSONDecodeError:
                 pass
         check_res = bench.check(case, project_dir)
+        if save_dir is not None:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            (save_dir / f"{case}.provenance.json").write_text(
+                json.dumps(prov, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (save_dir / f"{case}.check.json").write_text(
+                json.dumps(check_res, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
         return parse_provenance_metrics(
             case=case,
             mode=mode,
@@ -572,6 +585,7 @@ def main() -> None:
     cli.add_argument("--eval-bin", type=Path, default=Path("target/debug/harnixd"))
     cli.add_argument("--input-json", type=Path, help="report 子命令输入的 JSON 文件")
     cli.add_argument("--out-json", type=Path, help="保存结构化结果 JSON 的路径")
+    cli.add_argument("--save-dir", type=Path, help="可选：保存每题 provenance.json 与 check.json 供复盘")
     cli.add_argument("--timeout-secs", type=int, default=300)
     args = cli.parse_args()
 
@@ -647,6 +661,7 @@ def main() -> None:
                     eval_bin=args.eval_bin,
                     timeout_secs=args.timeout_secs,
                     use_saved_credentials=args.use_saved_credentials,
+                    save_dir=args.save_dir,
                 )
             )
 

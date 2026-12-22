@@ -48,7 +48,7 @@
 
 第 9 项已在本机 Rust 项目和 Go 项目（以及 SSH 远端 Go 项目）中验证定义、引用、悬停、纯文本补全、参数提示、当前文件格式化和跨文件符号重命名。Rust 已打通从报错到 Agent 修复草稿、定位代码、单文件符号大纲、实现与调用层级、修改、复测以及真实 `rust-analyzer` 原生快速修复（`Cmd/Ctrl+.` 与诊断面板入口，单步撤销不改盘）。Go 已在本机通过 `go 1.27.5` 与 `gopls v0.25.0` 实测通过跨文件导航、原生快速修复（`Organize Imports`）以及 `gopls` 诊断/Agent 修复/macOS Seatbelt 沙箱离线 `go test ./...` 闭环。第 12 项已完成长命令超时与中断、实时输出、优雅暂停与一键继续草稿、任务计划卡片、重复失败与重复只读熔断、`ContextTooLong` 紧急压缩重试、可选自动验证护栏（含桌面设置开关）与验证摘要、实时步数进度与 `ctx-window-pill` 上下文水位一键压缩、干净标签自动重载、专用 `fs_write` 工具、多语言 `project_context`（Rust/Go/TS/JS/Python）、同文件补丁叠放与按 hunk 勾选、跨文件原子批量补丁（单次快照与整批回滚）、三方合并冲突刷新与审阅冲突总览/全选/折叠、一键撤销最近改动、Token 用量校准与旧 `fs_read` 无损折叠、`harnixd --agent-run` 无头评测入口、`multifile` 多文件对照题、实时 Token 与回退模型显示，以及中断会话恢复提示。操作方式和测试范围见 [v0.4.0 验证记录](../reports/desktop-v0.4.0.md) 和 [Agent 专项路线图](../reports/agent-capability-roadmap.md)。
 
-优先用 Harnix 开发 Harnix（按当前安排，本地模型支持向后放）。下一步在用户配置云端密钥并授权后用真实模型完成 [Agent 自用任务](../reports/agent-self-development.md)，记录独立完成率、人工纠正次数、耗时和越权情况，按失败原因修复。第 9 项下一步覆盖 TypeScript、JavaScript 和 Python 代码智能实测。
+优先用 Harnix 开发 Harnix（按当前安排，本地模型支持向后放）。2026-12-22 已完成首次真实云端模型（`deepseek/deepseek-chat`）四题验收（两轮均为 3/4 通过，Round 2 耗时 55.6s、运行时零故障），详见 [Agent 自用记录](../reports/agent-self-development.md)。下一步做其他编程 Agent 同题横向对照及长会话/SSH 远端任务验收；第 9 项下一步覆盖 TypeScript、JavaScript 和 Python 代码智能实测。
 
 | 顺序 | 功能 | 验收场景 |
 | --- | --- | --- |

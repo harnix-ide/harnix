@@ -37,7 +37,27 @@ cargo build -p harnix-desktop -p harnixd
 | 第四批暂停继续、验证护栏与多文件题（2026-12-21） | 已验证 `pause_after_step` 安全暂停与 `task_paused` 持久化、桌面端“暂停”与“继续未完成任务”草稿（不自动重跑）、重复只读第 3 次 `duplicate_readonly` 拦截、Execute 模式改动追踪与可选自动验证提醒（`--require-verification`）、干净标签自动重载不覆盖脏草稿、消息卡片验证摘要；新增 `multifile` 双文件对照题，`eval_harnix.py --runner harnix-replay --cases type utf16 crlf multifile` 冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 15456 ms，严格标为 `script_replay`）。 |
 | 第五批真实 Go/`gopls` 验收与核心体验补齐（2026-12-21） | 本机已通过官方预编译包安装 `go 1.27.5` 与 `gopls v0.25.0`（软链至 `/usr/local/bin`），真实 `gopls` 三项测试全部通过且零跳过：跨文件导航、原生快速修复（`Organize Imports` 移除未用 `"fmt"` 并诊断归零）、以及 `gopls` 诊断 + `fs_edit` 修复 + macOS Seatbelt 沙箱 `go test ./...` 闭环（退出码 0，`verified`）。同步落地 `step_progress` 实时步数与 `ctx-window-pill` 一键压缩、`require_verification_before_finish` 全链路设置开关、专用 `fs_write` 工具与 TS/JS、Python `project_context`。`harnix-replay` 四题冒烟 **4/4 通过**（14 次工具调用 0 失败，耗时 28134 ms，严格标为 `script_replay`）。 |
 
-修复联调用的独立副本没有引入外部测试依赖，因此只有 5 项单元测试。另一次离线复测使用原工作区依赖，才包含第 6 项。2026-12-21 只读检查本机环境：Harnix 配了 DeepSeek 但无凭据文件或环境变量，本地无推理服务运行，Codex CLI（0.178.0）未获显式外发授权未发起请求。按用户最新指示，**本地模型支持向后放、当前不做**，继续优先 Agent 实质性功能。以上 Agent 流程均明确属于模拟接口/工具回放或单元测试，尚未完成真实云端模型验收。
+修复联调用的独立副本没有引入外部测试依赖，因此只有 5 项单元测试。另一次离线复测使用原工作区依赖，才包含第 6 项。按用户最新指示，**本地模型支持向后放、当前不做**。
+
+## 真实云端模型四题验收（2026-12-22，DeepSeek `deepseek-chat`，`real_model`）
+
+用户通过桌面端配置并授权复用已保存的 DeepSeek 凭据（`--use-saved-credentials --allow-external`，未读取或打印任何密钥），在独立 `harnix-core` 副本上完成了两轮真实云端模型验收（与 `script_replay` 严格分开）：
+
+| 轮次 | 通过/总数 | 总耗时(ms) | 工具调用(失败) | Token(入/出) | 人工干预 | 关键改动与现象 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Round 1 | **3/4** (75.0%) | 72704 | 44 (8) | 179971 / 6156 | 0 | `type`/`utf16`/`multifile` 通过；`crlf` 失败于额外回归测试 `editor_position_regression`；每题多出 1 次非 Git 临时目录调用 `git_status` 报错。 |
+| Round 2 | **3/4** (75.0%) | 55593 | 39 (3) | 151005 / 5410 | 0 | 优化非 Git 目录 `git_status` 友好提示、系统提示词边界核对提醒及 `eval_harnix.py` `--save-dir`/`tool_errors_by_name` 后，**运行时/协议/沙箱零故障**（3 次工具错误全是有意复现故障的 `cargo build/test` exit 101，`utf16` 为 0 错误），总耗时下降 23.5%、Token 省 16%。 |
+
+Round 2 单题明细（`real_model`）：
+
+| 题目 | 通过 | 阶段 | 耗时(ms) | 步数 | 工具(失败) | Token(入/出) | 失败原因 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `type` | 通过 | `done` | 17358 | 7 | 9 (1, `proc_exec`) | 32174 / 969 | - |
+| `utf16` | 通过 | `done` | 11174 | 7 | 8 (0) | 32050 / 1205 | - |
+| `crlf` | 未通过 | `test` | 13472 | 9 | 11 (1, `proc_exec`) | 49942 / 1545 | `test_failed`（`editor_position_regression`: `left Some((15, 16)), right Some((15, 17))`） |
+| `multifile` | 通过 | `done` | 13589 | 7 | 11 (1, `proc_exec`) | 36839 / 1691 | - |
+
+**`crlf` 失败归因**：核对 Round 2 轨迹（`crlf.provenance.json`）确认，源码注释写明仅在 `\n` 紧跟 `\r` 时剥离 `\r`；同一模型在 `multifile` 题中写对了 `if chunk.ends_with("\r\n") { body.trim_suffix('\r') } else { body }`，但在 `crlf` 题中误改成了无条件的 `body.strip_suffix('\r').unwrap_or(body)`，导致末尾单独 `\r` 被误剥离（原 5 项单测未覆盖末尾单独 `\r`）。这是模型单次推理疏忽，不是 Harnix 工具链或沙箱故障。尚未与 Codex CLI / Claude Code 做同题横向对照，不声称已达到或超过其他 Agent 水平。
 
 ## 复测
 
