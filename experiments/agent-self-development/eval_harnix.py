@@ -43,6 +43,8 @@ class TrialMetrics:
     tool_errors_by_name: dict[str, int] = field(default_factory=dict)
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
     human_interventions: int = 0
     failure_reason: str = ""
     raw_detail: str = ""
@@ -146,6 +148,8 @@ def parse_provenance_metrics(
         tool_errors_by_name=dict(sorted(errors_by_name.items())),
         input_tokens=int(provenance.get("total_input_tokens") or 0),
         output_tokens=int(provenance.get("total_output_tokens") or 0),
+        cache_read_tokens=int(provenance.get("total_cache_read_tokens") or 0),
+        cache_write_tokens=int(provenance.get("total_cache_write_tokens") or 0),
         human_interventions=max(0, int(human_interventions)),
         failure_reason=reason,
         raw_detail=detail,
@@ -173,6 +177,8 @@ def summarize_results(results: list[TrialMetrics]) -> dict[str, Any]:
             "total_tool_errors": sum(x.tool_errors for x in items),
             "total_input_tokens": sum(x.input_tokens for x in items),
             "total_output_tokens": sum(x.output_tokens for x in items),
+            "total_cache_read_tokens": sum(x.cache_read_tokens for x in items),
+            "total_cache_write_tokens": sum(x.cache_write_tokens for x in items),
             "total_human_interventions": sum(x.human_interventions for x in items),
         }
 
@@ -190,14 +196,17 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     if by_mode:
         lines.append("## 按评测模式汇总")
         lines.append("")
-        lines.append("| 模式 | 通过/总数 | 通过率 | 无人纠正通过 | 总耗时(ms) | 工具调用(失败) | Token(入/出) |")
-        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        lines.append("| 模式 | 通过/总数 | 通过率 | 无人纠正通过 | 总耗时(ms) | 工具调用(失败) | Token(入/出) | 缓存命中 |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for mode, st in by_mode.items():
+            in_tok = st["total_input_tokens"]
+            cache_r = st.get("total_cache_read_tokens", 0)
+            hit_pct = f"{(cache_r * 100.0 / in_tok):.1f}%" if in_tok > 0 and cache_r > 0 else "-"
             lines.append(
                 f"| `{mode}` | {st['passed']}/{st['total']} | {st['pass_rate'] * 100:.1f}% | "
                 f"{st['first_try_passed']} | {st['total_duration_ms']} | "
                 f"{st['total_tool_calls']} ({st['total_tool_errors']}) | "
-                f"{st['total_input_tokens']} / {st['total_output_tokens']} |"
+                f"{in_tok} / {st['total_output_tokens']} | {hit_pct} |"
             )
         lines.append("")
 
@@ -255,6 +264,7 @@ def run_codex_case(case: str, model: str | None = None, timeout_secs: int = 300)
         err = ""
         in_tok = 0
         out_tok = 0
+        cache_read_tok = 0
         tool_calls = 0
         tool_errors = 0
         steps = 0
@@ -283,6 +293,7 @@ def run_codex_case(case: str, model: str | None = None, timeout_secs: int = 300)
                     usage = ev.get("usage") or {}
                     in_tok += int(usage.get("input_tokens") or 0)
                     out_tok += int(usage.get("output_tokens") or 0)
+                    cache_read_tok += int(usage.get("cached_input_tokens") or 0)
                 elif ev_type == "item.completed":
                     item = ev.get("item") or {}
                     if item.get("type") in ("command_execution", "file_change", "mcp_tool_call"):
@@ -312,6 +323,7 @@ def run_codex_case(case: str, model: str | None = None, timeout_secs: int = 300)
             tool_errors=tool_errors,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            cache_read_tokens=cache_read_tok,
             human_interventions=0,
             failure_reason=classify_failure(
                 passed=passed,

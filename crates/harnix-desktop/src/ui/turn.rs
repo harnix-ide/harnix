@@ -231,6 +231,12 @@ impl AgentToolCard {
                 })
                 .collect::<Vec<_>>()
                 .join(" ")
+        } else if tool == "fs_multi_edit" {
+            let count = args["files"].as_array().map_or(0, Vec::len);
+            format!("fs_multi_edit ({count} files)")
+        } else if tool == "subagent_explore" {
+            let q = args["query"].as_str().unwrap_or_default().trim();
+            format!("subagent_explore {q}").trim_end().to_owned()
         } else {
             let path = args["path"].as_str().unwrap_or_default();
             let action = if tool == "lsp_navigate" {
@@ -251,7 +257,7 @@ impl AgentToolCard {
             .into()
         } else if matches!(
             tool,
-            "fs_edit" | "fs_write" | "fs_propose_patch" | "fs_delete"
+            "fs_edit" | "fs_multi_edit" | "fs_write" | "fs_propose_patch" | "fs_delete"
         ) && output.contains("尚未写入磁盘")
         {
             "待审批".into()

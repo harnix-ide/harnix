@@ -275,21 +275,44 @@ impl AgentLspBridge for DaemonLspBridge {
             let mut last_note = None;
 
             for lang in langs {
-                match self
-                    .editor
-                    .query(&LspQueryReq {
-                        workspace_root: ws_str.clone(),
-                        language: lang.to_string(),
-                        kind: "workspace_symbol".to_string(),
-                        file_path: String::new(),
-                        line: 0,
-                        col_utf16: 0,
-                        query: query.to_string(),
-                    })
+                let symbols = match self
+                    .disk
+                    .inspect_workspace_symbols(&ws_str, lang, query)
                     .await
                 {
-                    Ok(resp) => {
-                        for sym in resp.symbols {
+                    Ok(list) if !list.is_empty() => Ok(list),
+                    Ok(_) => self
+                        .editor
+                        .query(&LspQueryReq {
+                            workspace_root: ws_str.clone(),
+                            language: lang.to_string(),
+                            kind: "workspace_symbol".to_string(),
+                            file_path: String::new(),
+                            line: 0,
+                            col_utf16: 0,
+                            query: query.to_string(),
+                        })
+                        .await
+                        .map(|resp| resp.symbols)
+                        .or_else(|_| Ok(Vec::new())),
+                    Err(disk_err) => self
+                        .editor
+                        .query(&LspQueryReq {
+                            workspace_root: ws_str.clone(),
+                            language: lang.to_string(),
+                            kind: "workspace_symbol".to_string(),
+                            file_path: String::new(),
+                            line: 0,
+                            col_utf16: 0,
+                            query: query.to_string(),
+                        })
+                        .await
+                        .map(|resp| resp.symbols)
+                        .map_err(|_| disk_err),
+                };
+                match symbols {
+                    Ok(sym_list) => {
+                        for sym in sym_list {
                             let loc = sym
                                 .location
                                 .as_ref()

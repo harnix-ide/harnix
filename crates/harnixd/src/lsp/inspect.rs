@@ -47,6 +47,33 @@ impl LspManager {
         }
     }
 
+    pub(crate) async fn inspect_workspace_symbols(
+        &self,
+        workspace_root: &str,
+        language: &str,
+        query: &str,
+    ) -> Result<Vec<LspSymbol>, String> {
+        let lang = LspLanguage::parse(language)?;
+        let (inst, _, _) = self.ensure_instance(workspace_root, lang).await?;
+        let channel = inst.inspection.as_ref().ok_or("未启用磁盘查询")?;
+        let _serial = channel.serial.lock().await;
+        let timeout = Duration::from_millis(inst.policy.request_timeout_ms.max(500));
+        let mut indexing = inst.indexing.subscribe();
+        if lang == LspLanguage::Rust || *indexing.borrow() == Some(true) {
+            tokio::time::timeout(
+                timeout.max(Duration::from_secs(20)),
+                indexing.wait_for(|s| *s == Some(false)),
+            )
+            .await
+            .map_err(|_| "索引尚未就绪，无法确认结果，请稍后重试")?
+            .map_err(|_| "语言服务已退出")?;
+        }
+        let val = inst
+            .request("workspace/symbol", json!({ "query": query }))
+            .await?;
+        Ok(parse_workspace_symbols(&val))
+    }
+
     pub(crate) async fn inspect_document_symbols(
         &self,
         workspace_root: &str,

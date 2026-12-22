@@ -1007,6 +1007,12 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
         Value::Number(req.max_tokens.into()),
     );
     payload.insert("stream".to_string(), Value::Bool(req.stream));
+    if req.stream && cfg.id != "ollama" {
+        payload.insert(
+            "stream_options".to_string(),
+            json!({ "include_usage": true }),
+        );
+    }
     if let Some(temp) = req.temperature {
         payload.insert("temperature".to_string(), json!(temp));
     }
@@ -1107,8 +1113,11 @@ fn parse_openai_non_stream(
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cache_read_tokens: usage_val
-            .and_then(|u| u.get("prompt_tokens_details"))
-            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|u| {
+                u.get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .or_else(|| u.get("prompt_cache_hit_tokens"))
+            })
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cache_write_tokens: 0,
@@ -1195,6 +1204,7 @@ impl OpenAiStreamAccumulator {
                 cache_read_tokens: usage_val
                     .get("prompt_tokens_details")
                     .and_then(|d| d.get("cached_tokens"))
+                    .or_else(|| usage_val.get("prompt_cache_hit_tokens"))
                     .and_then(Value::as_u64)
                     .unwrap_or(self.usage.cache_read_tokens),
                 cache_write_tokens: 0,
@@ -1319,13 +1329,7 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
             ChatRole::System => {
                 for b in &msg.content {
                     if let ContentBlock::Text { text } = b {
-                        let mut blk = json!({ "type": "text", "text": text });
-                        if cfg.capabilities.supports_prompt_cache
-                            && let Some(obj) = blk.as_object_mut()
-                        {
-                            obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
-                        }
-                        system_blocks.push(blk);
+                        system_blocks.push(json!({ "type": "text", "text": text }));
                     }
                 }
             }
@@ -1399,6 +1403,26 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
         }
     }
 
+    let use_prompt_cache = cfg.capabilities.supports_prompt_cache;
+    if use_prompt_cache
+        && let Some(last_sys) = system_blocks.last_mut().and_then(Value::as_object_mut)
+    {
+        last_sys.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+    }
+    if use_prompt_cache
+        && let Some(last_user) = messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        && let Some(last_blk) = last_user
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.last_mut())
+        && let Some(obj) = last_blk.as_object_mut()
+    {
+        obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+    }
+
     let mut payload = serde_json::Map::new();
     payload.insert("model".to_string(), Value::String(cfg.model.clone()));
     payload.insert(
@@ -1414,7 +1438,7 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
         payload.insert("temperature".to_string(), json!(temp));
     }
     if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
+        let mut tools: Vec<Value> = req
             .tools
             .iter()
             .map(|t| {
@@ -1425,6 +1449,10 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                 })
             })
             .collect();
+        if use_prompt_cache && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut)
+        {
+            last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+        }
         payload.insert("tools".to_string(), Value::Array(tools));
     }
     Value::Object(payload)
@@ -1575,6 +1603,10 @@ impl AnthropicStreamAccumulator {
                         .get("cache_read_input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(self.usage.cache_read_tokens);
+                    self.usage.cache_write_tokens = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.cache_write_tokens);
                 }
             }
             "content_block_start" => {
@@ -1676,6 +1708,14 @@ impl AnthropicStreamAccumulator {
                         .get("output_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(self.usage.output_tokens);
+                    self.usage.cache_read_tokens = u
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.cache_read_tokens);
+                    self.usage.cache_write_tokens = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.usage.cache_write_tokens);
                     self.usage.raw = Some(u.clone());
                     if let Some(sender) = tx {
                         let _ = sender.send(StreamDelta::Usage(self.usage.clone()));
@@ -2647,5 +2687,110 @@ mod tests {
         };
         let chat_body = build_openai_payload(&chat_cfg, &chat_req);
         assert!(chat_body["messages"][1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn prompt_cache_breakpoints_and_usage_fields_are_wired() {
+        let an_cfg = ProviderConfig::from_preset_or_default(
+            "anthropic",
+            Some("claude-sonnet-4-20250514"),
+            None,
+            "sk-ant".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "sys1"),
+                ChatMessage::text(ChatRole::System, "sys2"),
+                ChatMessage::text(ChatRole::User, "first"),
+                ChatMessage::text(ChatRole::Assistant, "ok"),
+                ChatMessage::text(ChatRole::User, "second"),
+            ],
+            tools: vec![
+                ToolSpec {
+                    name: "fs_read".to_string(),
+                    description: "read".to_string(),
+                    input_schema: json!({"type":"object"}),
+                },
+                ToolSpec {
+                    name: "fs_search".to_string(),
+                    description: "search".to_string(),
+                    input_schema: json!({"type":"object"}),
+                },
+            ],
+            max_tokens: 256,
+            temperature: None,
+            stream: true,
+        };
+        let an_body = build_anthropic_payload(&an_cfg, &req);
+        assert!(an_body["system"][0].get("cache_control").is_none());
+        assert_eq!(an_body["system"][1]["cache_control"]["type"], "ephemeral");
+        assert!(an_body["tools"][0].get("cache_control").is_none());
+        assert_eq!(an_body["tools"][1]["cache_control"]["type"], "ephemeral");
+        assert!(
+            an_body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(
+            an_body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        let mut an_acc = AnthropicStreamAccumulator::new(&an_cfg.id, &an_cfg.model, Vec::new());
+        an_acc.feed_sse(
+            Some("message_start"),
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":80,"cache_creation_input_tokens":20}}}"#,
+            None,
+        );
+        an_acc.feed_sse(
+            Some("message_delta"),
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}"#,
+            None,
+        );
+        let an_resp = an_acc.finish();
+        assert_eq!(an_resp.usage.input_tokens, 100);
+        assert_eq!(an_resp.usage.cache_read_tokens, 80);
+        assert_eq!(an_resp.usage.cache_write_tokens, 20);
+        assert_eq!(an_resp.usage.output_tokens, 12);
+
+        let ds_cfg = ProviderConfig::from_preset_or_default(
+            "deepseek",
+            Some("deepseek-reasoner"),
+            None,
+            "sk-ds".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let oa_body = build_openai_payload(&ds_cfg, &req);
+        assert_eq!(oa_body["stream_options"]["include_usage"], true);
+
+        let ollama_cfg = ProviderConfig::from_preset_or_default(
+            "ollama",
+            Some("qwen2.5-coder:7b"),
+            None,
+            String::new(),
+            DataEgressMode::LocalOnly,
+        );
+        let ollama_body = build_openai_payload(&ollama_cfg, &req);
+        assert!(ollama_body.get("stream_options").is_none());
+
+        let mut oa_acc = OpenAiStreamAccumulator::new(&ds_cfg.id, &ds_cfg.model, Vec::new());
+        oa_acc.feed_sse(
+            None,
+            r#"{"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":30,"prompt_cache_hit_tokens":150,"prompt_cache_miss_tokens":50}}"#,
+            None,
+        );
+        let oa_resp = oa_acc.finish();
+        assert_eq!(oa_resp.usage.cache_read_tokens, 150);
+
+        let ds_non_stream = br#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_cache_hit_tokens":64}}"#;
+        let parsed = parse_openai_non_stream("deepseek", "deepseek-chat", ds_non_stream, vec![])
+            .expect("parse deepseek usage");
+        assert_eq!(parsed.usage.cache_read_tokens, 64);
+
+        let oa_details_non_stream = br#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":72},"prompt_cache_hit_tokens":10}}"#;
+        let parsed_oa = parse_openai_non_stream("openai", "gpt-4.1", oa_details_non_stream, vec![])
+            .expect("parse openai usage");
+        assert_eq!(parsed_oa.usage.cache_read_tokens, 72);
     }
 }

@@ -13,6 +13,8 @@ class EvalHarnixTests(unittest.TestCase):
             "status": "completed",
             "total_input_tokens": 1200,
             "total_output_tokens": 300,
+            "total_cache_read_tokens": 900,
+            "total_cache_write_tokens": 120,
             "messages": [
                 {"role": "system"},
                 {"role": "user"},
@@ -40,6 +42,8 @@ class EvalHarnixTests(unittest.TestCase):
         self.assertEqual(m_pass.tool_errors, 1)
         self.assertEqual(m_pass.tool_errors_by_name, {"fs_edit": 1})
         self.assertEqual(m_pass.tool_calls_by_name["fs_edit"], 1)
+        self.assertEqual(m_pass.cache_read_tokens, 900)
+        self.assertEqual(m_pass.cache_write_tokens, 120)
         self.assertEqual(m_pass.failure_reason, "")
 
         m_fail = eval_harnix.parse_provenance_metrics(
@@ -66,6 +70,7 @@ class EvalHarnixTests(unittest.TestCase):
         self.assertIn("`real_model`", md)
         self.assertIn("`mock_http`", md)
         self.assertIn("max_steps_reached", md)
+        self.assertIn("75.0%", md)
 
     def test_refuses_external_real_model_without_flag(self):
         with self.assertRaises(ValueError):

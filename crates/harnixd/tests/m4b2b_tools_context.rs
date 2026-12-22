@@ -801,6 +801,7 @@ pub fn entry(b: &Bot) -> &'static str {
             "lsp_navigate",
             json!({"kind":"outgoing_calls","path":"src/lib.rs","line":greet_impl_line,"column":greet_impl_col}),
         ),
+        tool_step("wsym", "lsp_symbols", json!({"query": "helper"})),
         (
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".into(),
             format!(
@@ -829,7 +830,7 @@ pub fn entry(b: &Bot) -> &'static str {
     })
     .await
     .expect("lsp call hierarchy");
-    assert_eq!(lsp_prov.tool_records.len(), 3);
+    assert_eq!(lsp_prov.tool_records.len(), 4);
     assert!(
         lsp_prov.tool_records[0].output.contains("src/lib.rs:8:"),
         "implementation={}",
@@ -844,6 +845,13 @@ pub fn entry(b: &Bot) -> &'static str {
         lsp_prov.tool_records[2].output.contains("helper"),
         "outgoing_calls={}",
         lsp_prov.tool_records[2].output
+    );
+    assert!(
+        !lsp_prov.tool_records[3].is_error
+            && lsp_prov.tool_records[3].output.contains("helper")
+            && lsp_prov.tool_records[3].output.contains("src/lib.rs:"),
+        "headless workspace_symbol={}",
+        lsp_prov.tool_records[3].output
     );
 }
 

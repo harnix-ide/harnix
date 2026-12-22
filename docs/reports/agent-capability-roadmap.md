@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-22。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复），以及两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测与单轮内安全压缩切分修复、Linux Ubuntu 26.04.1 LTS `bwrap` 真机回归与 Windows 交叉编译校验）。
+更新时间：2026-12-23。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验），以及**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。
 
@@ -178,5 +178,53 @@
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；继续优先提升真实开发任务完成效果。
-2. P0、P1 及 P2 主要差距已收口；后续待条件具备时补充 Windows 真机沙箱运行时验证与更大规模真实仓库多任务回归。
-3. 根据真实日常自用样本继续打磨工具提示词与多文件任务调度体验。
+2. P0、P1 及第 2 轮高优先级性能/能力修复已收口，详见下文第 5 节。
+3. 后续待条件具备时继续推进的 P2 项：原生 HTTPS 连接池（替代按次启动 `curl`）、多模态图片输入端到端接线、后台长驻命令与状态轮询/停止、Windows 真机沙箱运行时验证及更大规模多任务多次重复评测。
+
+## 5. 第 2 轮能力差距与性能实测及修复（2026-12-23）
+
+### 5.1 实测基线与对照（均为单次样本，严格区分 `real_model` 与 `script_replay`）
+
+本轮补测了 Codex CLI（`0.178.0`，本机默认模型）在两道较难公开基准题上的成绩，并在 Harnix 8-crate 仓库本身做了微基准：
+
+- **Codex CLI `feature`（`real_model`）**：通过，`101,493 ms`，17 工具（2 失败），Token `265,301 / 3,371`，0 人工干预。
+- **Codex CLI `workspace`（`real_model`）**：通过，`112,850 ms`，17 工具（3 失败），Token `312,893 / 3,422`，0 人工干预。
+- **原 Harnix `deepseek-reasoner` `workspace`（`real_model`）**：通过，`115,257 ms`，23 步，36 工具（0 失败），Token `486,126 / 18,832`（工具调用次数是 Codex CLI 的 2.1 倍、输入 Token 是 1.55 倍）。
+- **本仓微基准（8 个 crate）**：外部 `GIT_DIR` 快照 `ShadowSnapshotManager::capture()` 冷启动 **598.3 ms**、热态 **51.4 ms/次**（原在异步线程中同步阻塞调用）；`rg` 全仓搜索 **27.6 ms**。
+
+### 5.2 本轮发现并已修复的 P0/P1 差距
+
+| 优先级 | 差距项 | 修复方式 |
+| --- | --- | --- |
+| P0-1 | Prompt Caching 断点不全、流式漏读 `cache_creation_input_tokens` / `prompt_cache_hit_tokens`、低水位折叠 `fs_read` 打穿缓存前缀 | `provider.rs` 补齐 Anthropic 三段 `cache_control` 断点（`system` 末块、`tools` 末项、最后一条 `user` 消息末块）与流式缓存写入 Token 读取；OpenAI 兼容层（非 Ollama）流式请求带 `stream_options.include_usage = true` 并兼容 DeepSeek `prompt_cache_hit_tokens`；`runtime.rs` 低水位（`<55%` 且未压缩）保留历史前缀不折叠，高水位/压缩后才折叠；`TaskProvenance`/`AgentSession`/`eval_harnix.py` 新增并展示缓存命中率 |
+| P0-2 | 同轮多个只读工具串行执行；外部快照阻塞异步调度 | `runtime.rs` 新增零 `unsafe` `join_all_boxed` 与 `execute_readonly_agent_tool`，同轮连续纯只读调用并发执行（严格按原序输出、保留取消与同批 `duplicate_readonly` 熔断）；快照 `capture`/`restore` 全部改为 `spawn_blocking` 异步封装 |
+| P0-3 | 缺少跨多文件原子批量编辑工具 | 新增 `fs_multi_edit`（最多 20 文件，禁止同批重复路径），先全量内存预检（失败零写盘零快照零补丁），Execute 下干净普通文件仅拍 **1 次外部快照**并原子落盘（失败整批回滚），Advisor 或命中触发器/脏缓冲时整批安全降级待审且不泄露令牌；桌面端 `turn.rs` 同步识别 `fs_multi_edit` 待审批状态与摘要标题 |
+| P0-4 | 缺少隔离上下文的只读探索子代理 | 新增 `subagent_explore`（`query`/`scope`/`max_steps 2..=8`），仅开放只读工具子集（物理隔离写工具/`proc_exec`/`mcp__*`/嵌套子代理），内部同样并发只读工具、继承出境与取消信号、上限控制 Token 预算并把用量准确累加到父任务与会话总账，发出 `subagent_started`/`subagent_completed` 事件与审计 |
+| P1-1 | 无头或未打开编辑器时 `lsp_symbols(query)` 不可用 | `crates/harnixd/src/lsp/inspect.rs` 新增 `inspect_workspace_symbols`，`DaemonLspBridge::query_symbols` 优先走独立磁盘实例查询，已通过真实 `rust-analyzer` 无头实测 |
+| P1-2 | `fs_search` 不能限定子目录或单文件 | `tool_fs_search_advanced_in` 新增可选 `path`，通过 `ensure_inside_workspace` 严格拦截越界与 `.git`，`rg` 与无 `rg` 回退同步支持 |
+| P1-3 | `proc_exec` 不能指定相对工作区子目录 `cwd` | `tool_proc_exec_in` 新增可选 `cwd`（严格拦截绝对路径、`..`、`.git` 与符号链接逃逸，沙箱 `workspace_root` 与读写隔离规则不变） |
+
+### 5.3 修复后验证与前后性能对比
+
+- **全仓验证（2026-12-23，macOS x86_64，Rust `1.100.1`）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 均零警告通过；`cargo test --workspace --all-features -- --nocapture` **32 套、234 通过、0 失败、0 忽略**（含 `round2_parallel_readonly_prefix_cache_multi_edit_subagent_and_scopes` 及真实 `rust-analyzer` 无头 `lsp_symbols(query="helper")`、真实 `gopls`/`tsserver`/`pyright`）；Python 评测单测 **6/6 通过**。
+- **6 题离线回放（`script_replay`，不代表真实模型）**：6/6 通过，总耗时 `25,730 ms` → **`23,055 ms`**（`-10.4%`，22 工具 0 失败）。
+- **多 crate 真实模型复测（`workspace`，`deepseek/deepseek-reasoner`，`real_model`，单次）**：
+
+| 指标 | 修复前 | 修复后 | 变化 |
+| --- | ---: | ---: | ---: |
+| 是否通过 | 通过 (`done`) | **通过 (`done`)** | 保持 |
+| 总耗时 | `115,257 ms` | **`14,333 ms`** | `-87.6%` |
+| 模型步数 | `23` | **`6`** | `-73.9%` |
+| 工具调用（失败） | `36 (0)` | **`10 (0)`** | `-72.2%` |
+| 输入 Token | `486,126` | **`54,286`** | `-88.8%` |
+| 输出 Token | `18,832` | **`2,577`** | `-86.3%` |
+| 缓存命中（`cache_read`） | 未采集 | **`42,240` (`77.8%`)** | 已打通 |
+
+轨迹显示模型实际采用了并发只读批量查询（第 1 步并发 3 个 `fs_read`，第 2、3 步并发 `fs_read` + `fs_find`）、第 4 步 **1 次 `fs_multi_edit`** 原子修改 3 个 crate（仅拍 1 次快照 `snap-0001`）、第 5 步沙箱 `cargo test --workspace --offline` 一次通过。说明：上述为单次真实模型样本对比，不同运行会有推理随机性，且与 Codex CLI 底层模型不同，不据此声称已全面超越其他 Agent。
+
+### 5.4 仍待推进的 P2 差距
+
+- **HTTPS 原生连接池**：目前云端 HTTPS 请求仍按次拉起 `curl` 子进程，存在额外进程启动与 TLS 握手开销；后续可评估引入轻量化 TLS/HTTP2 客户端复用连接。
+- **多模态图片输入端到端接线**：`ContentBlock::ImageRef` 尚未接通桌面端图片粘贴/上传与协议编解码。
+- **后台长驻命令管理**：`proc_exec` 仍为单次阻塞调用（已支持超时与取消），暂无启动后台开发服务、轮询日志和手动停止工具。
+- **Windows 真机沙箱回归**：仅完成 `x86_64-pc-windows-msvc` 交叉编译与 `clippy` 零代码警告检查，待 Windows 真机补测。

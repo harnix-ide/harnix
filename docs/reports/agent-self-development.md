@@ -103,8 +103,11 @@ Codex CLI 单题明细（`real_model`）：
 | 多 crate 工作区重构（`workspace` 回放，`script_replay`） | **通过** (`done`) | 8912 | 6 | 5 (0) | 0 / 0 | 3-crate 离线工作区（`ws-core`/`ws-edit`/`ws-lsp`）固定脚本回放冒烟，不代表真实模型。 |
 | 多 crate 工作区重构（`workspace`，`real_model`） | **通过** (`done`) | 115257 | 23 | 36 (0) | 486126 / 18832 | 真实 `deepseek-reasoner` 0 人工干预、0 工具错误一次通过隐藏跨包回归测试。 |
 | 32 步单轮长对话自动压缩（`long_session_over_30_steps`） | **通过** | 3420 | 32 | - | - | 实测挖出单轮无法触发自动压缩的盲区，修复 `find_safe_mid_turn_tail_start` 后在单轮内触发阶段二摘要压缩并注入后续请求。 |
+| 第 2 轮对照：Codex CLI `feature`（`real_model`，`0.178.0`） | **通过** (`done`) | 101493 | - | 17 (2) | 265301 / 3371 | 底层模型不同，仅作产品组合对照。 |
+| 第 2 轮对照：Codex CLI `workspace`（`real_model`，`0.178.0`） | **通过** (`done`) | 112850 | - | 17 (3) | 312893 / 3422 | 3-crate 离线工作区，0 人工干预。 |
+| 第 2 轮修复后：`workspace`（`deepseek-reasoner`，`real_model`） | **通过** (`done`) | 14333 | 6 | 10 (0) | 54286 / 2577 | 并发只读 + 1 次 `fs_multi_edit`（1 快照）+ `cache_read=42240 (77.8%)`；较修复前 `115257 ms / 23 步 / 36 工具 / 486126 入 Token` 大幅下降（单次样本，含模型推理随机性）。 |
 
-同时修复了并发运行 `m3_remote` 测试时 `tests/support/ssh.rs` 中 `unique_test_dir` 临时目录名偶发碰撞的问题（加入 `AtomicUsize` 递增序号）。
+同时修复了并发运行 `m3_remote` 测试时 `tests/support/ssh.rs` 中 `unique_test_dir` 临时目录名偶发碰撞的问题（加入 `AtomicUsize` 递增序号）。第 2 轮全部差距项与验证数据见 [Agent 能力差距清单第 5 节](agent-capability-roadmap.md#5-第-2-轮能力差距与性能实测及修复2026-12-23)。
 
 ## 复测
 

@@ -177,7 +177,7 @@ async fn main() {
         {
             Ok(prov) => {
                 println!(
-                    "session={} status={} steps={} tools={} tokens={}/{}",
+                    "session={} status={} steps={} tools={} tokens={}/{} cache_read={}",
                     prov.session_id.as_deref().unwrap_or(""),
                     prov.status,
                     prov.messages
@@ -186,7 +186,8 @@ async fn main() {
                         .count(),
                     prov.tool_records.len(),
                     prov.total_input_tokens,
-                    prov.total_output_tokens
+                    prov.total_output_tokens,
+                    prov.total_cache_read_tokens
                 );
                 if prov.status != "completed" {
                     process::exit(1);
