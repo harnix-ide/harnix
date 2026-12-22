@@ -953,7 +953,7 @@ fn quick_fix_menu_applies_edits_with_single_undo_and_rejects_unopened_file() {
             .contains("let unused = 1;")
     );
 
-    // 跨文件未打开目标应被拒绝并保留原文
+    // 跨文件工作区外目标应被拒绝并保留原文
     rt.update(|s, _| {
         s.start_assist("code_action", false);
         let t_cur2 = s.assist.current_ticket_for_test();
@@ -961,7 +961,11 @@ fn quick_fix_menu_applies_edits_with_single_undo_and_rejects_unopened_file() {
     });
     rt.frame(0.016);
     click(&mut rt, "quickfix-1");
-    assert!(rt.state.status_notice.contains("未打开"));
+    assert!(
+        rt.state.status_notice.contains("工作区"),
+        "notice={}",
+        rt.state.status_notice
+    );
     assert!(
         rt.state
             .active_tab_ref()
@@ -970,6 +974,233 @@ fn quick_fix_menu_applies_edits_with_single_undo_and_rejects_unopened_file() {
             .export_string()
             .contains("let unused = 1;")
     );
+}
+
+#[test]
+fn quick_fix_applies_cross_file_unopened_workspace_file_with_single_undo_and_rejects_unsafe_targets()
+ {
+    use harnix_protocol::{LspCodeAction, LspQueryResp, LspTextEdit};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("harnix-qf-cross-{nanos}"));
+    let ws = base.join("ws");
+    let outside = base.join("outside.rs");
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    let main_path = ws.join("main.rs");
+    let helper_path = ws.join("helper.rs");
+    let git_cfg = ws.join(".git").join("config");
+    let main_src = "fn main() {\n    let unused = 1;\n}\n";
+    let helper_src = "pub fn add(a: i32) -> i32 { a }\n";
+    std::fs::write(&main_path, main_src).unwrap();
+    std::fs::write(&helper_path, helper_src).unwrap();
+    std::fs::write(&outside, "pub fn secret() {}\n").unwrap();
+    std::fs::write(&git_cfg, "[core]\n").unwrap();
+    #[cfg(unix)]
+    let link_path = {
+        let p = ws.join("link.rs");
+        std::os::unix::fs::symlink(&outside, &p).unwrap();
+        p
+    };
+
+    let mut s = state();
+    s.workspace_root = ws.clone();
+    s.snapshot.connected = true;
+    s.tabs.push(TabDoc::from_loaded(
+        main_path.clone(),
+        EditorDocument::from_text(main_src),
+    ));
+    s.active_tab = s.tabs.len() - 1;
+    let main_tab_idx = s.active_tab;
+    s.move_to_location(TextPosition::new(1, 9), None);
+    s.show_tab(DrawerTab::Files);
+    let mut rt = runtime(s, 1280.);
+
+    let cross_ok = LspCodeAction {
+        title: "Cross-file local fix".into(),
+        kind: "quickfix".into(),
+        is_preferred: true,
+        edits: vec![
+            LspTextEdit {
+                file_path: main_path.to_string_lossy().into_owned(),
+                start_line: 1,
+                start_col_utf16: 8,
+                end_line: 1,
+                end_col_utf16: 14,
+                new_text: "_unused".into(),
+            },
+            LspTextEdit {
+                file_path: helper_path.to_string_lossy().into_owned(),
+                start_line: 0,
+                start_col_utf16: 7,
+                end_line: 0,
+                end_col_utf16: 10,
+                new_text: "sum".into(),
+            },
+        ],
+    };
+    let bad_outside = LspCodeAction {
+        title: "Bad outside".into(),
+        kind: "quickfix".into(),
+        is_preferred: false,
+        edits: vec![
+            LspTextEdit {
+                file_path: main_path.to_string_lossy().into_owned(),
+                start_line: 1,
+                start_col_utf16: 8,
+                end_line: 1,
+                end_col_utf16: 14,
+                new_text: "_never".into(),
+            },
+            LspTextEdit {
+                file_path: outside.to_string_lossy().into_owned(),
+                start_line: 0,
+                start_col_utf16: 0,
+                end_line: 0,
+                end_col_utf16: 3,
+                new_text: "bad".into(),
+            },
+        ],
+    };
+    let bad_git = LspCodeAction {
+        title: "Bad git".into(),
+        kind: "quickfix".into(),
+        is_preferred: false,
+        edits: vec![LspTextEdit {
+            file_path: git_cfg.to_string_lossy().into_owned(),
+            start_line: 0,
+            start_col_utf16: 0,
+            end_line: 0,
+            end_col_utf16: 1,
+            new_text: "x".into(),
+        }],
+    };
+    let mut actions = vec![cross_ok, bad_outside, bad_git];
+    #[cfg(unix)]
+    actions.push(LspCodeAction {
+        title: "Bad symlink".into(),
+        kind: "quickfix".into(),
+        is_preferred: false,
+        edits: vec![LspTextEdit {
+            file_path: link_path.to_string_lossy().into_owned(),
+            start_line: 0,
+            start_col_utf16: 0,
+            end_line: 0,
+            end_col_utf16: 3,
+            new_text: "bad".into(),
+        }],
+    });
+    let resp = LspQueryResp {
+        code_actions: actions,
+        ..Default::default()
+    };
+
+    // 1. 拒绝工作区外、.git 与符号链接目标，不改变 main.rs 与标签数量
+    let initial_tabs = rt.state.tabs.len();
+    for bad_idx in 1..resp.code_actions.len() {
+        rt.update(|s, _| {
+            s.start_assist("code_action", false);
+            let t_cur = s.assist.current_ticket_for_test();
+            s.receive_assist(t_cur, Ok(Box::new(resp.clone())));
+        });
+        rt.frame(0.016);
+        click(&mut rt, &format!("quickfix-{bad_idx}"));
+        assert_eq!(rt.state.tabs.len(), initial_tabs, "bad_idx={bad_idx}");
+        assert!(
+            rt.state.tabs[main_tab_idx]
+                .doc
+                .export_string()
+                .contains("let unused = 1;"),
+            "bad_idx={bad_idx}"
+        );
+        assert!(
+            rt.state.status_notice.contains("工作区")
+                || rt.state.status_notice.contains("路径无效"),
+            "notice={}",
+            rt.state.status_notice
+        );
+    }
+
+    // 2. 应用跨文件快速修复到已打开的 main.rs + 未打开的 helper.rs，不自动写盘且焦点不变
+    rt.update(|s, _| {
+        s.start_assist("code_action", false);
+        let t_cur = s.assist.current_ticket_for_test();
+        s.receive_assist(t_cur, Ok(Box::new(resp.clone())));
+    });
+    rt.frame(0.016);
+    click(&mut rt, "quickfix-0");
+    assert_eq!(rt.state.active_tab, main_tab_idx);
+    assert_eq!(rt.state.tabs.len(), initial_tabs + 1);
+    assert!(
+        rt.state.status_notice.contains("2 个文件"),
+        "notice={}",
+        rt.state.status_notice
+    );
+    assert!(
+        rt.state.tabs[main_tab_idx]
+            .doc
+            .export_string()
+            .contains("_unused")
+    );
+    let helper_idx = initial_tabs;
+    assert!(rt.state.tabs[helper_idx].doc.is_dirty());
+    assert!(
+        rt.state.tabs[helper_idx]
+            .doc
+            .export_string()
+            .contains("pub fn sum(")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&helper_path).unwrap(),
+        helper_src,
+        "跨文件快速修复不应自动写盘"
+    );
+
+    // 两个文件各自支持单步撤销
+    rt.update(|s, _| {
+        s.execute_command("editor.undo", None);
+        s.active_tab = helper_idx;
+        s.execute_command("editor.undo", None);
+        s.active_tab = main_tab_idx;
+    });
+    assert!(
+        rt.state.tabs[main_tab_idx]
+            .doc
+            .export_string()
+            .contains("let unused = 1;")
+    );
+    assert_eq!(rt.state.tabs[helper_idx].doc.export_string(), helper_src);
+
+    // 3. 远端模式下拒绝修改未打开文件
+    let remote = crate::remote::RemoteTarget {
+        host: "dev-box".into(),
+        remote_workspace: "/srv/app".into(),
+        ..Default::default()
+    };
+    rt.update(|s, _| {
+        s.remote = Some(remote.clone());
+        s.tabs[main_tab_idx].remote_origin = Some(remote.clone());
+        s.tabs.truncate(initial_tabs);
+        s.active_tab = main_tab_idx;
+        s.start_assist("code_action", false);
+        let t_cur = s.assist.current_ticket_for_test();
+        s.receive_assist(t_cur, Ok(Box::new(resp)));
+    });
+    rt.frame(0.016);
+    click(&mut rt, "quickfix-0");
+    assert!(
+        rt.state.status_notice.contains("未打开"),
+        "notice={}",
+        rt.state.status_notice
+    );
+    assert!(
+        rt.state.tabs[main_tab_idx]
+            .doc
+            .export_string()
+            .contains("let unused = 1;")
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

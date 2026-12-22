@@ -66,7 +66,7 @@ impl LspManager {
         inst.notify(
             "textDocument/didOpen",
             json!({"textDocument":{
-                "uri":uri,"languageId":lang.language_id(),"version":version,"text":text
+                "uri":uri,"languageId":lang.language_id_for_path(&path),"version":version,"text":text
             }}),
         )
         .await?;
@@ -91,8 +91,7 @@ impl LspManager {
             Ok::<Value, String>(val)
         }
         .await;
-        inst.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
-            .await?;
+        close_inspected_doc(&inst, channel, lang, &uri).await?;
         let val = query?;
         if contents != read_source(&inst.workspace_root, &path).await? {
             return Err("检查期间文件已变化，请重新读取".into());
@@ -130,7 +129,7 @@ impl LspManager {
         inst.notify(
             "textDocument/didOpen",
             json!({"textDocument":{
-                "uri":uri,"languageId":lang.language_id(),"version":version,"text":text
+                "uri":uri,"languageId":lang.language_id_for_path(&path),"version":version,"text":text
             }}),
         )
         .await?;
@@ -166,8 +165,7 @@ impl LspManager {
             inst.request(method, json!({ "item": item })).await
         }
         .await;
-        inst.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
-            .await?;
+        close_inspected_doc(&inst, channel, lang, &uri).await?;
         let val = query?;
         if contents != read_source(&inst.workspace_root, &path).await? {
             return Err("检查期间文件已变化，请重新读取".into());
@@ -237,7 +235,7 @@ impl LspManager {
         inst.notify(
             "textDocument/didOpen",
             json!({"textDocument":{
-                "uri":uri,"languageId":lang.language_id(),"version":version,"text":text
+                "uri":uri,"languageId":lang.language_id_for_path(&path),"version":version,"text":text
             }}),
         )
         .await?;
@@ -266,8 +264,14 @@ impl LspManager {
                     resp.diagnostics = parse_diagnostics(&req.file_path, lang, items);
                 }
                 "diagnostics" => {
-                    resp.diagnostics =
-                        wait_for_publish(&mut published, &uri, version, timeout).await?;
+                    resp.diagnostics = wait_for_publish(
+                        &mut published,
+                        &uri,
+                        version,
+                        lang == LspLanguage::TypeScript,
+                        timeout,
+                    )
+                    .await?;
                 }
                 kind => {
                     let result = self.dispatch_doc_rpc(&inst, req, &uri).await?;
@@ -284,8 +288,7 @@ impl LspManager {
             Ok(resp)
         }
         .await;
-        inst.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
-            .await?;
+        close_inspected_doc(&inst, channel, lang, &uri).await?;
         let result = query?;
         if contents != read_source(&inst.workspace_root, &path).await? {
             return Err("检查期间文件已变化，请重新读取".into());
@@ -294,10 +297,43 @@ impl LspManager {
     }
 }
 
+async fn close_inspected_doc(
+    inst: &LspInstance,
+    channel: &Channel,
+    lang: LspLanguage,
+    uri: &str,
+) -> Result<(), String> {
+    let mut close_rx = (lang == LspLanguage::TypeScript).then(|| channel.published.subscribe());
+    inst.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))
+        .await?;
+    // typescript-language-server 6.x 在 didClose 后会补发一条无版本号的空诊断清理通知；
+    // 趁仍持有 serial 锁消费掉它，避免误命中下一次 didOpen。
+    if let Some(rx) = close_rx.as_mut() {
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                match rx.recv().await {
+                    Ok(msg)
+                        if msg.uri == uri
+                            && msg.version.is_none()
+                            && msg.diagnostics.is_empty() =>
+                    {
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+    }
+    Ok(())
+}
+
 async fn wait_for_publish(
     published: &mut broadcast::Receiver<Arc<Publication>>,
     uri: &str,
     version: u64,
+    allow_unversioned: bool,
     timeout: Duration,
 ) -> Result<Vec<LspDiagnostic>, String> {
     let wait = async {
@@ -306,7 +342,9 @@ async fn wait_for_publish(
                 .recv()
                 .await
                 .map_err(|_| "诊断通知已过期，请重试")?;
-            if msg.uri != uri || msg.version != Some(version) {
+            let version_ok =
+                msg.version == Some(version) || (allow_unversioned && msg.version.is_none());
+            if msg.uri != uri || !version_ok {
                 continue;
             }
             return Ok(msg.diagnostics.clone());
@@ -440,14 +478,37 @@ mod tests {
         channel.publish(uri, &Value::Null, vec![]);
         let timeout = Duration::from_millis(20);
         assert!(
-            wait_for_publish(&mut rx, uri, 2, timeout)
+            wait_for_publish(&mut rx, uri, 2, false, timeout)
                 .await
                 .unwrap_err()
                 .contains("不能确认")
         );
         channel.publish(uri, &json!(2), vec![]);
         assert!(
-            wait_for_publish(&mut rx, uri, 2, timeout)
+            wait_for_publish(&mut rx, uri, 2, false, timeout)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn unversioned_publish_still_rejects_wrong_uri_and_stale_version() {
+        let channel = Channel::default();
+        let mut rx = channel.published.subscribe();
+        let uri = "file:///math.ts";
+        channel.publish("file:///other.ts", &Value::Null, vec![]);
+        channel.publish(uri, &json!(1), vec![]);
+        let timeout = Duration::from_millis(20);
+        assert!(
+            wait_for_publish(&mut rx, uri, 2, true, timeout)
+                .await
+                .unwrap_err()
+                .contains("不能确认")
+        );
+        channel.publish(uri, &Value::Null, vec![]);
+        assert!(
+            wait_for_publish(&mut rx, uri, 2, true, timeout)
                 .await
                 .unwrap()
                 .is_empty()

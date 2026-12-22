@@ -350,7 +350,7 @@ fn is_sandbox_default_safe(bin: &str, args: &[&str]) -> bool {
         return true;
     }
     // 允许直接调 python3/node/sh 执行不越界测试脚本时也必须经过 OS 沙箱（仅限显式本地脚本/单行命令测试验证场景，如 python3 -c）
-    if matches!(bin, "python3" | "python" | "sh") {
+    if matches!(bin, "python3" | "python" | "node" | "sh") {
         return true;
     }
     false

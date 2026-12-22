@@ -45,8 +45,9 @@ impl LspLanguage {
         match raw.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Ok(Self::Rust),
             "go" | "golang" => Ok(Self::Go),
-            "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" => Ok(Self::TypeScript),
-            "py" | "python" => Ok(Self::Python),
+            "ts" | "tsx" | "mts" | "cts" | "typescript" | "js" | "jsx" | "mjs" | "cjs"
+            | "javascript" => Ok(Self::TypeScript),
+            "py" | "pyi" | "python" => Ok(Self::Python),
             other => Err(format!(
                 "当前支持 Rust / Go / TS(JS) / Python，收到不支持语言: {other}"
             )),
@@ -68,6 +69,23 @@ impl LspLanguage {
             Self::Go => "go",
             Self::TypeScript => "typescript",
             Self::Python => "python",
+        }
+    }
+
+    pub fn language_id_for_path(self, path: &Path) -> &'static str {
+        match self {
+            Self::TypeScript => match path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("tsx") => "typescriptreact",
+                Some("js" | "mjs" | "cjs") => "javascript",
+                Some("jsx") => "javascriptreact",
+                _ => "typescript",
+            },
+            other => other.language_id(),
         }
     }
 }
@@ -259,7 +277,7 @@ impl LspManager {
                         json!({
                             "textDocument": {
                                 "uri": uri,
-                                "languageId": lang.language_id(),
+                                "languageId": lang.language_id_for_path(&doc_path),
                                 "version": req.version,
                                 "text": req.text,
                             }
@@ -664,7 +682,7 @@ impl LspManager {
                         json!({
                             "textDocument": {
                                 "uri": uri,
-                                "languageId": language.language_id(),
+                                "languageId": language.language_id_for_path(Path::new(&doc.file_path)),
                                 "version": doc.version,
                                 "text": doc.text,
                             }
@@ -718,26 +736,14 @@ fn resolve_trust_policy(canon_root: &Path, language: LspLanguage) -> Result<Trus
             if let Some(custom) = resolved.effective.lsp.ts_server_path {
                 PathBuf::from(custom)
             } else {
-                find_binary(&[
-                    "/opt/homebrew/bin/typescript-language-server",
-                    "/usr/local/bin/typescript-language-server",
-                    "/usr/bin/typescript-language-server",
-                ])
-                .unwrap_or_else(|| PathBuf::from("typescript-language-server"))
+                default_ts_server_path()
             }
         }
         LspLanguage::Python => {
             if let Some(custom) = resolved.effective.lsp.python_server_path {
                 PathBuf::from(custom)
             } else {
-                find_binary(&[
-                    "/opt/homebrew/bin/pyright-langserver",
-                    "/usr/local/bin/pyright-langserver",
-                    "/opt/homebrew/bin/pylsp",
-                    "/usr/local/bin/pylsp",
-                    "/usr/bin/pylsp",
-                ])
-                .unwrap_or_else(|| PathBuf::from("pyright-langserver"))
+                default_python_server_path()
             }
         }
     };
@@ -805,6 +811,47 @@ pub fn default_rust_analyzer_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// 桌面启动时 PATH 可能不含 nvm/pnpm/bun 等用户级 Node 全局目录。
+pub fn default_ts_server_path() -> PathBuf {
+    let name = format!("typescript-language-server{}", std::env::consts::EXE_SUFFIX);
+    find_in_user_bin_dirs(&[&name]).unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// 桌面启动时 PATH 可能不含 pyright / basedpyright / pylsp 所在目录。
+pub fn default_python_server_path() -> PathBuf {
+    let pyright = format!("pyright-langserver{}", std::env::consts::EXE_SUFFIX);
+    let based = format!("basedpyright-langserver{}", std::env::consts::EXE_SUFFIX);
+    let pylsp = format!("pylsp{}", std::env::consts::EXE_SUFFIX);
+    find_in_user_bin_dirs(&[&pyright, &based, &pylsp]).unwrap_or_else(|| PathBuf::from(pyright))
+}
+
+fn find_in_user_bin_dirs(names: &[&str]) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(nvm_bin) = std::env::var_os("NVM_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push(nvm_bin);
+    }
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join("Library").join("pnpm"));
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".local").join("bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    for name in names {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn find_binary(candidates: &[&str]) -> Option<PathBuf> {
     candidates
         .iter()
@@ -825,7 +872,10 @@ async fn spawn_lsp_instance(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    if bin_name.contains("typescript-language-server") || bin_name.contains("pyright-langserver") {
+    if bin_name.contains("typescript-language-server")
+        || bin_name.contains("pyright-langserver")
+        || bin_name.contains("basedpyright-langserver")
+    {
         cmd.arg("--stdio");
     }
     cmd.current_dir(&workspace_root)

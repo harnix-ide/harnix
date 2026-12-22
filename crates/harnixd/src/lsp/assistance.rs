@@ -140,7 +140,14 @@ pub(super) fn code_action(
     if title.is_empty() {
         return None;
     }
-    let edit_obj = item.get("edit")?;
+    let edit_obj = item.get("edit").or_else(|| {
+        let cmd = item.get("command")?;
+        if cmd["command"].as_str() == Some("_typescript.applyWorkspaceEdit") {
+            cmd.get("arguments")?.as_array()?.first()
+        } else {
+            None
+        }
+    })?;
     if !edit_obj.is_object() {
         return None;
     }

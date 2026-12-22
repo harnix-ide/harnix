@@ -132,11 +132,15 @@ fn infer_language_from_path(rel_path: &str) -> Option<&'static str> {
         Some("go")
     } else if lower.ends_with(".ts")
         || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
         || lower.ends_with(".js")
         || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
     {
         Some("typescript")
-    } else if lower.ends_with(".py") {
+    } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
         Some("python")
     } else {
         None

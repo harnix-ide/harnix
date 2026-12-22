@@ -1550,3 +1550,257 @@ async fn go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair() {
         Some("go test ./...")
     );
 }
+
+#[tokio::test]
+async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
+    let ts_bin = harnixd::lsp::default_ts_server_path();
+    let py_bin = harnixd::lsp::default_python_server_path();
+    let has_ts = std::process::Command::new(&ts_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+        && std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+    let has_py = std::process::Command::new(&py_bin)
+        .arg("--version")
+        .output()
+        .is_ok()
+        && std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+    if !has_ts || !has_py {
+        println!("跳过 TS/Python 真实 LSP + 沙箱测试闭环 (has_ts={has_ts}, has_py={has_py})");
+        return;
+    }
+
+    use serde_json::json;
+    let sse = |body: serde_json::Value| {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string(),
+            format!("data: {body}\n\ndata: [DONE]\n\n"),
+        )
+    };
+    let tool = |cid: &str, name: &str, args: serde_json::Value| {
+        sse(json!({
+            "choices":[{"delta":{"tool_calls":[{"index":0,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]
+        }))
+    };
+
+    // 1. TypeScript + node --test
+    {
+        let root = unique_test_dir("real-ts-agent");
+        let _cleanup = DirCleanup(root.clone());
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".harnix")).unwrap();
+        fs::write(
+            ws.join(".harnix/config.toml"),
+            "[workspace]\ntrusted = true\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("package.json"),
+            r#"{"name":"real-ts-agent","type":"module","scripts":{"test":"node --test math.test.ts"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("tsconfig.json"),
+            r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","strict":true,"allowImportingTsExtensions":true,"noEmit":true},"include":["*.ts"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("math.ts"),
+            "export function add(a: number, b: number): number {\n  return \"bad\";\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("math.test.ts"),
+            "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { add } from \"./math.ts\";\n\ntest(\"add\", () => {\n  assert.equal(add(2, 3), 5);\n});\n",
+        )
+        .unwrap();
+
+        let (url, _) = spawn_mock_llm_capture(vec![
+            tool("p1", "project_context", json!({})),
+            tool("d1", "lsp_diagnostics", json!({"path":"math.ts"})),
+            tool(
+                "e1",
+                "fs_edit",
+                json!({"path":"math.ts","old_text":"  return \"bad\";\n","new_text":"  return a + b;\n","summary":"fix ts return type"}),
+            ),
+            tool("d2", "lsp_diagnostics", json!({"path":"math.ts"})),
+            tool(
+                "t1",
+                "proc_exec",
+                json!({"program":"node","args":["--test","math.test.ts"],"timeout_secs":60}),
+            ),
+            sse(json!({"choices":[{"delta":{"content":"real ts fixed and verified"},"finish_reason":"stop"}]})),
+        ])
+        .await;
+
+        let prov =
+            harnixd::agent::run_headless_agent_task(harnixd::agent::HeadlessAgentRunOptions {
+                workspace_root: ws.clone(),
+                runtime_dir: root.join("rt-agent"),
+                prompt: "inspect, fix ts error, and run node --test".into(),
+                provider: "custom".into(),
+                model: "mock-real-ts".into(),
+                base_url: Some(url),
+                api_key_env: None,
+                egress_mode: harnix_agent::DataEgressMode::LocalOnly,
+                mode: harnix_agent::ExecutionMode::Execute,
+                role: "implementer".into(),
+                max_steps: Some(8),
+                out_path: None,
+                require_verification: false,
+                use_saved_credentials: false,
+                session_id: None,
+            })
+            .await
+            .expect("real ts agent repair");
+
+        assert_eq!(prov.status, "completed");
+        assert_eq!(prov.tool_records.len(), 5, "{:?}", prov.tool_records);
+        assert!(
+            prov.tool_records[0].output.contains("real-ts-agent")
+                || prov.tool_records[0].output.contains("package.json"),
+            "p1={}",
+            prov.tool_records[0].output
+        );
+        assert!(
+            prov.tool_records[1].is_error
+                || prov.tool_records[1]
+                    .output
+                    .to_ascii_lowercase()
+                    .contains("string"),
+            "d1={}",
+            prov.tool_records[1].output
+        );
+        assert!(
+            !prov.tool_records[2].is_error,
+            "e1={}",
+            prov.tool_records[2].output
+        );
+        assert!(
+            !prov.tool_records[3].is_error,
+            "d2={}",
+            prov.tool_records[3].output
+        );
+        assert_eq!(
+            prov.tool_records[4].exit_code,
+            Some(0),
+            "node --test output: {}",
+            prov.tool_records[4].output
+        );
+        assert_eq!(prov.modified_files, vec!["math.ts"]);
+        assert_eq!(prov.verification_status, "verified");
+    }
+
+    // 2. Python + python3 -m unittest
+    {
+        let root = unique_test_dir("real-py-agent");
+        let _cleanup = DirCleanup(root.clone());
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".harnix")).unwrap();
+        fs::write(
+            ws.join(".harnix/config.toml"),
+            "[workspace]\ntrusted = true\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("pyproject.toml"),
+            "[project]\nname = \"real-py-agent\"\nversion = \"0.1.0\"\n\n[tool.pyright]\ntypeCheckingMode = \"basic\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("math_mod.py"),
+            "def add(a: int, b: int) -> int:\n    return \"bad\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("test_math.py"),
+            "import unittest\nfrom math_mod import add\n\nclass TestMath(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        )
+        .unwrap();
+
+        let (url, _) = spawn_mock_llm_capture(vec![
+            tool("p1", "project_context", json!({})),
+            tool("d1", "lsp_diagnostics", json!({"path":"math_mod.py"})),
+            tool(
+                "e1",
+                "fs_edit",
+                json!({"path":"math_mod.py","old_text":"    return \"bad\"\n","new_text":"    return a + b\n","summary":"fix py return type"}),
+            ),
+            tool("d2", "lsp_diagnostics", json!({"path":"math_mod.py"})),
+            tool(
+                "t1",
+                "proc_exec",
+                json!({"program":"python3","args":["-m","unittest"],"timeout_secs":60}),
+            ),
+            sse(json!({"choices":[{"delta":{"content":"real py fixed and verified"},"finish_reason":"stop"}]})),
+        ])
+        .await;
+
+        let prov =
+            harnixd::agent::run_headless_agent_task(harnixd::agent::HeadlessAgentRunOptions {
+                workspace_root: ws.clone(),
+                runtime_dir: root.join("rt-agent"),
+                prompt: "inspect, fix python error, and run unittest".into(),
+                provider: "custom".into(),
+                model: "mock-real-py".into(),
+                base_url: Some(url),
+                api_key_env: None,
+                egress_mode: harnix_agent::DataEgressMode::LocalOnly,
+                mode: harnix_agent::ExecutionMode::Execute,
+                role: "implementer".into(),
+                max_steps: Some(8),
+                out_path: None,
+                require_verification: false,
+                use_saved_credentials: false,
+                session_id: None,
+            })
+            .await
+            .expect("real py agent repair");
+
+        assert_eq!(prov.status, "completed");
+        assert_eq!(prov.tool_records.len(), 5, "{:?}", prov.tool_records);
+        assert!(
+            prov.tool_records[0].output.contains("real-py-agent")
+                || prov.tool_records[0].output.contains("pyproject.toml"),
+            "p1={}",
+            prov.tool_records[0].output
+        );
+        assert!(
+            prov.tool_records[1].is_error
+                || prov.tool_records[1]
+                    .output
+                    .to_ascii_lowercase()
+                    .contains("not assignable")
+                || prov.tool_records[1]
+                    .output
+                    .to_ascii_lowercase()
+                    .contains("str"),
+            "d1={}",
+            prov.tool_records[1].output
+        );
+        assert!(
+            !prov.tool_records[2].is_error,
+            "e1={}",
+            prov.tool_records[2].output
+        );
+        assert!(
+            !prov.tool_records[3].is_error,
+            "d2={}",
+            prov.tool_records[3].output
+        );
+        assert_eq!(
+            prov.tool_records[4].exit_code,
+            Some(0),
+            "python3 -m unittest output: {}",
+            prov.tool_records[4].output
+        );
+        assert_eq!(prov.modified_files, vec!["math_mod.py"]);
+        assert_eq!(prov.verification_status, "verified");
+    }
+}

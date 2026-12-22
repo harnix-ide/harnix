@@ -1842,3 +1842,508 @@ async fn lsp_real_gopls_quick_fix() {
     let _ = end.send(());
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn lsp_real_typescript_navigation_diagnostics_and_quick_fix() {
+    use harnix_protocol::control_envelope::Payload as P;
+    let ts_bin = harnixd::lsp::default_ts_server_path();
+    if !Command::new(&ts_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        println!(
+            "跳过 TypeScript 真实 LSP 实测，未找到可用的 {}",
+            ts_bin.display()
+        );
+        return;
+    }
+
+    let dir = unique_test_dir("ts-lsp-real");
+    let _clean = DirCleanup(dir.clone());
+    let rt = dir.join("rt");
+    let ws = dir.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("tsconfig.json"),
+        r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts"]
+}"#,
+    )
+    .unwrap();
+    let util = ws.join("src/util.ts");
+    let main = ws.join("src/main.ts");
+    let util_src = "export function add(a: number, b: number): number {\n  return a + b;\n}\n";
+    let main_src =
+        "import { add } from \"./util\";\n\nconst unusedVal = 1;\nconsole.log(add(1, 2));\n";
+    fs::write(&util, util_src).unwrap();
+    fs::write(&main, main_src).unwrap();
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
+    let mut seq = 0;
+    let ws_str = ws.display().to_string();
+    let util_str = util.display().to_string();
+    let main_str = main.display().to_string();
+
+    for (path, text) in [(&util_str, util_src), (&main_str, main_src)] {
+        assert!(matches!(
+            rpc(
+                &mut client,
+                &mut seq,
+                P::LspDocSyncReq(LspDocSyncReq {
+                    workspace_root: ws_str.clone(),
+                    language: "typescript".into(),
+                    file_path: path.clone(),
+                    action: "open".into(),
+                    version: 1,
+                    text: text.into(),
+                })
+            )
+            .await,
+            P::LspDocSyncResp(r) if r.ok
+        ));
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut def_ok = false;
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "typescript".into(),
+                kind: "definition".into(),
+                file_path: main_str.clone(),
+                line: 3,
+                col_utf16: 12,
+                query: String::new(),
+            }),
+        )
+        .await
+            && resp
+                .locations
+                .iter()
+                .any(|l| l.file_path.ends_with("src/util.ts"))
+        {
+            def_ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        def_ok,
+        "typescript-language-server 应跨文件跳转到 src/util.ts"
+    );
+
+    let refs = rpc(
+        &mut client,
+        &mut seq,
+        P::LspQueryReq(LspQueryReq {
+            workspace_root: ws_str.clone(),
+            language: "typescript".into(),
+            kind: "references".into(),
+            file_path: util_str.clone(),
+            line: 0,
+            col_utf16: 16,
+            query: String::new(),
+        }),
+    )
+    .await;
+    match refs {
+        P::LspQueryResp(r) => {
+            assert!(
+                r.locations
+                    .iter()
+                    .any(|l| l.file_path.ends_with("src/main.ts")),
+                "references 应包含 src/main.ts，实际: {:?}",
+                r.locations
+            );
+        }
+        other => panic!("unexpected references resp: {other:?}"),
+    }
+
+    let hover = rpc(
+        &mut client,
+        &mut seq,
+        P::LspQueryReq(LspQueryReq {
+            workspace_root: ws_str.clone(),
+            language: "typescript".into(),
+            kind: "hover".into(),
+            file_path: main_str.clone(),
+            line: 3,
+            col_utf16: 12,
+            query: String::new(),
+        }),
+    )
+    .await;
+    match hover {
+        P::LspQueryResp(r) => {
+            assert!(
+                r.hover_markdown.contains("add") && r.hover_markdown.contains("number"),
+                "hover 应包含 add 与 number，实际: {}",
+                r.hover_markdown
+            );
+        }
+        other => panic!("unexpected hover resp: {other:?}"),
+    }
+
+    let mut saw_diag = false;
+    let mut last_diags = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "typescript".into(),
+                kind: "diagnostics".into(),
+                file_path: main_str.clone(),
+                line: 2,
+                col_utf16: 6,
+                query: String::new(),
+            }),
+        )
+        .await
+        {
+            last_diags = resp.diagnostics.clone();
+            if resp
+                .diagnostics
+                .iter()
+                .any(|d| d.file_path.ends_with("src/main.ts") && d.message.contains("unusedVal"))
+            {
+                saw_diag = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        saw_diag,
+        "typescript-language-server 应上报 unusedVal 诊断，实际: {last_diags:?}"
+    );
+
+    let mut found_action = None;
+    let mut last_actions = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "typescript".into(),
+                kind: "code_action".into(),
+                file_path: main_str.clone(),
+                line: 2,
+                col_utf16: 6,
+                query: String::new(),
+            }),
+        )
+        .await
+        {
+            last_actions = resp.code_actions.clone();
+            if let Some(act) = resp
+                .code_actions
+                .into_iter()
+                .find(|a| !a.edits.is_empty() && a.edits.iter().all(|e| e.file_path == main_str))
+            {
+                found_action = Some(act);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let act = found_action.unwrap_or_else(|| {
+        panic!("typescript-language-server 应返回带真实编辑的快速修复，实际: {last_actions:?}")
+    });
+    println!(
+        "ts quick fix action: {} ({} edits)",
+        act.title,
+        act.edits.len()
+    );
+
+    let mut edits = act.edits;
+    edits.sort_by_key(|a| std::cmp::Reverse((a.start_line, a.start_col_utf16)));
+    let mut updated = main_src.to_string();
+    for e in edits {
+        let line_byte = |txt: &str, target_line: u32, col_utf16: u32| -> usize {
+            let mut cur_line = 0u32;
+            let mut line_start = 0usize;
+            for (idx, b) in txt.bytes().enumerate() {
+                if cur_line == target_line {
+                    break;
+                }
+                if b == b'\n' {
+                    cur_line += 1;
+                    line_start = idx + 1;
+                }
+            }
+            let slice = &txt[line_start..];
+            let mut u16_acc = 0u32;
+            for (off, ch) in slice.char_indices() {
+                if ch == '\n' || u16_acc >= col_utf16 {
+                    return line_start + off;
+                }
+                u16_acc += ch.len_utf16() as u32;
+            }
+            txt.len()
+        };
+        let start = line_byte(&updated, e.start_line, e.start_col_utf16);
+        let end_pos = line_byte(&updated, e.end_line, e.end_col_utf16);
+        updated.replace_range(start..end_pos, &e.new_text);
+    }
+    assert!(
+        updated != main_src,
+        "应用 TS 快速修复后文本应有变化:\n{updated}"
+    );
+
+    assert!(matches!(
+        rpc(
+            &mut client,
+            &mut seq,
+            P::LspDocSyncReq(LspDocSyncReq {
+                workspace_root: ws_str.clone(),
+                language: "typescript".into(),
+                file_path: main_str.clone(),
+                action: "change".into(),
+                version: 2,
+                text: updated,
+            })
+        )
+        .await,
+        P::LspDocSyncResp(r) if r.ok
+    ));
+
+    let clear_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut cleared = false;
+    while tokio::time::Instant::now() < clear_deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "typescript".into(),
+                kind: "diagnostics".into(),
+                file_path: main_str.clone(),
+                line: 0,
+                col_utf16: 0,
+                query: String::new(),
+            }),
+        )
+        .await
+            && resp
+                .diagnostics
+                .iter()
+                .all(|d| !d.file_path.ends_with("src/main.ts"))
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(cleared, "应用 TS 快速修复后 src/main.ts 诊断应归零");
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn lsp_real_python_navigation_and_diagnostics() {
+    use harnix_protocol::control_envelope::Payload as P;
+    let py_bin = harnixd::lsp::default_python_server_path();
+    if Command::new(&py_bin).arg("--version").output().is_err() {
+        println!(
+            "跳过 Python 真实 LSP 实测，未找到可用的 {}",
+            py_bin.display()
+        );
+        return;
+    }
+
+    let dir = unique_test_dir("py-lsp-real");
+    let _clean = DirCleanup(dir.clone());
+    let rt = dir.join("rt");
+    let ws = dir.join("ws");
+    fs::create_dir_all(ws.join("pkg")).unwrap();
+    fs::write(
+        ws.join("pyproject.toml"),
+        "[project]\nname = \"py-lsp-smoke\"\nversion = \"0.1.0\"\n\n[tool.pyright]\ntypeCheckingMode = \"basic\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("pkg/__init__.py"), "").unwrap();
+    let calc = ws.join("pkg/calc.py");
+    let main = ws.join("main.py");
+    let calc_src = "def add(a: int, b: int) -> int:\n    return a + b\n";
+    let main_src = "from pkg.calc import add\n\nresult: int = add(1, \"bad\")\n";
+    fs::write(&calc, calc_src).unwrap();
+    fs::write(&main, main_src).unwrap();
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
+    let mut seq = 0;
+    let ws_str = ws.display().to_string();
+    let calc_str = calc.display().to_string();
+    let main_str = main.display().to_string();
+
+    for (path, text) in [(&calc_str, calc_src), (&main_str, main_src)] {
+        assert!(matches!(
+            rpc(
+                &mut client,
+                &mut seq,
+                P::LspDocSyncReq(LspDocSyncReq {
+                    workspace_root: ws_str.clone(),
+                    language: "python".into(),
+                    file_path: path.clone(),
+                    action: "open".into(),
+                    version: 1,
+                    text: text.into(),
+                })
+            )
+            .await,
+            P::LspDocSyncResp(r) if r.ok
+        ));
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut def_ok = false;
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "python".into(),
+                kind: "definition".into(),
+                file_path: main_str.clone(),
+                line: 2,
+                col_utf16: 14,
+                query: String::new(),
+            }),
+        )
+        .await
+            && resp
+                .locations
+                .iter()
+                .any(|l| l.file_path.ends_with("pkg/calc.py"))
+        {
+            def_ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(def_ok, "pyright-langserver 应跨文件跳转到 pkg/calc.py");
+
+    let hover = rpc(
+        &mut client,
+        &mut seq,
+        P::LspQueryReq(LspQueryReq {
+            workspace_root: ws_str.clone(),
+            language: "python".into(),
+            kind: "hover".into(),
+            file_path: main_str.clone(),
+            line: 2,
+            col_utf16: 14,
+            query: String::new(),
+        }),
+    )
+    .await;
+    match hover {
+        P::LspQueryResp(r) => {
+            assert!(
+                r.hover_markdown.contains("add") && r.hover_markdown.contains("int"),
+                "hover 应包含 add 与 int，实际: {}",
+                r.hover_markdown
+            );
+        }
+        other => panic!("unexpected hover resp: {other:?}"),
+    }
+
+    let mut saw_diag = false;
+    let mut last_diags = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "python".into(),
+                kind: "diagnostics".into(),
+                file_path: main_str.clone(),
+                line: 2,
+                col_utf16: 21,
+                query: String::new(),
+            }),
+        )
+        .await
+        {
+            last_diags = resp.diagnostics.clone();
+            if resp
+                .diagnostics
+                .iter()
+                .any(|d| d.file_path.ends_with("main.py"))
+            {
+                saw_diag = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        saw_diag,
+        "pyright-langserver 应上报参数类型诊断，实际: {last_diags:?}"
+    );
+
+    let fixed_src = "from pkg.calc import add\n\nresult: int = add(1, 2)\n";
+    assert!(matches!(
+        rpc(
+            &mut client,
+            &mut seq,
+            P::LspDocSyncReq(LspDocSyncReq {
+                workspace_root: ws_str.clone(),
+                language: "python".into(),
+                file_path: main_str.clone(),
+                action: "change".into(),
+                version: 2,
+                text: fixed_src.into(),
+            })
+        )
+        .await,
+        P::LspDocSyncResp(r) if r.ok
+    ));
+
+    let clear_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut cleared = false;
+    while tokio::time::Instant::now() < clear_deadline {
+        if let P::LspQueryResp(resp) = rpc(
+            &mut client,
+            &mut seq,
+            P::LspQueryReq(LspQueryReq {
+                workspace_root: ws_str.clone(),
+                language: "python".into(),
+                kind: "diagnostics".into(),
+                file_path: main_str.clone(),
+                line: 0,
+                col_utf16: 0,
+                query: String::new(),
+            }),
+        )
+        .await
+            && resp
+                .diagnostics
+                .iter()
+                .all(|d| !d.file_path.ends_with("main.py"))
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(cleared, "修复 Python 类型错误后 main.py 诊断应归零");
+    let _ = end.send(());
+    server.await.unwrap().unwrap();
+}

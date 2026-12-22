@@ -73,12 +73,12 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 
 ### 整仓验证
 
-2026-12-22 在 macOS x86_64 上使用 Rust 1.100.1、Go 1.27.5 和 `gopls` v0.25.0，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **220 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 35 个、`harnix-desktop` 96 个、`m3_remote` 3 个、`m2_services` 11 个、`m4b2b_tools_context` 8 个；受 `HARNIX_RUN_REAL_SSH_AGENT=1` 门控的真实外网 SSH 压测默认跳过并已单独实测通过）。`experiments/agent-self-development` 的 **6 项 Python 测试**（含 `feature` 和 `harnix-resume`）也全部通过。
+2026-12-22 在 macOS x86_64 上使用 Rust 1.100.1、Go 1.27.5、`gopls` v0.25.0、Node v24.21.0、`typescript` 6.0.3、`typescript-language-server` 6.1.0 与 `pyright` 1.1.414，`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-features -- --nocapture`（macOS Seatbelt 用例在沙箱外执行）和 `git diff --check` 均通过。Cargo 32 个测试套汇总 **227 个通过、0 个失败、0 个忽略**（含 `harnix-agent` 37 个、`harnix-desktop` 97 个、`harnixd` 单元 7 个、`m3_remote` 3 个、`m2_services` 13 个、`m4b2b_tools_context` 9 个；受 `HARNIX_RUN_REAL_SSH_AGENT=1` 门控的真实外网 SSH 压测默认跳过并已单独实测通过）。`experiments/agent-self-development` 的 **6 项 Python 测试**（含 `feature` 和 `harnix-resume`）也全部通过。
 
-真实 `gopls` 三项测试均已实跑通过且无跳过。2026-12-22 真实云端模型验收与进阶压测（`real_model`）：
+真实 `rust-analyzer`、`gopls`、`typescript-language-server`、`pyright-langserver` 四类语言服务测试均已实跑通过且无跳过（含桌面端跨文件未打开本地工作区文件的原生快速修复，以及 macOS Seatbelt 沙箱下 `go test ./...`、`node --test` 与 `python3 -m unittest` 修复闭环）。2026-12-22 真实云端模型验收与进阶压测（`real_model`）：
 - 四道基础题：`deepseek/deepseek-chat` Round 2 为 **3/4**（`55593 ms`），补齐轮内 `reasoning_content` 回传后 `deepseek/deepseek-reasoner` 为 **4/4**（`110330 ms`），Codex CLI（`0.178.0`，本机默认模型）为 **4/4**（`258060 ms`）。
 - 三类进阶压测（`deepseek/deepseek-reasoner`）：较大跨文件需求 `feature` **通过**（`16396 ms`，0 工具失败）；跨进程长会话中断恢复 `harnix-resume` **通过**（`52435 ms`，续接同一 `session_id` 完成）；真实 SSH 单隧道远端修复 **通过**（`connect_ms=195.88`，`11722 ms`，0 工具失败）。并修复了 `m3_remote` 并发临时目录碰撞问题。详情见 [Agent 自用记录](agent-self-development.md)。
 
 ### 还要验证
 
-推进 TypeScript、JavaScript 和 Python 代码智能（LSP）实测，并继续覆盖更多真实日常开发任务。
+Rust / Go / TS / Python 四类真实语言服务与桌面端跨文件原生快速修复已在本机 macOS 验证通过；下一步继续覆盖 P2 多 crate 重构、长对话（>30 步）压测基准以及 Linux/Windows 沙箱跨平台真机回归。

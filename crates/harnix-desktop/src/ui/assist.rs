@@ -1,5 +1,8 @@
 use super::*;
+use harnix_editor::{LoadedMeta, backend::decode_text_bytes, compute_sha256_hex};
 use harnix_protocol::{LspCodeAction, LspCompletion, LspQueryResp, LspSignature};
+use std::ops::Range;
+use std::path::Component;
 
 #[derive(PartialEq)]
 struct Anchor {
@@ -289,51 +292,294 @@ impl DesktopState {
             return;
         };
         self.assist.close();
+        if !self.can_edit() {
+            self.readonly_notice();
+            return;
+        }
+        let Some(orig_active) = self.active_tab_ref().map(|_| self.active_tab) else {
+            return;
+        };
         let lh = ThemeTokens::for_kind(self.theme_kind)
             .typography
             .code_line_height;
-        let Some(tab) = self.active_tab_mut() else {
-            return;
+        let plan = match self.prepare_code_action(action.edits) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.status_notice = msg;
+                return;
+            }
         };
-        let touches_other_file = action
-            .edits
-            .iter()
-            .any(|edit| Path::new(&edit.file_path) != tab.path);
-        if touches_other_file {
+        // 所有目标文件预检通过后再统一修改，保持每文件单步撤销且不自动写盘。
+        let mut modified_tabs = Vec::new();
+        let mut modified_other = false;
+        for file in plan {
+            let is_existing = matches!(file.target, CodeActionTarget::Open(_));
+            let idx = match file.target {
+                CodeActionTarget::Open(i) => i,
+                CodeActionTarget::New(tab) => {
+                    self.tabs.push(*tab);
+                    self.tabs.len() - 1
+                }
+            };
+            let tab = &mut self.tabs[idx];
+            let count = tab
+                .doc
+                .apply_edits(&mut tab.cursors, file.edits)
+                .expect("应用前已逐一检查快速修复编辑区间");
+            if count > 0 {
+                tab.sync_derived();
+                tab.sync_horizontal_window();
+                if idx == orig_active {
+                    tab.ensure_caret_visible(lh, Some(tx));
+                } else {
+                    modified_other = true;
+                }
+                modified_tabs.push(idx);
+            } else if !is_existing {
+                // 未产生改动的未打开文件不留多余标签。
+                self.tabs.pop();
+            }
+        }
+        self.active_tab = orig_active.min(self.tabs.len().saturating_sub(1));
+        for &idx in &modified_tabs {
+            self.sync_tab_to_lsp(idx, "change");
+        }
+        let modified_count = modified_tabs.len();
+        if modified_count == 0 {
             self.status_notice = self
-                .tr(
-                    "该快速修复需修改未打开的文件，请先打开或交给 Agent 处理",
-                    "This quick fix touches another file. Open it or ask Agent.",
-                )
+                .tr("快速修复未产生改动", "Quick fix made no changes")
                 .into();
             return;
         }
-        match format_document(tab, action.edits) {
-            Ok(0) => {
-                self.status_notice = self
-                    .tr("快速修复未产生改动", "Quick fix made no changes")
-                    .into();
-            }
-            Ok(_) => {
-                tab.ensure_caret_visible(lh, Some(tx));
-                self.sync_active_tab_to_lsp("change");
-                self.status_notice = self
-                    .tr(
-                        "已应用快速修复（可撤销，尚未保存）",
-                        "Quick fix applied (undoable, not saved)",
+        self.checkpoint(false);
+        if modified_count == 1 && !modified_other {
+            self.status_notice = self
+                .tr(
+                    "已应用快速修复（可撤销，尚未保存）",
+                    "Quick fix applied (undoable, not saved)",
+                )
+                .into();
+        } else {
+            self.status_notice = match self.locale {
+                Locale::ZhCn => {
+                    format!(
+                        "已应用快速修复，修改 {modified_count} 个文件（可逐文件撤销，尚未保存）"
                     )
-                    .into();
-            }
-            Err(_) => {
-                self.status_notice = self
-                    .tr(
-                        "快速修复编辑范围无效，已保留原文",
-                        "Invalid quick fix edits. File unchanged.",
-                    )
-                    .into();
-            }
+                }
+                Locale::EnUs => format!(
+                    "Quick fix applied to {modified_count} files (undoable per file, not saved)"
+                ),
+            };
         }
     }
+
+    fn prepare_code_action(
+        &self,
+        edits: Vec<harnix_protocol::LspTextEdit>,
+    ) -> Result<Vec<CodeActionFilePlan>, String> {
+        let invalid_edit = || {
+            self.tr(
+                "快速修复编辑范围无效，已保留原文",
+                "Invalid quick fix edits. File unchanged.",
+            )
+            .to_string()
+        };
+        if edits.is_empty() {
+            return Err(invalid_edit());
+        }
+        let mut plan: Vec<CodeActionFilePlan> = Vec::new();
+        let mut path_to_plan: HashMap<PathBuf, usize> = HashMap::new();
+        for edit in edits {
+            if edit.new_text.contains('\0') {
+                return Err(invalid_edit());
+            }
+            let target = self.resolve_code_action_target(&edit.file_path)?;
+            let key = match &target {
+                CodeActionTarget::Open(i) => self.tabs[*i].path.clone(),
+                CodeActionTarget::New(t) => t.path.clone(),
+            };
+            let plan_idx = if let Some(&idx) = path_to_plan.get(&key) {
+                idx
+            } else {
+                let idx = plan.len();
+                path_to_plan.insert(key, idx);
+                plan.push(CodeActionFilePlan {
+                    target,
+                    edits: Vec::new(),
+                });
+                idx
+            };
+            let tab = match &plan[plan_idx].target {
+                CodeActionTarget::Open(i) => &self.tabs[*i],
+                CodeActionTarget::New(t) => t.as_ref(),
+            };
+            let offset = |line, col| {
+                tab.doc
+                    .pos_to_byte(TextPosition::new(line, col))
+                    .ok_or_else(invalid_edit)
+            };
+            let start = offset(edit.start_line, edit.start_col_utf16)?;
+            let end = offset(edit.end_line, edit.end_col_utf16)?;
+            if start > end
+                || end > tab.doc.byte_len()
+                || tab.doc.clamp_char_boundary(start) != start
+                || tab.doc.clamp_char_boundary(end) != end
+            {
+                return Err(invalid_edit());
+            }
+            plan[plan_idx].edits.push((start..end, edit.new_text));
+        }
+        for file in &mut plan {
+            file.edits.sort_by_key(|(r, _)| (r.start, r.end));
+            let mut prev_end = 0;
+            for (range, _) in &file.edits {
+                if range.start < prev_end {
+                    return Err(invalid_edit());
+                }
+                prev_end = range.end;
+            }
+        }
+        Ok(plan)
+    }
+
+    fn resolve_code_action_target(&self, raw_path: &str) -> Result<CodeActionTarget, String> {
+        let invalid_path = || {
+            self.tr(
+                "快速修复目标不在工作区内或路径无效，已保留原文",
+                "Quick fix target is outside the workspace or invalid. File unchanged.",
+            )
+            .to_string()
+        };
+        let check_open = |idx: usize| -> Result<CodeActionTarget, String> {
+            let tab = &self.tabs[idx];
+            if !self.can_edit_path(&tab.path) {
+                return Err(self
+                    .tr(
+                        "快速修复目标文件为只读，未做修改",
+                        "Quick fix target file is read-only. Nothing changed.",
+                    )
+                    .into());
+            }
+            if tab.conflicted || tab.saving.is_some() || tab.doc.byte_len() > 2 * 1024 * 1024 {
+                return Err(self
+                    .tr(
+                        "快速修复目标文件正在保存、存在冲突或超过 2 MB，未做修改",
+                        "Quick fix target is saving, conflicted, or over 2 MB. Nothing changed.",
+                    )
+                    .into());
+            }
+            Ok(CodeActionTarget::Open(idx))
+        };
+        let raw = Path::new(raw_path);
+        if raw_path.is_empty() {
+            return Err(invalid_path());
+        }
+        if let Some((idx, _)) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.remote_origin == self.remote && t.path == raw)
+        {
+            return check_open(idx);
+        }
+        if self.remote.is_some() {
+            return Err(self
+                .tr(
+                    "该快速修复需修改远端未打开的文件，请先打开或交给 Agent 处理",
+                    "This quick fix touches an unopened remote file. Open it or ask Agent.",
+                )
+                .into());
+        }
+        let ws_canon = self
+            .workspace_root
+            .canonicalize()
+            .map_err(|_| invalid_path())?;
+        let rel = if raw.is_absolute() {
+            raw.strip_prefix(&ws_canon)
+                .or_else(|_| raw.strip_prefix(&self.workspace_root))
+                .map_err(|_| invalid_path())?
+        } else {
+            raw
+        };
+        if rel.as_os_str().is_empty()
+            || rel
+                .components()
+                .any(|c| !matches!(c, Component::Normal(name) if name != ".git"))
+        {
+            return Err(invalid_path());
+        }
+        let mut cur = ws_canon.clone();
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            let meta = std::fs::symlink_metadata(&cur).map_err(|_| invalid_path())?;
+            if meta.file_type().is_symlink() {
+                return Err(invalid_path());
+            }
+        }
+        let target_canon = cur.canonicalize().map_err(|_| invalid_path())?;
+        if target_canon != cur || !target_canon.starts_with(&ws_canon) {
+            return Err(invalid_path());
+        }
+        if let Some((idx, _)) = self.tabs.iter().enumerate().find(|(_, t)| {
+            t.remote_origin == self.remote
+                && (t.path == target_canon
+                    || t.path.canonicalize().ok().as_ref() == Some(&target_canon))
+        }) {
+            return check_open(idx);
+        }
+        if !self.can_edit_path(&target_canon) {
+            return Err(self
+                .tr(
+                    "快速修复目标文件为只读，未做修改",
+                    "Quick fix target file is read-only. Nothing changed.",
+                )
+                .into());
+        }
+        let meta = std::fs::metadata(&target_canon).map_err(|_| invalid_path())?;
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            return Err(self
+                .tr(
+                    "快速修复目标文件超过 2 MB 或不是普通文件，未做修改",
+                    "Quick fix target is over 2 MB or not a regular file. Nothing changed.",
+                )
+                .into());
+        }
+        let bytes =
+            std::fs::read(&target_canon).map_err(|e| format!("读取快速修复目标失败: {e}"))?;
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(self
+                .tr(
+                    "快速修复目标文件超过 2 MB，未做修改",
+                    "Quick fix target is over 2 MB. Nothing changed.",
+                )
+                .into());
+        }
+        let (text, encoding, line_ending) =
+            decode_text_bytes(&bytes).map_err(|e| format!("解码快速修复目标失败: {e}"))?;
+        let doc = EditorDocument::from_loaded_text(
+            &text,
+            LoadedMeta {
+                encoding,
+                line_ending,
+                disk_sha256: compute_sha256_hex(&bytes),
+                total_bytes: bytes.len() as u64,
+            },
+        );
+        Ok(CodeActionTarget::New(Box::new(TabDoc::from_loaded(
+            target_canon,
+            doc,
+        ))))
+    }
+}
+
+enum CodeActionTarget {
+    Open(usize),
+    New(Box<TabDoc>),
+}
+
+struct CodeActionFilePlan {
+    target: CodeActionTarget,
+    edits: Vec<(Range<usize>, String)>,
 }
 
 fn format_document(
