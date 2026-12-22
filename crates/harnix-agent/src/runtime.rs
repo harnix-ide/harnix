@@ -2093,6 +2093,30 @@ impl AgentRuntime {
                                     &prov.messages,
                                     local_compaction.as_ref(),
                                 );
+                            }
+                            let shrunk = if !compacted
+                                || estimate_messages_chars(&active_messages) > context_char_budget
+                            {
+                                shrink_oversized_tool_results_for_retry(
+                                    &mut active_messages,
+                                    context_char_budget / 2,
+                                )
+                            } else {
+                                false
+                            };
+                            if compacted || shrunk {
+                                if shrunk {
+                                    self.emit_event(
+                                        task_id,
+                                        "context_compacted",
+                                        "上下文超限，已临时裁剪超大工具输出并自动重试",
+                                        &json!({
+                                            "session_id": session_id.unwrap_or(""),
+                                            "mode": "tool_output_shrink",
+                                            "reason": "context_too_long_recovery",
+                                        }),
+                                    );
+                                }
                                 continue;
                             }
                         }
@@ -3300,11 +3324,14 @@ impl AgentRuntime {
         }
         let mut parsed = Vec::with_capacity(arr.len().min(30));
         for (idx, item) in arr.iter().take(30).enumerate() {
-            let title = item
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let title = ["title", "content", "description", "name"]
+                .iter()
+                .find_map(|key| {
+                    item.get(*key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .ok_or_else(|| format!("第 {} 个计划步骤缺少 title", idx + 1))?;
             let status = item
                 .get("status")
@@ -6218,7 +6245,26 @@ fn apply_edit_to_text(
     new_text: &str,
     replace_all: bool,
 ) -> Result<String, String> {
-    let match_count = current.match_indices(old_text).count();
+    let mut match_count = current.match_indices(old_text).count();
+    let mut owned_old = None;
+    let mut owned_new = None;
+    // fs_read 按行剥离了 \r\n；当原文为 CRLF 且模型传了 LF 多行片段时，自动按 CRLF 匹配并保持原文件行尾
+    if match_count == 0
+        && current.contains("\r\n")
+        && !old_text.contains("\r\n")
+        && old_text.contains('\n')
+    {
+        let old_crlf = old_text.replace('\n', "\r\n");
+        let crlf_count = current.match_indices(&old_crlf).count();
+        if crlf_count > 0 {
+            match_count = crlf_count;
+            owned_old = Some(old_crlf);
+            owned_new = Some(new_text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        }
+    }
+    let eff_old = owned_old.as_deref().unwrap_or(old_text);
+    let eff_new = owned_new.as_deref().unwrap_or(new_text);
+
     if match_count == 0 {
         let hint = suggest_near_matches(current, old_text);
         return Err(format!(
@@ -6227,7 +6273,7 @@ fn apply_edit_to_text(
     }
     if match_count > 1 && !replace_all {
         let mut line_nums = Vec::new();
-        for (byte_pos, _) in current.match_indices(old_text).take(5) {
+        for (byte_pos, _) in current.match_indices(eff_old).take(5) {
             let line = current[..byte_pos].bytes().filter(|&b| b == b'\n').count() + 1;
             line_nums.push(format!("L{line}"));
         }
@@ -6237,10 +6283,33 @@ fn apply_edit_to_text(
         ));
     }
     if replace_all {
-        Ok(current.replace(old_text, new_text))
+        Ok(current.replace(eff_old, eff_new))
     } else {
-        Ok(current.replacen(old_text, new_text, 1))
+        Ok(current.replacen(eff_old, eff_new, 1))
     }
+}
+
+/// 当历史消息无可压缩切片但当前请求仍超长（如单轮超大工具输出）时，临时裁剪本次请求里的超大 ToolResult（不修改持久化会话）。
+fn shrink_oversized_tool_results_for_retry(
+    messages: &mut [ChatMessage],
+    _target_total_chars: usize,
+) -> bool {
+    const MIN_SHRINK_BYTES: usize = 4096;
+    let mut changed = false;
+    for msg in messages {
+        for block in &mut msg.content {
+            if let ContentBlock::ToolResult { content, .. } = block
+                && content.len() > MIN_SHRINK_BYTES
+            {
+                let truncated = truncate_command_output(content, 1536, 1536);
+                if truncated.len() < content.len() {
+                    *content = truncated;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 fn suggest_near_matches(current: &str, old_text: &str) -> String {
@@ -9866,6 +9935,107 @@ mod tests {
         assert!(git_msg.contains("不是 Git 仓库"), "{git_msg}");
 
         rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p0_crlf_lf_edit_context_shrink_and_task_plan_aliases() {
+        // 1. CRLF 文件接收 LF 多行 old_text/new_text 时自动保留 CRLF 行尾
+        let crlf_src = "fn a() {\r\n    let x = 1;\r\n}\r\nfn b() {\r\n    let y = 2;\r\n}\r\n";
+        let edited = apply_edit_to_text(
+            "demo.rs",
+            crlf_src,
+            "fn a() {\n    let x = 1;\n}",
+            "fn a() {\n    let x = 42;\n}",
+            false,
+        )
+        .expect("crlf lf edit");
+        assert_eq!(
+            edited,
+            "fn a() {\r\n    let x = 42;\r\n}\r\nfn b() {\r\n    let y = 2;\r\n}\r\n"
+        );
+        // 未匹配时仍报错
+        assert!(apply_edit_to_text("demo.rs", crlf_src, "missing\nline", "x", false).is_err());
+
+        // 2. 超大 ToolResult 临时裁剪（不改写原消息切片副本之外的数据）
+        let huge = "x".repeat(12_000);
+        let mut msgs = vec![ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: "c1".into(),
+                content: huge,
+                is_error: false,
+            }],
+        }];
+        assert!(shrink_oversized_tool_results_for_retry(&mut msgs, 2048));
+        if let ContentBlock::ToolResult { content, .. } = &msgs[0].content[0] {
+            assert!(content.len() < 4096, "len={}", content.len());
+            assert!(content.contains("已省略中间"), "{content}");
+        } else {
+            panic!("expected tool result");
+        }
+        // 已裁剪后再次调用不再变化
+        assert!(!shrink_oversized_tool_results_for_retry(&mut msgs, 2048));
+
+        // 3. task_plan 步骤允许 description / content / name 作为 title 别名
+        let root = temp_test_dir("plan-alias");
+        fs::create_dir_all(&root).unwrap();
+        let rt = AgentRuntime::open(
+            root.clone(),
+            root.join(".rt"),
+            root.join("ckpt.json"),
+            AgentRuntimeConfig::default(),
+        )
+        .unwrap();
+        let mut prov = TaskProvenance {
+            task_id: "t-alias".into(),
+            workspace_root: root.display().to_string(),
+            role: "implementer".into(),
+            prompt: "p".into(),
+            model_binding: ModelBinding {
+                provider: "deepseek".into(),
+                model: "deepseek-reasoner".into(),
+                source_layer: "test".into(),
+                fallbacks: vec![],
+                warnings: vec![],
+            },
+            egress_mode: DataEgressMode::LocalOnly,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            status: "running".into(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".into(),
+            last_verification_command: None,
+            session_id: None,
+        };
+        rt.tool_task_plan(
+            "t-alias",
+            None,
+            &json!({
+                "steps": [
+                    {"description": "读代码", "status": "completed"},
+                    {"content": "改实现", "status": "in_progress"},
+                    {"name": "跑测试", "status": "pending"}
+                ]
+            }),
+            &mut prov,
+        )
+        .expect("task_plan aliases ok");
+        assert_eq!(prov.task_plan.len(), 3);
+        assert_eq!(prov.task_plan[0].title, "读代码");
+        assert_eq!(prov.task_plan[1].title, "改实现");
+        assert_eq!(prov.task_plan[2].title, "跑测试");
         let _ = fs::remove_dir_all(&root);
     }
 }

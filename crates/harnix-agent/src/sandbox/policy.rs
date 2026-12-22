@@ -127,6 +127,65 @@ const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// 启动子进程并支持超时终止、取消信号中断与分块流式输出（零 unsafe）。
+/// 纯安全方式终止指定进程的全部后代进程（避免 `sandbox-exec`/`sh` 被杀后孙进程残留并占住管道）。
+#[cfg(unix)]
+fn kill_process_tree(root_pid: u32) {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid)) = (pid_s.parse::<u32>(), ppid_s.parse::<u32>()) {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut stack = vec![root_pid];
+    let mut descendants = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root_pid);
+    while let Some(cur) = stack.pop() {
+        if let Some(kids) = children.get(&cur) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    stack.push(kid);
+                    descendants.push(kid);
+                }
+            }
+        }
+    }
+    // 逆序先杀叶子孙进程，避免父进程先退出产生孤儿逃逸
+    descendants.reverse();
+    if descendants.is_empty() {
+        return;
+    }
+    let mut kill_cmd = Command::new("/bin/kill");
+    kill_cmd
+        .arg("-KILL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for pid in descendants {
+        kill_cmd.arg(pid.to_string());
+    }
+    let _ = kill_cmd.status();
+}
+
+#[cfg(not(unix))]
+fn kill_process_tree(_root_pid: u32) {}
+
 pub fn spawn_and_wait_cancellable(
     cmd: &mut Command,
     opts: &CommandRunOptions,
@@ -140,13 +199,17 @@ pub fn spawn_and_wait_cancellable(
 
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdout_done = Arc::new(AtomicBool::new(false));
+    let stderr_done = Arc::new(AtomicBool::new(false));
 
     let spawn_reader = |pipe: Option<Box<dyn Read + Send>>,
                         buf: Arc<Mutex<Vec<u8>>>,
+                        done: Arc<AtomicBool>,
                         stream_name: &'static str,
                         cb: Option<CommandOutputCallback>| {
         std::thread::spawn(move || {
             let Some(mut reader) = pipe else {
+                done.store(true, Ordering::SeqCst);
                 return;
             };
             let mut chunk = [0u8; 4096];
@@ -171,18 +234,21 @@ pub fn spawn_and_wait_cancellable(
                     Err(_) => break,
                 }
             }
+            done.store(true, Ordering::SeqCst);
         })
     };
 
     let stdout_thread = spawn_reader(
         stdout_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
         Arc::clone(&stdout_buf),
+        Arc::clone(&stdout_done),
         "stdout",
         opts.on_output.clone(),
     );
     let stderr_thread = spawn_reader(
         stderr_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
         Arc::clone(&stderr_buf),
+        Arc::clone(&stderr_done),
         "stderr",
         opts.on_output.clone(),
     );
@@ -195,6 +261,7 @@ pub fn spawn_and_wait_cancellable(
             && flag.load(Ordering::SeqCst)
         {
             cancelled = true;
+            kill_process_tree(child.id());
             let _ = child.kill();
             break child.wait()?;
         }
@@ -202,6 +269,7 @@ pub fn spawn_and_wait_cancellable(
             && start.elapsed() >= limit
         {
             timed_out = true;
+            kill_process_tree(child.id());
             let _ = child.kill();
             break child.wait()?;
         }
@@ -211,8 +279,23 @@ pub fn spawn_and_wait_cancellable(
         }
     };
 
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
+    if timed_out || cancelled {
+        let drain_deadline = Instant::now() + Duration::from_millis(500);
+        while (!stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst))
+            && Instant::now() < drain_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if stdout_done.load(Ordering::SeqCst) {
+            let _ = stdout_thread.join();
+        }
+        if stderr_done.load(Ordering::SeqCst) {
+            let _ = stderr_thread.join();
+        }
+    } else {
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+    }
 
     let stdout_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let stderr_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -694,5 +777,29 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         let collected = streamed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert!(collected.contains("first") && collected.contains("second"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_wait_kills_descendant_process_tree_without_hanging() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo started; sleep 30 & wait"]);
+        let t0 = Instant::now();
+        let out = spawn_and_wait_cancellable(
+            &mut cmd,
+            &CommandRunOptions {
+                timeout: Some(Duration::from_millis(250)),
+                cancel_flag: None,
+                on_output: None,
+            },
+        )
+        .expect("descendant timeout");
+        assert!(out.timed_out);
+        assert!(out.stdout.contains("started"));
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "timed out command hung for {:?}",
+            t0.elapsed()
+        );
     }
 }

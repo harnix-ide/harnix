@@ -1,70 +1,66 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-21。基线提交：`0884db9`、`b0d8d76`、`a757129`、`bd9ac4a`、`783af11`（已完成第五批：本机安装 Go 1.27.5 / `gopls` v0.25.0 并跑通真实 Go 闭环、实时步数与上下文窗口水位、`require_verification_before_finish` 设置开关、`fs_write` 与 TS/JS、Python `project_context`）。
+更新时间：2026-12-22。已完成五批核心能力建设、四项 P0 边界加固，以及真实 `rust-analyzer`、真实 `gopls`（`go 1.27.5` / `gopls v0.25.0`）、真实 `deepseek-chat` / `deepseek-reasoner`、Codex CLI 同题对照和三类进阶真实压测（跨文件需求、跨进程长会话恢复、SSH 远端工作区）。
 
-本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。没有真实模型实测数据时，绝不宣称已达到其他 Agent 的水平。
+本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。
 
-## 1. 现有 Agent 能力源码核验
+## 1. 现有 Agent 能力源码核验（2026-12-22）
 
 | 能力 | 当前状态 | 核验依据 |
 | --- | --- | --- |
-| OpenAI 兼容 / Anthropic 原生适配器 | 已落地且实测 | `crates/harnix-agent/src/provider.rs`，双类协议一致性测试通过 |
-| 多轮会话与流式输出 | 已落地且实测 | `runtime.rs` `start_session_turn`、`text_delta`/`reasoning_delta` 事件 |
-| Advisor / Execute 双模式 | 已落地且实测 | 普通文件直改前拍外部快照；触发器和脏缓冲强制转待审 |
-| 文件读取、搜索、目录浏览、编辑、删除 | 已有底座/需补全 | 缺文件通配查找（`fs_find`）、`fs_search` 精简/上下文模式、单文件批量 `edits` |
-| Git 状态、差异和历史查询 | 已落地且实测 | `tool_git_status` / `tool_git_diff` / `tool_git_log` 只读执行并清洗危险环境变量 |
-| 系统沙箱、命令权限和审批 | 已有底座/需补全 | macOS Seatbelt / Linux `bwrap` 隔离、六层权限、HMAC 审批隔离；但长命令缺超时、真正中断（kill）和实时输出 |
-| 修改前快照、补丁审阅和回滚 | 已有底座/需补全 | 外部 `GIT_DIR` 快照可用；`build_simple_unified_diff` 原为单区间，多处修改会大段误标红绿 |
+| OpenAI 兼容 / Anthropic 原生适配器 | 已落地且实测 | `crates/harnix-agent/src/provider.rs`，双类协议一致性测试通过；已修正 DeepSeek 默认地址为 `https://api.deepseek.com`，并补齐推理模型轮内 `reasoning_content` 回传 |
+| 多轮会话与流式输出 | 已落地且实测 | `runtime.rs` `start_session_turn`、`text_delta`/`reasoning_delta`/`step_progress` 事件，支持 `--session-id` 跨进程续跑 |
+| Advisor / Execute 双模式 | 已落地且实测 | 普通文件直改前拍外部快照；触发器和脏缓冲强制转待审；已新增专用 `fs_write`（保留 `fs_propose_patch` 兼容） |
+| 文件读取、查找、搜索、编辑、删除 | 已落地且实测 | `fs_find` 通配查找、`fs_search` 支持 `files_only`/`context_lines`、`fs_edit` 批量原子 `edits` 与候选行提示、CRLF 文件兼容 LF 多行替换并保留 `\r\n`、`fs_write` 创建/整文件写入 |
+| Git 状态、差异和历史查询 | 已落地且实测 | `tool_git_status` / `tool_git_diff` / `tool_git_log` 只读执行并清洗危险环境变量；非 Git 目录返回友好提示而非工具错误 |
+| 系统沙箱、命令权限和审批 | 已落地且实测 | macOS Seatbelt / Linux `bwrap` 隔离、六层权限、HMAC 审批隔离；支持 `timeout_secs`、取消信号、子进程树终止（`kill_process_tree`）、读取线程限时排空、实时 `tool_output_delta` 和 24 KiB 头尾截断 |
+| 修改前快照、补丁审阅和回滚 | 已落地且实测 | 外部 `GIT_DIR` 快照、LCS 多 hunk unified diff、顾问模式同文件补丁叠放与 `reverted`、按 hunk 勾选部分应用、跨文件原子批量补丁、三方合并冲突刷新与一键撤销 |
 | MCP 工具管理 | 已落地且实测 | `crates/harnix-agent/src/mcp.rs`，来源指纹锁定、显式信任、熔断与沙箱 |
 | 项目指令加载 | 已落地且实测 | `instructions.rs` 分层加载 `AGENTS.md` 及额外文件名 |
-| 长对话压缩、历史检索和会话分叉 | 已有底座/需补全 | 支持两阶段压缩、索引检索、fork/rewind；缺 `ContextTooLong` 自动紧急压缩重试 |
-| 多角色及模型路由 | 已落地且实测 | 四层覆盖链与备用模型自动回退；但 `task_completed` 曾上报 `prepared.model_binding` 而非回退后的真实模型 |
-| LSP 诊断、定义、引用、悬停、符号 | 已有底座/需补全 | 磁盘独立检查可用；`lsp_symbols` 不支持单文件大纲（`documentSymbol`） |
-| 离线 Cargo 构建与只读依赖缓存 | 已落地且实测 | `sandbox/policy.rs` `isolated_cargo_home`，macOS 实测跑通 `harnix-core` 全量测试 |
-| 停止任务跳过未执行工具与恢复 | 已有底座/需补全 | 取消后跳过同批未执行工具；但遗留 `status == "running"` 的中断会话加载时未修正为 `interrupted` |
-| 任务规划与循环保护 | 尚未实现 | 缺结构化 `task_plan` 工具/进度条，缺重复失败检测与熔断 |
-| 桌面端实时状态展示 | 已有底座/需补全 | 主舞台缺实时 Token `usage` 更新、回退后真实模型展示、计划步骤条与工具实时输出预览 |
+| 长对话压缩、历史检索和会话分叉 | 已落地且实测 | 两阶段压缩、索引检索、fork/rewind、Token 用量校准、旧 `fs_read` 无损折叠、`ContextTooLong` 紧急压缩与单轮超大 `ToolResult` 临时裁剪重试 |
+| 多角色及模型路由 | 已落地且实测 | 四层覆盖链、备用模型自动回退、`task_completed` 上报回退后的真实生效模型 |
+| LSP 诊断、导航、大纲与快速修复 | 已落地且实测 | 磁盘独立检查、`lsp_symbols(path)` 单文件大纲、`implementation`/`incoming_calls`/`outgoing_calls`、`project_context`（Rust/Go/TS/JS/Python）；Rust/Go 原生快速修复均经真实 `rust-analyzer` 与真实 `gopls` 实测通过 |
+| 离线构建与只读依赖缓存 | 已落地且实测 | `sandbox/policy.rs` `isolated_cargo_home` 与 `isolated_go_env`，macOS Seatbelt 下均实测跑通离线测试 |
+| 暂停、停止跳过未执行工具与恢复 | 已落地且实测 | 取消跳过同批未执行工具、`pause_after_step` 优雅暂停、`interrupted` 遗留状态自动修正、桌面端“继续未完成任务”仅填草稿 |
+| 任务规划、循环保护与验证护栏 | 已落地且实测 | `task_plan` 持久化（兼容 `title`/`content`/`description`/`name`）、重复失败与重复只读熔断、`require_verification_before_finish` 全链路设置开关 |
+| 桌面端实时状态展示 | 已落地且实测 | 实时 Token `usage`、实际生效模型（含回退）、`agent-plan-card`、`agent-live-tool-output`、`步骤 X/Y`、`ctx-window-pill` 一键压缩、`turn-interrupted` 恢复提示和 `turn-verify-summary` |
 
-## 2. 真实模型验收现状与环境检查
+## 2. 真实模型验收与同题对照现状（2026-12-22）
 
-2026-12-21 只读检查本机环境（未打印任何密钥明文，未向外部服务发送任何代码）：
+本机环境：macOS x86_64，Rust `1.100.1`，`rust-analyzer 1.100.1`，Go `1.27.5`，`gopls v0.25.0`，Codex CLI `0.178.0`。已通过桌面端保存 DeepSeek 凭据（`0600` 权限，未打印任何密钥明文）；**本地模型支持按用户要求向后放、当前不做**。
 
-| 检查项 | 结果 | 说明 |
-| --- | --- | --- |
-| Harnix 用户配置 | 存在 | `~/Library/Application Support/harnix/config.toml` 配置 `deepseek` / `deepseek-chat` / `cloud_direct` |
-| Harnix 凭据文件 | 不存在 | 未找到 `credentials.json`，环境变量中也未设置 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` |
-| 本机推理服务 | 未运行 | `11434` / `8080` / `1234` / `8000` / `11435` 端口均无监听，未找到 `ollama` / `llama-server` / `.gguf` 模型 |
-| Codex CLI 对照工具 | 已安装 | `/usr/local/bin/codex`（`codex-cli 0.178.0`），本机已有登录态配置 `gpt-6.3-astra`；因未获显式外发授权，本次未发起外部请求 |
+| 场景 / 组合（均为 `real_model`） | 通过/总数 | 总耗时(ms) | 工具调用(失败) | Token(入/出) | 备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Harnix + `deepseek/deepseek-chat`（Round 2，四题） | 3/4 (75.0%) | 55593 | 39 (3) | 151005 / 5410 | `crlf` 失败于额外回归测试的独立末尾 `\r` 边界；运行时零故障 |
+| Harnix + `deepseek/deepseek-reasoner`（四题） | **4/4 (100.0%)** | 110330 | 48 (6) | 224327 / 11081 | 补齐轮内 `reasoning_content` 回传后一次全过；`multifile` 中触发一次循环保护并自愈 |
+| Codex CLI（`0.178.0`，本机默认模型，四题） | **4/4 (100.0%)** | 258060 | 35 (10) | 773527 / 5551 | 不同底层模型组合对照，不直接横向比较“步数” |
+| 进阶：较大跨文件需求 `feature`（`deepseek-reasoner`） | **通过** | 16396 | 7 (0) | 43065 / 2981 | 新建 `src/range.rs` + 扩展 `LineMap` |
+| 进阶：跨进程长会话恢复 `harnix-resume`（`deepseek-reasoner`） | **通过** | 52435 | 23 (1) | 209196 / 9443 | Turn 1 `max_steps_reached` 中断，Turn 2 新进程续接同一 `session_id` 完成 |
+| 进阶：真实 SSH 单隧道远端修复（`deepseek-reasoner`） | **通过** | 11722 | 6 (0) | 16429 / 892 | 建连 `195.88 ms`，修复远端 `utf16` 并通过远端 `cargo test --offline` |
 
-**结论**：当前本机尚无可用的本地真实模型或已授权的 Harnix 云端凭据，因此本轮 **不能也不声称完成真实模型验收**。本轮已完成的所有联调结果均明确标为 `mock_http` / `script_replay`（验证运行时、沙箱、LSP 和桌面 UI 机制），真实模型三题成绩待用户提供本地模型端点或显式配置密钥并授权外发后执行。
+详细逐题明细与 `eval_harnix.py` 复测命令见 [Agent 自用记录](agent-self-development.md)。
 
-配套评测与汇总脚本已落地在 [eval_harnix.py](../../experiments/agent-self-development/eval_harnix.py)（附单元测试 [test_eval_harnix.py](../../experiments/agent-self-development/test_eval_harnix.py)），严格区分 `real_model`、`mock_http`、`script_replay` 三种模式，未传 `--allow-external` 时拒绝向非本机端点发送对照题代码。
+## 3. 核心能力差距清单（P0 已闭环，P1/P2 待推进）
 
-待环境就绪后可用下面命令跑检查和对照（请勿在未授权时加 `--allow-external`）：
+### P0 差距（已全部完成并实测）
 
-```sh
-# 1. 检查本机环境变量与配置文件是否存在（不打印密钥）
-python3 experiments/agent-self-development/eval_harnix.py --runner check-env
+| 优先级 | 编号 | 差距描述 | 状态与闭环说明 |
+| --- | --- | --- | --- |
+| P0 | GAP-1 | 长命令超时、真正中断（kill 子进程树）、实时输出推送和输出头尾限流 | **已完成并加固**：macOS Seatbelt / Linux `bwrap` 流式 `spawn`、`timeout_secs`、取消信号、`kill_process_tree` 清理孙进程、读取线程限时排空防挂死、实时 `tool_output_delta`、24 KiB 头尾截断 |
+| P0 | GAP-2 | 结构化任务计划（`task_plan`）与分阶段进度展示 | **已完成并加固**：持久化进会话、`plan_updated` 同步桌面计划卡片，兼容 `title`/`content`/`description`/`name` 别名 |
+| P0 | GAP-3 | 重复失败检测（循环熔断）与 `ContextTooLong` 自动压缩重试 | **已完成并加固**：连续失败第 2 次提示、第 3 次 `loop_guard_triggered` 短路拦截；重复只读熔断；`ContextTooLong` 先尝试紧急压缩，历史无可压缩时再临时裁剪单轮超大 `ToolResult` 重试 |
+| P0 | GAP-4 | 项目级代码理解（`fs_find`、`lsp_symbols(path)`、`fs_search` 高级模式） | **已完成并实测**：补齐 `fs_find`、`fs_search(files_only/context_lines)`、`lsp_symbols(path)`、`project_context`（Rust/Go/TS/JS/Python）与调用层级查询 |
+| P0 | GAP-5 | 多处编辑能力、失败候选行提示、多 hunk unified diff | **已完成并加固**：`fs_edit` 支持单文件批量 `edits` 原子应用与候选行提示、CRLF 文件自动兼容 LF 多行片段并保持 `\r\n` 行尾、`fs_write` 独立写入、LCS 多 hunk diff |
+| P0 | GAP-6 | 桌面端实时 Token、回退后真实模型、计划步骤条、实时输出与中断恢复提示 | **已完成并实测**：主舞台展示 `步骤 X/Y`、`ctx-window-pill` 一键压缩、实时 Token、回退模型、计划卡片、实时输出预览、验证摘要与中断恢复草稿 |
 
-# 2. 跑评测脚本自身单元测试
-python3 -B -m unittest discover -s experiments/agent-self-development -v
-
-# 3. 获授权后用 Codex CLI 跑三道公开 harnix-core 独立副本做同题对照
-python3 experiments/agent-self-development/eval_harnix.py \
-  --runner codex --cases type utf16 crlf --allow-external \
-  --out-json /tmp/codex-bench.json
-```
-
-## 3. 核心能力差距清单（按开发效率影响排序）
+### 剩余 P1 / P2 差距（下一步按需推进）
 
 | 优先级 | 编号 | 差距描述 | 影响 |
 | --- | --- | --- | --- |
-| P0 | GAP-1 | 长命令缺超时、真正中断（kill 子进程）、实时输出推送和回填输出头尾限流 | 一条卡住的测试或编译命令就能挂死整个任务，用户点停止也停不下来，大输出直接撑爆上下文 |
-| P0 | GAP-2 | 缺结构化任务计划（`task_plan`）与分阶段进度展示 | 多文件/复杂任务容易中途跑偏，用户也看不清当前做到第几步 |
-| P0 | GAP-3 | 缺重复失败检测（循环熔断）与 `ContextTooLong` 自动压缩重试 | 真实模型碰到顽固错误时容易反复用同一失败参数重试耗光步数；超长上下文直接任务失败 |
-| P0 | GAP-4 | 项目级代码理解缺 `fs_find`、`lsp_symbols(path)` 单文件大纲、`fs_search` 的 `files_only`/`context_lines` | 大仓库里模型定位文件和大文件结构效率低、Token 浪费严重 |
-| P0 | GAP-5 | 多处编辑能力弱：`fs_edit` 不支持单文件批量 `edits`、失败缺候选行上下文、`build_simple_unified_diff` 单 hunk | 修改同一文件多处时反复调用和拍快照，且 diff 视图把未改动的中间行全标成删增 |
-| P0 | GAP-6 | 桌面端缺实时 `usage` Token 累加、回退后真实模型显示、计划步骤条、工具实时输出预览和中断会话恢复提示 | 用户无法判断任务卡没卡住、实际用了哪个模型、花了多少 Token、会话是不是上次意外中断的 |
+| P1 | GAP-7 | TypeScript / JavaScript 与 Python 真实 LSP 诊断、导航与快速修复验收 | 当前已完成 Rust 与 Go 真实语言服务闭环，TS/JS 和 Python 仅完成 `project_context` 项目识别 |
+| P1 | GAP-8 | 跨文件未打开目标的原生快速修复自动打开与审阅 | 当前桌面端快速修复仅修改已打开缓冲区，跨文件未打开目标会提示先打开或交给 Agent 处理 |
+| P2 | GAP-9 | 更大规模多 crate 重构任务与长对话（>30 步）压测基准 | 现有 5 道题均为单包 `harnix-core` 规模，仍需补多 crate 跨包修改与长上下文压缩实测 |
+| P2 | GAP-10 | Windows / Linux 沙箱与 `kill_process_tree` 跨平台真机回归 | Linux `bwrap` 与 Windows 路径尚未在本轮 macOS 环境真机复测 |
 
 ## 4. 分批交付计划
 
@@ -149,7 +145,7 @@ python3 experiments/agent-self-development/eval_harnix.py \
   - 较大跨文件需求 `feature`：**通过**（`16396 ms`，6 步，7 次工具调用 0 失败，Token `43065/2981`；初跑因题目未说明禁改原 `mod tests` 触发 `scope_violation`，补充范围说明后重跑通过）。
   - 跨进程长会话中断恢复 `harnix-resume`：**通过**（`52435 ms`，Turn 1 `max_steps_reached` 落盘，Turn 2 新进程续接同一 `session_id` 完成，共 21 步，23 次工具调用 1 失败，Token `209196/9443`）。
   - 真实 SSH 单隧道断线重连（`SSH_AGENT_RECONNECT_MS=177.26 reused=true`）与真实 `deepseek-reasoner` 经真实 SSH 隧道修复远端工作区（`connect_ms=195.88`，`11722 ms`，6 次工具调用 0 失败，Token `16429/892`）：**均通过**。
-- 最新整仓回归（`cargo test --workspace --all-features -- --nocapture`，不设 `HARNIX_RUN_REAL_SSH_AGENT`）：32 个测试套汇总 **220 通过、0 失败、0 忽略**（仅受环境变量门控的真实外网 SSH 压测按预期跳过并已单独实测通过）。详情见 [Agent 自用记录](agent-self-development.md)。
+- 最新整仓回归（`cargo test --workspace --all-features -- --nocapture`，不设 `HARNIX_RUN_REAL_SSH_AGENT`）：32 个测试套汇总 **222 通过、0 失败、0 忽略**（含本轮 4 项 P0 边界加固单测；受环境变量门控的真实外网 SSH 压测默认跳过并已单独实测通过）。详情见 [Agent 自用记录](agent-self-development.md)。
 
 ### 后续推进（按用户优先级）
 
