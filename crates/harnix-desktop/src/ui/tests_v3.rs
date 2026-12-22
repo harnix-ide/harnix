@@ -1407,3 +1407,105 @@ fn settings_require_verification_toggle_updates_state() {
         rect(&rt, "settings-require-verification-toggle")
     );
 }
+
+#[test]
+fn settings_modal_clips_its_contents_to_all_four_corners() {
+    for width in [390., 1280.] {
+        let mut s = state();
+        s.open_settings(SettingsSection::Appearance);
+        let rt = runtime(s, width);
+        let [x, y, w, h] = bounds(&rt, "settings-modal");
+        // 内层要沿着 1 像素边框裁切，否则标题栏和侧栏的底色会盖住圆角。
+        let inner = [x + 1., y + 1., x + w - 1., y + h - 1.];
+        assert!(
+            rt.instances().iter().any(|item| {
+                item.clip == inner && rune::render::unpack_clip_radii(item.fade[3]) == [11.; 4]
+            }),
+            "窗口宽度 {width} 时设置弹窗缺少圆角裁切"
+        );
+    }
+}
+
+#[test]
+fn settings_opens_as_independent_modal_without_creating_drawer_tab() {
+    let mut s = state();
+    s.show_tab(DrawerTab::Files);
+    let mut rt = runtime(s, 1280.);
+
+    // 从左下角按钮打开设置：弹窗出现，右侧抽屉保留在 Files 且不新增 Settings 标签
+    click(&mut rt, "rail-settings");
+    assert!(rt.state.settings_open);
+    assert!(rect(&rt, "settings-modal").is_some());
+    assert!(rect(&rt, "settings-modal-header").is_some());
+    assert!(rect(&rt, "settings-close-btn").is_some());
+    assert!(rect(&rt, "settings-page-root").is_some());
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert!(!rt.state.drawer_tabs.contains(&DrawerTab::Settings));
+    assert!(rect(&rt, "drawer-tab-Settings").is_none());
+
+    // Esc 关闭弹窗，背后抽屉仍在 Files
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.settings_open);
+    assert!(rect(&rt, "settings-modal").is_none());
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert!(rt.state.drawer_open);
+
+    // 点击关闭按钮同样关闭独立弹窗
+    rt.update(|s, _| s.open_settings(SettingsSection::Providers));
+    rt.frame(0.016);
+    assert!(rect(&rt, "settings-modal").is_some());
+    click(&mut rt, "settings-close-btn");
+    assert!(!rt.state.settings_open);
+    assert!(rect(&rt, "settings-modal").is_none());
+
+    // 390px 窄屏也能正常渲染弹窗
+    let mut narrow = state();
+    narrow.open_settings(SettingsSection::Appearance);
+    let rt_narrow = runtime(narrow, 390.);
+    assert!(rect(&rt_narrow, "settings-modal").is_some());
+    assert!(rect(&rt_narrow, "settings-page-root").is_some());
+}
+
+#[test]
+fn settings_copy_contains_no_internal_dev_jargon() {
+    let banned = [
+        "D60",
+        "D65",
+        "D67",
+        "D26",
+        "FR-F",
+        "M4b",
+        "Proto v",
+        "harnixd",
+        "unsafe_code",
+        "GIT_DIR",
+        "buildScripts",
+        "procMacro",
+    ];
+    for &sec in SettingsSection::ALL {
+        for word in banned {
+            assert!(
+                !sec.title().contains(word) && !sec.subtitle().contains(word),
+                "SettingsSection::{sec:?} 文案包含内部开发术语 `{word}`"
+            );
+        }
+    }
+    let ui_src = include_str!("../ui.rs");
+    let start = ui_src
+        .find("fn build_settings_modal(")
+        .expect("settings modal fn");
+    let end = ui_src[start..]
+        .find("fn render_agent_markdown(")
+        .expect("end of settings fns");
+    let settings_src = &ui_src[start..start + end];
+    for word in banned {
+        assert!(
+            !settings_src.contains(word),
+            "设置界面源码包含内部开发术语 `{word}`"
+        );
+    }
+}

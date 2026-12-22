@@ -236,27 +236,25 @@ impl SettingsSection {
             Self::Appearance => "外观",
             Self::Shortcuts => "快捷键",
             Self::Providers => "服务商与密钥",
-            Self::Models => "模型与出境",
+            Self::Models => "模型与隐私",
             Self::Extensions => "扩展与 MCP",
-            Self::Security => "工作区与安全",
-            Self::Server => "服务端与远程",
+            Self::Security => "安全与信任",
+            Self::Server => "连接与远程",
             Self::About => "关于 Harnix",
         }
     }
 
     const fn subtitle(self) -> &'static str {
         match self {
-            Self::Preferences => "设置 Agent 默认值和工作台行为",
-            Self::Appearance => "选择界面语言、主题和面板宽度",
-            Self::Shortcuts => "查看核心键盘快捷键与命令面板动作",
-            Self::Providers => "配置云端服务商端点与 0600 本地加密凭据",
-            Self::Models => "配置默认模型、推荐模型与 D60 数据出境策略",
-            Self::Extensions => {
-                "harnixd 只公开工具目录和调用接口。工具默认不能联网，首次启动前需核对指纹并授予信任。"
-            }
-            Self::Security => "管理 Agent 写盘策略、D65 工作区信任与防篡改审计链",
-            Self::Server => "检查 harnixd 连接延时并管理 SSH 单隧道",
-            Self::About => "版本、有线协议与安全架构说明",
+            Self::Preferences => "设置智能助手默认行为与工作台偏好",
+            Self::Appearance => "选择界面语言、深浅主题与面板布局",
+            Self::Shortcuts => "查看常用快捷键与对话快捷命令",
+            Self::Providers => "管理模型服务商、接口地址与本地加密密钥",
+            Self::Models => "选择默认模型、配置角色分工与数据发送策略",
+            Self::Extensions => "管理外部工具扩展（MCP）；工具默认离线运行，首次启用前需确认来源",
+            Self::Security => "管理项目信任范围、代码修改保护与操作记录校验",
+            Self::Server => "查看后台服务连接状态并管理远程 SSH 主机",
+            Self::About => "查看软件版本与安全保护特性",
         }
     }
 }
@@ -722,10 +720,11 @@ impl DesktopState {
     }
 
     fn editor_visible(&self) -> bool {
-        self.mode == AppMode::LiteSingleFile
-            || (self.drawer_open
-                && self.drawer_tab == DrawerTab::Files
-                && (!self.last_layout.get().mobile || self.mobile_panel))
+        !self.settings_open
+            && (self.mode == AppMode::LiteSingleFile
+                || (self.drawer_open
+                    && self.drawer_tab == DrawerTab::Files
+                    && (!self.last_layout.get().mobile || self.mobile_panel)))
     }
 
     fn text_inputs_focused(&self) -> bool {
@@ -1164,7 +1163,6 @@ impl DesktopState {
                 self.drawer_open =
                     !(self.drawer_open && (!self.last_layout.get().mobile || self.mobile_panel));
                 self.mobile_panel = self.drawer_open;
-                self.settings_open = self.drawer_open && self.drawer_tab == DrawerTab::Settings;
                 self.terminal_max = false;
             }
             "view.files" => self.activate_tab(DrawerTab::Files),
@@ -1888,7 +1886,11 @@ impl DesktopState {
 
     fn open_settings(&mut self, section: SettingsSection) {
         self.settings_section = section;
-        self.show_tab(DrawerTab::Settings);
+        self.settings_open = true;
+        self.overlay_open = false;
+        self.command_palette_open = false;
+        self.role_menu = false;
+        self.mode_menu = false;
         self.trigger_agent_provider_config(false);
         self.trigger_config_inspect(None);
         self.trigger_agent_mcp_list();
@@ -3003,9 +3005,9 @@ impl DesktopState {
                             self.agent_actual_source_layer = "fallback".to_string();
                         }
                         let meta_tag = match ev.kind.as_str() {
-                            "model_fallback" => "备用模型自动回退 (FR-F25)",
-                            "budget_warning" => "预算阈值提示 (FR-F24)",
-                            _ => "角色绑定与能力校验 (D26/FR-F20)",
+                            "model_fallback" => "已自动切换至备用模型",
+                            "budget_warning" => "任务用量提醒",
+                            _ => "角色与模型提示",
                         };
                         if !self.agent_last_warnings.contains(&ev.delta) {
                             self.agent_last_warnings.push(ev.delta.clone());
@@ -3568,15 +3570,117 @@ fn setting_dropdown_pill(
         )
 }
 
-fn build_settings_page(
+fn build_settings_modal(
     s: &DesktopState,
     p: &Palette,
     style_xs: TextStyle,
     style_sm: TextStyle,
     style_sm_med: TextStyle,
 ) -> El {
+    const RADIUS: f32 = 12.;
+    const BORDER: f32 = 1.;
+    let modal_w = (p.layout.width - 48.).clamp(320., 960.);
+    let header = row()
+        .key("settings-modal-header")
+        .w_full()
+        .h(46.)
+        .px(16.)
+        .gap(10.)
+        .center_y()
+        .fill(p.panel)
+        .child(glyph(&icons::SETTINGS, p.fg_primary))
+        .child(
+            text(s.tr("设置", "Settings"))
+                .font(ui_text(14., 600., 21.))
+                .color(p.fg_primary),
+        )
+        .child(
+            small(
+                s.tr(
+                    "偏好与连接配置 · 常规项即时生效，模型与路由按页保存",
+                    "Preferences & connections · save per section where needed",
+                ),
+                p.fg_muted,
+            )
+            .truncate()
+            .shrink(),
+        )
+        .child(el().grow(1.))
+        .child(kbd(p, "Esc"))
+        .child(
+            tool(
+                p,
+                "settings-close-btn",
+                s.tr("关闭设置", "Close settings"),
+                &icons::CLOSE,
+            )
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                s.leave_settings();
+            }),
+        );
+    col()
+        .key("settings-modal-backdrop")
+        .modal(false, |s: &mut DesktopState| s.leave_settings())
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .center()
+        .px(((p.layout.width - modal_w) / 2.).max(12.))
+        .py(28.)
+        .child(
+            el().absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(0.54))
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.leave_settings();
+                }),
+        )
+        .child(
+            col()
+                .key("settings-modal")
+                .w(modal_w)
+                .h_full()
+                .max_h(1440.)
+                .min_h(0.)
+                .radius(RADIUS)
+                .border(BORDER, p.border_strong)
+                .border_layout()
+                .fill(p.canvas)
+                .shadow(18., 48., Color::BLACK.alpha(0.42))
+                // 只裁切弹窗内容，保留外层的边框和阴影。
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.)
+                        .min_h(0.)
+                        .clip_rounded(RADIUS - BORDER)
+                        .child(header)
+                        .child(line(p))
+                        .child(build_settings_page(
+                            s,
+                            p,
+                            style_xs,
+                            style_sm,
+                            style_sm_med,
+                            modal_w - 2. * BORDER,
+                        )),
+                ),
+        )
+}
+
+fn build_settings_page(
+    s: &DesktopState,
+    p: &Palette,
+    style_xs: TextStyle,
+    style_sm: TextStyle,
+    style_sm_med: TextStyle,
+    container_w: f32,
+) -> El {
     let q = s.settings_search_input.text.trim().to_ascii_lowercase();
-    let narrow = p.layout.drawer < 460.;
+    let narrow = container_w < 560.;
     let mut nav = if narrow {
         row().w_full().h(42.).scroll_x().center_y()
     } else {
@@ -3597,12 +3701,12 @@ fn build_settings_page(
         (
             SettingsSection::Security,
             &icons::SHIELD,
-            s.tr("沙箱与出端", "Sandbox & egress"),
+            s.tr("安全与信任", "Security & trust"),
         ),
         (
             SettingsSection::Server,
             &icons::TERMINAL,
-            s.tr("SSH 主机", "SSH hosts"),
+            s.tr("连接与远程", "Connection & SSH"),
         ),
         (
             SettingsSection::Appearance,
@@ -3681,7 +3785,7 @@ fn build_settings_page(
     } else {
         col()
             .key("settings-sidebar")
-            .w(145.)
+            .w(180.)
             .h_full()
             .px(6.)
             .py(8.)
@@ -3725,8 +3829,8 @@ fn build_settings_page(
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
                     "pref-exec-mode",
-                    "默认 Agent 模式",
-                    "顾问模式所有写盘进待审队列；执行模式普通源码写前自动拍照并直写",
+                    "默认协作模式",
+                    "顾问模式：所有代码改动先进入审阅列表；执行模式：常规改动自动备份后直接应用",
                     setting_dropdown_pill(
                         "settings-exec-mode-pill",
                         if is_execute {
@@ -3748,8 +3852,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "pref-role",
-                    "默认 Agent 角色",
-                    "选择发起新对话时的默认系统角色模板",
+                    "默认助手角色",
+                    "新建对话时默认使用的助手角色",
                     setting_dropdown_pill(
                         "settings-role-pill",
                         s.agent_role.clone(),
@@ -3766,8 +3870,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "pref-git-signoff",
-                    "Git 提交默认附带 DCO 签名 (-s)",
-                    "按仓库贡献规范在提交消息末尾自动加入 Signed-off-by",
+                    "Git 提交自动附带签署信息 (-s)",
+                    "提交代码时自动在末尾添加 Signed-off-by 签署行",
                     setting_toggle(
                         "settings-signoff-toggle",
                         s.git_signoff,
@@ -3783,8 +3887,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "pref-drawer-open",
-                    "展开右侧工作区抽屉",
-                    "控制返回工作台时是否展开右侧文件、Diff、SSH 与传输面板",
+                    "默认展开右侧工作区面板",
+                    "控制工作台是否展开右侧文件、改动审阅、终端与传输面板",
                     setting_toggle(
                         "settings-drawer-toggle",
                         s.drawer_open,
@@ -3939,7 +4043,7 @@ fn build_settings_page(
                 .child(setting_row(
                     "app-layout-reset",
                     "重置分栏宽度",
-                    "左栏恢复为 220px，工作抽屉恢复为窗口宽度的 40%",
+                    "将左侧导航与右侧工作区恢复为默认宽度",
                     el().key("settings-reset-layout-btn")
                         .px(10.0)
                         .py(5.0)
@@ -3977,7 +4081,11 @@ fn build_settings_page(
                 ("qwen", "通义千问 (Qwen)", "dashscope.aliyuncs.com"),
                 ("glm", "智谱 (GLM)", "open.bigmodel.cn"),
                 ("kimi", "月之暗面 (Kimi)", "api.moonshot.cn"),
-                ("custom", "自定义 OpenAI 兼容", "任意兼容 /v1 端点"),
+                (
+                    "custom",
+                    "自定义 OpenAI 兼容",
+                    "兼容 OpenAI 接口的自定义地址",
+                ),
             ];
             let mut provider_card = col()
                 .key("settings-providers-list-card")
@@ -4040,14 +4148,21 @@ fn build_settings_page(
                 .iter()
                 .find(|pr| pr.id == s.agent_provider)
                 .map_or_else(
-                    || "填写 Key 后点击保存，写入 0600 凭据库".to_string(),
+                    || "填写密钥后点击保存，将仅加密保存在本机".to_string(),
                     |pr| {
                         if pr.has_credential {
-                            format!("密钥已就绪（来源: {}）", pr.credential_source)
+                            if pr.credential_source.starts_with("env:") {
+                                "密钥已就绪（来自环境变量）".to_string()
+                            } else {
+                                "密钥已保存在本机".to_string()
+                            }
                         } else if pr.api_key_env.is_empty() {
                             "未配置密钥".to_string()
                         } else {
-                            format!("未配置（可填入保存或设环境变量 {}）", pr.api_key_env)
+                            format!(
+                                "未配置（可直接填写保存，或通过环境变量 {} 提供）",
+                                pr.api_key_env
+                            )
                         }
                     },
                 );
@@ -4062,8 +4177,8 @@ fn build_settings_page(
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
                     "prov-base-url",
-                    "端点 Base URL",
-                    "自定义兼容接口或代理网关地址",
+                    "接口地址 (Base URL)",
+                    "服务商默认地址，也可改为兼容接口或网关地址",
                     el().key("settings-base-url-box")
                         .w_full()
                         .h(30.0)
@@ -4089,7 +4204,7 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "prov-api-key",
-                    "API Key 凭据",
+                    "API 密钥",
                     &active_cred_hint,
                     row()
                         .w_full()
@@ -4176,9 +4291,9 @@ fn build_settings_page(
             }
 
             let egress_choices: &[(&str, &str)] = &[
-                ("cloud_direct", "cloud_direct"),
-                ("client_proxy", "client_proxy"),
-                ("local_only", "local_only"),
+                ("cloud_direct", "云端直连"),
+                ("client_proxy", "经客户端代理"),
+                ("local_only", "仅限本机"),
             ];
             let mut egress_row = row().gap(6.0).center_y();
             for &(em_id, em_label) in egress_choices {
@@ -4231,7 +4346,7 @@ fn build_settings_page(
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
                     "mod-name",
-                    "当前模型 ID",
+                    "默认模型",
                     &format!("所属服务商: {}", s.agent_provider),
                     el().key("settings-model-box")
                         .w_full()
@@ -4259,7 +4374,7 @@ fn build_settings_page(
                 .child(setting_row(
                     "mod-sugg",
                     "常用推荐模型",
-                    "点击下方胶囊快速切换当前服务商的推荐模型",
+                    "点击下方选项快速切换当前服务商的常用模型",
                     sugg_row,
                     true,
                     p,
@@ -4268,8 +4383,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "mod-egress",
-                    "D60 数据出境策略",
-                    "控制是否允许代码上下文直连云端、走客户端代理或严格仅本机",
+                    "数据发送策略",
+                    "控制代码上下文是否直连云端模型、经由客户端代理或仅在本机处理",
                     egress_row,
                     true,
                     p,
@@ -4279,8 +4394,8 @@ fn build_settings_page(
                 .child(provider_check::view(s, p, style_xs, style_sm_med))
                 .child(setting_row(
                     "mod-save",
-                    "保存为全局默认配置",
-                    "写入用户目录 config.toml 并立刻热更新已打开的工作区运行时",
+                    "保存默认模型配置",
+                    "保存为全局默认设置，并立即应用到当前打开的项目",
                     el().key("settings-save-default-btn")
                         .px(12.0)
                         .py(6.0)
@@ -4309,7 +4424,7 @@ fn build_settings_page(
 
             if s.agent_roles.is_empty() {
                 role_card = role_card.child(
-                    text("角色模型路由将在连接 harnixd 并加载设置后显示（支持 .harnix/agents/*.md 自定义角色）。")
+                    text("连接服务后将显示各角色的模型分工，可在项目的 .harnix/agents/ 目录自定义角色。")
                         .font(style_xs)
                         .color(p.fg_muted),
                 );
@@ -4330,6 +4445,12 @@ fn build_settings_page(
                         "内建角色".to_string()
                     } else {
                         format!("模板: {}", role.source)
+                    };
+                    let source_layer_label = match role.source_layer.as_str() {
+                        "global_default" => "全局默认",
+                        s if s.starts_with("role_config") => "自定义配置",
+                        s if s.starts_with("role_template") => "角色模板",
+                        other => other,
                     };
                     let mut role_block = col()
                         .key(format!("role-route-row-{r_name}"))
@@ -4366,7 +4487,7 @@ fn build_settings_page(
                                                 "{}/{} · {}",
                                                 role.effective_provider,
                                                 role.effective_model,
-                                                role.source_layer
+                                                source_layer_label
                                             ))
                                             .font(style_xs)
                                             .color(p.accent),
@@ -4390,7 +4511,7 @@ fn build_settings_page(
                                             bind_te,
                                             style_xs,
                                             format!("role-bind-input-{r_name}"),
-                                            "绑定模型 (provider::model，留空回退)",
+                                            "指定模型（如 deepseek::deepseek-chat，留空用默认）",
                                             p,
                                             move |s: &mut DesktopState| {
                                                 s.agent_role_binding_inputs
@@ -4411,7 +4532,7 @@ fn build_settings_page(
                                             fb_te,
                                             style_xs,
                                             format!("role-fb-input-{r_name}"),
-                                            "备用模型链 (逗号分隔 provider::model)",
+                                            "备用模型列表（逗号分隔，异常时自动切换）",
                                             p,
                                             move |s: &mut DesktopState| {
                                                 s.agent_role_fallback_inputs
@@ -4436,8 +4557,8 @@ fn build_settings_page(
             role_card = role_card
                 .child(setting_row(
                     "mod-role-budget",
-                    "单任务步数与 Token 预算上限（FR-F24）",
-                    "达到 80% 触发温和预算提示，超限触发单任务熔断",
+                    "单次任务步数与用量上限",
+                    "达到 80% 时温和提醒，超出上限后自动暂停以控制开销",
                     row()
                         .gap(8.0)
                         .center_y()
@@ -4484,8 +4605,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "mod-same-model-warn",
-                    "隐藏 reviewer 与 implementer 同模型提示（FR-F26）",
-                    "关闭后保留软提示但不阻断同模型交叉审查",
+                    "隐藏审查与实现同模型提醒",
+                    "开启后不再提示审查角色与实现角色使用了同一模型",
                     setting_toggle(
                         "settings-ignore-same-model-warn",
                         s.agent_ignore_same_model_warning,
@@ -4501,8 +4622,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "mod-require-verification",
-                    "执行模式修改后必须先跑验证",
-                    "开启后，若修改了文件但未跑测试/检查，Agent 结束前会自动提醒补跑一次验证",
+                    "修改代码后自动提醒运行验证",
+                    "开启后，执行模式下改完代码若未运行测试或检查，结束前会提醒补跑验证",
                     setting_toggle(
                         "settings-require-verification-toggle",
                         s.agent_require_verification_before_finish,
@@ -4519,8 +4640,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "mod-save-roles",
-                    "保存角色模型路由与预算配置",
-                    "写入用户目录 config.toml，支持跨模型备用链（FR-F25）与同模型提醒",
+                    "保存角色与预算设置",
+                    "保存各角色的模型分工、备用切换与用量上限配置",
                     el().key("settings-save-roles-btn")
                         .px(12.0)
                         .py(6.0)
@@ -4531,7 +4652,7 @@ fn build_settings_page(
                             s.blur_text_inputs(Some(tx));
                             s.trigger_agent_role_routing_save();
                         })
-                        .child(text("保存角色路由").font(style_xs).color(Color::WHITE)),
+                        .child(text("保存角色配置").font(style_xs).color(Color::WHITE)),
                     true,
                     p,
                     style_xs,
@@ -4540,13 +4661,13 @@ fn build_settings_page(
 
             content = content
                 .child(
-                    text("模型与网络策略")
+                    text("模型与隐私策略")
                         .font(style_sm_med)
                         .color(p.fg_primary),
                 )
                 .child(card)
                 .child(
-                    text("角色模型路由（D26 / .harnix/agents/*.md）")
+                    text("角色分工与模型配置")
                         .font(style_sm_med)
                         .color(p.fg_primary),
                 )
@@ -4564,8 +4685,8 @@ fn build_settings_page(
                         .border(1.0, p.border_subtle)
                         .child(
                             text(s.tr(
-                                "尚未配置 MCP 服务，可在下方新增。",
-                                "No MCP servers configured.",
+                                "尚未添加外部工具扩展（MCP），可点击下方按钮新增。",
+                                "No MCP extensions added yet.",
                             ))
                             .wrap()
                             .font(style_xs)
@@ -4695,10 +4816,10 @@ fn build_settings_page(
                     );
 
                     let status = match srv.status.as_str() {
-                        "running" => s.tr("已信任 · 运行中", "Trusted · Running"),
-                        "untrusted" => s.tr("待授信 · 未启动", "Trust required"),
-                        "fingerprint_changed" => s.tr("指纹已变更", "Fingerprint changed"),
-                        "circuit_open" => s.tr("已熔断", "Circuit open"),
+                        "running" => s.tr("已启用", "Enabled"),
+                        "untrusted" => s.tr("待确认信任", "Trust required"),
+                        "fingerprint_changed" => s.tr("配置已变化", "Config changed"),
+                        "circuit_open" => s.tr("已暂停保护", "Paused"),
                         _ => srv.status.as_str(),
                     };
                     let scope = if srv.scope == "project" {
@@ -4840,7 +4961,7 @@ fn build_settings_page(
                                 if s.mcp_form_open {
                                     s.tr("收起表单", "Close form")
                                 } else {
-                                    s.tr("新增 MCP Server…", "New MCP server…")
+                                    s.tr("添加扩展服务…", "Add extension…")
                                 },
                                 p.fg_primary,
                             )),
@@ -4880,11 +5001,7 @@ fn build_settings_page(
                                 s.blur_text_inputs(Some(tx));
                                 s.mcp_draft_scope = "project".to_string();
                             })
-                            .child(
-                                text("项目级 (.harnix/mcp.json)")
-                                    .font(style_xs)
-                                    .color(p.fg_primary),
-                            ),
+                            .child(text("当前项目").font(style_xs).color(p.fg_primary)),
                     )
                     .child(
                         el().key("mcp-scope-user")
@@ -4908,7 +5025,7 @@ fn build_settings_page(
                                 s.blur_text_inputs(Some(tx));
                                 s.mcp_draft_scope = "user".to_string();
                             })
-                            .child(text("用户级 (mcp.json)").font(style_xs).color(p.fg_primary)),
+                            .child(text("全局用户").font(style_xs).color(p.fg_primary)),
                     );
 
                 let add_card = col()
@@ -4921,8 +5038,8 @@ fn build_settings_page(
                     .border(1.0, p.border_subtle)
                     .child(setting_row(
                         "mcp-draft-scope",
-                        "配置作用域",
-                        "项目级仅对当前工作区生效并覆盖同名用户级配置",
+                        "生效范围",
+                        "选择仅对当前项目生效，或对所有项目全局生效",
                         scope_row,
                         false,
                         p,
@@ -4932,7 +5049,7 @@ fn build_settings_page(
                     .child(setting_row(
                         "mcp-draft-name-row",
                         "服务名称",
-                        "用于生成工具前缀 mcp__<name>__<tool>",
+                        "扩展的唯一名称，用于区分不同服务提供的工具",
                         el().w_full()
                             .h(30.0)
                             .px(10.0)
@@ -4955,7 +5072,7 @@ fn build_settings_page(
                     .child(setting_row(
                         "mcp-draft-cmd-row",
                         "启动命令",
-                        "stdio 可执行程序路径或命令名（默认脱敏环境变量）",
+                        "要运行的程序路径或命令名（自动隐藏敏感环境变量）",
                         el().w_full()
                             .h(30.0)
                             .px(10.0)
@@ -4978,7 +5095,7 @@ fn build_settings_page(
                     .child(setting_row(
                         "mcp-draft-args-row",
                         "启动参数",
-                        "空格分隔的参数列表",
+                        "以空格分隔的参数列表",
                         el().w_full()
                             .h(30.0)
                             .px(10.0)
@@ -5000,8 +5117,8 @@ fn build_settings_page(
                     ))
                     .child(setting_row(
                         "mcp-draft-caps-row",
-                        "能力声明",
-                        "逗号分隔（供首次授信前核对，新增后需点击「信任并启用」）",
+                        "权限说明",
+                        "以逗号分隔该扩展所需权限，添加后需确认信任才会启动",
                         el().w_full()
                             .h(30.0)
                             .px(10.0)
@@ -5023,8 +5140,8 @@ fn build_settings_page(
                     ))
                     .child(setting_row(
                         "mcp-draft-save-row",
-                        "添加并锁定指纹",
-                        "写入对应 mcp.json；未点击信任前不会自动拉起子进程",
+                        "保存扩展配置",
+                        "保存后默认处于未启用状态，确认信任后才会运行",
                         el().key("mcp-draft-save-btn")
                             .px(12.0)
                             .py(6.0)
@@ -5035,7 +5152,7 @@ fn build_settings_page(
                                 s.blur_text_inputs(Some(tx));
                                 s.trigger_agent_mcp_upsert();
                             })
-                            .child(text("保存服务配置").font(style_xs).color(Color::WHITE)),
+                            .child(text("保存配置").font(style_xs).color(Color::WHITE)),
                         true,
                         p,
                         style_xs,
@@ -5062,13 +5179,16 @@ fn build_settings_page(
                     row()
                         .w_full()
                         .center_y()
-                        .child(small(s.tr("工具调用审计", "Tool audit"), p.fg_primary))
+                        .child(small(
+                            s.tr("工具操作记录", "Tool activity log"),
+                            p.fg_primary,
+                        ))
                         .child(el().grow(1.))
                         .child(
                             tool(
                                 p,
                                 "settings-mcp-audit",
-                                s.tr("验证审计链", "Verify audit"),
+                                s.tr("校验记录完整性", "Verify log"),
                                 &icons::SHIELD_CHECK,
                             )
                             .on_press(|s: &mut DesktopState| {
@@ -5097,19 +5217,15 @@ fn build_settings_page(
             content = content.child(audit);
         }
         SettingsSection::Security => {
-            let (trusted, bs, pm, src_summary) = if let Some(cfg) = &s.config_inspect {
-                (
-                    cfg.trusted,
-                    cfg.allow_build_scripts,
-                    cfg.allow_proc_macros,
-                    if cfg.sources.is_empty() {
-                        "内置默认 (未加载外部覆盖)".to_string()
-                    } else {
-                        cfg.sources.join(" | ")
-                    },
-                )
+            let (trusted, trust_desc) = if let Some(cfg) = &s.config_inspect {
+                let desc = if cfg.trusted {
+                    "已允许加载项目语言服务、构建脚本与宏扩展"
+                } else {
+                    "受限模式：已禁用项目自动执行的构建脚本与宏扩展"
+                };
+                (cfg.trusted, desc)
             } else {
-                (false, false, false, "待同步三级配置…".to_string())
+                (false, "正在读取当前项目安全配置…")
             };
 
             let card = col()
@@ -5122,8 +5238,8 @@ fn build_settings_page(
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
                     "sec-trust",
-                    "D65 信任当前工作区",
-                    &format!("当前 buildScripts={bs}, procMacro={pm} · 来源: {src_summary}"),
+                    "信任当前项目",
+                    trust_desc,
                     setting_toggle(
                         "settings-toggle-trust-btn",
                         trusted,
@@ -5140,8 +5256,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "sec-audit",
-                    "校验防篡改加密审计链",
-                    "验证本地加密日志链条与外部检查点完整性（D67）",
+                    "校验操作记录完整性",
+                    "检查本机安全操作日志是否完整、未被篡改",
                     el().key("settings-audit-verify-btn")
                         .px(10.0)
                         .py(5.0)
@@ -5161,17 +5277,13 @@ fn build_settings_page(
 
             content = content
                 .child(
-                    text("工作区信任与审计")
+                    text("项目信任与操作记录")
                         .font(style_sm_med)
                         .color(p.fg_primary),
                 )
                 .child(card);
         }
         SettingsSection::Server => {
-            let pid_str = s
-                .snapshot
-                .server_pid
-                .map_or_else(|| "-".to_string(), |pid| pid.to_string());
             let rtt_str = s
                 .snapshot
                 .last_ping_rtt_ms
@@ -5186,11 +5298,8 @@ fn build_settings_page(
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
                     "srv-ping",
-                    "harnixd 无头服务端状态",
-                    &format!(
-                        "{} · PID {pid_str} · RTT {rtt_str}",
-                        s.snapshot.status_label
-                    ),
+                    "后台引擎连接状态",
+                    &format!("状态: {} · 响应延迟 {rtt_str}", s.snapshot.status_label),
                     el().key("settings-ping-btn")
                         .px(10.0)
                         .py(5.0)
@@ -5204,7 +5313,7 @@ fn build_settings_page(
                                 tx.wake_after(Duration::from_millis(20));
                             }
                         })
-                        .child(text("Ping 探测").font(style_xs).color(Color::WHITE)),
+                        .child(text("检测连接").font(style_xs).color(Color::WHITE)),
                     false,
                     p,
                     style_xs,
@@ -5212,8 +5321,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "srv-ssh",
-                    "SSH 单隧道与远程节点",
-                    "前往右侧 SSH 连接工作区管理远端宿主机、端口转发与保活终端",
+                    "远程 SSH 开发主机",
+                    "打开右侧远程工作区，管理 SSH 主机、端口转发与持久终端",
                     el().key("settings-goto-ssh-btn")
                         .px(10.0)
                         .py(5.0)
@@ -5226,7 +5335,7 @@ fn build_settings_page(
                             s.activate_tab(DrawerTab::Remote);
                             s.trigger_port_forward_list();
                         })
-                        .child(text("打开 SSH 工作区").font(style_xs).color(p.fg_primary)),
+                        .child(text("管理远程主机").font(style_xs).color(p.fg_primary)),
                     true,
                     p,
                     style_xs,
@@ -5234,7 +5343,11 @@ fn build_settings_page(
                 ));
 
             content = content
-                .child(text("连接与隧道").font(style_sm_med).color(p.fg_primary))
+                .child(
+                    text("服务状态与远程开发")
+                        .font(style_sm_med)
+                        .color(p.fg_primary),
+                )
                 .child(card);
         }
         SettingsSection::About => {
@@ -5249,8 +5362,8 @@ fn build_settings_page(
                 .child(setting_row(
                     "abt-ver",
                     "Harnix 跨平台 IDE",
-                    "无头服务端 (harnixd) + 原生 Rust/rune 瘦桌面端",
-                    text(format!("Proto v{}", s.snapshot.protocol_version))
+                    "面向智能协同开发的跨平台桌面工作台，支持本地与远程项目开发",
+                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .font(style_xs)
                         .color(p.fg_muted),
                     false,
@@ -5260,9 +5373,9 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "abt-sec",
-                    "安全与隔离架构",
-                    "核心 crate unsafe_code = forbid · OS 沙箱 · 外部 GIT_DIR 影子快照 · 防篡改审计",
-                    text("M4b-1").font(style_xs).color(p.safe),
+                    "安全保护机制",
+                    "系统级命令沙箱 · 修改前自动备份 · 可撤销补丁审阅 · 本地加密操作日志",
+                    text("已启用").font(style_xs).color(p.safe),
                     true,
                     p,
                     style_xs,
@@ -7906,6 +8019,11 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.blur_text_inputs(Some(tx));
         return true;
     }
+    if matches!(ev.key, Key::Escape) && s.settings_open && !s.command_palette_open {
+        s.blur_text_inputs(Some(tx));
+        s.leave_settings();
+        return true;
+    }
 
     if assist::key(s, ev, tx) {
         return true;
@@ -8173,6 +8291,7 @@ fn on_ime(s: &mut DesktopState, ime: &Ime, tx: &mut Tx) -> bool {
         return false;
     }
     if s.dialog.is_some()
+        || s.settings_open
         || s.text_inputs_focused()
         || !s.editor_visible()
         || s.command_palette_open
@@ -8376,6 +8495,7 @@ fn poll_connection(s: &mut DesktopState, mut focus: Option<&mut Tx>) -> bool {
                         && s.terminal.page == 0
                         && !s.text_inputs_focused()
                         && s.dialog.is_none()
+                        && !s.settings_open
                         && !s.command_palette_open
                         && s.files.pending.is_none()
                         && let Some(tx) = focus.as_deref_mut()
@@ -9024,7 +9144,7 @@ mod tests {
         assert!(rt.state.agent_api_key_input.focused);
         assert_eq!(rt.state.agent_api_key_input.text, "sk-123");
 
-        let models_nav = rect_of(&rt, "settings-nav-模型与出境");
+        let models_nav = rect_of(&rt, "settings-nav-模型与隐私");
         rt.pointer_down(
             models_nav[0] + models_nav[2] * 0.5,
             models_nav[1] + models_nav[3] * 0.5,
@@ -9039,9 +9159,9 @@ mod tests {
         assert!(rt.state.agent_model_input.focused);
         assert!(rt.state.agent_model_input.text.contains("-pro"));
 
-        click_and_type(&mut rt, "settings-search-box", "D60");
+        click_and_type(&mut rt, "settings-search-box", "隐私");
         assert!(rt.state.settings_search_input.focused);
-        assert_eq!(rt.state.settings_search_input.text, "D60");
+        assert_eq!(rt.state.settings_search_input.text, "隐私");
     }
 }
 

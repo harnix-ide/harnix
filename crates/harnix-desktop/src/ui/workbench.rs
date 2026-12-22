@@ -92,7 +92,11 @@ impl DesktopState {
         if self.mode == AppMode::LiteSingleFile {
             return;
         }
-        self.settings_open = tab == DrawerTab::Settings;
+        if tab == DrawerTab::Settings {
+            self.open_settings(self.settings_section);
+            return;
+        }
+        self.settings_open = false;
         self.drawer_open = true;
         self.drawer_tab = tab;
         self.mobile_panel = true;
@@ -104,11 +108,16 @@ impl DesktopState {
     }
     pub(super) fn leave_settings(&mut self) {
         self.settings_open = false;
+        self.drawer_tabs.retain(|t| *t != DrawerTab::Settings);
         if self.drawer_tab == DrawerTab::Settings {
             self.drawer_tab = DrawerTab::Launcher
         }
     }
     pub(super) fn activate_tab(&mut self, tab: DrawerTab) {
+        if tab == DrawerTab::Settings {
+            self.open_settings(self.settings_section);
+            return;
+        }
         self.show_tab(tab);
         match tab {
             DrawerTab::Launcher => self.trigger_config_inspect(None),
@@ -126,7 +135,7 @@ impl DesktopState {
                 }
             }
             DrawerTab::Transfer => self.list_transfer_files(),
-            DrawerTab::Settings => self.open_settings(self.settings_section),
+            DrawerTab::Settings => {}
             DrawerTab::Files if self.snapshot.is_remote && !self.remote_sftp_mode => {
                 self.trigger_remote_fs_list(self.remote_cur_dir.clone())
             }
@@ -135,7 +144,6 @@ impl DesktopState {
     }
     fn close_panel(&mut self) {
         self.drawer_open = false;
-        self.settings_open = false;
         self.mobile_panel = false;
         self.terminal_max = false;
     }
@@ -338,9 +346,8 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                 main = main.child(splitter(p, Split::Drawer));
             }
             let inner = match s.drawer_tab {
-                DrawerTab::Launcher => launcher(s, p),
+                DrawerTab::Launcher | DrawerTab::Settings => launcher(s, p),
                 DrawerTab::Files => build_drawer_files(s, p, xs, sm, med, body, code),
-                DrawerTab::Settings => build_settings_page(s, p, xs, sm, med),
                 DrawerTab::Review => build_drawer_review(s, p, xs, med, code),
                 DrawerTab::Search => build_drawer_search(s, p, xs, med),
                 DrawerTab::Remote | DrawerTab::Terminal => ssh_panel(s, p, xs, med),
@@ -435,6 +442,8 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         root = root.child(dialog.view(s, p));
     } else if s.command_palette_open {
         root = root.child(palette::view(s, p));
+    } else if s.settings_open {
+        root = root.child(build_settings_modal(s, p, xs, sm, med));
     }
     root
 }
@@ -686,7 +695,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
                     .child(kbd(p, "⌘,"))
                     .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                         s.blur_text_inputs(Some(tx));
-                        s.activate_tab(DrawerTab::Settings);
+                        s.open_settings(s.settings_section);
                     }),
             ),
         )
@@ -759,7 +768,8 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
         .scroll_x()
         .clip_x();
     let mut tabs = s.drawer_tabs.clone();
-    if !tabs.contains(&s.drawer_tab) {
+    tabs.retain(|t| *t != DrawerTab::Settings);
+    if s.drawer_tab != DrawerTab::Settings && !tabs.contains(&s.drawer_tab) {
         tabs.push(s.drawer_tab);
     }
     // 窄抽屉里优先露出当前标签。

@@ -267,7 +267,14 @@ impl DesktopState {
         self.left_rail_open = state.rail;
         self.left_rail_width = state.rail_width;
         self.drawer_tabs = state.panels;
-        self.show_tab(state.panel);
+        self.drawer_tabs.retain(|t| *t != DrawerTab::Settings);
+        let panel = if state.panel == DrawerTab::Settings {
+            DrawerTab::Launcher
+        } else {
+            state.panel
+        };
+        self.show_tab(panel);
+        self.settings_open = false;
         self.drawer_open = state.drawer;
         self.drawer_wide = state.wide;
         self.drawer_manual = state.manual;
