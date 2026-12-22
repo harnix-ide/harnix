@@ -10,7 +10,7 @@ use harnixd::{DaemonConfig, ensure_daemon_running, run_daemon, run_health_check}
 
 fn print_usage(bin: &str) {
     eprintln!(
-        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--egress local_only|client_proxy|cloud_direct] [--mode execute|advisor] [--max-steps <n>] [--out <file>] [--runtime-dir <dir>]"
+        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode execute|advisor] [--max-steps <n>] [--out <file>] [--require-verification] [--runtime-dir <dir>]"
     );
 }
 
@@ -35,6 +35,7 @@ async fn main() {
     let mut max_steps: Option<u32> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut require_verification = false;
+    let mut use_saved_credentials = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -114,6 +115,10 @@ async fn main() {
                 require_verification = true;
                 i += 1;
             }
+            "--use-saved-credentials" => {
+                use_saved_credentials = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 print_usage(bin);
                 return;
@@ -160,6 +165,7 @@ async fn main() {
             max_steps,
             out_path,
             require_verification,
+            use_saved_credentials,
         })
         .await
         {

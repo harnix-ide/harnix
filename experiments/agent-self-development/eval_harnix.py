@@ -332,6 +332,7 @@ def build_harnix_agent_run_cmd(
     egress: str,
     out_json: Path,
     api_key_env: str = "",
+    use_saved_credentials: bool = False,
 ) -> list[str]:
     """组装调用 `harnixd --agent-run` 的命令行参数。"""
     cmd = [
@@ -358,6 +359,8 @@ def build_harnix_agent_run_cmd(
     ]
     if api_key_env:
         cmd.extend(["--api-key-env", api_key_env])
+    if use_saved_credentials:
+        cmd.append("--use-saved-credentials")
     return cmd
 
 
@@ -477,6 +480,7 @@ def run_harnix_case(
     allow_external: bool,
     eval_bin: Path,
     timeout_secs: int = 300,
+    use_saved_credentials: bool = False,
 ) -> TrialMetrics:
     """调用 `harnixd --agent-run` 无头入口运行单道对照题。"""
     if mode not in VALID_MODES:
@@ -511,6 +515,7 @@ def run_harnix_case(
             egress=egress,
             out_json=out_json,
             api_key_env=api_key_env,
+            use_saved_credentials=use_saved_credentials,
         )
         t0 = time.monotonic()
         status = "completed"
@@ -562,6 +567,7 @@ def main() -> None:
     cli.add_argument("--model", default="")
     cli.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
     cli.add_argument("--api-key-env", default="")
+    cli.add_argument("--use-saved-credentials", action="store_true")
     cli.add_argument("--allow-external", action="store_true")
     cli.add_argument("--eval-bin", type=Path, default=Path("target/debug/harnixd"))
     cli.add_argument("--input-json", type=Path, help="report 子命令输入的 JSON 文件")
@@ -640,6 +646,7 @@ def main() -> None:
                     allow_external=args.allow_external,
                     eval_bin=args.eval_bin,
                     timeout_secs=args.timeout_secs,
+                    use_saved_credentials=args.use_saved_credentials,
                 )
             )
 

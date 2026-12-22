@@ -100,7 +100,7 @@ pub fn preset_providers() -> Vec<ProviderPreset> {
             id: "deepseek",
             display_name: "DeepSeek",
             kind: ProviderKind::OpenAiCompat,
-            default_base_url: "https://api.deepseek.com/v1",
+            default_base_url: "https://api.deepseek.com",
             default_model: "deepseek-chat",
             suggested_models: &["deepseek-chat", "deepseek-reasoner"],
             api_key_env: "DEEPSEEK_API_KEY",

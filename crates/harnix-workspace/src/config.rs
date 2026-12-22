@@ -840,7 +840,7 @@ mod tests {
             default_provider: "deepseek".to_string(),
             default_model: "deepseek-chat".to_string(),
             egress_mode: "cloud_direct".to_string(),
-            base_url: Some("https://api.deepseek.com/v1".to_string()),
+            base_url: Some("https://api.deepseek.com".to_string()),
             role_bindings,
             role_fallbacks,
             task_token_budget: 250_000,

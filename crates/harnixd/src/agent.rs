@@ -1614,19 +1614,32 @@ pub struct HeadlessAgentRunOptions {
     pub max_steps: Option<u32>,
     pub out_path: Option<PathBuf>,
     pub require_verification: bool,
+    pub use_saved_credentials: bool,
 }
 
 /// 在无头进程中拉起真实 `LspManager` 与 `AgentManager` 执行一次完整任务并输出 `TaskProvenance`。
 pub async fn run_headless_agent_task(
     opts: HeadlessAgentRunOptions,
 ) -> Result<harnix_agent::TaskProvenance, String> {
-    let api_key_override = opts
+    let mut api_key_override = opts
         .api_key_env
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|var| std::env::var(var).ok())
         .filter(|v| !v.trim().is_empty());
+
+    if api_key_override.is_none()
+        && opts.use_saved_credentials
+        && let Ok(default_rt) = harnix_protocol::default_runtime_dir()
+        && let Some(user_dir) = default_rt.parent()
+    {
+        let cred_path = user_dir.join("credentials.json");
+        let resolved = harnix_agent::resolve_api_key(&opts.provider, "", Some(&cred_path));
+        if !resolved.api_key.trim().is_empty() {
+            api_key_override = Some(resolved.api_key);
+        }
+    }
 
     let lsp = Arc::new(LspManager::new());
     let mgr = AgentManager::new(opts.runtime_dir, Arc::clone(&lsp));

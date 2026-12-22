@@ -73,7 +73,7 @@ class EvalHarnixTests(unittest.TestCase):
                 mode="real_model",
                 provider="deepseek",
                 model="deepseek-chat",
-                base_url="https://api.deepseek.com/v1",
+                base_url="https://api.deepseek.com",
                 api_key_env="DEEPSEEK_API_KEY",
                 allow_external=False,
                 eval_bin=Path("/nonexistent/harnix-agent-eval"),
@@ -115,6 +115,34 @@ class EvalHarnixTests(unittest.TestCase):
         self.assertIn("--runtime-dir", cmd)
         self.assertIn("--workspace", cmd)
         self.assertEqual(cmd[cmd.index("--egress") + 1], "local_only")
+        self.assertNotIn("--use-saved-credentials", cmd)
+
+        cmd_saved = eval_harnix.build_harnix_agent_run_cmd(
+            eval_bin=Path("target/debug/harnixd"),
+            workspace_dir=Path("/tmp/ws"),
+            runtime_dir=Path("/tmp/rt"),
+            prompt="fix it",
+            provider="deepseek",
+            model="deepseek-chat",
+            base_url="https://api.deepseek.com",
+            egress="cloud_direct",
+            out_json=Path("/tmp/out.json"),
+            use_saved_credentials=True,
+        )
+        self.assertIn("--use-saved-credentials", cmd_saved)
+
+        with self.assertRaises(ValueError):
+            eval_harnix.run_harnix_case(
+                case="type",
+                mode="real_model",
+                provider="deepseek",
+                model="deepseek-chat",
+                base_url="https://api.deepseek.com",
+                api_key_env="",
+                allow_external=False,
+                eval_bin=Path("/nonexistent/harnix-agent-eval"),
+                use_saved_credentials=True,
+            )
 
 
 if __name__ == "__main__":
