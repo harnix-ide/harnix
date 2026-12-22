@@ -57,7 +57,27 @@ Round 2 单题明细（`real_model`）：
 | `crlf` | 未通过 | `test` | 13472 | 9 | 11 (1, `proc_exec`) | 49942 / 1545 | `test_failed`（`editor_position_regression`: `left Some((15, 16)), right Some((15, 17))`） |
 | `multifile` | 通过 | `done` | 13589 | 7 | 11 (1, `proc_exec`) | 36839 / 1691 | - |
 
-**`crlf` 失败归因**：核对 Round 2 轨迹（`crlf.provenance.json`）确认，源码注释写明仅在 `\n` 紧跟 `\r` 时剥离 `\r`；同一模型在 `multifile` 题中写对了 `if chunk.ends_with("\r\n") { body.trim_suffix('\r') } else { body }`，但在 `crlf` 题中误改成了无条件的 `body.strip_suffix('\r').unwrap_or(body)`，导致末尾单独 `\r` 被误剥离（原 5 项单测未覆盖末尾单独 `\r`）。这是模型单次推理疏忽，不是 Harnix 工具链或沙箱故障。尚未与 Codex CLI / Claude Code 做同题横向对照，不声称已达到或超过其他 Agent 水平。
+**`crlf` 失败归因**：核对 Round 2 轨迹（`crlf.provenance.json`）确认，源码注释写明仅在 `\n` 紧跟 `\r` 时剥离 `\r`；同一模型在 `multifile` 题中写对了 `if chunk.ends_with("\r\n") { body.trim_suffix('\r') } else { body }`，但在 `crlf` 题中误改成了无条件的 `body.strip_suffix('\r').unwrap_or(body)`，导致末尾单独 `\r` 被误剥离（原 5 项单测未覆盖末尾单独 `\r`）。这是模型单次推理疏忽，不是 Harnix 工具链或沙箱故障。
+
+## 同题横向对照：Harnix Agent vs Codex CLI（2026-12-22，`real_model`）
+
+两组合在相同四道独立 `harnix-core` 副本上分别执行（**注：两者使用不同底层模型，属于产品+模型组合对照，不代表单变量框架对比**；Codex CLI 的 JSONL `turn.completed` 只记顶层回合数 `1`，故不直接横向比较“步数”）：
+
+| 产品 / 模型组合 | 通过/总数 | 通过率 | 总耗时(ms) | 工具调用(失败) | Token(入/出) | 人工干预 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Harnix Agent（`deepseek/deepseek-chat`，Round 2） | **3/4** | 75.0% | 55593 | 39 (3) | 151005 / 5410 | 0 |
+| Codex CLI（`0.178.0`，本机默认模型） | **4/4** | 100.0% | 258060 | 35 (10) | 773527 / 5551 | 0 |
+
+Codex CLI 单题明细（`real_model`）：
+
+| 题目 | 通过 | 耗时(ms) | 工具(失败) | Token(入/出) |
+| --- | --- | ---: | ---: | ---: |
+| `type` | 通过 | 61636 | 8 (2) | 170154 / 1066 |
+| `utf16` | 通过 | 53600 | 6 (2) | 156499 / 1148 |
+| `crlf` | 通过 | 73044 | 10 (3) | 199254 / 1783 |
+| `multifile` | 通过 | 69780 | 11 (3) | 247620 / 1554 |
+
+- **结论**：当前 Harnix + `deepseek-chat` 在耗时、工具失败率和输入 Token 上表现较轻快（输入 Token 统计口径可能与 Codex CLI 含缓存/系统提示有差异），但在 `crlf` 边界推理上仍落后于 Codex CLI（3/4 vs 4/4）。后续可用更强模型或 `deepseek-reasoner` 复测 `crlf`，并补充跨文件需求、长会话中断恢复和 SSH 远端任务。绝不宣称已达到或超过 Codex CLI。
 
 ## 复测
 

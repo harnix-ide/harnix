@@ -142,11 +142,12 @@ python3 experiments/agent-self-development/eval_harnix.py \
 ### 首次真实云端模型验收（2026-12-22，DeepSeek `deepseek-chat`，`real_model`）
 
 - 已完成 `3c86e99`（DeepSeek 默认地址修正为 `https://api.deepseek.com`、`harnixd --agent-run` 支持 `--use-saved-credentials`）以及非 Git 目录 `git_status` 友好提示、评测脚本 `--save-dir` 与 `tool_errors_by_name`。
-- 两轮真实 `deepseek/deepseek-chat` 验收均为 **3/4（75.0%）** 通过（`type`/`utf16`/`multifile` 均 0 人工干预独立通过，`crlf` 均失败于额外回归测试 `editor_position_regression` 的独立末尾 `\r` 边界）。Round 2 总耗时从 72704 ms 降至 **55593 ms**，工具错误从 8 次降至 **3 次**（全部为有意复现故障的 `cargo build/test` exit 101，运行时/协议/沙箱零故障），Token 从 `179971/6156` 降至 **`151005/5410`**。详细数据与 `crlf` 轨迹归因见 [Agent 自用记录](agent-self-development.md)。尚未做 Codex CLI / Claude Code 同题横向对照。
+- 两轮真实 `deepseek/deepseek-chat` 验收均为 **3/4（75.0%）** 通过（`type`/`utf16`/`multifile` 均 0 人工干预独立通过，`crlf` 均失败于额外回归测试 `editor_position_regression` 的独立末尾 `\r` 边界）。Round 2 总耗时从 72704 ms 降至 **55593 ms**，工具错误从 8 次降至 **3 次**（全部为有意复现故障的 `cargo build/test` exit 101，运行时/协议/沙箱零故障），Token 从 `179971/6156` 降至 **`151005/5410`**。
+- 同日用本机 Codex CLI（`0.178.0`，本机默认模型）完成四题横向对照：**4/4（100.0%）** 通过，总耗时 `258060 ms`，工具调用 `35 (10 失败)`，Token `773527/5551`，人工干预 `0` 次。两者底层模型不同，属产品+模型组合对照，详见 [Agent 自用记录](agent-self-development.md)。
 
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；继续优先提升真实开发任务完成效果。
-2. 在用户显式授权后，用本机已装的 Codex CLI（`0.178.0`）或其他云端模型跑四道同题横向对照，并补长会话中断恢复和 SSH 远端任务两类新题。
+2. 可用 `deepseek-reasoner` 或其他更强模型复测四题，并补长会话中断恢复和 SSH 远端任务两类新题。
 3. 真实 Go/`gopls` 闭环已在本机通过，下一步推进 TypeScript/JavaScript 与 Python 代码智能（LSP）实测验收。
 4. 根据真实模型失败样本继续优化工具提示词、跨文件自动打开快速修复与多文件任务调度体验。
