@@ -29,9 +29,10 @@ pub use permissions::{
 pub use provider::{
     AnthropicNativeAdapter, ChatMessage, ChatRequest, ChatResponse, ChatRole, ContentBlock,
     DataEgressMode, DegradationNotice, OpenAiCompatAdapter, ProviderCapabilities, ProviderConfig,
-    ProviderError, ProviderKind, ProviderPreset, ResilientProvider, ResolvedCredential,
-    StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status, detect_image_mime,
-    encode_base64, find_preset, preset_providers, resolve_api_key, save_provider_credential,
+    ProviderError, ProviderKind, ProviderPreset, ReasoningEffort, ResilientProvider,
+    ResolvedCredential, StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status,
+    detect_image_mime, encode_base64, find_preset, preset_providers, resolve_api_key,
+    save_provider_credential,
 };
 pub use roles::{
     ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,

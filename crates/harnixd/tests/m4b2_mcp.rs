@@ -367,6 +367,7 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             proxy_offline_only: false,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await

@@ -320,6 +320,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -357,6 +358,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
                 proxy_offline_only: false,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort: String::new(),
             }),
         )
         .await

@@ -497,6 +497,38 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
+/// 推理强度 / 思考预算档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "default" => Some(Self::Auto),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
 /// 统一推理请求。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
@@ -505,6 +537,8 @@ pub struct ChatRequest {
     pub max_tokens: u32,
     pub temperature: Option<f32>,
     pub stream: bool,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
 }
 
 /// 用量统计（含未定型厂商扩展字段保留）。
@@ -1113,6 +1147,12 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
     if let Some(temp) = req.temperature {
         payload.insert("temperature".to_string(), json!(temp));
     }
+    if req.reasoning_effort != ReasoningEffort::Auto && supports_openai_reasoning_effort(cfg) {
+        payload.insert(
+            "reasoning_effort".to_string(),
+            Value::String(req.reasoning_effort.as_str().to_string()),
+        );
+    }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
             .tools
@@ -1131,6 +1171,21 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
         payload.insert("tools".to_string(), Value::Array(tools));
     }
     Value::Object(payload)
+}
+
+fn supports_openai_reasoning_effort(cfg: &ProviderConfig) -> bool {
+    if matches!(cfg.id.as_str(), "deepseek" | "ollama") {
+        return false;
+    }
+    if matches!(cfg.id.as_str(), "openai" | "custom") {
+        return true;
+    }
+    let m = cfg.model.to_ascii_lowercase();
+    m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("gpt-5")
+        || m.contains("codex")
 }
 
 fn parse_openai_non_stream(
@@ -1533,16 +1588,31 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
 
     let mut payload = serde_json::Map::new();
     payload.insert("model".to_string(), Value::String(cfg.model.clone()));
+    let thinking_budget = match req.reasoning_effort {
+        ReasoningEffort::Auto => None,
+        ReasoningEffort::Low => Some(2048u32),
+        ReasoningEffort::Medium => Some(6144u32),
+        ReasoningEffort::High => Some(12288u32),
+    };
+    let effective_max_tokens = match thinking_budget {
+        Some(budget) => req.max_tokens.max(budget + 2048),
+        None => req.max_tokens,
+    };
     payload.insert(
         "max_tokens".to_string(),
-        Value::Number(req.max_tokens.into()),
+        Value::Number(effective_max_tokens.into()),
     );
     payload.insert("messages".to_string(), Value::Array(messages));
     payload.insert("stream".to_string(), Value::Bool(req.stream));
     if !system_blocks.is_empty() {
         payload.insert("system".to_string(), Value::Array(system_blocks));
     }
-    if let Some(temp) = req.temperature {
+    if let Some(budget) = thinking_budget {
+        payload.insert(
+            "thinking".to_string(),
+            json!({ "type": "enabled", "budget_tokens": budget }),
+        );
+    } else if let Some(temp) = req.temperature {
         payload.insert("temperature".to_string(), json!(temp));
     }
     if !req.tools.is_empty() {
@@ -2303,6 +2373,7 @@ mod tests {
             max_tokens: 512,
             temperature: Some(0.0),
             stream: true,
+            reasoning_effort: ReasoningEffort::Auto,
         };
 
         // 2. 验证 OpenAI 兼容请求构造 + 流式思考/文本/工具调用聚合
@@ -2414,6 +2485,7 @@ mod tests {
             max_tokens: 100,
             temperature: None,
             stream: true,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let (adj, degs) = negotiate_capabilities(&cfg, &req);
         assert!(!adj.stream);
@@ -2476,6 +2548,7 @@ mod tests {
             max_tokens: 256,
             temperature: None,
             stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let body = build_anthropic_payload(&cfg, &req);
         let msgs = body["messages"].as_array().expect("messages array");
@@ -2543,6 +2616,7 @@ mod tests {
             max_tokens: 256,
             temperature: None,
             stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let body = build_openai_payload(&reasoner_cfg, &req);
         let msgs = body["messages"].as_array().expect("messages array");
@@ -2573,6 +2647,7 @@ mod tests {
             max_tokens: 128,
             temperature: None,
             stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let chat_body = build_openai_payload(&chat_cfg, &chat_req);
         assert!(chat_body["messages"][1].get("reasoning_content").is_none());
@@ -2610,6 +2685,7 @@ mod tests {
             max_tokens: 256,
             temperature: None,
             stream: true,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let an_body = build_anthropic_payload(&an_cfg, &req);
         assert!(an_body["system"][0].get("cache_control").is_none());
@@ -2779,6 +2855,7 @@ mod tests {
             max_tokens: 64,
             temperature: Some(0.0),
             stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let resp1 = adapter
             .complete(&cfg, &req_plain, None)
@@ -2842,6 +2919,7 @@ mod tests {
             max_tokens: 64,
             temperature: None,
             stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let oa_cfg = ProviderConfig::from_preset_or_default(
             "openai",
@@ -2870,6 +2948,7 @@ mod tests {
             max_tokens: 64,
             temperature: None,
             stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
         };
         let oa_img = build_openai_payload(&oa_cfg, &req_img);
         assert!(oa_img["messages"][0]["content"].is_array());
@@ -2910,5 +2989,79 @@ mod tests {
                 .iter()
                 .all(|b| !matches!(b, ContentBlock::ImageRef { .. }))
         );
+    }
+
+    #[test]
+    fn reasoning_effort_maps_anthropic_thinking_and_openai_safely() {
+        let oa_cfg = ProviderConfig::from_preset_or_default(
+            "openai",
+            Some("gpt-5"),
+            None,
+            String::new(),
+            DataEgressMode::CloudDirect,
+        );
+        let ds_cfg = ProviderConfig::from_preset_or_default(
+            "deepseek",
+            Some("deepseek-chat"),
+            None,
+            String::new(),
+            DataEgressMode::CloudDirect,
+        );
+        let ollama_cfg = ProviderConfig::from_preset_or_default(
+            "ollama",
+            Some("qwen2.5-coder:7b"),
+            None,
+            String::new(),
+            DataEgressMode::LocalOnly,
+        );
+        let an_cfg = ProviderConfig::from_preset_or_default(
+            "anthropic",
+            Some("claude-sonnet-4-20250514"),
+            None,
+            String::new(),
+            DataEgressMode::CloudDirect,
+        );
+
+        let req_auto = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hi")],
+            tools: vec![],
+            max_tokens: 1024,
+            temperature: Some(0.5),
+            stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
+        };
+        assert!(
+            build_openai_payload(&oa_cfg, &req_auto)
+                .get("reasoning_effort")
+                .is_none()
+        );
+        let an_auto = build_anthropic_payload(&an_cfg, &req_auto);
+        assert!(an_auto.get("thinking").is_none());
+        assert_eq!(an_auto["temperature"], json!(0.5));
+
+        let req_high = ChatRequest {
+            reasoning_effort: ReasoningEffort::High,
+            ..req_auto
+        };
+        assert_eq!(
+            build_openai_payload(&oa_cfg, &req_high)["reasoning_effort"],
+            json!("high")
+        );
+        assert!(
+            build_openai_payload(&ds_cfg, &req_high)
+                .get("reasoning_effort")
+                .is_none()
+        );
+        assert!(
+            build_openai_payload(&ollama_cfg, &req_high)
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        let an_high = build_anthropic_payload(&an_cfg, &req_high);
+        assert_eq!(an_high["thinking"]["type"], "enabled");
+        assert_eq!(an_high["thinking"]["budget_tokens"], 12288);
+        assert!(an_high["max_tokens"].as_u64().unwrap() >= 12288 + 2048);
+        assert!(an_high.get("temperature").is_none());
     }
 }

@@ -30,8 +30,8 @@ use crate::permissions::{
 };
 use crate::provider::{
     ChatMessage, ChatRequest, ChatRole, ContentBlock, DataEgressMode, DegradationNotice,
-    ProviderConfig, ProviderError, ProviderKind, ResilientProvider, StreamDelta, ToolSpec,
-    detect_image_mime, encode_base64, find_preset, resolve_api_key,
+    ProviderConfig, ProviderError, ProviderKind, ReasoningEffort, ResilientProvider, StreamDelta,
+    ToolSpec, detect_image_mime, encode_base64, find_preset, resolve_api_key,
 };
 use crate::roles::{
     ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,
@@ -106,6 +106,8 @@ pub struct SessionTurnRequest {
     pub image_paths: Vec<String>,
     #[serde(default)]
     pub inline_images: Vec<InlineImage>,
+    #[serde(default)]
+    pub reasoning_effort_override: Option<ReasoningEffort>,
 }
 
 /// 会话级两阶段无损压缩状态（原始 `messages` 仍完整留存磁盘）。
@@ -330,6 +332,8 @@ pub struct AgentRuntimeConfig {
     pub interactive_questions: bool,
     #[serde(default)]
     pub enable_project_hooks: bool,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -356,6 +360,7 @@ impl Default for AgentRuntimeConfig {
             require_verification_before_finish: false,
             interactive_questions: true,
             enable_project_hooks: false,
+            reasoning_effort: ReasoningEffort::Auto,
         }
     }
 }
@@ -1699,7 +1704,10 @@ impl AgentRuntime {
         req: SessionTurnRequest,
         guard: impl Send + 'static,
     ) -> Result<(String, String), String> {
-        let cfg = self.config.lock().await.clone();
+        let mut cfg = self.config.lock().await.clone();
+        if let Some(effort) = req.reasoning_effort_override {
+            cfg.reasoning_effort = effort;
+        }
         let now = now_unix_ms();
         let task_id = format!("task-{now}");
 
@@ -2422,6 +2430,7 @@ impl AgentRuntime {
                     max_tokens: 8192,
                     temperature: Some(0.1),
                     stream: true,
+                    reasoning_effort: cfg.reasoning_effort,
                 };
 
                 let events_tx = self.events_tx.clone();
@@ -5828,6 +5837,7 @@ impl AgentRuntime {
                 max_tokens: 4096,
                 temperature: Some(0.1),
                 stream: false,
+                reasoning_effort: ReasoningEffort::Auto,
             };
             let resp = match resilient.complete(&req, None).await {
                 Ok(r) => r,
@@ -11335,6 +11345,7 @@ async fn summarize_slice_or_fallback(
         max_tokens: 1024,
         temperature: Some(0.0),
         stream: false,
+        reasoning_effort: ReasoningEffort::Auto,
     };
 
     if let Ok(Ok(resp)) = tokio::time::timeout(
@@ -12433,6 +12444,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .expect("start long session");
@@ -12950,6 +12962,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();
@@ -13023,6 +13036,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();
@@ -13154,6 +13168,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();
@@ -13210,6 +13225,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();
@@ -13912,6 +13928,7 @@ mod tests {
                     "../outside.png".into(),
                 ],
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .expect("start multimodal turn");
@@ -14137,6 +14154,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .expect("start steer session");
@@ -14302,6 +14320,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();
@@ -14372,6 +14391,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();
@@ -14430,6 +14450,7 @@ mod tests {
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();
@@ -14811,6 +14832,7 @@ mod tests {
                         data: b"fake data".to_vec(),
                     },
                 ],
+                reasoning_effort_override: None,
             })
             .await
             .unwrap();

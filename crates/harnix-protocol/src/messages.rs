@@ -1639,6 +1639,8 @@ pub struct AgentSessionTurnReq {
     pub image_paths: Vec<String>,
     #[prost(message, repeated, tag = "17")]
     pub inline_images: Vec<AgentInlineImageProto>,
+    #[prost(string, tag = "18")]
+    pub reasoning_effort: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1782,6 +1784,8 @@ pub struct AgentProviderConfigReq {
     pub require_verification_before_finish: bool,
     #[prost(bool, tag = "14")]
     pub enable_project_hooks: bool,
+    #[prost(string, tag = "15")]
+    pub reasoning_effort: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1812,6 +1816,8 @@ pub struct AgentProviderConfigResp {
     pub require_verification_before_finish: bool,
     #[prost(bool, tag = "13")]
     pub enable_project_hooks: bool,
+    #[prost(string, tag = "14")]
+    pub reasoning_effort: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

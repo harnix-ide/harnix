@@ -1915,3 +1915,47 @@ fn plan_mode_picker_slash_plan_and_approve_execute_button() {
     assert_eq!(exec_turn.mode, "execute");
     assert!(exec_turn.prompt.contains("已确认的方案"));
 }
+
+#[test]
+fn reasoning_effort_settings_slash_and_turn_forwarding() {
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+
+    let mut rt = Runtime::new(s, view_desktop, (1280., 1600.), Env::new(true, 1.));
+    rt.on_key = Some(on_key);
+    rt.frame(0.);
+
+    rt.update(|st, _| {
+        assert!(st.try_handle_slash_command("/effort high"));
+        st.agent_prompt_input = TextEdit::new("分析并发问题");
+        st.trigger_agent_run();
+    });
+    let turn = rx.next_session_turn().expect("expected turn");
+    assert_eq!(turn.reasoning_effort, "high");
+
+    rt.update(|st, _| {
+        st.agent_reasoning_effort = "auto".into();
+        st.open_settings(SettingsSection::Models);
+    });
+    rt.frame(0.016);
+    click(&mut rt, "settings-reasoning-effort-btn");
+    assert_eq!(rt.state.agent_reasoning_effort, "low");
+    click(&mut rt, "settings-reasoning-effort-btn");
+    assert_eq!(rt.state.agent_reasoning_effort, "medium");
+    click(&mut rt, "settings-save-roles-btn");
+    let mut saved = None;
+    while let Some(req) = rx.next_provider_config() {
+        if req.save_roles {
+            saved = Some(req);
+            break;
+        }
+    }
+    assert_eq!(
+        saved.expect("expected save_roles").reasoning_effort,
+        "medium"
+    );
+}

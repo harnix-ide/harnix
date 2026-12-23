@@ -1200,6 +1200,11 @@ impl AgentManager {
                     data: img.data.clone(),
                 })
                 .collect(),
+            reasoning_effort_override: if req.reasoning_effort.trim().is_empty() {
+                None
+            } else {
+                harnix_agent::ReasoningEffort::parse_str(&req.reasoning_effort)
+            },
         };
 
         match rt.start_session_turn_with_guard(turn_req, permit).await {
@@ -1291,6 +1296,11 @@ impl AgentManager {
             agent_cfg.ignore_same_model_review_warning = req.ignore_same_model_review_warning;
             agent_cfg.require_verification_before_finish = req.require_verification_before_finish;
             agent_cfg.enable_project_hooks = req.enable_project_hooks;
+            if let Some(effort) = harnix_agent::ReasoningEffort::parse_str(&req.reasoning_effort)
+                && !req.reasoning_effort.trim().is_empty()
+            {
+                agent_cfg.reasoning_effort = effort.as_str().to_string();
+            }
         }
         if req.save || req.save_roles {
             let udir = user_dir
@@ -1390,6 +1400,7 @@ impl AgentManager {
             ignore_same_model_review_warning: agent_cfg.ignore_same_model_review_warning,
             require_verification_before_finish: agent_cfg.require_verification_before_finish,
             enable_project_hooks: agent_cfg.enable_project_hooks,
+            reasoning_effort: agent_cfg.reasoning_effort,
         })
     }
 
@@ -1831,6 +1842,8 @@ fn map_agent_config(cfg: &AgentConfig) -> AgentRuntimeConfig {
         ignore_same_model_review_warning: cfg.ignore_same_model_review_warning,
         require_verification_before_finish: cfg.require_verification_before_finish,
         enable_project_hooks: cfg.enable_project_hooks,
+        reasoning_effort: harnix_agent::ReasoningEffort::parse_str(&cfg.reasoning_effort)
+            .unwrap_or_default(),
         checkpoint_interval: cfg.checkpoint_interval,
         degrade_policy: DegradePolicy::FailClosed,
         ..Default::default()
@@ -1918,6 +1931,7 @@ pub async fn run_headless_agent_task(
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort_override: None,
         })
         .await?;
 

@@ -249,6 +249,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -286,6 +287,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -362,6 +364,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -528,6 +531,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -578,6 +582,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -662,6 +667,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await

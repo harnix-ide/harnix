@@ -547,6 +547,7 @@ async fn ssh_remote_agent_repair_reconnect_and_resume_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -628,6 +629,7 @@ async fn ssh_remote_agent_repair_reconnect_and_resume_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -731,6 +733,7 @@ async fn ssh_remote_agent_real_deepseek_feature_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await

@@ -96,6 +96,7 @@ impl AgentManager {
             max_tokens: 16,
             temperature: None,
             stream: false,
+            reasoning_effort: harnix_agent::ReasoningEffort::Auto,
         };
         let response = adapter_for_kind(cfg.kind)
             .complete(&cfg, &chat, None)

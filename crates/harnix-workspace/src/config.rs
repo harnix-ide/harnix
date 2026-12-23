@@ -172,6 +172,7 @@ pub struct AgentConfig {
     pub ignore_same_model_review_warning: bool,
     pub require_verification_before_finish: bool,
     pub enable_project_hooks: bool,
+    pub reasoning_effort: String,
     pub checkpoint_interval: u64,
 }
 
@@ -193,6 +194,7 @@ impl Default for AgentConfig {
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,
+            reasoning_effort: "auto".to_string(),
             checkpoint_interval: 1000,
         }
     }
@@ -311,6 +313,7 @@ impl HarnixConfig {
                         "ignore_same_model_review_warning": { "type": "boolean", "default": false },
                         "require_verification_before_finish": { "type": "boolean", "default": false },
                         "enable_project_hooks": { "type": "boolean", "default": false },
+                        "reasoning_effort": { "type": "string", "enum": ["auto", "low", "medium", "high"], "default": "auto" },
                         "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 }
                     }
                 }

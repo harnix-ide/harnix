@@ -464,6 +464,7 @@ pub struct DesktopState {
     pub agent_ignore_same_model_warning: bool,
     pub agent_require_verification_before_finish: bool,
     pub agent_enable_project_hooks: bool,
+    pub agent_reasoning_effort: String,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
     pub session_search_input: TextEdit,
     pub session_search_hits: Vec<AgentSessionSearchHitProto>,
@@ -691,6 +692,7 @@ impl DesktopState {
             agent_ignore_same_model_warning: false,
             agent_require_verification_before_finish: false,
             agent_enable_project_hooks: false,
+            agent_reasoning_effort: "auto".to_string(),
             agent_sessions: Vec::new(),
             session_search_input: TextEdit::new(""),
             session_search_hits: Vec::new(),
@@ -1805,6 +1807,33 @@ impl DesktopState {
         self.submit_agent_prompt_with_images(prompt, image_paths, inline_images, labels);
     }
 
+    pub fn set_reasoning_effort(&mut self, value: &str) {
+        let normalized = match value.trim().to_ascii_lowercase().as_str() {
+            "low" => "low",
+            "medium" | "med" => "medium",
+            "high" => "high",
+            _ => "auto",
+        };
+        self.agent_reasoning_effort = normalized.to_string();
+        let label = match normalized {
+            "low" => "轻量",
+            "medium" => "均衡",
+            "high" => "深度",
+            _ => "默认",
+        };
+        self.status_notice = format!("已切换思考深度：{label}");
+    }
+
+    pub fn cycle_reasoning_effort(&mut self) {
+        let next = match self.agent_reasoning_effort.as_str() {
+            "auto" => "low",
+            "low" => "medium",
+            "medium" => "high",
+            _ => "auto",
+        };
+        self.set_reasoning_effort(next);
+    }
+
     fn toggle_exec_mode(&mut self) {
         if self.agent_exec_mode == "execute" {
             self.set_exec_mode("advisor");
@@ -1889,6 +1918,7 @@ impl DesktopState {
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
+                reasoning_effort: self.agent_reasoning_effort.clone(),
             });
         }
     }
@@ -1951,6 +1981,7 @@ impl DesktopState {
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
+                reasoning_effort: self.agent_reasoning_effort.clone(),
             });
         }
     }
@@ -2424,6 +2455,13 @@ impl DesktopState {
                     }
                 }
             }
+            "/effort" => {
+                if arg.is_empty() {
+                    self.cycle_reasoning_effort();
+                } else {
+                    self.set_reasoning_effort(arg);
+                }
+            }
             "/role" => {
                 const ROLES: &[&str] =
                     &["implementer", "designer", "diagnoser", "fixer", "reviewer"];
@@ -2620,6 +2658,7 @@ impl DesktopState {
                     proxy_offline_only: true,
                     image_paths,
                     inline_images,
+                    reasoning_effort: self.agent_reasoning_effort.clone(),
                 },
             );
         }
@@ -3797,6 +3836,9 @@ impl DesktopState {
                 self.agent_require_verification_before_finish =
                     resp.require_verification_before_finish;
                 self.agent_enable_project_hooks = resp.enable_project_hooks;
+                if !resp.reasoning_effort.trim().is_empty() {
+                    self.agent_reasoning_effort = resp.reasoning_effort;
+                }
                 self.agent_role_binding_inputs.clear();
                 self.agent_role_fallback_inputs.clear();
                 for role in &resp.roles {
@@ -5262,6 +5304,30 @@ fn build_settings_page(
                         p,
                         |s: &mut DesktopState, _tx: &mut Tx| {
                             s.agent_enable_project_hooks = !s.agent_enable_project_hooks;
+                        },
+                    ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
+                    "mod-reasoning-effort",
+                    "思考深度",
+                    "控制复杂任务时的推理深度；默认跟随模型设置，深度模式更适合复杂排查",
+                    setting_dropdown_pill(
+                        "settings-reasoning-effort-btn",
+                        match s.agent_reasoning_effort.as_str() {
+                            "low" => "轻量",
+                            "medium" => "均衡",
+                            "high" => "深度",
+                            _ => "默认",
+                        }
+                        .to_string(),
+                        p,
+                        style_sm,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.cycle_reasoning_effort();
                         },
                     ),
                     false,
@@ -9615,6 +9681,7 @@ fn slash_command_suggestions(
         ("/compact", "压缩早先对话"),
         ("/plan", "进入只读规划模式"),
         ("/mode", "切换规划/顾问/执行模式"),
+        ("/effort", "切换思考深度"),
         ("/role", "切换角色"),
         ("/diff", "打开待审 Diff"),
         ("/undo", "回滚最近快照"),

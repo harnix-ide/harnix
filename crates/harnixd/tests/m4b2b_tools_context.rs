@@ -344,6 +344,7 @@ async fn m4b2b_tools_and_at_mention_e2e() {
             proxy_offline_only: false,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -647,6 +648,7 @@ async fn cancel_during_command_skips_queued_edit() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort_override: None,
         })
         .await
         .unwrap();
@@ -2567,6 +2569,7 @@ async fn inline_image_over_mux_rpc_e2e() {
                 mime: "image/png".into(),
                 data: png.to_vec(),
             }],
+            reasoning_effort: String::new(),
             ..Default::default()
         }),
     )

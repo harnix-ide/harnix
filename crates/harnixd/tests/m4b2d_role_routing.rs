@@ -355,6 +355,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -405,6 +406,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -447,6 +449,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -486,6 +489,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             ignore_same_model_review_warning: true,
             require_verification_before_finish: false,
             enable_project_hooks: false,
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -525,6 +529,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -568,6 +573,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             ignore_same_model_review_warning: true,
             require_verification_before_finish: false,
             enable_project_hooks: false,
+            reasoning_effort: String::new(),
         }),
     )
     .await;
@@ -593,6 +599,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
@@ -626,6 +633,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             proxy_offline_only: true,
             image_paths: Vec::new(),
             inline_images: Vec::new(),
+            reasoning_effort: String::new(),
         }),
     )
     .await
