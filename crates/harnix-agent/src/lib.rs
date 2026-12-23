@@ -16,8 +16,9 @@ pub use audit::{
     AuditVerificationReport, DecryptedAuditRecord, SecretRedactor, TamperEvidentAuditLog,
 };
 pub use extensions::{
-    BUILTIN_SLASH_COMMANDS, CustomSlashCommand, PostToolUseHook, hook_matches,
-    load_custom_commands, load_post_tool_use_hooks, render_custom_command,
+    BUILTIN_SLASH_COMMANDS, CustomSlashCommand, PostToolUseHook, PreToolUseHook, StopHook,
+    hook_matches, load_custom_commands, load_post_tool_use_hooks, load_pre_tool_use_hooks,
+    load_stop_hooks, pre_tool_hook_matches, render_custom_command,
 };
 pub use mcp::{
     McpFileSchema, McpManager, McpServerConfig, McpServerEntry, McpServerSnapshot, McpToolInfo,

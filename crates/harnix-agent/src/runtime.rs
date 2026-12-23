@@ -18,6 +18,7 @@ use crate::audit::{AuditVerificationReport, TamperEvidentAuditLog};
 use crate::crypto::{load_or_create_key, sha256_hex};
 use crate::extensions::{
     CustomSlashCommand, hook_matches, load_custom_commands, load_post_tool_use_hooks,
+    load_pre_tool_use_hooks, load_stop_hooks, pre_tool_hook_matches,
 };
 use crate::instructions::{
     InstructionBundle, ensure_inside_workspace, load_project_instructions,
@@ -2349,6 +2350,7 @@ impl AgentRuntime {
         let mut last_verify_step: Option<u32> = None;
         let mut last_verify_ok: Option<bool> = None;
         let mut verification_nudged = false;
+        let mut stop_hook_nudged = false;
         let context_window_tokens = prepared.provider_cfg.capabilities.context_window as u64;
         let context_char_budget =
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
@@ -2852,6 +2854,27 @@ impl AgentRuntime {
                             "verification_status": verify_status,
                         }),
                     );
+                    continue;
+                }
+                if mode == ExecutionMode::Execute
+                    && cfg.enable_project_hooks
+                    && !prov.modified_files.is_empty()
+                    && !stop_hook_nudged
+                    && step + 1 < max_steps
+                    && let Some(feedback) = self
+                        .run_stop_hooks(task_id, session_id, &prov.modified_files, cfg, proxy_port)
+                        .await
+                {
+                    stop_hook_nudged = true;
+                    prov.messages.push(ChatMessage {
+                        role: ChatRole::User,
+                        content: vec![ContentBlock::Text { text: feedback }],
+                    });
+                    if let Some(sess) = session_opt.as_deref_mut() {
+                        sess.messages = prov.messages.clone();
+                        sess.updated_ms = now_unix_ms();
+                        let _ = self.save_session(sess);
+                    }
                     continue;
                 }
                 self.cancel_flags.lock().await.remove(task_id);
@@ -3714,6 +3737,13 @@ impl AgentRuntime {
         } else if is_readonly_agent_tool(tool_name) {
             self.execute_readonly_agent_tool(task_id, call_id, tool_name, args)
                 .await
+        } else if let Some(blocked) = self
+            .run_pre_tool_use_hooks(
+                task_id, session_id, call_id, tool_name, args, cfg, proxy_port,
+            )
+            .await
+        {
+            blocked
         } else {
             match tool_name {
                 "memory_write" => {
@@ -4323,6 +4353,401 @@ impl AgentRuntime {
             }
         }
         rec
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_pre_tool_use_hooks(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentRuntimeConfig,
+        proxy_port: Option<u16>,
+    ) -> Option<ToolExecutionRecord> {
+        if !cfg.enable_project_hooks
+            || !matches!(
+                tool_name,
+                "fs_edit"
+                    | "fs_write"
+                    | "fs_propose_patch"
+                    | "fs_multi_edit"
+                    | "fs_delete"
+                    | "lsp_rename"
+                    | "lsp_code_actions"
+                    | "proc_exec"
+                    | "proc_start"
+            )
+        {
+            return None;
+        }
+        let mut target_paths = Vec::new();
+        if let Some(p) = args.get("path").and_then(Value::as_str)
+            && !p.trim().is_empty()
+        {
+            target_paths.push(p.trim().replace('\\', "/"));
+        }
+        if let Some(files) = args.get("files").and_then(Value::as_array) {
+            for item in files {
+                if let Some(p) = item.get("path").and_then(Value::as_str)
+                    && !p.trim().is_empty()
+                {
+                    target_paths.push(p.trim().replace('\\', "/"));
+                }
+            }
+        }
+        let matching: Vec<_> = load_pre_tool_use_hooks(&self.workspace_canon)
+            .into_iter()
+            .filter(|h| pre_tool_hook_matches(h, tool_name, &target_paths))
+            .take(3)
+            .collect();
+        if matching.is_empty() {
+            return None;
+        }
+        let first_file = target_paths.first().map(String::as_str).unwrap_or_default();
+        let target_prog = args
+            .get("program")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let ws_str = self.workspace_canon.display().to_string();
+
+        for (idx, hook) in matching.iter().enumerate() {
+            let expanded_args: Vec<String> = hook
+                .args
+                .iter()
+                .map(|a| {
+                    a.replace("${tool}", tool_name)
+                        .replace("${file}", first_file)
+                        .replace("${program}", target_prog)
+                })
+                .collect();
+            let arg_refs: Vec<&str> = expanded_args.iter().map(String::as_str).collect();
+            let pre_decision = {
+                let grants = self.grants.lock().await;
+                evaluate_command(
+                    &hook.program,
+                    &arg_refs,
+                    &ws_str,
+                    &cfg.permission_rules,
+                    &grants.active,
+                    grants.requested_count(task_id),
+                    cfg.max_grants_per_task,
+                    now_unix_ms(),
+                )
+            };
+            if !matches!(
+                pre_decision,
+                CommandDecision::AllowDefault { .. } | CommandDecision::AllowByGrant { .. }
+            ) {
+                let reason = match pre_decision {
+                    CommandDecision::HardDenied {
+                        matched_layer,
+                        reason,
+                    } => format!("权限拒绝 [{matched_layer}]: {reason}"),
+                    CommandDecision::NeedsGrant { reason, .. } => {
+                        format!("需要人工授权，已跳过自动执行: {reason}")
+                    }
+                    _ => "权限未放行".to_string(),
+                };
+                let _ = self.audit.lock().await.append(
+                    "pre_tool_hook",
+                    task_id,
+                    json!({
+                        "name": hook.name,
+                        "tool": tool_name,
+                        "program": hook.program,
+                        "args": expanded_args,
+                        "status": "skipped_policy",
+                        "reason": reason,
+                    }),
+                );
+                self.emit_event(
+                    task_id,
+                    "hook_executed",
+                    &format!("工具前检查脚本已跳过：{}（{reason}）", hook.name),
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "phase": "pre_tool_use",
+                        "name": hook.name,
+                        "tool": tool_name,
+                        "program": hook.program,
+                        "status": "skipped_policy",
+                        "summary": reason,
+                    }),
+                );
+                continue;
+            }
+            let hook_call_id = format!("{call_id}-prehook-{idx}");
+            let PreparedCommand::Ready {
+                exec_cwd,
+                policy,
+                backend,
+                backend_name,
+                degrade,
+                ..
+            } = self
+                .prepare_sandbox_command_policy(
+                    "pre_tool_hook",
+                    task_id,
+                    &hook_call_id,
+                    &hook.program,
+                    &expanded_args,
+                    "",
+                    cfg,
+                    proxy_port,
+                )
+                .await
+            else {
+                continue;
+            };
+            let executable = hook.program.clone();
+            let args_owned = expanded_args.clone();
+            let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 30));
+            let res = tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                let opts = CommandRunOptions {
+                    timeout: Some(timeout),
+                    cancel_flag: None,
+                    on_output: None,
+                };
+                run_with_degrade_gate_with_options(
+                    backend.as_ref(),
+                    degrade,
+                    &policy,
+                    &exec_cwd,
+                    &executable,
+                    &refs,
+                    &opts,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(crate::sandbox::SandboxError::Io(io::Error::other(e))));
+
+            if let Ok(out) = res {
+                let combined = if out.stderr.trim().is_empty() {
+                    out.stdout.clone()
+                } else if out.stdout.trim().is_empty() {
+                    out.stderr.clone()
+                } else {
+                    format!("{}\n{}", out.stdout, out.stderr)
+                };
+                let snippet = truncate_command_output(&combined, 4 * 1024, 4 * 1024);
+                let status = if out.exit_code == 0 { "ok" } else { "blocked" };
+                let _ = self.audit.lock().await.append(
+                    "pre_tool_hook",
+                    task_id,
+                    json!({
+                        "name": hook.name,
+                        "tool": tool_name,
+                        "program": hook.program,
+                        "args": expanded_args,
+                        "backend": backend_name,
+                        "status": status,
+                        "exit_code": out.exit_code,
+                    }),
+                );
+                self.emit_event(
+                    task_id,
+                    "hook_executed",
+                    &if out.exit_code == 0 {
+                        format!("工具前检查脚本已通过：{}", hook.name)
+                    } else {
+                        format!(
+                            "工具前检查脚本已拦截：{}（退出码 {}）",
+                            hook.name, out.exit_code
+                        )
+                    },
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "phase": "pre_tool_use",
+                        "name": hook.name,
+                        "tool": tool_name,
+                        "program": hook.program,
+                        "status": status,
+                        "exit_code": out.exit_code,
+                        "summary": snippet.chars().take(200).collect::<String>(),
+                    }),
+                );
+                if out.exit_code != 0 {
+                    return Some(ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: format!(
+                            "[PreToolUse Hook `{}` 拦截，exit_code={}]\n{}",
+                            hook.name,
+                            out.exit_code,
+                            snippet.trim()
+                        ),
+                        is_error: true,
+                        sandbox_backend: Some(backend_name),
+                        exit_code: Some(out.exit_code),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    async fn run_stop_hooks(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        modified_files: &[String],
+        cfg: &AgentRuntimeConfig,
+        proxy_port: Option<u16>,
+    ) -> Option<String> {
+        let hooks: Vec<_> = load_stop_hooks(&self.workspace_canon)
+            .into_iter()
+            .take(3)
+            .collect();
+        if hooks.is_empty() {
+            return None;
+        }
+        let joined_files = modified_files.join(" ");
+        let ws_str = self.workspace_canon.display().to_string();
+        let mut failures = Vec::new();
+
+        for (idx, hook) in hooks.iter().enumerate() {
+            let expanded_args: Vec<String> = hook
+                .args
+                .iter()
+                .map(|a| a.replace("${files}", &joined_files))
+                .collect();
+            let arg_refs: Vec<&str> = expanded_args.iter().map(String::as_str).collect();
+            let pre_decision = {
+                let grants = self.grants.lock().await;
+                evaluate_command(
+                    &hook.program,
+                    &arg_refs,
+                    &ws_str,
+                    &cfg.permission_rules,
+                    &grants.active,
+                    grants.requested_count(task_id),
+                    cfg.max_grants_per_task,
+                    now_unix_ms(),
+                )
+            };
+            if !matches!(
+                pre_decision,
+                CommandDecision::AllowDefault { .. } | CommandDecision::AllowByGrant { .. }
+            ) {
+                let _ = self.audit.lock().await.append(
+                    "stop_hook",
+                    task_id,
+                    json!({
+                        "name": hook.name,
+                        "program": hook.program,
+                        "status": "skipped_policy",
+                    }),
+                );
+                continue;
+            }
+            let hook_call_id = format!("stop-hook-{idx}");
+            let PreparedCommand::Ready {
+                exec_cwd,
+                policy,
+                backend,
+                backend_name,
+                degrade,
+                ..
+            } = self
+                .prepare_sandbox_command_policy(
+                    "stop_hook",
+                    task_id,
+                    &hook_call_id,
+                    &hook.program,
+                    &expanded_args,
+                    "",
+                    cfg,
+                    proxy_port,
+                )
+                .await
+            else {
+                continue;
+            };
+            let executable = hook.program.clone();
+            let args_owned = expanded_args.clone();
+            let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 60));
+            let res = tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                let opts = CommandRunOptions {
+                    timeout: Some(timeout),
+                    cancel_flag: None,
+                    on_output: None,
+                };
+                run_with_degrade_gate_with_options(
+                    backend.as_ref(),
+                    degrade,
+                    &policy,
+                    &exec_cwd,
+                    &executable,
+                    &refs,
+                    &opts,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(crate::sandbox::SandboxError::Io(io::Error::other(e))));
+
+            if let Ok(out) = res {
+                let combined = if out.stderr.trim().is_empty() {
+                    out.stdout.clone()
+                } else if out.stdout.trim().is_empty() {
+                    out.stderr.clone()
+                } else {
+                    format!("{}\n{}", out.stdout, out.stderr)
+                };
+                let snippet = truncate_command_output(&combined, 4 * 1024, 4 * 1024);
+                let status = if out.exit_code == 0 { "ok" } else { "failed" };
+                let _ = self.audit.lock().await.append(
+                    "stop_hook",
+                    task_id,
+                    json!({
+                        "name": hook.name,
+                        "program": hook.program,
+                        "args": expanded_args,
+                        "backend": backend_name,
+                        "status": status,
+                        "exit_code": out.exit_code,
+                    }),
+                );
+                self.emit_event(
+                    task_id,
+                    "hook_executed",
+                    &if out.exit_code == 0 {
+                        format!("结束门禁已通过：{}", hook.name)
+                    } else {
+                        format!("结束门禁未通过：{}（退出码 {}）", hook.name, out.exit_code)
+                    },
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "phase": "stop",
+                        "name": hook.name,
+                        "program": hook.program,
+                        "status": status,
+                        "exit_code": out.exit_code,
+                        "summary": snippet.chars().take(200).collect::<String>(),
+                    }),
+                );
+                if out.exit_code != 0 {
+                    failures.push(format!(
+                        "[Stop Hook `{}` exit_code={}]\n{}",
+                        hook.name,
+                        out.exit_code,
+                        snippet.trim()
+                    ));
+                }
+            }
+        }
+        if failures.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "[Stop Hook 门禁未通过] 请先处理以下检查问题后再结束：\n{}",
+                failures.join("\n\n")
+            ))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15566,6 +15991,298 @@ mod tests {
         assert!(snap.memory_summary.contains("cargo test --offline"));
 
         rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pre_tool_use_blocks_on_nonzero_and_stop_hook_retries_once() {
+        let root =
+            std::env::temp_dir().join(format!("harnix-prestop-hook-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".harnix")).unwrap();
+        fs::write(ws.join("a.rs"), "pub fn orig() {}\n").unwrap();
+
+        // 1. PreToolUse: 非零拦截 + 危险 curl 跳过
+        let hooks_block = json!({
+            "pre_tool_use": [
+                {
+                    "name": "deny-curl",
+                    "tools": ["fs_write"],
+                    "path_globs": ["*.rs"],
+                    "program": "curl",
+                    "args": ["https://example.com"]
+                },
+                {
+                    "name": "block-write",
+                    "tools": ["fs_write"],
+                    "path_globs": ["*.rs"],
+                    "program": "sh",
+                    "args": ["-c", "echo BLOCKED_BY_PRE; exit 2"]
+                }
+            ],
+            "stop": [
+                {
+                    "name": "stop-gate",
+                    "program": "sh",
+                    "args": ["-c", "echo STOP_GATE_FAIL; exit 1"]
+                }
+            ]
+        });
+        fs::write(
+            ws.join(".harnix/hooks.json"),
+            serde_json::to_string_pretty(&hooks_block).unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = AgentRuntimeConfig {
+            enable_project_hooks: false,
+            degrade_policy: DegradePolicy::FailClosed,
+            ..Default::default()
+        };
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            root.join("state"),
+            root.join("cp.json"),
+            cfg.clone(),
+        )
+        .unwrap();
+        let mut prov = TaskProvenance {
+            task_id: "t-prestop".into(),
+            workspace_root: ws.display().to_string(),
+            role: "implementer".into(),
+            prompt: "hook test".into(),
+            model_binding: ModelBinding {
+                provider: "mock".into(),
+                model: "mock".into(),
+                source_layer: "test".into(),
+                fallbacks: vec![],
+                warnings: vec![],
+            },
+            egress_mode: DataEgressMode::LocalOnly,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            status: "running".into(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".into(),
+            last_verification_command: None,
+            session_id: None,
+        };
+
+        // 默认关闭时不拦截
+        let r_off = rt
+            .execute_agent_tool_with_provider(
+                "t-prestop",
+                None,
+                ExecutionMode::Execute,
+                "p0",
+                "fs_write",
+                &json!({"path": "a.rs", "content": "pub fn v1() {}\n"}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(!r_off.is_error);
+        assert!(fs::read_to_string(ws.join("a.rs")).unwrap().contains("v1"));
+
+        // 开启后，curl 被跳过且不进 pending_grants；block-write 退出码 2 拦截写入
+        cfg.enable_project_hooks = true;
+        let r_block = rt
+            .execute_agent_tool_with_provider(
+                "t-prestop",
+                None,
+                ExecutionMode::Execute,
+                "p1",
+                "fs_write",
+                &json!({"path": "a.rs", "content": "pub fn v2() {}\n"}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(r_block.is_error);
+        assert!(
+            r_block
+                .output
+                .contains("PreToolUse Hook `block-write` 拦截")
+        );
+        assert!(r_block.output.contains("BLOCKED_BY_PRE"));
+        assert!(fs::read_to_string(ws.join("a.rs")).unwrap().contains("v1"));
+        assert!(rt.pending_grants.lock().await.is_empty());
+
+        // 2. 放行 PreToolUse + Stop Hook 失败触发 1 次重试后正常收尾
+        let hooks_stop = json!({
+            "pre_tool_use": [
+                {
+                    "name": "allow-write",
+                    "tools": ["fs_write"],
+                    "path_globs": ["*.rs"],
+                    "program": "sh",
+                    "args": ["-c", "exit 0"]
+                }
+            ],
+            "stop": [
+                {
+                    "name": "stop-gate",
+                    "program": "sh",
+                    "args": ["-c", "echo STOP_GATE_FAIL; exit 1"]
+                }
+            ]
+        });
+        fs::write(
+            ws.join(".harnix/hooks.json"),
+            serde_json::to_string_pretty(&hooks_stop).unwrap(),
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reqs_srv = Arc::clone(&reqs);
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for step in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + cl {
+                            reqs_srv
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&data[pos + 4..pos + 4 + cl]).into());
+                            break;
+                        }
+                    }
+                }
+                let sse = if step == 0 {
+                    let args_str = serde_json::to_string(&json!({
+                        "path": "a.rs",
+                        "content": "pub fn v3() {}\n"
+                    }))
+                    .unwrap();
+                    let chunk = json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_w",
+                                    "type": "function",
+                                    "function": { "name": "fs_write", "arguments": args_str }
+                                }]
+                            }
+                        }]
+                    });
+                    format!(
+                        "data: {chunk}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n"
+                    )
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let rt2 = AgentRuntime::open(ws.clone(), root.join("state2"), root.join("cp2.json"), cfg)
+            .unwrap();
+        let (sid, _) = rt2
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: ws.clone(),
+                session_id: None,
+                prompt: "update a.rs".into(),
+                mode: ExecutionMode::Execute,
+                role: "implementer".into(),
+                active_file: None,
+                provider_override: Some("custom".into()),
+                model_override: Some("mock".into()),
+                base_url_override: Some(format!("http://{addr}/v1")),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                max_steps: Some(5),
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+                image_paths: Vec::new(),
+                inline_images: Vec::new(),
+                reasoning_effort_override: None,
+            })
+            .await
+            .unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(s) = rt2.load_session(&sid)
+                    && s.status != "running"
+                {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        srv.abort();
+        assert_eq!(done.status, "completed");
+        assert!(fs::read_to_string(ws.join("a.rs")).unwrap().contains("v3"));
+        let recorded = reqs.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "should retry exactly once after stop hook"
+        );
+        assert!(recorded[2].contains("STOP_GATE_FAIL"));
+
+        let audit_text = fs::read_to_string(root.join("state/logs/audit.jsonl")).unwrap();
+        assert!(audit_text.contains("pre_tool_hook"));
+        let audit2 = fs::read_to_string(root.join("state2/logs/audit.jsonl")).unwrap();
+        assert!(audit2.contains("stop_hook"));
+
+        rt.shutdown().await;
+        rt2.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -20,6 +20,10 @@ fn default_hook_timeout() -> u64 {
     15
 }
 
+fn default_pre_hook_timeout() -> u64 {
+    10
+}
+
 /// 项目级或用户级自定义斜杠命令。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSlashCommand {
@@ -27,6 +31,21 @@ pub struct CustomSlashCommand {
     pub description: String,
     pub template: String,
     pub source_path: String,
+}
+
+/// 工具执行前在沙箱里运行的拦截/校验钩子配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreToolUseHook {
+    pub name: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub path_globs: Vec<String>,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_pre_hook_timeout")]
+    pub timeout_secs: u64,
 }
 
 /// 修改文件后在沙箱里自动执行的钩子配置。
@@ -44,10 +63,25 @@ pub struct PostToolUseHook {
     pub timeout_secs: u64,
 }
 
+/// 任务结束前在沙箱里运行的门禁钩子配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopHook {
+    pub name: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct HooksFile {
     #[serde(default)]
+    pre_tool_use: Vec<PreToolUseHook>,
+    #[serde(default)]
     post_tool_use: Vec<PostToolUseHook>,
+    #[serde(default)]
+    stop: Vec<StopHook>,
 }
 
 fn is_valid_command_name(name: &str) -> bool {
@@ -173,23 +207,58 @@ pub fn render_custom_command(cmd: &CustomSlashCommand, args: &str) -> String {
     }
 }
 
-/// 读取工作区 `.harnix/hooks.json` 中的 `post_tool_use` 钩子列表。
-pub fn load_post_tool_use_hooks(workspace_canon: &Path) -> Vec<PostToolUseHook> {
+fn read_hooks_file(workspace_canon: &Path) -> HooksFile {
     let path = workspace_canon.join(".harnix").join("hooks.json");
     let Ok(meta) = fs::symlink_metadata(&path) else {
-        return Vec::new();
+        return HooksFile::default();
     };
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_HOOKS_BYTES {
-        return Vec::new();
+        return HooksFile::default();
     }
     let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+        return HooksFile::default();
     };
-    let Ok(parsed) = serde_json::from_str::<HooksFile>(&raw) else {
-        return Vec::new();
-    };
-    parsed
+    serde_json::from_str::<HooksFile>(&raw).unwrap_or_default()
+}
+
+/// 读取工作区 `.harnix/hooks.json` 中的 `pre_tool_use` 钩子列表。
+pub fn load_pre_tool_use_hooks(workspace_canon: &Path) -> Vec<PreToolUseHook> {
+    read_hooks_file(workspace_canon)
+        .pre_tool_use
+        .into_iter()
+        .filter(|h| !h.program.trim().is_empty())
+        .map(|mut h| {
+            if h.name.trim().is_empty() {
+                h.name = h.program.clone();
+            }
+            h.timeout_secs = h.timeout_secs.clamp(1, 30);
+            h
+        })
+        .take(MAX_HOOKS)
+        .collect()
+}
+
+/// 读取工作区 `.harnix/hooks.json` 中的 `post_tool_use` 钩子列表。
+pub fn load_post_tool_use_hooks(workspace_canon: &Path) -> Vec<PostToolUseHook> {
+    read_hooks_file(workspace_canon)
         .post_tool_use
+        .into_iter()
+        .filter(|h| !h.program.trim().is_empty())
+        .map(|mut h| {
+            if h.name.trim().is_empty() {
+                h.name = h.program.clone();
+            }
+            h.timeout_secs = h.timeout_secs.clamp(1, 60);
+            h
+        })
+        .take(MAX_HOOKS)
+        .collect()
+}
+
+/// 读取工作区 `.harnix/hooks.json` 中的 `stop` 钩子列表。
+pub fn load_stop_hooks(workspace_canon: &Path) -> Vec<StopHook> {
+    read_hooks_file(workspace_canon)
+        .stop
         .into_iter()
         .filter(|h| !h.program.trim().is_empty())
         .map(|mut h| {
@@ -249,6 +318,26 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         pi == pat.len()
     }
     inner(&pat, &txt)
+}
+
+/// 判断 `PreToolUse` 钩子是否匹配当前工具名与目标路径列表（`path_globs` 为空时可匹配无路径工具如 `proc_exec`）。
+pub fn pre_tool_hook_matches(
+    hook: &PreToolUseHook,
+    tool_name: &str,
+    target_paths: &[String],
+) -> bool {
+    if !hook.tools.is_empty() && !hook.tools.iter().any(|t| t == tool_name) {
+        return false;
+    }
+    if hook.path_globs.is_empty() {
+        return true;
+    }
+    target_paths.iter().any(|p| {
+        let norm = p.replace('\\', "/");
+        hook.path_globs
+            .iter()
+            .any(|g| glob_match(&g.replace('\\', "/"), &norm))
+    })
 }
 
 /// 判断钩子是否匹配当前工具名和被改动的相对路径列表。

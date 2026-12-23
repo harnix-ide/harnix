@@ -255,3 +255,23 @@
 - **诚实说明（仍待补测或暂缓）**：
   - 本机已保存的凭据只有 `deepseek`（纯文本模型，不支持视觉输入），因此**多模态图片/截图粘贴尚未跑过真实视觉模型的在线端到端实测**，目前仅通过协议/魔数/脱敏/模拟接口/桌面端单测验证。
   - **本地模型支持 / Ollama 专项调优**与 **Windows 真机沙箱回归**仍按计划暂缓。
+
+## 7. 第 4 轮规划模式、思考深度、长期记忆与完整钩子闭环（2026-12-23）
+
+在第 3 轮（`c6801f3`）之后继续按顺序完成 4 个阶段的本地实现、验证与提交（暂未推送远端或打新 tag）：
+
+| 阶段 | 提交 | 主要改动 |
+| --- | --- | --- |
+| 1 | `47ff89b` | 新增只读规划模式 `ExecutionMode::Plan`（工具白名单 + 运行时硬拦截 + 跳过 MCP）、`/plan` 与 `/mode plan`、3 项模式选择器及计划卡片下方“按方案执行 / 生成待审补丁”一键按钮 |
+| 2 | `a60d664` | 新增思考深度控制 `ReasoningEffort`（`auto`/`low`/`medium`/`high`）：Anthropic 映射为 `thinking.budget_tokens` 并自动抬高 `max_tokens`、去掉 `temperature`；OpenAI 兼容层跳过 DeepSeek 与 Ollama 防 400；打通配置、协议、服务端、设置项和 `/effort` |
+| 3 | `c9bd812` | 新增跨会话长期记忆（`.harnix/memory.md` 与用户目录 `memory.md`）：`memory_read` / `memory_write` 工具、系统提示词自动注入、符号链接与疑似密钥拦截、`AgentStatusResp.memory_summary`、`/memory` 与记忆弹窗 |
+| 4 | 当前提交 | 在 `.harnix/hooks.json` 补齐 `pre_tool_use`（工具前非零拦截）与 `stop`（结束门禁非零最多重试 1 次），与 `post_tool_use` 一样默认关闭、执行前先做只读六层权限预检并在 OS 沙箱内运行 |
+
+- **全仓验证结果（2026-12-23，macOS x86_64，Rust `1.100.1`）**：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均通过。
+  - `cargo test --workspace --all-features -- --nocapture`：**32 套、260 通过、0 失败、0 忽略**（新增测试全部通过，含 `plan_mode_exposes_readonly_tools_and_blocks_mutations`、`plan_mode_picker_slash_plan_and_approve_execute_button`、`reasoning_effort_maps_anthropic_thinking_and_openai_safely`、`reasoning_effort_settings_slash_and_turn_forwarding`、`persistent_memory_tools_inject_sanitize_and_block_secrets`、`slash_memory_displays_saved_memory_summary`、`pre_tool_use_blocks_on_nonzero_and_stop_hook_retries_once`）。
+  - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
+- **诚实说明（仍待补测或暂缓）**：
+  - 本机已保存凭据仍只有 `deepseek`（纯文本模型），图片/截图粘贴尚未用真实视觉模型跑过在线端到端实测。
+  - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）与 Windows 真机沙箱回归待补测。
+  - 本地模型支持 / Ollama 专项调优继续按计划暂缓。
