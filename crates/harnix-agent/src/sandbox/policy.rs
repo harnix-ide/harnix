@@ -271,6 +271,20 @@ impl BackgroundSandboxProcess {
         !self.finished.load(Ordering::SeqCst)
     }
 
+    pub fn status_info(&self) -> (bool, Option<i32>, u64, usize) {
+        self.refresh_status();
+        let running = !self.finished.load(Ordering::SeqCst);
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let total_bytes = self
+            .log_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+            .len();
+        (running, exit_code, elapsed_ms, total_bytes)
+    }
+
     fn drain_delta(&self, max_bytes: usize) -> (String, usize) {
         let mut guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
         let total = guard.bytes.len();

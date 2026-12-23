@@ -2296,3 +2296,183 @@ async fn steer_and_ask_user_rpc_e2e() {
     let _ = server.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn lsp_rename_and_bg_proc_stop_rpc_e2e() {
+    let dir = unique_test_dir("rename-bgproc-e2e");
+    let ws = dir.join("ws");
+    let rt_dir = dir.join("runtime");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/helper.rs"),
+        "pub fn old_name() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub mod helper;\npub fn answer() -> i32 { helper::old_name() }\n",
+    )
+    .unwrap();
+
+    // 1. 测试通过 AgentStatusReq 列出并由 AgentBgProcStopReq 停止后台进程
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let has_ra = Command::new("rust-analyzer")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    tokio::spawn(async move {
+        let mut step = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            step += 1;
+            let sse = if step == 1 && has_ra {
+                let args = serde_json::json!({
+                    "path": "src/helper.rs",
+                    "line": 1,
+                    "column": 8,
+                    "new_name": "new_name"
+                })
+                .to_string();
+                format!(
+                    "data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"rn1","type":"function","function":{"name":"lsp_rename","arguments":args}}]}}]})
+                )
+            } else if (step == 2 && has_ra) || (step == 1 && !has_ra) {
+                let args = serde_json::json!({
+                    "program": "sh",
+                    "args": ["-c", "echo bg_ready; sleep 30"],
+                    "timeout_secs": 30
+                })
+                .to_string();
+                format!(
+                    "data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bg1","type":"function","function":{"name":"proc_start","arguments":args}}]}}]})
+                )
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n".to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
+    let ws_str = ws.display().to_string();
+    let mut seq = 1u64;
+    async fn call(
+        ctrl: &mut MuxStream,
+        seq: &mut u64,
+        p: control_envelope::Payload,
+    ) -> control_envelope::Payload {
+        let env = ControlEnvelope {
+            id: *seq,
+            payload: Some(p),
+        };
+        *seq += 1;
+        write_frame(ctrl, &env, &mut Vec::new()).await.unwrap();
+        let resp: ControlEnvelope = read_frame(ctrl, &mut Vec::new()).await.unwrap().unwrap();
+        resp.payload.unwrap()
+    }
+
+    let control_envelope::Payload::AgentSessionTurnResp(turn) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            prompt: "rename and start bg".into(),
+            mode: "execute".into(),
+            role: "implementer".into(),
+            provider_override: "custom".into(),
+            model_override: "mock".into(),
+            base_url_override: format!("http://{mock_addr}/v1"),
+            egress_mode_override: "local_only".into(),
+            max_steps: 6,
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!("expected turn resp");
+    };
+    assert!(turn.ok);
+
+    let bg_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let control_envelope::Payload::AgentStatusResp(st) = call(
+                &mut client,
+                &mut seq,
+                control_envelope::Payload::AgentStatusReq(harnix_protocol::AgentStatusReq {
+                    workspace_root: ws_str.clone(),
+                }),
+            )
+            .await
+                && let Some(p) = st.background_procs.iter().find(|p| p.running)
+            {
+                break p.bg_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .expect("running bg proc listed in AgentStatusResp");
+
+    let control_envelope::Payload::AgentBgProcStopResp(stop) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentBgProcStopReq(harnix_protocol::AgentBgProcStopReq {
+            workspace_root: ws_str.clone(),
+            bg_id: bg_id.clone(),
+        }),
+    )
+    .await
+    else {
+        panic!("expected bg proc stop resp");
+    };
+    assert!(stop.ok, "{}", stop.message);
+
+    if has_ra {
+        let helper = fs::read_to_string(ws.join("src/helper.rs")).unwrap();
+        let lib = fs::read_to_string(ws.join("src/lib.rs")).unwrap();
+        assert!(helper.contains("fn new_name"), "helper={helper}");
+        assert!(lib.contains("helper::new_name()"), "lib={lib}");
+    }
+
+    let _ = end.send(());
+    let _ = server.await;
+    let _ = fs::remove_dir_all(&dir);
+}

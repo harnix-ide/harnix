@@ -539,6 +539,7 @@ fn write_permission(
         P::AgentSessionBranchReq(r) => &r.workspace_root,
         P::AgentSteerReq(r) => &r.workspace_root,
         P::AgentQuestionAnswerReq(r) => &r.workspace_root,
+        P::AgentBgProcStopReq(r) => &r.workspace_root,
         _ => return Ok(None),
     };
     st.access.whole(client, root, true).map(Some)
@@ -782,6 +783,12 @@ async fn dispatch_control_payload(
             match st.agent.handle_question_answer(&req, &st.events).await {
                 Ok(resp) => control_envelope::Payload::AgentQuestionAnswerResp(resp),
                 Err(msg) => error_payload("AGENT_QUESTION_ANSWER_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentBgProcStopReq(req)) => {
+            match st.agent.handle_bg_proc_stop(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentBgProcStopResp(resp),
+                Err(msg) => error_payload("AGENT_BG_PROC_STOP_FAILED", msg),
             }
         }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),

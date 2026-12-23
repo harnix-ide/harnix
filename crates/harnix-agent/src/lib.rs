@@ -33,11 +33,12 @@ pub use roles::{
     parse_provider_model_spec, parse_provider_model_target, preset_roles, resolve_model_binding,
 };
 pub use runtime::{
-    AgentEvent, AgentLspBridge, AgentRunRequest, AgentRuntime, AgentRuntimeConfig, AgentSession,
-    AgentSessionSummary, AgentStatusSnapshot, BoxFuture, CompactionState, ExecutionMode,
-    PatchBatchItem, PendingGrantRequest, PendingPatch, PendingUserQuestion, PlanStep,
-    RoleRoutingEntry, SessionBranchAction, SessionSearchHit, SessionTurnRequest, TaskProvenance,
-    ToolExecutionRecord, TurnCheckpoint, UserQuestionAnswer, apply_selected_hunks,
+    AgentEvent, AgentLspBridge, AgentLspCodeAction, AgentLspTextEdit, AgentRunRequest,
+    AgentRuntime, AgentRuntimeConfig, AgentSession, AgentSessionSummary, AgentStatusSnapshot,
+    BackgroundProcessInfo, BoxFuture, CompactionState, ExecutionMode, PatchBatchItem,
+    PendingGrantRequest, PendingPatch, PendingUserQuestion, PlanStep, RoleRoutingEntry,
+    SessionBranchAction, SessionSearchHit, SessionTurnRequest, TaskProvenance, ToolExecutionRecord,
+    TurnCheckpoint, UserQuestionAnswer, apply_lsp_text_edits, apply_selected_hunks,
     build_role_routing_snapshot, estimate_message_tokens, estimate_messages_tokens,
     expand_at_mentions, expand_at_mentions_with_images, three_way_merge_text,
 };

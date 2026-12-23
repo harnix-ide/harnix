@@ -248,6 +248,15 @@ impl AgentToolCard {
         } else if tool == "ask_user" {
             let q = args["question"].as_str().unwrap_or_default().trim();
             format!("ask_user {q}").trim_end().to_owned()
+        } else if tool == "lsp_rename" {
+            let path = args["path"].as_str().unwrap_or_default();
+            let new_name = args["new_name"].as_str().unwrap_or_default();
+            format!("lsp_rename {path} -> {new_name}")
+                .trim_end()
+                .to_owned()
+        } else if tool == "lsp_code_actions" {
+            let path = args["path"].as_str().unwrap_or_default();
+            format!("lsp_code_actions {path}").trim_end().to_owned()
         } else {
             let path = args["path"].as_str().unwrap_or_default();
             let action = if tool == "lsp_navigate" {

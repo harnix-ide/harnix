@@ -365,6 +365,83 @@ impl AgentLspBridge for DaemonLspBridge {
             Ok(bounded_report(text))
         })
     }
+
+    fn rename_symbol<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        rel_path: &'a str,
+        line: u32,
+        column: u32,
+        new_name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<harnix_agent::AgentLspTextEdit>, String>> {
+        Box::pin(async move {
+            let lang = infer_language_from_path(rel_path).ok_or("文件类型没有配置语言服务")?;
+            let ws_str = workspace_root.display().to_string();
+            let edits = self
+                .disk
+                .inspect_rename(&ws_str, rel_path, lang, line, column, new_name)
+                .await?;
+            let mut out = Vec::with_capacity(edits.len());
+            for e in edits {
+                let rel = workspace_relative(workspace_root, &e.file_path)
+                    .ok_or_else(|| format!("安全拦截：重命名目标 `{}` 越出工作区", e.file_path))?;
+                out.push(harnix_agent::AgentLspTextEdit {
+                    rel_path: rel.to_string(),
+                    start_line: e.start_line,
+                    start_col_utf16: e.start_col_utf16,
+                    end_line: e.end_line,
+                    end_col_utf16: e.end_col_utf16,
+                    new_text: e.new_text,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn code_actions<'a>(
+        &'a self,
+        workspace_root: &'a Path,
+        rel_path: &'a str,
+        line: u32,
+        column: u32,
+    ) -> BoxFuture<'a, Result<Vec<harnix_agent::AgentLspCodeAction>, String>> {
+        Box::pin(async move {
+            let lang = infer_language_from_path(rel_path).ok_or("文件类型没有配置语言服务")?;
+            let ws_str = workspace_root.display().to_string();
+            let actions = self
+                .disk
+                .inspect_code_actions(&ws_str, rel_path, lang, line, column)
+                .await?;
+            let mut out = Vec::with_capacity(actions.len());
+            for a in actions {
+                let mut edits = Vec::with_capacity(a.edits.len());
+                let mut safe = true;
+                for e in a.edits {
+                    let Some(rel) = workspace_relative(workspace_root, &e.file_path) else {
+                        safe = false;
+                        break;
+                    };
+                    edits.push(harnix_agent::AgentLspTextEdit {
+                        rel_path: rel.to_string(),
+                        start_line: e.start_line,
+                        start_col_utf16: e.start_col_utf16,
+                        end_line: e.end_line,
+                        end_col_utf16: e.end_col_utf16,
+                        new_text: e.new_text,
+                    });
+                }
+                if safe && !edits.is_empty() {
+                    out.push(harnix_agent::AgentLspCodeAction {
+                        title: a.title,
+                        kind: a.kind,
+                        is_preferred: a.is_preferred,
+                        edits,
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// 按工作区路径隔离管理的 Agent 运行时表。
@@ -805,7 +882,47 @@ impl AgentManager {
                     created_ms: q.created_ms,
                 })
                 .collect(),
+            background_procs: snap
+                .background_procs
+                .into_iter()
+                .map(|p| harnix_protocol::AgentBgProcProto {
+                    bg_id: p.bg_id,
+                    command_preview: p.command_preview,
+                    backend_name: p.backend_name,
+                    pid: p.pid,
+                    running: p.running,
+                    exit_code: p.exit_code.unwrap_or(0),
+                    has_exit_code: p.exit_code.is_some(),
+                    elapsed_ms: p.elapsed_ms,
+                    total_bytes: p.total_bytes,
+                })
+                .collect(),
         })
+    }
+
+    pub(crate) async fn handle_bg_proc_stop(
+        &self,
+        req: &harnix_protocol::AgentBgProcStopReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentBgProcStopResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt.stop_background_proc(&req.bg_id).await {
+            Ok(msg) => {
+                events.record(
+                    "agent_bg_proc_stop",
+                    &req.workspace_root,
+                    format!("停止后台进程 {}", req.bg_id),
+                );
+                Ok(harnix_protocol::AgentBgProcStopResp {
+                    ok: true,
+                    message: msg,
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentBgProcStopResp {
+                ok: false,
+                message: err,
+            }),
+        }
     }
 
     pub(crate) async fn handle_steer(

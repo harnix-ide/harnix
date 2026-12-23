@@ -1692,3 +1692,45 @@ fn running_task_supports_steer_queue_and_ask_user_card() {
         .expect("expected queued prompt auto-dispatch");
     assert_eq!(next_turn.prompt, "下一步补测试");
 }
+
+#[test]
+fn bg_procs_bar_renders_and_stops_running_process() {
+    use harnix_protocol::{AgentBgProcProto, AgentStatusResp};
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.client = Some(client);
+    s.agent_status = Some(AgentStatusResp {
+        background_procs: vec![AgentBgProcProto {
+            bg_id: "bg-1".into(),
+            command_preview: "cargo watch".into(),
+            backend_name: "seatbelt".into(),
+            pid: 1234,
+            running: true,
+            exit_code: 0,
+            has_exit_code: false,
+            elapsed_ms: 4200,
+            total_bytes: 128,
+        }],
+        ..Default::default()
+    });
+
+    for width in [390., 1280.] {
+        let mut rt = runtime(state(), width);
+        rt.update(|st, _| {
+            st.agent_status = s.agent_status.clone();
+        });
+        rt.frame(0.016);
+        assert!(rect(&rt, "agent-bg-procs-bar").is_some(), "width={width}");
+        assert!(rect(&rt, "agent-bg-proc-bg-1").is_some(), "width={width}");
+        assert!(
+            rect(&rt, "agent-bg-proc-stop-bg-1").is_some(),
+            "width={width}"
+        );
+    }
+
+    let mut rt = runtime(s, 1280.);
+    click(&mut rt, "agent-bg-proc-stop-bg-1");
+    let stop = rx.next_bg_proc_stop().expect("expected AgentBgProcStopReq");
+    assert_eq!(stop.bg_id, "bg-1");
+}

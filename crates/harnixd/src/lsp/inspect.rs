@@ -322,6 +322,202 @@ impl LspManager {
         }
         Ok(result)
     }
+
+    pub(crate) async fn inspect_rename(
+        &self,
+        workspace_root: &str,
+        rel_path: &str,
+        language: &str,
+        line: u32,
+        col_utf16: u32,
+        new_name: &str,
+    ) -> Result<Vec<LspTextEdit>, String> {
+        if new_name.trim().is_empty() || new_name.contains(['\n', '\r', '\0']) {
+            return Err("新名称为空或包含无效字符".into());
+        }
+        let lang = LspLanguage::parse(language)?;
+        let (inst, _, _) = self.ensure_instance(workspace_root, lang).await?;
+        let channel = inst.inspection.as_ref().ok_or("未启用磁盘查询")?;
+        let mut serial = channel.serial.lock().await;
+        let path = inst.workspace_root.join(rel_path);
+        let contents = read_source(&inst.workspace_root, &path).await?;
+        let text = contents.trim_start_matches('\u{feff}');
+        validate_position(text, line, col_utf16)?;
+        *serial += 1;
+        let version = *serial;
+        let uri = path_to_uri(&path)?;
+        inst.notify(
+            "textDocument/didOpen",
+            json!({"textDocument":{
+                "uri":uri,"languageId":lang.language_id_for_path(&path),"version":version,"text":text
+            }}),
+        )
+        .await?;
+        let timeout = Duration::from_millis(inst.policy.request_timeout_ms.max(500));
+        let query = async {
+            let mut indexing = inst.indexing.subscribe();
+            if lang == LspLanguage::Rust || *indexing.borrow() == Some(true) {
+                tokio::time::timeout(
+                    timeout.max(Duration::from_secs(20)),
+                    indexing.wait_for(|s| *s == Some(false)),
+                )
+                .await
+                .map_err(|_| "索引尚未就绪，无法确认结果，请稍后重试")?
+                .map_err(|_| "语言服务已退出")?;
+            }
+            let val = inst
+                .request(
+                    "textDocument/rename",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line, "character": col_utf16 },
+                        "newName": new_name,
+                    }),
+                )
+                .await?;
+            inst.open_docs.lock().await.insert(
+                uri.clone(),
+                OpenDocState {
+                    file_path: rel_path.to_string(),
+                    version: version as i32,
+                    text: text.to_string(),
+                },
+            );
+            let parsed = rename::parse(&inst, &val, false).await;
+            inst.open_docs.lock().await.remove(&uri);
+            let (edits, _files) = parsed?;
+            Ok::<Vec<LspTextEdit>, String>(edits)
+        }
+        .await;
+        close_inspected_doc(&inst, channel, lang, &uri).await?;
+        let edits = query?;
+        if contents != read_source(&inst.workspace_root, &path).await? {
+            return Err("重命名期间文件已变化，请重新读取".into());
+        }
+        Ok(edits)
+    }
+
+    pub(crate) async fn inspect_code_actions(
+        &self,
+        workspace_root: &str,
+        rel_path: &str,
+        language: &str,
+        line: u32,
+        col_utf16: u32,
+    ) -> Result<Vec<harnix_protocol::LspCodeAction>, String> {
+        let lang = LspLanguage::parse(language)?;
+        let (inst, _, _) = self.ensure_instance(workspace_root, lang).await?;
+        let channel = inst.inspection.as_ref().ok_or("未启用磁盘查询")?;
+        let mut serial = channel.serial.lock().await;
+        let path = inst.workspace_root.join(rel_path);
+        let contents = read_source(&inst.workspace_root, &path).await?;
+        let text = contents.trim_start_matches('\u{feff}');
+        validate_position(text, line, col_utf16)?;
+        *serial += 1;
+        let version = *serial;
+        let uri = path_to_uri(&path)?;
+        let mut published = channel.published.subscribe();
+        inst.notify(
+            "textDocument/didOpen",
+            json!({"textDocument":{
+                "uri":uri,"languageId":lang.language_id_for_path(&path),"version":version,"text":text
+            }}),
+        )
+        .await?;
+        let timeout = Duration::from_millis(inst.policy.request_timeout_ms.max(500));
+        let query = async {
+            let mut indexing = inst.indexing.subscribe();
+            if lang == LspLanguage::Rust || *indexing.borrow() == Some(true) {
+                tokio::time::timeout(
+                    timeout.max(Duration::from_secs(20)),
+                    indexing.wait_for(|s| *s == Some(false)),
+                )
+                .await
+                .map_err(|_| "索引尚未就绪，无法确认结果，请稍后重试")?
+                .map_err(|_| "语言服务已退出")?;
+            }
+            let diag_items: Vec<Value> = if channel.pull.load(Ordering::Relaxed) {
+                inst.request(
+                    "textDocument/diagnostic",
+                    json!({"textDocument":{"uri":uri}}),
+                )
+                .await
+                .ok()
+                .and_then(|v| v["items"].as_array().cloned())
+                .unwrap_or_default()
+            } else {
+                let _ = wait_for_publish(
+                    &mut published,
+                    &uri,
+                    version,
+                    lang == LspLanguage::TypeScript,
+                    timeout.min(Duration::from_secs(4)),
+                )
+                .await;
+                inst.raw_diagnostics
+                    .lock()
+                    .await
+                    .get(&uri)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let matching_diags: Vec<Value> = diag_items
+                .into_iter()
+                .filter(|d| {
+                    let start = d
+                        .pointer("/range/start/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    let end = d
+                        .pointer("/range/end/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(start as u64) as u32;
+                    start <= line && line <= end
+                })
+                .collect();
+            let pos = json!({ "line": line, "character": col_utf16 });
+            let val = inst
+                .request(
+                    "textDocument/codeAction",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "range": { "start": pos, "end": pos },
+                        "context": { "diagnostics": matching_diags },
+                    }),
+                )
+                .await?;
+            let mut actions = Vec::new();
+            if let Some(arr) = val.as_array() {
+                let mut candidates: Vec<Value> = arr
+                    .iter()
+                    .filter(|item| item.is_object())
+                    .cloned()
+                    .collect();
+                candidates.sort_by_key(assistance::code_action_priority);
+                for mut item in candidates.into_iter().take(15) {
+                    if item.get("edit").is_none() && item.get("data").is_some() {
+                        match inst.request("codeAction/resolve", item.clone()).await {
+                            Ok(resolved) if resolved.is_object() => item = resolved,
+                            _ => continue,
+                        }
+                    }
+                    if let Some(action) =
+                        assistance::code_action(&inst.workspace_root, &uri, rel_path, &item)
+                    {
+                        actions.push(action);
+                    }
+                }
+            }
+            Ok::<Vec<harnix_protocol::LspCodeAction>, String>(actions)
+        }
+        .await;
+        close_inspected_doc(&inst, channel, lang, &uri).await?;
+        let actions = query?;
+        if contents != read_source(&inst.workspace_root, &path).await? {
+            return Err("查询期间文件已变化，请重新读取".into());
+        }
+        Ok(actions)
+    }
 }
 
 async fn close_inspected_doc(

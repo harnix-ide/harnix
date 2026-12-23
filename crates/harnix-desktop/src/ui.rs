@@ -2694,6 +2694,20 @@ impl DesktopState {
         };
     }
 
+    pub fn trigger_stop_bg_proc(&mut self, bg_id: String) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_bg_proc_stop(harnix_protocol::AgentBgProcStopReq {
+                workspace_root: self.workspace_root_str(),
+                bg_id: bg_id.clone(),
+            });
+            self.status_notice = format!("正在停止后台进程 {bg_id}…");
+        }
+    }
+
     pub fn attach_workspace_image_paths(&mut self, paths: Vec<PathBuf>) {
         const MAX_IMAGES: usize = 4;
         let ws_canon = self
@@ -3200,6 +3214,10 @@ impl DesktopState {
                     "task_steered" | "steer_applied" => {
                         self.status_notice = ev.delta;
                     }
+                    "bg_proc_started" | "bg_proc_stopped" => {
+                        self.status_notice = ev.delta;
+                        self.trigger_agent_refresh();
+                    }
                     "user_question_requested" => {
                         if let Ok(detail) =
                             serde_json::from_str::<serde_json::Value>(&ev.detail_json)
@@ -3676,6 +3694,10 @@ impl DesktopState {
                 if !resp.ok {
                     self.status_notice = resp.message;
                 }
+            }
+            ClientEvent::AgentBgProcStopped(resp) => {
+                self.status_notice = resp.message;
+                self.trigger_agent_refresh();
             }
             ClientEvent::AgentStatus(resp) => {
                 if !self.agent_active_task_id.is_empty() {
@@ -6573,6 +6595,75 @@ fn build_center_agent(
         composer_dock = composer_dock.child(q_card);
     }
 
+    if let Some(status) = &s.agent_status
+        && !status.background_procs.is_empty()
+    {
+        let running_count = status.background_procs.iter().filter(|p| p.running).count();
+        let mut bg_bar = col()
+            .key("agent-bg-procs-bar")
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(4.0)
+            .radius(p.tokens.layout.radius_sm)
+            .fill(p.elevated)
+            .border(1.0, p.border_subtle)
+            .child(
+                text(format!("后台进程（{running_count} 运行中）"))
+                    .font(style_xs)
+                    .color(p.fg_muted),
+            );
+        for proc_info in status.background_procs.iter().take(4) {
+            let bg_id = proc_info.bg_id.clone();
+            let elapsed_secs = proc_info.elapsed_ms / 1000;
+            let state_label = if proc_info.running {
+                format!("运行中 · {elapsed_secs}s")
+            } else if proc_info.has_exit_code {
+                format!("已退出 ({})", proc_info.exit_code)
+            } else {
+                "已停止".to_string()
+            };
+            let mut proc_row = row()
+                .key(format!("agent-bg-proc-{bg_id}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(format!("{bg_id}: {}", proc_info.command_preview))
+                        .font(style_xs)
+                        .color(p.fg_primary)
+                        .truncate()
+                        .grow(1.0),
+                )
+                .child(
+                    text(state_label)
+                        .font(style_xs)
+                        .color(if proc_info.running {
+                            p.accent
+                        } else {
+                            p.fg_muted
+                        }),
+                );
+            if proc_info.running && s.whole_workspace() {
+                let stop_id = bg_id.clone();
+                proc_row = proc_row.child(
+                    el().key(format!("agent-bg-proc-stop-{bg_id}"))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .border(1.0, p.danger)
+                        .hover_fill(p.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.trigger_stop_bg_proc(stop_id.clone());
+                        })
+                        .child(text("停止").font(style_xs).color(p.danger)),
+                );
+            }
+            bg_bar = bg_bar.child(proc_row);
+        }
+        composer_dock = composer_dock.child(bg_bar);
+    }
+
     if !s.agent_queued_prompts.is_empty() {
         let mut q_bar = col()
             .key("agent-queue-bar")
@@ -9397,6 +9488,7 @@ mod tests {
             audit_head_hash: "0000".to_string(),
             audit_ok: true,
             pending_questions: Vec::new(),
+            background_procs: Vec::new(),
         });
         rt.state.execute_command("agent.review_drawer", None);
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
