@@ -184,6 +184,15 @@ impl SessionBranchAction {
     }
 }
 
+/// 会话分叉或回退的结果（含恢复的快照 ID、保底快照 ID 及被回退的原始提问）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionBranchResult {
+    pub session: AgentSession,
+    pub restored_snapshot_id: Option<String>,
+    pub pre_rewind_snapshot_id: Option<String>,
+    pub rewound_prompt: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionIndexEntry {
     pub session_id: String,
@@ -1655,7 +1664,7 @@ impl AgentRuntime {
         action: SessionBranchAction,
         is_trusted_input: bool,
         dirty_files: &[String],
-    ) -> Result<(AgentSession, Option<String>), String> {
+    ) -> Result<SessionBranchResult, String> {
         let _run_guard = if action != SessionBranchAction::Fork {
             Some(self.try_lock_session_run(session_id)?)
         } else {
@@ -1673,6 +1682,7 @@ impl AgentRuntime {
         if session.messages[target_message_index].role != ChatRole::User {
             return Err("只能从用户消息节点执行分叉或回退".to_string());
         }
+        let rewound_prompt = extract_raw_user_prompt_text(&session.messages[target_message_index]);
 
         let now = now_unix_ms();
         match action {
@@ -1723,7 +1733,12 @@ impl AgentRuntime {
                     }),
                 );
                 let _ = self.audit.lock().await.flush_checkpoint();
-                Ok((forked, None))
+                Ok(SessionBranchResult {
+                    session: forked,
+                    restored_snapshot_id: None,
+                    pre_rewind_snapshot_id: None,
+                    rewound_prompt: None,
+                })
             }
             SessionBranchAction::RewindConversation => {
                 rewind_session_messages(&mut session, target_message_index, now);
@@ -1739,7 +1754,12 @@ impl AgentRuntime {
                     }),
                 );
                 let _ = self.audit.lock().await.flush_checkpoint();
-                Ok((session, None))
+                Ok(SessionBranchResult {
+                    session,
+                    restored_snapshot_id: None,
+                    pre_rewind_snapshot_id: None,
+                    rewound_prompt,
+                })
             }
             SessionBranchAction::RestoreCodeOnly | SessionBranchAction::RewindBoth => {
                 if !is_trusted_input {
@@ -1792,7 +1812,16 @@ impl AgentRuntime {
                     }),
                 );
                 let _ = self.audit.lock().await.flush_checkpoint();
-                Ok((session, Some(snap_id)))
+                Ok(SessionBranchResult {
+                    session,
+                    restored_snapshot_id: Some(snap_id),
+                    pre_rewind_snapshot_id: Some(safety.id),
+                    rewound_prompt: if action == SessionBranchAction::RewindBoth {
+                        rewound_prompt
+                    } else {
+                        None
+                    },
+                })
             }
         }
     }
@@ -13834,6 +13863,29 @@ fn strip_json_fence(raw: &str) -> String {
     }
 }
 
+fn extract_raw_user_prompt_text(msg: &ChatMessage) -> Option<String> {
+    let mut parts = Vec::new();
+    for blk in &msg.content {
+        if let ContentBlock::Text { text } = blk {
+            parts.push(text.as_str());
+        }
+    }
+    let joined = parts.join("\n");
+    let mut cut = joined.len();
+    for marker in [
+        "\n\n<referenced_context",
+        "\n\n<mcp_resource",
+        "\n\n[无法读取扩展资源",
+        "\n\n[无法展开扩展模板",
+    ] {
+        if let Some(idx) = joined.find(marker) {
+            cut = cut.min(idx);
+        }
+    }
+    let trimmed = joined[..cut].trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// 剥离模型偶发包在返回代码外层的单层 Markdown 代码围栏，尽量保留代码缩进与内部空行。
 pub fn strip_markdown_code_fence(raw: &str) -> String {
     let trimmed = raw.trim_matches(|c| c == '\r' || c == '\n');
@@ -14462,10 +14514,11 @@ mod tests {
             assert!(hits[0].matched_snippet.contains("ALFA_KEY_99"));
 
             // 3. 分叉（Fork）：从第 1 轮（index=1）复制新会话，token 归零，原会话不受影响
-            let (forked, _) = runtime
+            let forked = runtime
                 .branch_session("sess-c", 1, SessionBranchAction::Fork, true, &[])
                 .await
-                .expect("fork");
+                .expect("fork")
+                .session;
             assert!(forked.title.starts_with("[分支]"));
             assert_eq!(forked.forked_from.as_deref(), Some("sess-c"));
             assert_eq!(forked.total_input_tokens, 0);
@@ -14493,10 +14546,17 @@ mod tests {
                 .unwrap_err();
             assert!(dirty_err.contains("未保存"));
 
-            let (rewound, restored_snap) = runtime
+            let branched = runtime
                 .branch_session("sess-c", 6, SessionBranchAction::RewindBoth, true, &[])
                 .await
                 .expect("rewind both");
+            let rewound = branched.session;
+            let restored_snap = branched.restored_snapshot_id;
+            assert!(branched.pre_rewind_snapshot_id.is_some());
+            assert_eq!(
+                branched.rewound_prompt.as_deref(),
+                Some("第三轮：修改 a.rs 并新增 b.rs")
+            );
             assert_eq!(restored_snap.as_deref(), Some(snap_turn2.id.as_str()));
             assert_eq!(rewound.messages.len(), 6);
             // 回退到 anchor_message_index=6 之前时，自动失效 compaction

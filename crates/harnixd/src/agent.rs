@@ -1820,6 +1820,8 @@ impl AgentManager {
                 restored_snapshot_id: String::new(),
                 session_json: String::new(),
                 message: format!("未知会话操作 `{}`", req.action),
+                pre_rewind_snapshot_id: String::new(),
+                rewound_prompt: String::new(),
             });
         };
         let rt = self.get_or_open(&req.workspace_root).await?;
@@ -1833,8 +1835,11 @@ impl AgentManager {
             )
             .await
         {
-            Ok((sess, restored_snap)) => {
-                let snap_str = restored_snap.unwrap_or_default();
+            Ok(res) => {
+                let sess = res.session;
+                let snap_str = res.restored_snapshot_id.unwrap_or_default();
+                let pre_snap = res.pre_rewind_snapshot_id.unwrap_or_default();
+                let rewound_prompt = res.rewound_prompt.unwrap_or_default();
                 let sess_json = serde_json::to_string(&sess).unwrap_or_default();
                 events.record(
                     "agent_session_branch",
@@ -1855,15 +1860,19 @@ impl AgentManager {
                     message: match action {
                         SessionBranchAction::Fork => "已从该节点分叉创建新会话".to_string(),
                         SessionBranchAction::RewindConversation => {
-                            "已将对话回退至该节点".to_string()
+                            "已将对话回退至该节点，原提问已填入输入框草稿".to_string()
                         }
                         SessionBranchAction::RestoreCodeOnly => {
-                            "已恢复至该节点写前代码快照（原上下文保留）".to_string()
+                            "已恢复至该节点写前代码快照（已保留回退前备份，可用 /undo 撤销）"
+                                .to_string()
                         }
                         SessionBranchAction::RewindBoth => {
-                            "已同时回退对话与工作区文件快照".to_string()
+                            "已同时回退对话与文件并回填原提问（可用 /undo 撤销本次回退）"
+                                .to_string()
                         }
                     },
+                    pre_rewind_snapshot_id: pre_snap,
+                    rewound_prompt,
                 })
             }
             Err(err) => Ok(harnix_protocol::AgentSessionBranchResp {
@@ -1872,6 +1881,8 @@ impl AgentManager {
                 restored_snapshot_id: String::new(),
                 session_json: String::new(),
                 message: err,
+                pre_rewind_snapshot_id: String::new(),
+                rewound_prompt: String::new(),
             }),
         }
     }

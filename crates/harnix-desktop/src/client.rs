@@ -487,6 +487,15 @@ impl TestClientCommands {
         }
         None
     }
+
+    pub(crate) fn next_session_branch(&mut self) -> Option<AgentSessionBranchReq> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::AgentSessionBranch(req) = cmd {
+                return Some(req);
+            }
+        }
+        None
+    }
 }
 
 /// 后台网络线程句柄，用于 GUI 非阻塞发送控制请求和接收状态快照与 M2/M3 后端事件。

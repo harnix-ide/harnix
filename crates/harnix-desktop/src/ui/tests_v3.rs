@@ -2187,3 +2187,79 @@ fn composer_suggests_and_inserts_mcp_resources_and_prompts() {
     click(&mut rt, "slash-opt-/mcp:docs:review");
     assert_eq!(rt.state.agent_prompt_input.text, "/mcp:docs:review ");
 }
+
+#[test]
+fn turn_quick_rewind_reloads_clean_tab_prefills_prompt_and_guards_dirty_tabs() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().canonicalize().unwrap();
+    let file = ws.join("lib.rs");
+    std::fs::write(&file, "pub fn v() -> i32 { 2 }\n").unwrap();
+
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.workspace_root = ws;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.open_file(&file);
+    s.apply_loaded_session_json(
+        r#"{
+        "session_id":"s-qw",
+        "turn_checkpoints":[{"message_index":0,"pre_edit_snapshot_id":"snap-0"}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"把返回值改成 2"}]},
+                    {"role":"assistant","content":[{"type":"text","text":"已改成 2"}]}]
+    }"#,
+    );
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "msg-quick-rewind-1").is_some());
+    click(&mut rt, "msg-quick-rewind-1");
+    let req = rx.next_session_branch().expect("expected rewind_both rpc");
+    assert_eq!(req.action, "rewind_both");
+    assert_eq!(req.target_message_index, 0);
+
+    // 模拟磁盘已恢复为 1，收到回执后应自动重载干净标签并回填原提问
+    std::fs::write(&file, "pub fn v() -> i32 { 1 }\n").unwrap();
+    rt.update(|st, _| {
+        st.handle_client_event(ClientEvent::AgentSessionBranched(
+            harnix_protocol::AgentSessionBranchResp {
+                ok: true,
+                session_id: "s-qw".into(),
+                restored_snapshot_id: "snap-0".into(),
+                pre_rewind_snapshot_id: "pre-rewind-1".into(),
+                rewound_prompt: "把返回值改成 2".into(),
+                session_json: r#"{"session_id":"s-qw","messages":[]}"#.into(),
+                message: "已回退".into(),
+            },
+        ));
+    });
+    assert_eq!(
+        rt.state.active_tab_ref().unwrap().doc.export_string(),
+        "pub fn v() -> i32 { 1 }\n"
+    );
+    assert_eq!(rt.state.agent_prompt_input.text, "把返回值改成 2");
+
+    // 若编辑器存在未保存改动，一键撤回应弹出提示对话框与“先保存全部文件”按钮
+    rt.update(|st, _| {
+        st.apply_loaded_session_json(
+            r#"{
+            "session_id":"s-qw",
+            "turn_checkpoints":[{"message_index":0,"pre_edit_snapshot_id":"snap-0"}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"再改"}]},
+                        {"role":"assistant","content":[{"type":"text","text":"好的"}]}]
+        }"#,
+        );
+        let tab = st.active_tab_mut().unwrap();
+        let _ = tab
+            .doc
+            .apply_edits(&mut tab.cursors, vec![(0..0, "// dirty\n".into())]);
+    });
+    rt.frame(0.016);
+    click(&mut rt, "msg-quick-rewind-1");
+    assert!(matches!(
+        rt.state.dialog,
+        Some(conversation::Dialog::Rewind { .. })
+    ));
+    assert!(rect(&rt, "rewind-dirty-warning").is_some());
+    assert!(rect(&rt, "rewind-save-all-btn").is_some());
+}

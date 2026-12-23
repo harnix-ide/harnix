@@ -4288,8 +4288,14 @@ impl DesktopState {
                     if !resp.session_json.is_empty() {
                         self.apply_loaded_session_json(&resp.session_json);
                     }
+                    if !resp.rewound_prompt.trim().is_empty()
+                        && self.agent_prompt_input.text.trim().is_empty()
+                    {
+                        self.agent_prompt_input = TextEdit::new(&resp.rewound_prompt);
+                    }
                     self.trigger_agent_refresh();
                     if !resp.restored_snapshot_id.is_empty() {
+                        self.reload_clean_open_tabs();
                         self.trigger_git_status();
                     }
                 }
@@ -7040,6 +7046,32 @@ fn build_center_agent(
             && let Some((index, snapshot)) = checkpoint.take()
             && !s.agent_active_session_id.is_empty()
         {
+            if snapshot.is_some() {
+                let quick_snap = snapshot.clone();
+                actions = actions.child(
+                    row()
+                        .key(format!("msg-quick-rewind-{idx}"))
+                        .gap(5.)
+                        .center_y()
+                        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            if s.agent_running
+                                || !s.snapshot.connected
+                                || s.snapshot.sftp_only
+                                || !s.dirty_tab_paths().is_empty()
+                            {
+                                s.dialog = Some(conversation::Dialog::Rewind {
+                                    index,
+                                    snapshot: quick_snap.clone(),
+                                });
+                            } else {
+                                s.trigger_session_branch(index, "rewind_both");
+                            }
+                        })
+                        .child(glyph(&icons::REWIND, p.accent))
+                        .child(hint(s.tr("撤回本轮改动", "Undo turn"), p.accent)),
+                );
+            }
             actions = actions.child(
                 row()
                     .key(format!("msg-rewind-{idx}"))

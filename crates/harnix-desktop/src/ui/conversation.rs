@@ -986,6 +986,44 @@ impl Dialog {
             Self::Rewind { index, snapshot } => {
                 let index = *index;
                 let generation = s.session_generation;
+                let dirty_files = s.dirty_tab_paths();
+                if !dirty_files.is_empty() {
+                    let preview = dirty_files.join(", ");
+                    body = body.child(
+                        col()
+                            .key("rewind-dirty-warning")
+                            .w_full()
+                            .gap(6.)
+                            .px(12.)
+                            .py(10.)
+                            .radius(7.)
+                            .fill(p.advisor.alpha(0.14))
+                            .border(1., p.advisor)
+                            .child(
+                                hint(
+                                    format!(
+                                        "以下文件有未保存改动：{preview}。恢复代码前请先保存。"
+                                    ),
+                                    p.advisor,
+                                )
+                                .wrap_anywhere(),
+                            )
+                            .child(
+                                row().child(
+                                    files::button(
+                                        p,
+                                        "rewind-save-all-btn",
+                                        s.tr("先保存全部文件", "Save all first"),
+                                    )
+                                    .on_press(
+                                        |s: &mut DesktopState, tx: &mut Tx| {
+                                            s.execute_command("file.save_all", Some(tx));
+                                        },
+                                    ),
+                                ),
+                            ),
+                    );
+                }
                 for (action, label, detail, restore) in [
                     (
                         "fork",
@@ -1025,6 +1063,7 @@ impl Dialog {
                     ),
                 ] {
                     let expected = snapshot.clone();
+                    let blocked = restore && (snapshot.is_none() || !dirty_files.is_empty());
                     body = body.child(
                         col()
                             .key(format!("rewind-{action}"))
@@ -1036,13 +1075,14 @@ impl Dialog {
                             .radius(7.)
                             .border(1., p.border_subtle)
                             .hover_border(p.accent)
-                            .disabled(!available || restore && snapshot.is_none())
+                            .disabled(!available || blocked)
                             .on_press(move |s: &mut DesktopState| {
                                 s.dialog = None;
                                 if generation == s.session_generation
                                     && !s.agent_running
                                     && s.snapshot.connected
                                     && !s.snapshot.sftp_only
+                                    && (!restore || s.dirty_tab_paths().is_empty())
                                     && s.agent_timeline.iter().any(|msg| {
                                         msg.message_index == Some(index)
                                             && (!restore

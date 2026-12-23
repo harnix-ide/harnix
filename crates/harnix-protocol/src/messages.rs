@@ -2256,6 +2256,10 @@ pub struct AgentSessionBranchResp {
     pub session_json: String,
     #[prost(string, tag = "5")]
     pub message: String,
+    #[prost(string, tag = "6")]
+    pub pre_rewind_snapshot_id: String,
+    #[prost(string, tag = "7")]
+    pub rewound_prompt: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
