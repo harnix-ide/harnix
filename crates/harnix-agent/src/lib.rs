@@ -37,8 +37,8 @@ pub use provider::{
     DataEgressMode, DegradationNotice, OpenAiCompatAdapter, ProviderCapabilities, ProviderConfig,
     ProviderError, ProviderKind, ProviderPreset, ReasoningEffort, ResilientProvider,
     ResolvedCredential, StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status,
-    detect_image_mime, encode_base64, find_preset, preset_providers, resolve_api_key,
-    save_provider_credential,
+    detect_image_mime, encode_base64, find_preset, model_supports_vision, preset_providers,
+    resolve_api_key, save_provider_credential,
 };
 pub use roles::{
     ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,

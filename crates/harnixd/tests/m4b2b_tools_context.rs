@@ -741,6 +741,7 @@ pub fn entry(b: &Bot) -> &'static str {
         out_path: Some(out_json.clone()),
         require_verification: false,
         use_saved_credentials: false,
+        image_paths: Vec::new(),
         session_id: None,
     })
     .await
@@ -763,6 +764,7 @@ pub fn entry(b: &Bot) -> &'static str {
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        image_paths: Vec::new(),
         session_id: None,
     })
     .await
@@ -833,6 +835,7 @@ pub fn entry(b: &Bot) -> &'static str {
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        image_paths: Vec::new(),
         session_id: None,
     })
     .await
@@ -1054,6 +1057,7 @@ while True:
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        image_paths: Vec::new(),
         session_id: None,
     })
     .await
@@ -1323,6 +1327,7 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
         out_path: None,
         require_verification: true,
         use_saved_credentials: false,
+        image_paths: Vec::new(),
         session_id: None,
     })
     .await
@@ -1520,6 +1525,7 @@ async fn go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair() {
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        image_paths: Vec::new(),
         session_id: None,
     })
     .await
@@ -1670,6 +1676,7 @@ async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
                 out_path: None,
                 require_verification: false,
                 use_saved_credentials: false,
+                image_paths: Vec::new(),
                 session_id: None,
             })
             .await
@@ -1773,6 +1780,7 @@ async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
                 out_path: None,
                 require_verification: false,
                 use_saved_credentials: false,
+                image_paths: Vec::new(),
                 session_id: None,
             })
             .await
@@ -2064,6 +2072,7 @@ async fn long_session_over_30_steps_with_compaction_and_recovery() {
         out_path: None,
         require_verification: false,
         use_saved_credentials: false,
+        image_paths: Vec::new(),
         session_id: None,
     })
     .await

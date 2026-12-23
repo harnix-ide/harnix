@@ -272,6 +272,9 @@
   - `cargo test --workspace --all-features -- --nocapture`：**32 套、260 通过、0 失败、0 忽略**（新增测试全部通过，含 `plan_mode_exposes_readonly_tools_and_blocks_mutations`、`plan_mode_picker_slash_plan_and_approve_execute_button`、`reasoning_effort_maps_anthropic_thinking_and_openai_safely`、`reasoning_effort_settings_slash_and_turn_forwarding`、`persistent_memory_tools_inject_sanitize_and_block_secrets`、`slash_memory_displays_saved_memory_summary`、`pre_tool_use_blocks_on_nonzero_and_stop_hook_retries_once`）。
   - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
 - **诚实说明（仍待补测或暂缓）**：
-  - 本机已保存凭据仍只有 `deepseek`（纯文本模型），图片/截图粘贴尚未用真实视觉模型跑过在线端到端实测。
+  - **`deepseek/deepseek-flash` 真实多模态验收已完成（2026-12-23，`real_model`）**：新增 `model_supports_vision`（保持 `deepseek-chat` 纯文本，`deepseek-flash` 自动开启视觉）与 `harnixd --agent-run --image`，用独立生成的像素字体 PNG（内容 `CODE: 4729`，答案不在源码/提示词/文件名中）实测两项：
+    - 纯视觉识别（`Plan` 模式 + `--image clue.png`）：通过，`2,316 ms`，`2,728 / 487` Token，`degradations: []`，准确读出 `4729`、黑字白底。
+    - 看图改代码闭环（`Execute` 模式 + `@clue.png`）：通过，`3,783 ms`，5 步 6 工具（0 失败），`25,878 / 532` Token，缓存命中 **`20,352`（`78.6%`）**，`verification_status: verified`，把 `src/lib.rs` 的 `target_code()` 改为 `4729` 并通过 Seatbelt 沙箱 `cargo check --offline`（exit 0）；复核 `sessions/*.json`、`provenance/*.json` 与 `audit.jsonl` 均无 base64 图片残留。
+    - 尚未实测 Anthropic/OpenAI/Gemini 真实视觉端点及桌面端真实剪贴板交互回传。
   - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）与 Windows 真机沙箱回归待补测。
   - 本地模型支持 / Ollama 专项调优继续按计划暂缓。

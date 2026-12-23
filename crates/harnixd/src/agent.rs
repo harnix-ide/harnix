@@ -1869,6 +1869,7 @@ pub struct HeadlessAgentRunOptions {
     pub require_verification: bool,
     pub use_saved_credentials: bool,
     pub session_id: Option<String>,
+    pub image_paths: Vec<String>,
 }
 
 /// 在无头进程中拉起真实 `LspManager` 与 `AgentManager` 执行一次完整任务并输出 `TaskProvenance`。
@@ -1930,7 +1931,7 @@ pub async fn run_headless_agent_task(
             implementer_model: None,
             enable_package_proxy: false,
             proxy_offline_only: true,
-            image_paths: Vec::new(),
+            image_paths: opts.image_paths,
             inline_images: Vec::new(),
             reasoning_effort_override: None,
         })

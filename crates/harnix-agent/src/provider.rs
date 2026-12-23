@@ -99,7 +99,7 @@ pub fn preset_providers() -> Vec<ProviderPreset> {
             kind: ProviderKind::OpenAiCompat,
             default_base_url: "https://api.deepseek.com",
             default_model: "deepseek-chat",
-            suggested_models: &["deepseek-chat", "deepseek-reasoner"],
+            suggested_models: &["deepseek-chat", "deepseek-reasoner", "deepseek-flash"],
             api_key_env: "DEEPSEEK_API_KEY",
             is_local: false,
             default_caps: ProviderCapabilities::default(),
@@ -376,6 +376,33 @@ impl fmt::Debug for ProviderConfig {
     }
 }
 
+/// 按模型名判断是否默认支持视觉/图片输入。
+pub fn model_supports_vision(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    const PATTERNS: &[&str] = &[
+        "deepseek-flash",
+        "-vl",
+        "vision",
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "claude-3",
+        "claude-4",
+        "claude-sonnet",
+        "claude-opus",
+        "claude-haiku",
+        "gemini",
+        "glm-4v",
+        "kimi-latest",
+        "llava",
+        "minicpm-v",
+    ];
+    PATTERNS.iter().any(|p| m.contains(p))
+}
+
 impl ProviderConfig {
     pub fn from_preset_or_default(
         provider_id: &str,
@@ -395,6 +422,13 @@ impl ProviderConfig {
             is_local: false,
             default_caps: ProviderCapabilities::default(),
         });
+        let resolved_model = model_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(preset.default_model)
+            .to_string();
+        let mut capabilities = preset.default_caps;
+        capabilities.supports_vision =
+            capabilities.supports_vision || model_supports_vision(&resolved_model);
         Self {
             id: provider_id.trim().to_string(),
             kind: preset.kind,
@@ -403,13 +437,10 @@ impl ProviderConfig {
                 .unwrap_or(preset.default_base_url)
                 .trim_end_matches('/')
                 .to_string(),
-            model: model_override
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(preset.default_model)
-                .to_string(),
+            model: resolved_model,
             api_key,
             egress_mode,
-            capabilities: preset.default_caps,
+            capabilities,
             max_retries: 3,
             retry_base_delay_ms: 250,
             task_token_budget: 500_000,
@@ -3063,5 +3094,33 @@ mod tests {
         assert_eq!(an_high["thinking"]["budget_tokens"], 12288);
         assert!(an_high["max_tokens"].as_u64().unwrap() >= 12288 + 2048);
         assert!(an_high.get("temperature").is_none());
+    }
+
+    #[test]
+    fn model_supports_vision_detects_deepseek_flash_and_keeps_chat_text_only() {
+        let ds_chat = ProviderConfig::from_preset_or_default(
+            "deepseek",
+            Some("deepseek-chat"),
+            None,
+            String::new(),
+            DataEgressMode::CloudDirect,
+        );
+        let ds_flash = ProviderConfig::from_preset_or_default(
+            "deepseek",
+            Some("deepseek-flash"),
+            None,
+            String::new(),
+            DataEgressMode::CloudDirect,
+        );
+        let custom_flash = ProviderConfig::from_preset_or_default(
+            "custom",
+            Some("deepseek-flash"),
+            Some("https://api.example.com/v1"),
+            String::new(),
+            DataEgressMode::CloudDirect,
+        );
+        assert!(!ds_chat.capabilities.supports_vision);
+        assert!(ds_flash.capabilities.supports_vision);
+        assert!(custom_flash.capabilities.supports_vision);
     }
 }
