@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -26,11 +26,24 @@ prost = "0.13"
 proptest = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream"] }
 tempfile = "3"
-rune = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314", default-features = false, features = [
-    "accessibility", "dbus", "embedded-fonts", "gles", "metal-backend",
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
+    "accessibility",
+    "dbus",
+    "desktop-shell",
+    "embedded-fonts",
+    "icons",
+    "layer-effects",
+    "metal-backend",
+    "native-file-dialog",
+    "partial-damage",
     "png", # Linux 和 Windows 用它解码应用图标。
-    "segmenter-dictionaries", # 带上 ICU4X 词典，避免中日文分词报错。
-    "wayland-csd-frame", "wayland-csd-title", "wgpu-metal-fallback", "x11",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "uber-shaders",
+    "virtual-list",
+    "x11",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -43,13 +56,6 @@ tree-sitter-go = "0.23"
 tree-sitter-rust = "0.23"
 url = "2"
 yamux = "0.13"
-
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "ae4d6ab25fc0e73576005435a2f52af0942fe314" }
 
 [profile.dev]
 debug = "line-tables-only"

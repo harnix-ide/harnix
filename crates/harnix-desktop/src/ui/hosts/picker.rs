@@ -299,18 +299,22 @@ pub(in crate::ui) fn view(s: &DesktopState, p: &Palette) -> El {
                 .wrap_anywhere(),
         );
     }
-    col()
-        .key("ssh-backdrop")
-        .modal_tx(false, |s: &mut DesktopState, tx: &mut Tx| {
-            s.dialog = None;
-            tx.blur();
-        })
-        .absolute(0., 0.)
-        .w_full()
-        .h_full()
-        .center()
-        .px(((p.layout.width - 520.) / 2.).max(12.))
-        .py(20.)
-        .fill(Color::BLACK.alpha(0.5))
-        .child(card)
+    with_backdrop_blur(
+        col()
+            .key("ssh-backdrop")
+            .modal_tx(false, |s: &mut DesktopState, tx: &mut Tx| {
+                s.dialog = None;
+                tx.blur();
+            })
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .center()
+            .px(((p.layout.width - 520.) / 2.).max(12.))
+            .py(20.)
+            .fill(Color::BLACK.alpha(0.5)),
+        p,
+        5.,
+    )
+    .child(card)
 }

@@ -2193,7 +2193,7 @@ async fn initialize_mcp_client(
             "initialize",
             json!({
                 "protocolVersion": "2025-03-26",
-                "clientInfo": { "name": "harnix", "version": "0.2.2" },
+                "clientInfo": { "name": "harnix", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": {
                     "roots": { "listChanged": true },
                     "sampling": {}

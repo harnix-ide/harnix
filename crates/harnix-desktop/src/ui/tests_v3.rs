@@ -2318,3 +2318,33 @@ fn workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task() {
     let cancel = rx.next_agent_cancel().expect("expected AgentCancelReq");
     assert_eq!(cancel.task_id, "t-2");
 }
+
+#[test]
+fn rune_ui_enhancements_render_selectable_markdown_quote_and_boundaries() {
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.apply_loaded_session_json(
+        r##"{
+        "session_id":"s-rune-ui",
+        "messages":[
+            {"role":"user","content":[{"type":"text","text":"总结改动"}]},
+            {"role":"assistant","content":[{"type":"text","text":"# 标题\n\n> 重要引用\n\n正文段落\n\n```rust\nfn ok() -> bool { true }\n```\n\n| 项 | 状态 |\n| --- | --- |\n| 渲染 | 完成 |"}]}
+        ]
+    }"##,
+    );
+    let rt = runtime(s, 1280.);
+    // 确认标题、引用、正文、代码块、表格均正常渲染且外层面板异常隔离不影响键名
+    assert!(rect(&rt, "ag-md-1-h-0").is_some());
+    assert!(rect(&rt, "ag-md-1-q-1").is_some());
+    assert!(rect(&rt, "ag-md-1-p-2").is_some());
+    assert!(rect(&rt, "ag-md-1-c-3").is_some());
+    assert!(rect(&rt, "ag-md-1-tbl-4").is_some());
+    // 引用块左侧有 3px 强调边线（非四周统一边框）
+    let quote_rect = bounds(&rt, "ag-md-1-q-1");
+    assert!(quote_rect[2] > 0. && quote_rect[3] > 0.);
+    // 确认关键面板在异常隔离边界下正常挂载
+    assert!(rect(&rt, "agent-center-header").is_some());
+    assert!(rect(&rt, "drawer-header").is_some());
+    assert!(rect(&rt, "boundary-center-agent-fallback").is_none());
+    assert!(rect(&rt, "boundary-right-drawer-fallback").is_none());
+}

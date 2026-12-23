@@ -87,3 +87,14 @@ cargo test -p harnix-protocol --test protocol_proptest lsp_index_status
 ### 还要验证
 
 macOS、Linux（Ubuntu 26.04.1 LTS `bwrap`）、Rust / Go / TS / Python 四类真实语言服务及多 crate `workspace` / 32 步单轮自动压缩均已实测通过；后续待补 Windows 真机沙箱运行时验证与更多真实日常开发任务样本。
+
+### 2026-12-24 升级 `rune` 并增强桌面端 UI（v0.3.0）
+
+已将工作区 `rune` 依赖从 `ae4d6ab` 升级至 `fe9b5cf`，移除新版 `rune` 已退役的旧依赖补丁（`wgpu-hal`、`naga`、`winit`、`sctk-adwaita`、`parley_engine`），并同步开启 `retained-paint`、`partial-damage`、`layer-effects`、`uber-shaders`、`virtual-list`、`text-edit`、`text-selection`、`icons`、`desktop-shell` 和 `native-file-dialog` 等特性。
+
+桌面端 UI 同步落地五项改进：
+- 启用跨帧保留绘制复用与局部脏区更新，降低滚动和交互重绘开销。
+- 在渲染器允许时，为设置弹窗、命令面板、通用弹窗、文件弹窗、SSH 弹窗背景遮罩和内联 AI 改写浮卡添加毛玻璃景深（系统开启“降低透明度”时自动跳过），并为内联改写浮卡补充立体阴影。
+- 为 Agent 回复区域（标题、正文、列表、任务项、引用、代码块、表格）与内联改写 Diff 启用划选复制；引用块改为左侧强调竖线。
+- 左侧栏、对话顶栏和右侧抽屉顶栏改用防误触阈值拖拽，空白区可拖动窗口而不干扰按钮点击。
+- 为中间 Agent 对话区、右侧抽屉和设置弹窗添加视图级异常隔离，单个面板渲染出错时只显示“重新加载面板”卡片，不影响其余工作区操作。

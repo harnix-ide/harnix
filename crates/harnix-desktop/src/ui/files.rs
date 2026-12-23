@@ -197,25 +197,29 @@ pub(super) fn modal(
     body: El,
     close: fn(&mut DesktopState, &mut Tx),
 ) -> El {
-    col()
-        .key(key)
-        .modal_tx(false, close)
-        .absolute(0., 0.)
-        .w_full()
-        .h_full()
-        .center()
-        .px(((p.layout.width - 500.) / 2.).max(10.))
-        .fill(Color::BLACK.alpha(0.46))
-        .child(
-            col()
-                .w_full()
-                .px(16.)
-                .py(16.)
-                .radius(10.)
-                .border(1., p.border_strong)
-                .fill(p.overlay)
-                .child(body),
-        )
+    with_backdrop_blur(
+        col()
+            .key(key)
+            .modal_tx(false, close)
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .center()
+            .px(((p.layout.width - 500.) / 2.).max(10.))
+            .fill(Color::BLACK.alpha(0.46)),
+        p,
+        5.,
+    )
+    .child(
+        col()
+            .w_full()
+            .px(16.)
+            .py(16.)
+            .radius(10.)
+            .border(1., p.border_strong)
+            .fill(p.overlay)
+            .child(body),
+    )
 }
 pub(super) fn button(p: &Palette, key: &str, name: &str) -> El {
     el().key(key.to_string())

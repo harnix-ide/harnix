@@ -9,7 +9,8 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
         .w_full()
         .px(l.gutter())
         .gap(6.)
-        .center_y();
+        .center_y()
+        .window_drag_thresholded();
     if !l.rail || l.overlay {
         row = row.child(el().w(p.layout.title_inset)).child(
             tool(
@@ -1152,13 +1153,15 @@ impl Dialog {
             .center()
             .px(((p.layout.width - 520.) / 2.).max(12.))
             .py(24.)
-            .child(
+            .child(with_backdrop_blur(
                 el().absolute(0., 0.)
                     .w_full()
                     .h_full()
                     .fill(Color::BLACK.alpha(0.5))
                     .on_press(|s: &mut DesktopState| s.dialog = None),
-            )
+                p,
+                5.,
+            ))
             .child(
                 col()
                     .key("agent-dialog")

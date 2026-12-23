@@ -202,7 +202,7 @@ pub enum CenterMode {
 }
 
 /// 设置抽屉里的分类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsSection {
     #[default]
     Preferences,
@@ -292,7 +292,9 @@ pub struct AgentTimelineEntry {
 }
 
 /// 右侧工作抽屉的功能标签页（按 UI 原型组织，保留全部 M2/M3/M4a 能力）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum DrawerTab {
     #[default]
     Launcher,
@@ -4653,12 +4655,18 @@ fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         .absolute(12., 12.)
         .w(card_w)
         .max_h(340.)
-        .fill(p.overlay)
+        .fill(if p.layout.blur_allowed {
+            p.overlay.alpha(0.92)
+        } else {
+            p.overlay
+        })
         .border(1., p.border_strong)
         .radius(10.)
+        .shadow(14., 36., Color::BLACK.alpha(0.32))
         .px(10.)
         .py(8.)
         .gap(8.);
+    card = with_backdrop_blur(card, p, 10.);
 
     let header = row()
         .w_full()
@@ -4725,7 +4733,9 @@ fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
                     text(diff_text)
                         .font(ui_text(12., 400., 17.).mono())
                         .color(p.fg_primary)
-                        .wrap_anywhere(),
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .selection_color(p.accent.alpha(0.30)),
                 ),
         );
     }
@@ -4926,7 +4936,7 @@ fn build_settings_modal(
         .center()
         .px(((p.layout.width - modal_w) / 2.).max(12.))
         .py(28.)
-        .child(
+        .child(with_backdrop_blur(
             el().absolute(0., 0.)
                 .w_full()
                 .h_full()
@@ -4935,7 +4945,9 @@ fn build_settings_modal(
                     s.blur_text_inputs(Some(tx));
                     s.leave_settings();
                 }),
-        )
+            p,
+            5.,
+        ))
         .child(
             col()
                 .key("settings-modal")
@@ -6855,6 +6867,14 @@ fn build_settings_page(
         .child(content)
 }
 
+fn with_backdrop_blur(el: El, p: &Palette, sigma: f32) -> El {
+    if p.layout.blur_allowed {
+        el.backdrop_blur(sigma)
+    } else {
+        el
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_agent_markdown(
     key_prefix: &str,
@@ -6867,7 +6887,8 @@ fn render_agent_markdown(
     code_style: TextStyle,
 ) -> El {
     let md = parse_markdown(body);
-    let mut box_col = col().w_full().gap(6.0);
+    let sel_color = p.accent.alpha(0.30);
+    let mut box_col = col().w_full().gap(6.0).selection_group(true);
     for (b_idx, block) in md.blocks.iter().take(120).enumerate() {
         let block_el = match block {
             MarkdownBlock::Heading {
@@ -6882,6 +6903,8 @@ fn render_agent_markdown(
                     .key(format!("{key_prefix}-h-{b_idx}"))
                     .font(ui_text(sz, 600.0, sz + 5.0))
                     .color(p.fg_primary)
+                    .selectable(true)
+                    .selection_color(sel_color)
             }
             MarkdownBlock::CodeBlock { lang, code } => col()
                 .key(format!("{key_prefix}-c-{b_idx}"))
@@ -6905,7 +6928,9 @@ fn render_agent_markdown(
                     text(code.clone())
                         .wrap_anywhere()
                         .font(code_style)
-                        .color(p.fg_primary),
+                        .color(p.fg_primary)
+                        .selectable(true)
+                        .selection_color(sel_color),
                 ),
             MarkdownBlock::TaskItem { checked, text: it } => {
                 text(format!("{} {it}", if *checked { "[x]" } else { "[ ]" }))
@@ -6913,24 +6938,30 @@ fn render_agent_markdown(
                     .wrap_anywhere()
                     .font(style_base)
                     .color(if *checked { p.safe } else { p.fg_primary })
+                    .selectable(true)
+                    .selection_color(sel_color)
             }
             MarkdownBlock::BulletItem(it) => conversation::inline(&format!("•  {it}"), p)
                 .key(format!("{key_prefix}-li-{b_idx}"))
                 .wrap_anywhere()
                 .font(style_base)
-                .color(p.fg_primary),
+                .color(p.fg_primary)
+                .selectable(true)
+                .selection_color(sel_color),
             MarkdownBlock::Quote(q) => el()
                 .key(format!("{key_prefix}-q-{b_idx}"))
                 .w_full()
                 .px(10.0)
                 .py(4.0)
                 .fill(p.canvas)
-                .border(1.0, p.border_subtle)
+                .border_sides([0.0, 0.0, 0.0, 3.0], p.accent)
                 .child(
                     text(q.clone())
                         .wrap_anywhere()
                         .font(style_sm)
-                        .color(p.fg_secondary),
+                        .color(p.fg_secondary)
+                        .selectable(true)
+                        .selection_color(sel_color),
                 ),
             MarkdownBlock::HorizontalRule => el()
                 .key(format!("{key_prefix}-hr-{b_idx}"))
@@ -6949,7 +6980,9 @@ fn render_agent_markdown(
                         text(h.clone())
                             .font(style_sm_med)
                             .color(p.fg_primary)
-                            .grow(1.0),
+                            .grow(1.0)
+                            .selectable(true)
+                            .selection_color(sel_color),
                     );
                 }
                 tbl = tbl.child(hr);
@@ -6961,7 +6994,9 @@ fn render_agent_markdown(
                                 .wrap_anywhere()
                                 .font(style_sm)
                                 .color(p.fg_secondary)
-                                .grow(1.0),
+                                .grow(1.0)
+                                .selectable(true)
+                                .selection_color(sel_color),
                         );
                     }
                     tbl = tbl.child(rr);
@@ -6982,7 +7017,9 @@ fn render_agent_markdown(
                 .key(format!("{key_prefix}-p-{b_idx}"))
                 .wrap_anywhere()
                 .font(style_base)
-                .color(p.fg_primary),
+                .color(p.fg_primary)
+                .selectable(true)
+                .selection_color(sel_color),
         };
         box_col = box_col.child(block_el);
     }

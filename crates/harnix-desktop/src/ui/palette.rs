@@ -283,7 +283,7 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
         .absolute(0., 0.)
         .px(((p.layout.width - 620.) / 2.).max(12.))
         .py(48.)
-        .child(
+        .child(with_backdrop_blur(
             el().absolute(0., 0.)
                 .w_full()
                 .h_full()
@@ -296,6 +296,8 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                     s.command_palette_open = false;
                     s.blur_text_inputs(Some(tx));
                 }),
-        )
+            p,
+            5.,
+        ))
         .child(modal)
 }

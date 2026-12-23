@@ -5,6 +5,7 @@ use rune::Icon;
 #[derive(Clone, Copy, Default)]
 pub(super) struct WorkbenchLayout {
     pub title_inset: f32,
+    pub blur_allowed: bool,
     pub width: f32,
     pub stage: f32,
     pub drawer: f32,
@@ -52,6 +53,7 @@ impl WorkbenchLayout {
         };
         Self {
             title_inset: 0.,
+            blur_allowed: false,
             width,
             stage,
             drawer,
@@ -308,9 +310,65 @@ pub(super) fn splitter(p: &Palette, which: Split) -> El {
     )
 }
 
+fn panel_panic_fallback(
+    p: &Palette,
+    locale: Locale,
+    boundary_key: &'static str,
+    title: &'static str,
+    report: &rune::PanicReport,
+) -> El {
+    let detail = if report.message().trim().is_empty() {
+        if locale == Locale::ZhCn {
+            "界面渲染时遇到异常，其余区域仍可继续使用。"
+        } else {
+            "A rendering issue occurred. Other panels remain usable."
+        }
+        .to_string()
+    } else {
+        report.message().to_string()
+    };
+    let reload_label = if locale == Locale::ZhCn {
+        "重新加载面板"
+    } else {
+        "Reload panel"
+    };
+    col()
+        .key(format!("{boundary_key}-fallback"))
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .center()
+        .px(20.)
+        .py(20.)
+        .child(
+            col()
+                .max_w(420.)
+                .px(16.)
+                .py(14.)
+                .gap(8.)
+                .radius(10.)
+                .border(1., p.border_strong)
+                .fill(p.overlay)
+                .child(
+                    text(title)
+                        .font(ui_text(13., 600., 20.))
+                        .color(p.fg_primary),
+                )
+                .child(hint(detail, p.fg_secondary).wrap_anywhere())
+                .child(row().w_full().child(el().grow(1.)).child(
+                    files::button(p, &format!("{boundary_key}-reload"), reload_label).on_press(
+                        move |_: &mut DesktopState, tx: &mut Tx| {
+                            tx.recover_panic_at(boundary_key);
+                        },
+                    ),
+                )),
+        )
+}
+
 pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     let mut layout = WorkbenchLayout::new(s, cx.window_size().0);
     layout.title_inset = cx.titlebar_inset();
+    layout.blur_allowed = cx.blur_allowed();
     s.last_layout.set(layout);
     let tokens = ThemeTokens::for_kind(s.theme_kind);
     let p = &Palette::from_tokens(tokens, layout);
@@ -339,27 +397,54 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             main = main.child(rail(s, p)).child(splitter(p, Split::Rail));
         }
         if !layout.maximized && (!layout.mobile || !s.mobile_panel) {
-            main = main.child(build_center_agent(s, p, xs, sm, med, body, code));
+            let center_agent = rune::panic_boundary(
+                "boundary-center-agent",
+                (&s.agent_active_session_id, s.agent_timeline.len()),
+                || build_center_agent(s, p, xs, sm, med, body, code),
+                |report| {
+                    panel_panic_fallback(
+                        p,
+                        s.locale,
+                        "boundary-center-agent",
+                        s.tr("对话面板暂时无法显示", "Conversation panel unavailable"),
+                        report,
+                    )
+                },
+            );
+            main = main.child(center_agent);
         }
         if (layout.mobile && s.mobile_panel) || (!layout.mobile && s.drawer_open) {
             if !layout.mobile && !layout.maximized {
                 main = main.child(splitter(p, Split::Drawer));
             }
-            let inner = match s.drawer_tab {
-                DrawerTab::Launcher | DrawerTab::Settings => launcher(s, p),
-                DrawerTab::Files => build_drawer_files(s, p, xs, sm, med, body, code),
-                DrawerTab::Review => build_drawer_review(s, p, xs, med, code),
-                DrawerTab::Search => build_drawer_search(s, p, xs, med),
-                DrawerTab::Remote | DrawerTab::Terminal => ssh_panel(s, p, xs, med),
-                DrawerTab::Transfer => transfer::view(s, p),
-                other => col().w_full().grow(1.).min_h(0.).px(12.).py(12.).child(
-                    if other == DrawerTab::Git {
-                        build_drawer_git(s, p, xs, med)
-                    } else {
-                        build_drawer_lsp(s, p, xs, med)
-                    },
-                ),
-            };
+            let inner = rune::panic_boundary(
+                "boundary-right-drawer",
+                (s.drawer_tab, s.active_tab),
+                || match s.drawer_tab {
+                    DrawerTab::Launcher | DrawerTab::Settings => launcher(s, p),
+                    DrawerTab::Files => build_drawer_files(s, p, xs, sm, med, body, code),
+                    DrawerTab::Review => build_drawer_review(s, p, xs, med, code),
+                    DrawerTab::Search => build_drawer_search(s, p, xs, med),
+                    DrawerTab::Remote | DrawerTab::Terminal => ssh_panel(s, p, xs, med),
+                    DrawerTab::Transfer => transfer::view(s, p),
+                    other => col().w_full().grow(1.).min_h(0.).px(12.).py(12.).child(
+                        if other == DrawerTab::Git {
+                            build_drawer_git(s, p, xs, med)
+                        } else {
+                            build_drawer_lsp(s, p, xs, med)
+                        },
+                    ),
+                },
+                |report| {
+                    panel_panic_fallback(
+                        p,
+                        s.locale,
+                        "boundary-right-drawer",
+                        s.tr("右侧面板暂时无法显示", "Side panel unavailable"),
+                        report,
+                    )
+                },
+            );
             let mut drawer = col()
                 .key("right-drawer")
                 .w(layout.drawer)
@@ -443,14 +528,33 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     } else if s.command_palette_open {
         root = root.child(palette::view(s, p));
     } else if s.settings_open {
-        root = root.child(build_settings_modal(s, p, xs, sm, med));
+        root = root.child(rune::panic_boundary(
+            "boundary-settings-modal",
+            s.settings_section,
+            || build_settings_modal(s, p, xs, sm, med),
+            |report| {
+                panel_panic_fallback(
+                    p,
+                    s.locale,
+                    "boundary-settings-modal",
+                    s.tr("设置窗口暂时无法显示", "Settings window unavailable"),
+                    report,
+                )
+            },
+        ));
     }
     root
 }
 
 fn rail(s: &DesktopState, p: &Palette) -> El {
     let overlay = p.layout.overlay;
-    let mut header = row().w_full().h(46.).px(10.).center_y().gap(8.);
+    let mut header = row()
+        .w_full()
+        .h(46.)
+        .px(10.)
+        .center_y()
+        .gap(8.)
+        .window_drag_thresholded();
     if p.layout.title_inset > 0. {
         header = header.child(el().w(p.layout.title_inset));
     }
@@ -853,7 +957,12 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
             )
             .child(divider(p).key(format!("tab-line-{tab:?}")));
     }
-    let mut header = row().w_full().h(45.).fill(p.panel).center_y();
+    let mut header = row()
+        .w_full()
+        .h(45.)
+        .fill(p.panel)
+        .center_y()
+        .window_drag_thresholded();
     if p.layout.mobile {
         header = header.child(el().w(p.layout.title_inset + 6.));
     }
