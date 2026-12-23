@@ -1306,6 +1306,30 @@ pub struct AgentStatusReq {
     pub workspace_root: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct AgentActiveTaskProto {
+    #[prost(string, tag = "1")]
+    pub task_id: String,
+    #[prost(string, tag = "2")]
+    pub session_id: String,
+    #[prost(string, tag = "3")]
+    pub title: String,
+    #[prost(string, tag = "4")]
+    pub mode: String,
+    #[prost(string, tag = "5")]
+    pub role: String,
+    #[prost(string, tag = "6")]
+    pub status: String,
+    #[prost(uint32, tag = "7")]
+    pub current_step: u32,
+    #[prost(uint32, tag = "8")]
+    pub max_steps: u32,
+    #[prost(string, tag = "9")]
+    pub active_tool: String,
+    #[prost(uint64, tag = "10")]
+    pub started_ms: u64,
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct AgentStatusResp {
     #[prost(string, tag = "1")]
@@ -1338,6 +1362,8 @@ pub struct AgentStatusResp {
     pub memory_summary: String,
     #[prost(string, tag = "15")]
     pub code_index_summary: String,
+    #[prost(message, repeated, tag = "16")]
+    pub active_tasks: Vec<AgentActiveTaskProto>,
 }
 
 #[derive(Clone, PartialEq, Message)]

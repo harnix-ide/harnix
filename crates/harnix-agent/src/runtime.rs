@@ -497,6 +497,21 @@ pub struct AgentEvent {
 }
 
 /// 工作区实时状态快照。
+/// 正在并行运行的工作区 Agent 任务摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTaskInfo {
+    pub task_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub mode: String,
+    pub role: String,
+    pub status: String,
+    pub current_step: u32,
+    pub max_steps: u32,
+    pub active_tool: String,
+    pub started_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStatusSnapshot {
     pub workspace_root: String,
@@ -520,6 +535,8 @@ pub struct AgentStatusSnapshot {
     pub memory_summary: String,
     #[serde(default)]
     pub code_index_summary: String,
+    #[serde(default)]
+    pub active_tasks: Vec<ActiveTaskInfo>,
 }
 
 /// 工作区未提交改动生成的提交与 PR 草案（仅供人工审阅后手动提交）。
@@ -714,6 +731,8 @@ pub struct AgentRuntime {
     cancel_flags: Mutex<HashMap<String, CancelSignal>>,
     pause_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_task_id: Mutex<Option<String>>,
+    active_tasks: Arc<std::sync::Mutex<BTreeMap<String, ActiveTaskInfo>>>,
+    snapshot_io_lock: Mutex<()>,
     proxy: Mutex<Option<Arc<PackageCacheProxy>>>,
     bg_procs: Mutex<HashMap<String, Arc<BgProcRecord>>>,
     bg_counter: std::sync::atomic::AtomicU64,
@@ -735,6 +754,18 @@ impl Drop for SessionRunGuard {
     fn drop(&mut self) {
         let mut set = self.running.lock().unwrap_or_else(|e| e.into_inner());
         set.remove(&self.session_id);
+    }
+}
+
+struct ActiveTaskGuard {
+    active_tasks: Arc<std::sync::Mutex<BTreeMap<String, ActiveTaskInfo>>>,
+    task_id: String,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        let mut map = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.task_id);
     }
 }
 
@@ -803,6 +834,8 @@ impl AgentRuntime {
             cancel_flags: Mutex::new(HashMap::new()),
             pause_flags: Mutex::new(HashMap::new()),
             active_task_id: Mutex::new(None),
+            active_tasks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            snapshot_io_lock: Mutex::new(()),
             proxy: Mutex::new(None),
             bg_procs: Mutex::new(HashMap::new()),
             bg_counter: std::sync::atomic::AtomicU64::new(0),
@@ -828,6 +861,7 @@ impl AgentRuntime {
     }
 
     async fn capture_snapshot_async(&self, label: String) -> io::Result<ShadowSnapshot> {
+        let _io_guard = self.snapshot_io_lock.lock().await;
         let snaps = self.snapshots.clone();
         tokio::task::spawn_blocking(move || snaps.capture(&label))
             .await
@@ -835,6 +869,7 @@ impl AgentRuntime {
     }
 
     async fn restore_snapshot_async(&self, snapshot_id: String) -> io::Result<ShadowSnapshot> {
+        let _io_guard = self.snapshot_io_lock.lock().await;
         let snaps = self.snapshots.clone();
         tokio::task::spawn_blocking(move || snaps.restore(&snapshot_id))
             .await
@@ -1247,6 +1282,13 @@ impl AgentRuntime {
             let rep = guard.verify();
             (s, h.to_string(), rep.ok)
         };
+        let active_tasks: Vec<ActiveTaskInfo> = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
         AgentStatusSnapshot {
             workspace_root: self.workspace_root.display().to_string(),
             active_task_id: active_id,
@@ -1264,6 +1306,7 @@ impl AgentRuntime {
             custom_commands,
             memory_summary,
             code_index_summary,
+            active_tasks,
         }
     }
 
@@ -1949,6 +1992,14 @@ impl AgentRuntime {
             return false;
         };
         flag.store(true, Ordering::SeqCst);
+        if let Some(info) = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(task_id)
+        {
+            info.status = "pausing".to_string();
+        }
         true
     }
 
@@ -2213,9 +2264,33 @@ impl AgentRuntime {
         let proxy_offline = req.proxy_offline_only;
         let mode = req.mode;
 
+        self.active_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                task_id.clone(),
+                ActiveTaskInfo {
+                    task_id: task_id.clone(),
+                    session_id: session_id.clone(),
+                    title: session.title.clone(),
+                    mode: mode.as_str().to_string(),
+                    role: prepared.role_profile.name.clone(),
+                    status: "running".to_string(),
+                    current_step: 0,
+                    max_steps,
+                    active_tool: String::new(),
+                    started_ms: now,
+                },
+            );
+        let active_task_guard = ActiveTaskGuard {
+            active_tasks: Arc::clone(&self.active_tasks),
+            task_id: task_id.clone(),
+        };
+
         tokio::spawn(async move {
             let _write_guard = guard;
             let _run_guard = run_guard;
+            let _active_task_guard = active_task_guard;
             let mut prov = TaskProvenance {
                 task_id: task_id.clone(),
                 workspace_root: rt.workspace_root.display().to_string(),
@@ -10602,6 +10677,30 @@ impl AgentRuntime {
     }
 
     fn emit_event(&self, task_id: &str, kind: &str, delta: &str, detail: &Value) {
+        if !task_id.is_empty() {
+            let mut map = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(info) = map.get_mut(task_id) {
+                match kind {
+                    "step_progress" => {
+                        if let Some(step) = detail.get("step").and_then(Value::as_u64) {
+                            info.current_step = step as u32;
+                        }
+                        if let Some(ms) = detail.get("max_steps").and_then(Value::as_u64) {
+                            info.max_steps = ms as u32;
+                        }
+                    }
+                    "tool_call" => {
+                        if let Some(tn) = detail.get("tool_name").and_then(Value::as_str) {
+                            info.active_tool = tn.to_string();
+                        }
+                    }
+                    "task_completed" | "task_failed" | "task_cancelled" | "task_paused" => {
+                        map.remove(task_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let _ = self.events_tx.send(AgentEvent {
             task_id: task_id.to_string(),
             kind: kind.to_string(),
@@ -18957,6 +19056,98 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rendered_single.contains("PROMPT_AREA:runtime"));
+
+        srv.abort();
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn parallel_sessions_track_active_tasks_and_serialize_snapshots() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = temp_test_dir("parallel-tasks");
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "hello\n").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = AgentRuntimeConfig {
+            default_provider: "custom".into(),
+            default_model: "mock".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            egress_mode: DataEgressMode::LocalOnly,
+            ..Default::default()
+        };
+        let rt = AgentRuntime::open(ws.clone(), root.join("state"), root.join("ckpt.json"), cfg)
+            .unwrap();
+
+        let mk_req = |prompt: &str| SessionTurnRequest {
+            workspace_root: ws.clone(),
+            session_id: None,
+            prompt: prompt.into(),
+            mode: ExecutionMode::Plan,
+            role: "explorer".into(),
+            active_file: None,
+            provider_override: Some("custom".into()),
+            model_override: Some("mock".into()),
+            base_url_override: Some(format!("http://{addr}/v1")),
+            api_key_override: None,
+            egress_mode_override: Some(DataEgressMode::LocalOnly),
+            extra_instruction_files: vec![],
+            dirty_files: vec![],
+            max_steps: Some(2),
+            enable_package_proxy: false,
+            proxy_offline_only: true,
+            implementer_model: None,
+            image_paths: vec![],
+            inline_images: vec![],
+            reasoning_effort_override: None,
+        };
+
+        let (s1, _t1) = rt.start_session_turn(mk_req("任务一")).await.unwrap();
+        let (s2, _t2) = rt.start_session_turn(mk_req("任务二")).await.unwrap();
+        assert_ne!(s1, s2);
+
+        let snap = rt.status_snapshot().await;
+        assert_eq!(
+            snap.active_tasks.len(),
+            2,
+            "expected 2 parallel tasks: {:?}",
+            snap.active_tasks
+        );
+
+        // 并行快照读写不应出现 index.lock 冲突
+        let (r1, r2) = tokio::join!(
+            rt.capture_snapshot_async("p1".into()),
+            rt.capture_snapshot_async("p2".into()),
+        );
+        assert!(r1.is_ok() && r2.is_ok());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rt.status_snapshot().await.active_tasks.is_empty() {
+            assert!(Instant::now() < deadline, "parallel tasks did not finish");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
 
         srv.abort();
         rt.shutdown().await;

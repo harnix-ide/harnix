@@ -111,7 +111,8 @@ Codex CLI 单题明细（`real_model`）：
 | 第 2 轮修复后：`workspace`（`deepseek-reasoner`，`real_model`） | **通过** (`done`) | 14333 | 6 | 10 (0) | 54286 / 2577 | 并发只读 + 1 次 `fs_multi_edit`（1 快照）+ `cache_read=42240 (77.8%)`；较修复前 `115257 ms / 23 步 / 36 工具 / 486126 入 Token` 大幅下降（单次样本，含模型推理随机性）。 |
 | `v0.2.2` P2 收口冒烟：`utf16`（`deepseek-reasoner`，`real_model`） | **通过** (`done`) | 20525 | 5 | 8 (1) | 41730 / 1621 | 切换为原生 `reqwest` + `rustls` 连接池（无 `curl` 子进程）后实跑通过，缓存命中 `32384 (77.6%)`，0 人工干预；全仓 32 套 **239/239 通过**，Python **6/6 通过**。Linux VM `bwrap` 复测因编译超时中止未完成，Windows 真机与本地模型继续暂缓。 |
 | 第 5 轮日常缺口收口（受控联网、Git 草案、双子代理、内联 AI 改写） | - | - | - | - | - | 4 阶段全部落地（`ca90995`、`82821af`、`c3b86db` 与 `105879c`）；全仓 32 套 **267/267 通过**、Python **6/6 通过**、`fmt`/`clippy -D warnings` 零警告。Anthropic/OpenAI/Gemini 真实视觉端、桌面真实剪贴板粘贴联调、Linux VM 复测与 Windows 真机沙箱回归仍待补测，本地 Ollama 暂缓。 |
-| 持久化代码/符号索引 + MCP 完整协议补全 | - | - | - | - | - | 两阶段落地（`2600ffe` 与 MCP 完整协议提交）：离线 Tree-sitter 增量索引 + `code_index_query`，以及 `stdio` 双向/`Streamable HTTP/SSE`/Resources/Prompts/Roots/Sampling/分页/通知；全仓 32 套 **273/273 通过**、Python **6/6 通过**、`fmt`/`clippy -D warnings` 零警告。万级文件真实大仓库耗时与真实公网 HTTP MCP 端点尚待实测。 |
+| 持久化代码/符号索引 + MCP 完整协议补全 | - | - | - | - | - | 两阶段落地（`2600ffe` 与 `e5b3adf`）：离线 Tree-sitter 增量索引 + `code_index_query`，以及 `stdio` 双向/`Streamable HTTP/SSE`/Resources/Prompts/Roots/Sampling/分页/通知；全仓 32 套 **273/273 通过**、Python **6/6 通过**、`fmt`/`clippy -D warnings` 零警告。万级文件真实大仓库耗时与真实公网 HTTP MCP 端点尚待实测。 |
+| 第 6 轮交互闭环与多任务并行（`@mcp:`/`/mcp:`、一键回退、并行任务面板） | - | - | - | - | - | 3 阶段落地（`419e385`、`1590e6a` 与工作区并行任务面板提交）；全仓 32 套 **278/278 通过**、Python **6/6 通过**、`fmt`/`clippy -D warnings` 零警告。并发多任务同时写入同一文件仍依赖现有快照与脏缓冲保护，建议搭配不同分支或 Worktree 子代理使用。 |
 
 同时修复了并发运行 `m3_remote` 测试时 `tests/support/ssh.rs` 中 `unique_test_dir` 临时目录名偶发碰撞的问题（加入 `AtomicUsize` 递增序号）。第 2 轮全部差距项与验证数据见 [Agent 能力差距清单第 5 节](agent-capability-roadmap.md#5-第-2-轮能力差距与性能实测及修复2026-12-23)。
 

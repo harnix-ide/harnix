@@ -316,3 +316,20 @@
   - 大型真实外部仓库（万级文件）索引冷启动/热启动基准耗时尚未实测。
   - 真实公网 HTTPS Streamable HTTP MCP 端点尚未在线联调（目前由本机 loopback HTTP+SSE 服务与 daemon RPC E2E 验证）。
   - Anthropic / OpenAI / Gemini 真实视觉端点、桌面真实剪贴板粘贴联调、Linux VM `bwrap` 复测与 Windows 真机沙箱回归待补测；本地 Ollama 暂缓。
+
+## 10. 第 6 轮交互闭环与多任务并行补齐（2026-12-24）
+
+在 `e5b3adf` 之后按 3 个阶段完成本地实现、全量验证与 `-s` 签名提交（暂未推送远端或打新 tag）：
+
+| 阶段 | 提交 | 主要改动 |
+| --- | --- | --- |
+| 1 | `419e385` | 输入框 `@mcp:<server>:<uri>` 资源引用与 `/mcp:<server>:<prompt>` 模板快捷调用（服务端自动展开、去重限 4 条/单条 64 KiB、标注外部数据非指令、遵守信任与能力门禁，桌面端自动拉取扩展列表并补全） |
+| 2 | `1590e6a` | 对话级一键回退闭环：`AgentSessionBranchResp` 追加 `pre_rewind_snapshot_id`（tag `6`）与 `rewound_prompt`（tag `7`），对话流新增“撤回本轮改动”按钮、脏文件弹窗与“先保存全部文件”，回退后自动重载干净标签页并回填原提问草稿 |
+| 3 | 当前提交 | 工作区级多任务并行面板：`AgentRuntime` 追踪 `active_tasks`（RAII 自动清理）并加 `snapshot_io_lock` 防并发快照 `index.lock` 冲突；`AgentStatusResp.active_tasks`（tag `16`）与事件流实时驱动桌面端 `agent-parallel-tasks-bar`（卡片切换、“+ 并行任务”、单任务独立停止） |
+
+- **全仓验证结果（2026-12-24，macOS x86_64，Rust `1.100.1`）**：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均零警告通过。
+  - `cargo test --workspace --all-features -- --nocapture`：**32 套、278 通过、0 失败、0 忽略**（新增测试均通过：`mcp_slash_prompt_and_at_resource_mentions_expand_in_turn`、`composer_suggests_and_inserts_mcp_resources_and_prompts`、`turn_quick_rewind_reloads_clean_tab_prefills_prompt_and_guards_dirty_tabs`、`parallel_sessions_track_active_tasks_and_serialize_snapshots`、`workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task`）。
+  - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
+- **诚实说明（仍待补测或暂缓）**：
+  - 万级文件真实大仓库索引耗时、真实公网 HTTP MCP 端点、Anthropic/OpenAI/Gemini 真实视觉端、桌面真机剪贴板粘贴联调、Linux VM `bwrap` 复测与 Windows 真机沙箱回归待补测；本地 Ollama 暂缓。

@@ -910,6 +910,22 @@ impl AgentManager {
                 .collect(),
             memory_summary: snap.memory_summary,
             code_index_summary: snap.code_index_summary,
+            active_tasks: snap
+                .active_tasks
+                .into_iter()
+                .map(|t| harnix_protocol::AgentActiveTaskProto {
+                    task_id: t.task_id,
+                    session_id: t.session_id,
+                    title: t.title,
+                    mode: t.mode,
+                    role: t.role,
+                    status: t.status,
+                    current_step: t.current_step,
+                    max_steps: t.max_steps,
+                    active_tool: t.active_tool,
+                    started_ms: t.started_ms,
+                })
+                .collect(),
         })
     }
 

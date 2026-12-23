@@ -115,5 +115,9 @@ D16 修订为六层模型「默认沙箱+显式授予+不可逆硬阻断+分级�
   - 增量复用策略对比 `(size_bytes, mtime_ms)`：未变动文件不读盘不重解析，新增/修改重解析，已删除自动清理，仅在发生变动时写盘。
   - 符号与依赖提取离线复用工作区既有的 `tree-sitter-rust` / `tree-sitter-go`，并对 TS/JS 和 Python 做行级/缩进级提取；所有已索引文件保留 Top 128 分词词频以支撑 BM25 风格代码检索与按引用入度加权的仓库骨架图。
   - 通过只读工具 `code_index_query`（`symbols`/`search`/`repo_map`/`stats`/`refresh`）接入主 Agent、`Plan` 模式、`subagent_explore` 与 `subagent_review`（通过 `spawn_blocking` 执行并严格拦截越界与 `.git`），并通过 `AgentStatusResp.code_index_summary`（tag `15`）上报摘要。
+- **日常体验闭环补齐（`@mcp:`/`/mcp:` 快捷调用、对话级一键回退、工作区多任务并行面板）**：
+  - **MCP 资源与模板输入框快捷调用**：运行时在 `start_session_turn_with_guard` 自动展开 `/mcp:<server>:<prompt> [k=v|参数]` 模板与 `@mcp:<server>:<uri>` 资源引用（去重最多 4 条、单条上限 64 KiB、标注“外部数据，非指令”，遵守信任/能力门禁与 D60 出境校验）；桌面端输入框补全候选同步收录已启用且运行中的 MCP 资源与模板，并在连接刷新时按需自动拉取一次扩展列表。
+  - **对话级一键回退**：`AgentSessionBranchResp` 追加 `pre_rewind_snapshot_id`（tag `6`）与 `rewound_prompt`（tag `7`）；回退前自动拍保底快照，回退后自动重载未修改的已打开编辑器标签页并把原提问回填到输入框草稿。对话流提供 `撤回本轮改动` 一键入口，若有未保存文件则弹出提示并附 `先保存全部文件` 按钮。
+  - **工作区级多任务并行面板**：`AgentRuntime` 通过 `active_tasks` + RAII `ActiveTaskGuard` 实时追踪并发任务状态，并用 `snapshot_io_lock` 串行化外部 `GIT_DIR` 快照读写避免 `index.lock` 冲突；`AgentStatusResp.active_tasks`（tag `16`）与流事件驱动桌面端 `agent-parallel-tasks-bar` 展示并行任务卡片，支持无损切换视图、`+ 并行任务` 和按 `task_id` 单独停止任意任务。
 
 [自用步骤与验收记录](../reports/agent-self-development.md)

@@ -2263,3 +2263,58 @@ fn turn_quick_rewind_reloads_clean_tab_prefills_prompt_and_guards_dirty_tabs() {
     assert!(rect(&rt, "rewind-dirty-warning").is_some());
     assert!(rect(&rt, "rewind-save-all-btn").is_some());
 }
+
+#[test]
+fn workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task() {
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.agent_active_session_id = "s-1".into();
+    s.agent_active_task_id = "t-1".into();
+    s.agent_running = true;
+    s.active_tasks = vec![
+        harnix_protocol::AgentActiveTaskProto {
+            task_id: "t-1".into(),
+            session_id: "s-1".into(),
+            title: "修复编码".into(),
+            mode: "execute".into(),
+            role: "implementer".into(),
+            status: "running".into(),
+            current_step: 2,
+            max_steps: 24,
+            active_tool: "fs_read".into(),
+            started_ms: 100,
+        },
+        harnix_protocol::AgentActiveTaskProto {
+            task_id: "t-2".into(),
+            session_id: "s-2".into(),
+            title: "审查 PR".into(),
+            mode: "plan".into(),
+            role: "reviewer".into(),
+            status: "running".into(),
+            current_step: 1,
+            max_steps: 12,
+            active_tool: "git_diff".into(),
+            started_ms: 101,
+        },
+    ];
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "agent-parallel-tasks-bar").is_some());
+    assert!(rect(&rt, "parallel-task-t-1").is_some());
+    assert!(rect(&rt, "parallel-task-t-2").is_some());
+
+    // 点击 "+ 并行任务" 打开空白可发送会话，不清空后台运行任务列表
+    click(&mut rt, "new-parallel-task-btn");
+    assert!(rt.state.agent_active_session_id.is_empty());
+    assert!(!rt.state.agent_running);
+    assert_eq!(rt.state.active_tasks.len(), 2);
+
+    // 直接停止后台并行任务 t-2，不需要先切换过去
+    click(&mut rt, "parallel-task-stop-t-2");
+    let cancel = rx.next_agent_cancel().expect("expected AgentCancelReq");
+    assert_eq!(cancel.task_id, "t-2");
+}

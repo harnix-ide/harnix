@@ -519,6 +519,7 @@ pub struct DesktopState {
     pub agent_active_context_tokens: u64,
     pub agent_context_window_tokens: u64,
     pub agent_status: Option<AgentStatusResp>,
+    pub active_tasks: Vec<harnix_protocol::AgentActiveTaskProto>,
     pub agent_audit_report: Option<AgentAuditVerifyResp>,
     pub agent_provenance: Vec<AgentProvenanceSummary>,
     pub agent_last_warnings: Vec<String>,
@@ -753,6 +754,7 @@ impl DesktopState {
             agent_active_context_tokens: 0,
             agent_context_window_tokens: 0,
             agent_status: None,
+            active_tasks: Vec::new(),
             agent_audit_report: None,
             agent_provenance: Vec::new(),
             agent_last_warnings: Vec::new(),
@@ -2355,6 +2357,32 @@ impl DesktopState {
         }
     }
 
+    pub fn trigger_cancel_specific_task(&mut self, task_id: String) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        if task_id.is_empty() {
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_cancel(AgentCancelReq {
+                workspace_root: self.workspace_root_str(),
+                task_id: task_id.clone(),
+                pause_after_step: false,
+            });
+        }
+        if self.agent_active_task_id == task_id {
+            self.turn.stop_requested = true;
+        }
+        self.status_notice = "已请求停止该并行任务…".to_string();
+    }
+
+    pub fn start_parallel_task(&mut self) {
+        self.start_new_session();
+        self.status_notice = "已新建空白会话，可立即并行启动新任务".to_string();
+    }
+
     fn trigger_agent_cancel(&mut self) {
         if !self.whole_workspace() {
             self.readonly_notice();
@@ -2665,7 +2693,18 @@ impl DesktopState {
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
         self.agent_pending_tool_cards.clear();
-        if val["status"].as_str() == Some("interrupted") && !self.agent_running {
+        if let Some(active) = self
+            .active_tasks
+            .iter()
+            .find(|t| t.session_id == self.agent_active_session_id)
+            .cloned()
+        {
+            self.agent_running = true;
+            self.agent_active_task_id = active.task_id;
+            self.agent_current_step = active.current_step;
+            self.agent_current_max_steps = active.max_steps;
+            self.agent_active_tool_label = active.active_tool;
+        } else if val["status"].as_str() == Some("interrupted") && !self.agent_running {
             let reason = val["error"].as_str().unwrap_or_default();
             self.turn.finish("interrupted", reason);
         }
@@ -3652,6 +3691,77 @@ impl DesktopState {
                 }
             }
             ClientEvent::AgentStream(ev) => {
+                if !ev.task_id.is_empty() {
+                    match ev.kind.as_str() {
+                        "task_started" => {
+                            if !self.active_tasks.iter().any(|t| t.task_id == ev.task_id) {
+                                let detail: serde_json::Value =
+                                    serde_json::from_str(&ev.detail_json).unwrap_or_default();
+                                let sid = detail["session_id"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let title = self
+                                    .agent_sessions
+                                    .iter()
+                                    .find(|s| s.session_id == sid)
+                                    .map(|s| s.title.clone())
+                                    .unwrap_or_else(|| "并行任务".to_string());
+                                self.active_tasks
+                                    .push(harnix_protocol::AgentActiveTaskProto {
+                                        task_id: ev.task_id.clone(),
+                                        session_id: sid,
+                                        title,
+                                        mode: detail["mode"]
+                                            .as_str()
+                                            .unwrap_or("advisor")
+                                            .to_string(),
+                                        role: detail["role"]
+                                            .as_str()
+                                            .unwrap_or("implementer")
+                                            .to_string(),
+                                        status: "running".to_string(),
+                                        current_step: 0,
+                                        max_steps: 0,
+                                        active_tool: String::new(),
+                                        started_ms: ev.timestamp_ms,
+                                    });
+                            }
+                        }
+                        "step_progress" => {
+                            if let Some(t) = self
+                                .active_tasks
+                                .iter_mut()
+                                .find(|t| t.task_id == ev.task_id)
+                                && let Ok(detail) =
+                                    serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            {
+                                if let Some(step) = detail["step"].as_u64() {
+                                    t.current_step = step as u32;
+                                }
+                                if let Some(ms) = detail["max_steps"].as_u64() {
+                                    t.max_steps = ms as u32;
+                                }
+                            }
+                        }
+                        "tool_call" => {
+                            if let Some(t) = self
+                                .active_tasks
+                                .iter_mut()
+                                .find(|t| t.task_id == ev.task_id)
+                                && let Ok(detail) =
+                                    serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                                && let Some(tn) = detail["tool_name"].as_str()
+                            {
+                                t.active_tool = tn.to_string();
+                            }
+                        }
+                        "task_completed" | "task_failed" | "task_cancelled" | "task_paused" => {
+                            self.active_tasks.retain(|t| t.task_id != ev.task_id);
+                        }
+                        _ => {}
+                    }
+                }
                 if !self.writer() {
                     if ev.kind == "task_started"
                         && let Ok(detail) =
@@ -3685,7 +3795,10 @@ impl DesktopState {
                     return;
                 }
                 if !ev.task_id.is_empty() && ev.task_id != self.agent_active_task_id {
-                    if ev.kind == "task_completed" {
+                    if matches!(
+                        ev.kind.as_str(),
+                        "task_completed" | "task_failed" | "task_cancelled" | "task_paused"
+                    ) {
                         self.trigger_agent_refresh();
                     }
                     return;
@@ -4349,6 +4462,21 @@ impl DesktopState {
                 self.trigger_agent_refresh();
             }
             ClientEvent::AgentStatus(resp) => {
+                self.active_tasks = resp.active_tasks.clone();
+                if self.agent_active_task_id.is_empty()
+                    && !self.agent_active_session_id.is_empty()
+                    && let Some(active) = self
+                        .active_tasks
+                        .iter()
+                        .find(|t| t.session_id == self.agent_active_session_id)
+                        .cloned()
+                {
+                    self.agent_active_task_id = active.task_id;
+                    self.agent_running = true;
+                    self.agent_current_step = active.current_step;
+                    self.agent_current_max_steps = active.max_steps;
+                    self.agent_active_tool_label = active.active_tool;
+                }
                 if !self.agent_active_task_id.is_empty() {
                     self.session_patch_ids.extend(
                         resp.pending_patches
@@ -7751,16 +7879,108 @@ fn build_center_agent(
         composer_dock = composer_dock.child(conversation::picker(s, p));
     }
     composer_dock = composer_dock.child(conversation::composer(s, p));
-    col()
+    let mut stage = col()
         .key("agent-stage")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .clip_x()
         .fill(p.canvas)
-        .child(header)
-        .child(timeline)
-        .child(composer_dock)
+        .child(header);
+    if !s.active_tasks.is_empty() {
+        let mut bar = row()
+            .key("agent-parallel-tasks-bar")
+            .w_full()
+            .px(p.layout.gutter())
+            .py(6.0)
+            .gap(6.0)
+            .center_y()
+            .scroll_x()
+            .fill(p.panel)
+            .border(1.0, p.border_subtle)
+            .child(hint(
+                format!("并行任务 ({})", s.active_tasks.len()),
+                p.fg_secondary,
+            ));
+        for task in &s.active_tasks {
+            let is_current = !s.agent_active_session_id.is_empty()
+                && task.session_id == s.agent_active_session_id;
+            let switch_sid = task.session_id.clone();
+            let stop_tid = task.task_id.clone();
+            let mode_zh = match task.mode.as_str() {
+                "plan" => "规划",
+                "execute" => "执行",
+                _ => "顾问",
+            };
+            let mut detail_parts = vec![mode_zh.to_string()];
+            if task.max_steps > 0 {
+                detail_parts.push(format!("{}/{}", task.current_step, task.max_steps));
+            }
+            if !task.active_tool.is_empty() {
+                detail_parts.push(task.active_tool.clone());
+            }
+            let title_text = if task.title.trim().is_empty() {
+                "未命名任务".to_string()
+            } else {
+                task.title.clone()
+            };
+            bar = bar.child(
+                row()
+                    .key(format!("parallel-task-{}", task.task_id))
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if is_current { p.accent_soft } else { p.canvas })
+                    .border(
+                        1.0,
+                        if is_current {
+                            p.accent
+                        } else {
+                            p.border_subtle
+                        },
+                    )
+                    .hover_border(p.accent)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.select_session(switch_sid.clone());
+                    })
+                    .child(dot(if task.status == "pausing" {
+                        p.advisor
+                    } else {
+                        p.accent
+                    }))
+                    .child(small(title_text, p.fg_primary).max_w(120.).truncate())
+                    .child(hint(detail_parts.join(" · "), p.fg_secondary).truncate())
+                    .child(
+                        el().key(format!("parallel-task-stop-{}", task.task_id))
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(p.danger.alpha(0.12))
+                            .on_press(move |s: &mut DesktopState| {
+                                s.trigger_cancel_specific_task(stop_tid.clone());
+                            })
+                            .child(hint("停", p.danger)),
+                    ),
+            );
+        }
+        bar = bar.child(
+            el().key("new-parallel-task-btn")
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(p.elevated)
+                .border(1.0, p.border_subtle)
+                .hover_border(p.accent)
+                .on_press(|s: &mut DesktopState| {
+                    s.start_parallel_task();
+                })
+                .child(hint(s.tr("+ 并行任务", "+ Parallel"), p.fg_primary)),
+        );
+        stage = stage.child(bar);
+    }
+    stage.child(timeline).child(composer_dock)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10783,6 +11003,7 @@ mod tests {
             custom_commands: Vec::new(),
             memory_summary: String::new(),
             code_index_summary: String::new(),
+            active_tasks: Vec::new(),
         });
         rt.state.execute_command("agent.review_drawer", None);
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
