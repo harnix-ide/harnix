@@ -2136,3 +2136,54 @@ fn mcp_settings_supports_http_transport_and_displays_resources_and_prompts() {
     assert_eq!(rt.state.mcp_draft_transport, "http");
     assert!(rect(&rt, "mcp-draft-url-input").is_some());
 }
+
+#[test]
+fn composer_suggests_and_inserts_mcp_resources_and_prompts() {
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.mcp_servers = vec![harnix_protocol::AgentMcpServerInfo {
+        name: "docs".into(),
+        scope: "project".into(),
+        transport: "http".into(),
+        url: "http://127.0.0.1:9999/mcp".into(),
+        trusted: true,
+        enabled: true,
+        status: "running".into(),
+        resources: vec![harnix_protocol::AgentMcpResourceInfo {
+            uri: "doc://guide".into(),
+            name: "开发指南".into(),
+            description: "Guide".into(),
+            mime_type: "text/markdown".into(),
+        }],
+        prompts: vec![harnix_protocol::AgentMcpPromptInfo {
+            name: "review".into(),
+            description: "代码审查模板".into(),
+            arguments: vec![harnix_protocol::AgentMcpPromptArgInfo {
+                name: "area".into(),
+                description: "模块".into(),
+                required: true,
+            }],
+        }],
+        ..Default::default()
+    }];
+    s.agent_prompt_input = TextEdit::new("请参考 @mcp:");
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "agent-at-suggestions").is_some());
+    assert!(rect(&rt, "at-opt-mcp:docs:doc://guide").is_some());
+    click(&mut rt, "at-opt-mcp:docs:doc://guide");
+    assert!(
+        rt.state
+            .agent_prompt_input
+            .text
+            .contains("@mcp:docs:doc://guide ")
+    );
+
+    rt.update(|st, _| {
+        st.agent_prompt_input = TextEdit::new("/mcp:");
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "agent-slash-suggestions").is_some());
+    assert!(rect(&rt, "slash-opt-/mcp:docs:review").is_some());
+    click(&mut rt, "slash-opt-/mcp:docs:review");
+    assert_eq!(rt.state.agent_prompt_input.text, "/mcp:docs:review ");
+}

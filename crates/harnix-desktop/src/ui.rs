@@ -1972,7 +1972,10 @@ impl DesktopState {
                 workspace_root: root.clone(),
                 task_id: String::new(),
             });
-            client.request_agent_session_list(root);
+            client.request_agent_session_list(root.clone());
+            if self.mcp_servers.is_empty() && self.snapshot.connected && !self.snapshot.sftp_only {
+                client.request_agent_mcp_list(root);
+            }
         }
     }
 
@@ -2781,6 +2784,30 @@ impl DesktopState {
                 self.dialog = Some(conversation::Dialog::Help);
             }
             other => {
+                if let Some(rest) = other.strip_prefix("/mcp:")
+                    && rest.contains(':')
+                {
+                    if self.agent_running
+                        || !self.snapshot.connected
+                        || self.snapshot.sftp_only
+                        || self.client.is_none()
+                    {
+                        self.agent_prompt_input = TextEdit::new(trimmed);
+                        self.status_notice = self
+                            .tr("当前无法发送，已保留草稿", "Unable to send. Draft saved.")
+                            .into();
+                    } else {
+                        let attached = std::mem::take(&mut self.agent_attached_images);
+                        let (image_paths, inline_images, labels) = split_attached_images(attached);
+                        self.submit_agent_prompt_with_images(
+                            trimmed.to_string(),
+                            image_paths,
+                            inline_images,
+                            labels,
+                        );
+                    }
+                    return true;
+                }
                 let target_name = other.trim_start_matches('/');
                 let custom = self.agent_status.as_ref().and_then(|st| {
                     st.custom_commands
@@ -7376,7 +7403,8 @@ fn build_center_agent(
         .as_ref()
         .map(|st| st.custom_commands.as_slice())
         .unwrap_or(&[]);
-    let slash_sugg = slash_command_suggestions(&s.agent_prompt_input.text, custom_cmds);
+    let slash_sugg =
+        slash_command_suggestions(&s.agent_prompt_input.text, custom_cmds, &s.mcp_servers);
     if !slash_sugg.is_empty() {
         let mut sugg_row = row()
             .scroll_x()
@@ -7415,7 +7443,11 @@ fn build_center_agent(
         }
         composer_dock = composer_dock.child(sugg_row);
     } else {
-        let at_sugg = at_mention_suggestions(&s.agent_prompt_input.text, s.workspace_tree.as_ref());
+        let at_sugg = at_mention_suggestions(
+            &s.agent_prompt_input.text,
+            s.workspace_tree.as_ref(),
+            &s.mcp_servers,
+        );
         if !at_sugg.is_empty() {
             let mut sugg_row = row()
                 .scroll_x()
@@ -10350,6 +10382,7 @@ fn render_custom_command_template(template: &str, args: &str) -> String {
 fn slash_command_suggestions(
     input: &str,
     custom: &[harnix_protocol::AgentCustomCommandProto],
+    mcp_servers: &[harnix_protocol::AgentMcpServerInfo],
 ) -> Vec<(String, String, bool)> {
     const COMMANDS: &[(&str, &str)] = &[
         ("/clear", "新建空白会话"),
@@ -10386,41 +10419,96 @@ fn slash_command_suggestions(
             ));
         }
     }
-    out.truncate(8);
+    for srv in mcp_servers {
+        if !srv.trusted || !srv.enabled || srv.status != "running" {
+            continue;
+        }
+        for pt in &srv.prompts {
+            let cmd = format!("/mcp:{}:{}", srv.name, pt.name);
+            let cmd_lc = cmd.to_ascii_lowercase();
+            if (q == "/mcp" || q == "/mcp:" || cmd_lc.starts_with(&q) || cmd_lc.contains(&q))
+                && !out.iter().any(|(existing, _, _)| existing == &cmd)
+            {
+                let desc = if pt.description.trim().is_empty() {
+                    "扩展模板".to_string()
+                } else {
+                    pt.description.clone()
+                };
+                out.push((cmd, desc, !pt.arguments.is_empty()));
+            }
+        }
+    }
+    out.truncate(10);
     out
 }
 
-fn at_mention_suggestions(input: &str, tree: Option<&WorkspaceTree>) -> Vec<(String, String)> {
-    let Some(tree) = tree else {
-        return Vec::new();
-    };
+fn at_mention_suggestions(
+    input: &str,
+    tree: Option<&WorkspaceTree>,
+    mcp_servers: &[harnix_protocol::AgentMcpServerInfo],
+) -> Vec<(String, String)> {
     let last_token = input.split_whitespace().last().unwrap_or("");
     let Some(prefix_raw) = last_token.strip_prefix('@') else {
         return Vec::new();
     };
-    // 跳过邮箱等已带非引用语境或空树
-    if prefix_raw.contains(':') {
+    let needle = prefix_raw.to_ascii_lowercase();
+    let is_mcp_query = needle.starts_with("mcp:") || needle == "mcp";
+    if prefix_raw.contains(':') && !needle.starts_with("mcp:") {
         return Vec::new();
     }
-    let needle = prefix_raw.to_ascii_lowercase();
-    let root = tree.root();
+
     let mut out = Vec::new();
-    for row in tree.visible_rows() {
-        if row.is_dir {
-            continue;
-        }
-        let rel = row
-            .path
-            .strip_prefix(root)
-            .unwrap_or(&row.path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if needle.is_empty() || rel.to_ascii_lowercase().contains(&needle) {
-            out.push((prefix_raw.to_string(), rel));
-            if out.len() >= 6 {
-                break;
+    let push_mcp = |out: &mut Vec<(String, String)>| {
+        for srv in mcp_servers {
+            if !srv.trusted || !srv.enabled || srv.status != "running" {
+                continue;
+            }
+            for res in &srv.resources {
+                let target = format!("mcp:{}:{}", srv.name, res.uri);
+                let target_lc = target.to_ascii_lowercase();
+                let name_lc = res.name.to_ascii_lowercase();
+                if needle.is_empty()
+                    || needle == "mcp"
+                    || needle == "mcp:"
+                    || target_lc.contains(&needle)
+                    || name_lc.contains(needle.strip_prefix("mcp:").unwrap_or(&needle))
+                {
+                    out.push((prefix_raw.to_string(), target));
+                    if out.len() >= 8 {
+                        return;
+                    }
+                }
             }
         }
+    };
+
+    if is_mcp_query {
+        push_mcp(&mut out);
+        return out;
+    }
+
+    if let Some(tree) = tree {
+        let root = tree.root();
+        for row in tree.visible_rows() {
+            if row.is_dir {
+                continue;
+            }
+            let rel = row
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&row.path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if needle.is_empty() || rel.to_ascii_lowercase().contains(&needle) {
+                out.push((prefix_raw.to_string(), rel));
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+    if out.len() < 8 {
+        push_mcp(&mut out);
     }
     out
 }
@@ -10724,7 +10812,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         // 验证 M4b-2b `/` 斜杠命令调度（含 `/compact`）与 `@` 工作区文件补全候选
-        let slash_hits = slash_command_suggestions("/mo", &[]);
+        let slash_hits = slash_command_suggestions("/mo", &[], &[]);
         assert_eq!(
             slash_hits,
             vec![(
@@ -10733,7 +10821,7 @@ mod tests {
                 false
             )]
         );
-        let compact_hits = slash_command_suggestions("/com", &[]);
+        let compact_hits = slash_command_suggestions("/com", &[], &[]);
         assert_eq!(
             compact_hits,
             vec![
@@ -10880,7 +10968,7 @@ mod tests {
         let _ = std::fs::write(tree_root.join("alpha.rs"), "fn main() {}\n");
         let _ = std::fs::write(tree_root.join("beta.md"), "# doc\n");
         if let Ok(tree) = WorkspaceTree::open(tree_root.clone()) {
-            let at_hits = at_mention_suggestions("请检查 @alp", Some(&tree));
+            let at_hits = at_mention_suggestions("请检查 @alp", Some(&tree), &[]);
             assert_eq!(at_hits, vec![("alp".to_string(), "alpha.rs".to_string())]);
         }
         let _ = std::fs::remove_dir_all(&tree_root);
