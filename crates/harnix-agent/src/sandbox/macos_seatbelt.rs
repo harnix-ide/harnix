@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::sandbox::policy::{
-    CommandOutput, CommandRunOptions, SandboxBackend, SandboxError, SandboxPolicy,
-    build_scrubbed_env, spawn_and_wait_cancellable,
+    BackgroundSandboxProcess, CommandOutput, CommandRunOptions, SandboxBackend, SandboxError,
+    SandboxPolicy, build_scrubbed_env, spawn_and_wait_cancellable,
 };
 
 const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -145,6 +145,26 @@ impl MacosSeatbeltBackend {
     }
 }
 
+fn build_seatbelt_command(
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+) -> Result<Command, SandboxError> {
+    let (sbpl, params) = MacosSeatbeltBackend::build_profile(policy)?;
+    let mut cmd = Command::new(MACOS_SANDBOX_EXEC);
+    cmd.arg("-p").arg(&sbpl);
+    for (key, value) in &params {
+        cmd.arg(format!("-D{key}={}", value.to_string_lossy()));
+    }
+    cmd.arg("--").arg(program).args(args);
+    cmd.current_dir(cwd).env_clear();
+    for (k, v) in build_scrubbed_env(policy) {
+        cmd.env(k, v);
+    }
+    Ok(cmd)
+}
+
 impl SandboxBackend for MacosSeatbeltBackend {
     fn name(&self) -> &'static str {
         "macos-seatbelt"
@@ -172,20 +192,21 @@ impl SandboxBackend for MacosSeatbeltBackend {
         args: &[&str],
         opts: &CommandRunOptions,
     ) -> Result<CommandOutput, SandboxError> {
-        let (sbpl, params) = Self::build_profile(policy)?;
-
-        let mut cmd = Command::new(MACOS_SANDBOX_EXEC);
-        cmd.arg("-p").arg(&sbpl);
-        for (key, value) in &params {
-            cmd.arg(format!("-D{key}={}", value.to_string_lossy()));
-        }
-        cmd.arg("--").arg(program).args(args);
-        cmd.current_dir(cwd).env_clear();
-        for (k, v) in build_scrubbed_env(policy) {
-            cmd.env(k, v);
-        }
-
+        let mut cmd = build_seatbelt_command(policy, cwd, program, args)?;
         spawn_and_wait_cancellable(&mut cmd, opts)
+    }
+
+    fn spawn_background(
+        &self,
+        policy: &SandboxPolicy,
+        cwd: &Path,
+        program: &str,
+        args: &[&str],
+        timeout: std::time::Duration,
+        keepalive_dirs: Vec<tempfile::TempDir>,
+    ) -> Result<BackgroundSandboxProcess, SandboxError> {
+        let mut cmd = build_seatbelt_command(policy, cwd, program, args)?;
+        BackgroundSandboxProcess::spawn(&mut cmd, timeout, keepalive_dirs)
     }
 }
 

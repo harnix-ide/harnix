@@ -452,6 +452,7 @@ impl AgentManager {
                 .then(|| req.implementer_model.clone()),
             enable_package_proxy: req.enable_package_proxy,
             proxy_offline_only: req.proxy_offline_only,
+            image_paths: Vec::new(),
         };
 
         events.record(
@@ -991,6 +992,7 @@ impl AgentManager {
             implementer_model: None,
             enable_package_proxy: req.enable_package_proxy,
             proxy_offline_only: req.proxy_offline_only,
+            image_paths: req.image_paths.clone(),
         };
 
         match rt.start_session_turn_with_guard(turn_req, permit).await {
@@ -1700,6 +1702,7 @@ pub async fn run_headless_agent_task(
             implementer_model: None,
             enable_package_proxy: false,
             proxy_offline_only: true,
+            image_paths: Vec::new(),
         })
         .await?;
 

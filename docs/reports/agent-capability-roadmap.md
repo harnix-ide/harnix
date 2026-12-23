@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-23。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验），以及**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）。
+更新时间：2026-12-23。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`），以及 **`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。
 
@@ -222,9 +222,17 @@
 
 轨迹显示模型实际采用了并发只读批量查询（第 1 步并发 3 个 `fs_read`，第 2、3 步并发 `fs_read` + `fs_find`）、第 4 步 **1 次 `fs_multi_edit`** 原子修改 3 个 crate（仅拍 1 次快照 `snap-0001`）、第 5 步沙箱 `cargo test --workspace --offline` 一次通过。说明：上述为单次真实模型样本对比，不同运行会有推理随机性，且与 Codex CLI 底层模型不同，不据此声称已全面超越其他 Agent。
 
-### 5.4 仍待推进的 P2 差距
+### 5.4 第 2 轮 P2 收口（2026-12-23，`v0.2.2`）
 
-- **HTTPS 原生连接池**：目前云端 HTTPS 请求仍按次拉起 `curl` 子进程，存在额外进程启动与 TLS 握手开销；后续可评估引入轻量化 TLS/HTTP2 客户端复用连接。
-- **多模态图片输入端到端接线**：`ContentBlock::ImageRef` 尚未接通桌面端图片粘贴/上传与协议编解码。
-- **后台长驻命令管理**：`proc_exec` 仍为单次阻塞调用（已支持超时与取消），暂无启动后台开发服务、轮询日志和手动停止工具。
-- **Windows 真机沙箱回归**：仅完成 `x86_64-pc-windows-msvc` 交叉编译与 `clippy` 零代码警告检查，待 Windows 真机补测。
+| 编号 | 事项 | 完成内容与边界 |
+| --- | --- | --- |
+| P2-1 | 原生 Rust HTTP/HTTPS 连接池 | `provider.rs` 用 `reqwest 0.12`（`rustls-tls-webpki-roots` + `http2` + `stream`）全局复用长连接池（`connect_timeout=20s`、`timeout=300s`、`pool_idle_timeout=90s`、`pool_max_idle_per_host=8`），移除按次启动的 `curl` 子进程和临时请求体文件。`native_http_pool_reuses_keepalive_connection_for_bytes_and_sse` 验证整包和 SSE 流式请求复用 1 条 TCP 连接，429 `Retry-After` 与 413 `ContextTooLong` 映射保持一致 |
+| P2-2 | 多模态图片输入端到端 | `provider.rs` 补齐 OpenAI（`image_url` data URL）与 Anthropic（`base64` image source）编码及 `supports_vision=false` 降级提示；`runtime.rs` 支持 `image_paths` 与 `@image.png` 引用（单张 ≤4 MiB、最多 4 张、总计 ≤10 MiB、工作区边界与 PNG/JPEG/GIF/WebP 魔数校验），`sessions/*.json` 与 `provenance/*.json` 落盘时剥离 base64（改为 `[附件图片: <mime>]`），`audit.jsonl` 不写图片原文；桌面端 `conversation.rs`/`ui.rs` 增加“添加图片”按钮、预览条与逐项移除 |
+| P2-3 | 后台沙箱长运行进程 | 新增 `proc_start` / `proc_poll` / `proc_stop`，复用 `prepare_sandbox_command_policy` 的 OS 沙箱、六层权限与离线构建缓存隔离（最多同时 4 个活跃进程，单进程输出上限 2 MiB，保留最多 16 条已退出记录，`shutdown()` 自动终止全部后台进程）；macOS Seatbelt 与 Linux `bwrap` 均已补齐 `spawn_background` 实现，桌面端 `turn.rs` 同步展示工具卡片标题 |
+
+- **验证结果（2026-12-23，macOS x86_64，Rust `1.100.1`）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 零警告通过；`cargo test --workspace --all-features -- --nocapture` **32 套、239 通过、0 失败、0 忽略**（新增 5 项 P2 测试全部通过）；Python 评测单测 **6/6 通过**。
+- **真实 HTTPS 冒烟（`utf16`，`deepseek/deepseek-reasoner`，`real_model`，原生 `reqwest` + `rustls` 连接池，无 `curl`）**：**1/1 通过**（`done`），耗时 **`20,525 ms`**，5 步，8 工具（1 失败，预期的复现测试），Token **`41,730 / 1,621`**，缓存命中 **`32,384`（`77.6%`）**，人工干预 `0`。
+- **仍待补测或暂缓项**：
+  - **Linux 虚拟机 `bwrap::spawn_background` 复测**：已同步修改 `linux_bwrap.rs` 并成功拉取 `reqwest` 依赖，但 Lima VM 内 `CARGO_BUILD_JOBS=1` 编译 `harnix-agent` 时超 6 分钟无输出已中止，本轮未完成 VM 复测（先前 `bwrap 0.11.1` 37/37 回归仍为上一轮记录）。
+  - **Windows 真机沙箱回归**：仅完成 `x86_64-pc-windows-msvc` 交叉编译与 `clippy` 零代码警告检查，待 Windows 真机补测。
+  - **本地模型支持 / Ollama 专项调优**：按用户要求继续向后放，当前不做。

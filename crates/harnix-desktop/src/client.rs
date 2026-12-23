@@ -402,6 +402,19 @@ impl ActiveConn {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct TestClientCommands(tokio_mpsc::UnboundedReceiver<ClientCommand>);
+
+#[cfg(test)]
+impl TestClientCommands {
+    pub(crate) fn next_session_turn(&mut self) -> Option<AgentSessionTurnReq> {
+        match self.0.try_recv().ok()? {
+            ClientCommand::AgentSessionTurn(_, req) => Some(req),
+            _ => None,
+        }
+    }
+}
+
 /// 后台网络线程句柄，用于 GUI 非阻塞发送控制请求和接收状态快照与 M2/M3 后端事件。
 pub struct DaemonClientHandle {
     cmd_tx: tokio_mpsc::UnboundedSender<ClientCommand>,
@@ -410,6 +423,21 @@ pub struct DaemonClientHandle {
 }
 
 impl DaemonClientHandle {
+    #[cfg(test)]
+    pub(crate) fn test_connected_client_pair() -> (Self, TestClientCommands) {
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (_snap_tx, snap_rx) = mpsc::channel();
+        let (_ev_tx, ev_rx) = mpsc::channel();
+        (
+            Self {
+                cmd_tx,
+                snap_rx,
+                ev_rx,
+            },
+            TestClientCommands(cmd_rx),
+        )
+    }
+
     /// 启动后台 Tokio 线程并连接（必要时自动拉起）本机 `harnixd`。
     pub fn start(runtime_dir: PathBuf, server_bin: Option<PathBuf>) -> Self {
         Self::start_with_mode(runtime_dir, server_bin, None)

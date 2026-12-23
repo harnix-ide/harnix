@@ -342,6 +342,7 @@ async fn m4b2b_tools_and_at_mention_e2e() {
             max_steps: 10,
             enable_package_proxy: false,
             proxy_offline_only: false,
+            image_paths: Vec::new(),
         }),
     )
     .await
@@ -475,6 +476,7 @@ async fn agent_repairs_harnix_core_with_live_diagnostics() {
             enable_package_proxy: true,
             proxy_offline_only: true,
             max_steps: 12,
+            image_paths: Vec::new(),
             ..Default::default()
         }),
     )
@@ -642,6 +644,7 @@ async fn cancel_during_command_skips_queued_edit() {
             implementer_model: None,
             enable_package_proxy: false,
             proxy_offline_only: true,
+            image_paths: Vec::new(),
         })
         .await
         .unwrap();

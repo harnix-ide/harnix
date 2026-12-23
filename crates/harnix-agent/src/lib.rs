@@ -25,8 +25,8 @@ pub use provider::{
     AnthropicNativeAdapter, ChatMessage, ChatRequest, ChatResponse, ChatRole, ContentBlock,
     DataEgressMode, DegradationNotice, OpenAiCompatAdapter, ProviderCapabilities, ProviderConfig,
     ProviderError, ProviderKind, ProviderPreset, ResilientProvider, ResolvedCredential,
-    StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status, find_preset,
-    preset_providers, resolve_api_key, save_provider_credential,
+    StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status, detect_image_mime,
+    encode_base64, find_preset, preset_providers, resolve_api_key, save_provider_credential,
 };
 pub use roles::{
     ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,
@@ -38,10 +38,12 @@ pub use runtime::{
     PatchBatchItem, PendingGrantRequest, PendingPatch, PlanStep, RoleRoutingEntry,
     SessionBranchAction, SessionSearchHit, SessionTurnRequest, TaskProvenance, ToolExecutionRecord,
     TurnCheckpoint, apply_selected_hunks, build_role_routing_snapshot, estimate_message_tokens,
-    estimate_messages_tokens, expand_at_mentions, three_way_merge_text,
+    estimate_messages_tokens, expand_at_mentions, expand_at_mentions_with_images,
+    three_way_merge_text,
 };
 pub use sandbox::{
-    ALLOWED_PACKAGE_DOMAINS, CommandOutput, CommandOutputCallback, CommandRunOptions,
-    DegradePolicy, PackageCacheProxy, SandboxBackend, SandboxError, SandboxPolicy, ShadowSnapshot,
-    ShadowSnapshotManager, default_sandbox_backend, is_domain_allowed,
+    ALLOWED_PACKAGE_DOMAINS, BackgroundPollSnapshot, BackgroundSandboxProcess, CommandOutput,
+    CommandOutputCallback, CommandRunOptions, DegradePolicy, PackageCacheProxy, SandboxBackend,
+    SandboxError, SandboxPolicy, ShadowSnapshot, ShadowSnapshotManager, default_sandbox_backend,
+    is_domain_allowed, spawn_background_with_degrade_gate,
 };

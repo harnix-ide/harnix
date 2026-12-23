@@ -212,9 +212,9 @@ impl AgentToolCard {
             };
         };
         let args = &record["arguments"];
-        let label = if tool == "proc_exec" {
+        let label = if tool == "proc_exec" || tool == "proc_start" {
             let program = args["program"].as_str().unwrap_or_default();
-            std::iter::once(program)
+            let joined = std::iter::once(program)
                 .chain(
                     args["args"]
                         .as_array()
@@ -230,7 +230,15 @@ impl AgentToolCard {
                     }
                 })
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" ");
+            if tool == "proc_start" {
+                format!("proc_start {joined}").trim_end().to_owned()
+            } else {
+                joined
+            }
+        } else if tool == "proc_poll" || tool == "proc_stop" {
+            let bg_id = args["bg_id"].as_str().unwrap_or_default();
+            format!("{tool} {bg_id}").trim_end().to_owned()
         } else if tool == "fs_multi_edit" {
             let count = args["files"].as_array().map_or(0, Vec::len);
             format!("fs_multi_edit ({count} files)")

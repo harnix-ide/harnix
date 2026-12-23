@@ -4,17 +4,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use url::Url;
 
@@ -903,6 +900,71 @@ impl ResilientProvider {
     }
 }
 
+/// 零额外依赖 Base64 编码（供多模态图片内联传输使用）。
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// 基于文件魔数识别常见图片 MIME 类型（拒绝伪造扩展名）。
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn format_image_data_url(mime: &str, url_or_data: &str) -> String {
+    if url_or_data.starts_with("data:")
+        || url_or_data.starts_with("http://")
+        || url_or_data.starts_with("https://")
+    {
+        url_or_data.to_string()
+    } else {
+        format!("data:{mime};base64,{url_or_data}")
+    }
+}
+
+fn split_base64_image<'a>(mime: &'a str, url_or_data: &'a str) -> (&'a str, &'a str) {
+    if let Some(rest) = url_or_data.strip_prefix("data:")
+        && let Some((media_part, data_part)) = rest.split_once(";base64,")
+    {
+        let media = if media_part.trim().is_empty() {
+            mime
+        } else {
+            media_part.trim()
+        };
+        return (media, data_part);
+    }
+    (mime, url_or_data)
+}
+
 // ---------------- OpenAI 兼容载荷编解码 ----------------
 
 fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
@@ -911,12 +973,7 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
     let mut msgs = Vec::new();
     for (msg_idx, msg) in req.messages.iter().enumerate() {
         match msg.role {
-            ChatRole::System | ChatRole::User => {
-                let role = if msg.role == ChatRole::System {
-                    "system"
-                } else {
-                    "user"
-                };
+            ChatRole::System => {
                 let mut text_parts = Vec::new();
                 for block in &msg.content {
                     if let ContentBlock::Text { text } = block {
@@ -924,9 +981,49 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                     }
                 }
                 msgs.push(json!({
-                    "role": role,
+                    "role": "system",
                     "content": text_parts.join("\n"),
                 }));
+            }
+            ChatRole::User => {
+                let has_image = msg
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ImageRef { .. }));
+                if !has_image {
+                    let mut text_parts = Vec::new();
+                    for block in &msg.content {
+                        if let ContentBlock::Text { text } = block {
+                            text_parts.push(text.clone());
+                        }
+                    }
+                    msgs.push(json!({
+                        "role": "user",
+                        "content": text_parts.join("\n"),
+                    }));
+                } else {
+                    let mut parts = Vec::new();
+                    for block in &msg.content {
+                        match block {
+                            ContentBlock::Text { text } => {
+                                parts.push(json!({ "type": "text", "text": text }));
+                            }
+                            ContentBlock::ImageRef { mime, url_or_data } => {
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format_image_data_url(mime, url_or_data),
+                                    }
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    msgs.push(json!({
+                        "role": "user",
+                        "content": parts,
+                    }));
+                }
             }
             ChatRole::Assistant => {
                 let mut text_parts = Vec::new();
@@ -1339,6 +1436,17 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                     match b {
                         ContentBlock::Text { text } => {
                             content.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentBlock::ImageRef { mime, url_or_data } => {
+                            let (media_type, b64_data) = split_base64_image(mime, url_or_data);
+                            content.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": b64_data,
+                                }
+                            }));
                         }
                         ContentBlock::ToolResult {
                             tool_call_id,
@@ -1776,22 +1884,63 @@ impl AnthropicStreamAccumulator {
     }
 }
 
-// ---------------- 零额外依赖 HTTP/1.1 + SSE 传输 ----------------
+// ---------------- 原生 HTTP/HTTPS 持久连接池 + SSE 传输 ----------------
 
-struct TempFileGuard(PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+fn shared_http_client() -> Result<&'static reqwest::Client, ProviderError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(300))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(|e| ProviderError::Fatal {
+        code: "HTTP_CLIENT_INIT_FAILED".to_string(),
+        message: format!("初始化 HTTP 连接池失败: {e}"),
+    })
 }
 
-#[derive(Default)]
-struct HttpHead {
-    status: u16,
-    retry_after_ms: Option<u64>,
-    content_length: Option<usize>,
-    chunked: bool,
-    is_connect_established: bool,
+fn build_post_request(
+    client: &reqwest::Client,
+    url_str: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> Result<reqwest::RequestBuilder, ProviderError> {
+    Url::parse(url_str).map_err(|e| ProviderError::Fatal {
+        code: "INVALID_URL".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut rb = client
+        .post(url_str)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(body);
+    for (k, v) in headers {
+        let safe_k = k.replace(['\r', '\n'], "");
+        let safe_v = v.replace(['\r', '\n'], "");
+        rb = rb.header(safe_k, safe_v);
+    }
+    Ok(rb)
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| secs.saturating_mul(1000))
+}
+
+fn map_reqwest_err(err: reqwest::Error) -> ProviderError {
+    ProviderError::Retryable {
+        status: err.status().map(|s| s.as_u16()),
+        retry_after_ms: None,
+        message: err.to_string(),
+    }
 }
 
 fn map_http_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> ProviderError {
@@ -1815,104 +1964,6 @@ fn map_http_error(status: u16, retry_after_ms: Option<u64>, body: &str) -> Provi
     ProviderError::Fatal {
         code: format!("HTTP_{status}"),
         message: format!("HTTP {status}: {body}"),
-    }
-}
-
-async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> io::Result<HttpHead> {
-    let mut head = HttpHead::default();
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line).await?;
-    if n == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "空 HTTP 响应"));
-    }
-    head.status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    head.is_connect_established = head.status == 200
-        && status_line
-            .to_ascii_lowercase()
-            .contains("connection established");
-
-    loop {
-        let mut line = String::new();
-        let hn = reader.read_line(&mut line).await?;
-        if hn == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            match key.as_str() {
-                "content-length" => {
-                    head.content_length = val.parse::<usize>().ok();
-                }
-                "transfer-encoding" => {
-                    if val.to_ascii_lowercase().contains("chunked") {
-                        head.chunked = true;
-                    }
-                }
-                "retry-after" => {
-                    if let Ok(secs) = val.parse::<u64>() {
-                        head.retry_after_ms = Some(secs.saturating_mul(1000));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(head)
-}
-
-async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await?;
-        if n == 0 {
-            break;
-        }
-        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunked 长度非法"))?;
-        if chunk_len == 0 {
-            // 读取尾部空行/trailer
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer).await;
-            break;
-        }
-        let mut buf = vec![0u8; chunk_len];
-        reader.read_exact(&mut buf).await?;
-        out.extend_from_slice(&buf);
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).await?;
-    }
-    Ok(out)
-}
-
-async fn read_body_bytes<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    head: &HttpHead,
-) -> io::Result<Vec<u8>> {
-    if head.chunked {
-        read_chunked_body(reader).await
-    } else if let Some(len) = head.content_length {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).await?;
-        Ok(buf)
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await?;
-        Ok(buf)
     }
 }
 
@@ -1982,45 +2033,177 @@ async fn post_json_bytes(
     headers: &[(String, String)],
     body: Vec<u8>,
 ) -> Result<Vec<u8>, ProviderError> {
-    let parsed = Url::parse(url_str).map_err(|e| ProviderError::Fatal {
-        code: "INVALID_URL".to_string(),
-        message: e.to_string(),
-    })?;
-    if parsed.scheme() == "http" {
-        let mut reader = open_http_tcp_response(&parsed, headers, &body).await?;
-        let head = read_http_head(&mut reader)
-            .await
-            .map_err(|e| ProviderError::Retryable {
-                status: None,
-                retry_after_ms: None,
-                message: e.to_string(),
-            })?;
-        let bytes =
-            read_body_bytes(&mut reader, &head)
-                .await
-                .map_err(|e| ProviderError::Retryable {
-                    status: None,
-                    retry_after_ms: None,
-                    message: e.to_string(),
-                })?;
-        if !(200..300).contains(&head.status) {
-            return Err(map_http_error(
-                head.status,
-                head.retry_after_ms,
-                &String::from_utf8_lossy(&bytes),
-            ));
+    let client = shared_http_client()?;
+    let resp = build_post_request(client, url_str, headers, body)?
+        .send()
+        .await
+        .map_err(map_reqwest_err)?;
+    let status = resp.status().as_u16();
+    let retry_after_ms = parse_retry_after_ms(resp.headers());
+    let bytes = resp.bytes().await.map_err(map_reqwest_err)?;
+    if !(200..300).contains(&status) {
+        return Err(map_http_error(
+            status,
+            retry_after_ms,
+            &String::from_utf8_lossy(&bytes),
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn post_json_stream<F>(
+    url_str: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    mut on_event: F,
+) -> Result<(), ProviderError>
+where
+    F: FnMut(Option<&str>, &str),
+{
+    let client = shared_http_client()?;
+    let resp = build_post_request(client, url_str, headers, body)?
+        .send()
+        .await
+        .map_err(map_reqwest_err)?;
+    let status = resp.status().as_u16();
+    let retry_after_ms = parse_retry_after_ms(resp.headers());
+    if !(200..300).contains(&status) {
+        let err_bytes = resp.bytes().await.unwrap_or_default();
+        return Err(map_http_error(
+            status,
+            retry_after_ms,
+            &String::from_utf8_lossy(&err_bytes),
+        ));
+    }
+
+    let mut sse = SseParser::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(map_reqwest_err)?;
+        sse.feed_bytes(&chunk, &mut on_event);
+    }
+    sse.finish(&mut on_event);
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct HttpHead {
+    status: u16,
+    retry_after_ms: Option<u64>,
+    content_length: Option<usize>,
+    chunked: bool,
+    is_connect_established: bool,
+}
+
+#[cfg(test)]
+async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<HttpHead> {
+    use tokio::io::AsyncBufReadExt;
+    let mut head = HttpHead::default();
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line).await?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "空 HTTP 响应"));
+    }
+    head.status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    head.is_connect_established = head.status == 200
+        && status_line
+            .to_ascii_lowercase()
+            .contains("connection established");
+
+    loop {
+        let mut line = String::new();
+        let hn = reader.read_line(&mut line).await?;
+        if hn == 0 {
+            break;
         }
-        Ok(bytes)
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "content-length" => head.content_length = val.parse::<usize>().ok(),
+                "transfer-encoding" => {
+                    if val.to_ascii_lowercase().contains("chunked") {
+                        head.chunked = true;
+                    }
+                }
+                "retry-after" => {
+                    if let Ok(secs) = val.parse::<u64>() {
+                        head.retry_after_ms = Some(secs.saturating_mul(1000));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(head)
+}
+
+#[cfg(test)]
+async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line).await?;
+        if n == 0 {
+            break;
+        }
+        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunked 长度非法"))?;
+        if chunk_len == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer).await;
+            break;
+        }
+        let mut buf = vec![0u8; chunk_len];
+        reader.read_exact(&mut buf).await?;
+        out.extend_from_slice(&buf);
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+async fn read_body_bytes<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    head: &HttpHead,
+) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    if head.chunked {
+        read_chunked_body(reader).await
+    } else if let Some(len) = head.content_length {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await?;
+        Ok(buf)
     } else {
-        post_via_curl_bytes(url_str, headers, &body).await
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await?;
+        Ok(buf)
     }
 }
 
+#[cfg(test)]
 async fn consume_http_sse_stream<R, F>(reader: &mut R, mut on_event: F) -> Result<(), ProviderError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     F: FnMut(Option<&str>, &str),
 {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let head = read_http_head(reader)
         .await
         .map_err(|e| ProviderError::Retryable {
@@ -2036,7 +2219,6 @@ where
             &String::from_utf8_lossy(&err_bytes),
         ));
     }
-
     let mut sse = SseParser::new();
     if head.chunked {
         loop {
@@ -2085,304 +2267,11 @@ where
     Ok(())
 }
 
-async fn post_json_stream<F>(
-    url_str: &str,
-    headers: &[(String, String)],
-    body: Vec<u8>,
-    on_event: F,
-) -> Result<(), ProviderError>
-where
-    F: FnMut(Option<&str>, &str),
-{
-    let parsed = Url::parse(url_str).map_err(|e| ProviderError::Fatal {
-        code: "INVALID_URL".to_string(),
-        message: e.to_string(),
-    })?;
-    if parsed.scheme() == "http" {
-        let mut reader = open_http_tcp_response(&parsed, headers, &body).await?;
-        consume_http_sse_stream(&mut reader, on_event).await
-    } else {
-        post_via_curl_stream(url_str, headers, &body, on_event).await
-    }
-}
-
-async fn open_http_tcp_response(
-    parsed: &Url,
-    headers: &[(String, String)],
-    body: &[u8],
-) -> Result<BufReader<TcpStream>, ProviderError> {
-    let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addr = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let mut stream = TcpStream::connect(&addr)
-        .await
-        .map_err(|e| ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: format!("连接 {addr} 失败: {e}"),
-        })?;
-
-    let mut path_q = parsed.path().to_string();
-    if path_q.is_empty() {
-        path_q = "/".to_string();
-    }
-    if let Some(q) = parsed.query() {
-        path_q.push('?');
-        path_q.push_str(q);
-    }
-
-    let mut req_head = format!(
-        "POST {path_q} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in headers {
-        let safe_k = k.replace(['\r', '\n'], "");
-        let safe_v = v.replace(['\r', '\n'], "");
-        req_head.push_str(&format!("{safe_k}: {safe_v}\r\n"));
-    }
-    req_head.push_str("\r\n");
-
-    stream
-        .write_all(req_head.as_bytes())
-        .await
-        .map_err(|e| ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: e.to_string(),
-        })?;
-    stream
-        .write_all(body)
-        .await
-        .map_err(|e| ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: e.to_string(),
-        })?;
-    stream.flush().await.map_err(|e| ProviderError::Retryable {
-        status: None,
-        retry_after_ms: None,
-        message: e.to_string(),
-    })?;
-
-    Ok(BufReader::new(stream))
-}
-
-fn write_private_temp_body(body: &[u8]) -> Result<TempFileGuard, ProviderError> {
-    let uniq = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "harnix-prov-body-{}-{uniq}.json",
-        std::process::id()
-    ));
-    fs::write(&path, body).map_err(|e| ProviderError::Fatal {
-        code: "TMP_WRITE_FAILED".to_string(),
-        message: e.to_string(),
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(TempFileGuard(path))
-}
-
-fn build_curl_stdin_config(url_str: &str, headers: &[(String, String)]) -> String {
-    let mut cfg = format!(
-        "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: application/json, text/event-stream\"\n",
-        url_str.replace('"', "\\\"")
-    );
-    for (k, v) in headers {
-        let escaped = format!("{k}: {v}")
-            .replace('"', "\\\"")
-            .replace(['\r', '\n'], "");
-        cfg.push_str(&format!("header = \"{escaped}\"\n"));
-    }
-    cfg
-}
-
-async fn post_via_curl_bytes(
-    url_str: &str,
-    headers: &[(String, String)],
-    body: &[u8],
-) -> Result<Vec<u8>, ProviderError> {
-    let tmp_guard = write_private_temp_body(body)?;
-    let mut child = Command::new("curl")
-        .kill_on_drop(true)
-        .args([
-            "-sS",
-            "-i",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "300",
-            "--config",
-            "-",
-            "--data-binary",
-        ])
-        .arg(format!("@{}", tmp_guard.0.display()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: format!("启动 curl 失败: {e}"),
-        })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let cfg_str = build_curl_stdin_config(url_str, headers);
-        let _ = stdin.write_all(cfg_str.as_bytes()).await;
-    }
-
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: e.to_string(),
-        })?;
-    if !out.status.success() {
-        return Err(ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
-    }
-
-    let mut cursor = BufReader::new(std::io::Cursor::new(out.stdout));
-    let mut head = read_http_head(&mut cursor)
-        .await
-        .map_err(|e| ProviderError::Fatal {
-            code: "CURL_PARSE_FAILED".to_string(),
-            message: e.to_string(),
-        })?;
-    // 若存在代理 100 或 `200 Connection established` 隧道头，继续剥掉并读取上游真实响应头
-    while head.status == 100 || head.is_connect_established {
-        head = read_http_head(&mut cursor)
-            .await
-            .map_err(|e| ProviderError::Fatal {
-                code: "CURL_PARSE_FAILED".to_string(),
-                message: e.to_string(),
-            })?;
-    }
-    let mut rest = Vec::new();
-    let _ = cursor.read_to_end(&mut rest).await;
-    if !(200..300).contains(&head.status) {
-        return Err(map_http_error(
-            head.status,
-            head.retry_after_ms,
-            &String::from_utf8_lossy(&rest),
-        ));
-    }
-    Ok(rest)
-}
-
-async fn post_via_curl_stream<F>(
-    url_str: &str,
-    headers: &[(String, String)],
-    body: &[u8],
-    mut on_event: F,
-) -> Result<(), ProviderError>
-where
-    F: FnMut(Option<&str>, &str),
-{
-    let tmp_guard = write_private_temp_body(body)?;
-    let mut child = Command::new("curl")
-        .kill_on_drop(true)
-        .args([
-            "-sS",
-            "-N",
-            "--no-buffer",
-            "-i",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "300",
-            "--config",
-            "-",
-            "--data-binary",
-        ])
-        .arg(format!("@{}", tmp_guard.0.display()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: format!("启动流式 curl 失败: {e}"),
-        })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let cfg_str = build_curl_stdin_config(url_str, headers);
-        let _ = stdin.write_all(cfg_str.as_bytes()).await;
-    }
-
-    let stdout = child.stdout.take().ok_or_else(|| ProviderError::Fatal {
-        code: "CURL_NO_STDOUT".to_string(),
-        message: "curl 未提供 stdout".to_string(),
-    })?;
-    let mut reader = BufReader::new(stdout);
-    let mut head = read_http_head(&mut reader)
-        .await
-        .map_err(|e| ProviderError::Retryable {
-            status: None,
-            retry_after_ms: None,
-            message: e.to_string(),
-        })?;
-    while head.status == 100 || head.is_connect_established {
-        head = read_http_head(&mut reader)
-            .await
-            .map_err(|e| ProviderError::Retryable {
-                status: None,
-                retry_after_ms: None,
-                message: e.to_string(),
-            })?;
-    }
-
-    if !(200..300).contains(&head.status) {
-        let mut err_body = Vec::new();
-        let _ = reader.read_to_end(&mut err_body).await;
-        let _ = child.wait().await;
-        return Err(map_http_error(
-            head.status,
-            head.retry_after_ms,
-            &String::from_utf8_lossy(&err_body),
-        ));
-    }
-
-    let mut sse = SseParser::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| ProviderError::Retryable {
-                status: None,
-                retry_after_ms: None,
-                message: e.to_string(),
-            })?;
-        if n == 0 {
-            break;
-        }
-        sse.feed_bytes(&buf[..n], &mut on_event);
-    }
-    sse.finish(&mut on_event);
-    let _ = child.wait().await;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
     async fn shared_conformance_openai_and_anthropic_over_duplex_stream() {
@@ -2792,5 +2681,234 @@ mod tests {
         let parsed_oa = parse_openai_non_stream("openai", "gpt-4.1", oa_details_non_stream, vec![])
             .expect("parse openai usage");
         assert_eq!(parsed_oa.usage.cache_read_tokens, 72);
+    }
+
+    #[tokio::test]
+    async fn native_http_pool_reuses_keepalive_connection_for_bytes_and_sse() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+
+        let srv = tokio::spawn(async move {
+            let mut req_idx = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let header_end = req_str.find("\r\n\r\n").unwrap_or(req_str.len());
+                    let cl = req_str[..header_end]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut have = n.saturating_sub(header_end + 4);
+                    while have < cl {
+                        let Ok(more) = sock.read(&mut buf).await else {
+                            break;
+                        };
+                        if more == 0 {
+                            break;
+                        }
+                        have += more;
+                    }
+                    req_idx += 1;
+                    let resp = match req_idx {
+                        1 => {
+                            let body = r#"{"choices":[{"message":{"content":"non-stream-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        2 => {
+                            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"sse-ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        3 => {
+                            let body = r#"{"error":{"message":"rate limited"}}"#;
+                            format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 2\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => {
+                            let body = r#"{"error":{"message":"context length exceeded"}}"#;
+                            format!(
+                                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut cfg = ProviderConfig::from_preset_or_default(
+            "custom",
+            Some("mock-model"),
+            Some(&format!("http://{addr}/v1")),
+            String::new(),
+            DataEgressMode::LocalOnly,
+        );
+        cfg.max_retries = 0;
+        let adapter = OpenAiCompatAdapter;
+
+        let req_plain = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hello")],
+            tools: vec![],
+            max_tokens: 64,
+            temperature: Some(0.0),
+            stream: false,
+        };
+        let resp1 = adapter
+            .complete(&cfg, &req_plain, None)
+            .await
+            .expect("non-stream ok");
+        assert!(matches!(
+            resp1.content.first(),
+            Some(ContentBlock::Text { text }) if text == "non-stream-ok"
+        ));
+
+        let mut req_sse = req_plain.clone();
+        req_sse.stream = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resp2 = adapter
+            .complete(&cfg, &req_sse, Some(tx))
+            .await
+            .expect("sse ok");
+        assert!(matches!(
+            resp2.content.first(),
+            Some(ContentBlock::Text { text }) if text == "sse-ok"
+        ));
+        assert!(rx.try_recv().is_ok());
+
+        let err_429 = adapter
+            .complete(&cfg, &req_plain, None)
+            .await
+            .expect_err("expect 429");
+        assert!(matches!(
+            err_429,
+            ProviderError::Retryable {
+                status: Some(429),
+                retry_after_ms: Some(2000),
+                ..
+            }
+        ));
+
+        let err_413 = adapter
+            .complete(&cfg, &req_plain, None)
+            .await
+            .expect_err("expect 413");
+        assert!(matches!(err_413, ProviderError::ContextTooLong { .. }));
+
+        assert_eq!(
+            accept_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "expected reqwest keep-alive pool to reuse a single TCP connection"
+        );
+        srv.abort();
+    }
+
+    #[test]
+    fn multimodal_image_encoding_openai_anthropic_and_vision_degradation() {
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let b64 = encode_base64(png_bytes);
+        assert_eq!(detect_image_mime(png_bytes), Some("image/png"));
+        assert_eq!(detect_image_mime(b"not an image"), None);
+
+        let req_plain = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "text only")],
+            tools: vec![],
+            max_tokens: 64,
+            temperature: None,
+            stream: false,
+        };
+        let oa_cfg = ProviderConfig::from_preset_or_default(
+            "openai",
+            Some("gpt-4.1"),
+            None,
+            "sk-oa".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let oa_plain = build_openai_payload(&oa_cfg, &req_plain);
+        assert_eq!(oa_plain["messages"][0]["content"], "text only");
+
+        let req_img = ChatRequest {
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "look at this".to_string(),
+                    },
+                    ContentBlock::ImageRef {
+                        mime: "image/png".to_string(),
+                        url_or_data: b64.clone(),
+                    },
+                ],
+            }],
+            tools: vec![],
+            max_tokens: 64,
+            temperature: None,
+            stream: false,
+        };
+        let oa_img = build_openai_payload(&oa_cfg, &req_img);
+        assert!(oa_img["messages"][0]["content"].is_array());
+        assert_eq!(oa_img["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(oa_img["messages"][0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            oa_img["messages"][0]["content"][1]["image_url"]["url"],
+            format!("data:image/png;base64,{b64}")
+        );
+
+        let an_cfg = ProviderConfig::from_preset_or_default(
+            "anthropic",
+            Some("claude-sonnet-4-5"),
+            None,
+            "sk-an".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let an_img = build_anthropic_payload(&an_cfg, &req_img);
+        assert_eq!(an_img["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(an_img["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            an_img["messages"][0]["content"][1]["source"]["type"],
+            "base64"
+        );
+        assert_eq!(
+            an_img["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(an_img["messages"][0]["content"][1]["source"]["data"], b64);
+
+        let mut no_vision_cfg = oa_cfg.clone();
+        no_vision_cfg.capabilities.supports_vision = false;
+        let (degraded, notices) = negotiate_capabilities(&no_vision_cfg, &req_img);
+        assert!(notices.iter().any(|n| n.capability == "vision"));
+        assert!(
+            degraded.messages[0]
+                .content
+                .iter()
+                .all(|b| !matches!(b, ContentBlock::ImageRef { .. }))
+        );
     }
 }

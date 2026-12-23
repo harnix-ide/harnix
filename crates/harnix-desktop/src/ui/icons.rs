@@ -179,3 +179,7 @@ glyph!(
     REWIND,
     r#"<path d="M3.5 6.5A5.3 5.3 0 1 1 3 9.4"/><path d="M3.2 3.2v3.5h3.5"/>"#
 );
+glyph!(
+    IMAGE,
+    r#"<rect x="2" y="3" width="12" height="10" rx="1.5"/><circle cx="5.5" cy="6.2" r="1"/><path d="M2.5 11.2 6 8l2.5 2.4 1.8-1.6 3.2 2.8"/>"#
+);

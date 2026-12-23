@@ -123,6 +123,248 @@ pub struct CommandRunOptions {
     pub on_output: Option<CommandOutputCallback>,
 }
 
+/// 后台长驻沙箱进程的增量轮询快照。
+#[derive(Debug, Clone)]
+pub struct BackgroundPollSnapshot {
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+    pub output_delta: String,
+    pub total_bytes: usize,
+}
+
+struct BackgroundLogState {
+    bytes: Vec<u8>,
+    read_cursor: usize,
+    truncated: bool,
+}
+
+/// 托管在 OS 沙箱内的后台长驻子进程（支持增量轮询、超时与进程树清理，Drop 自动回收）。
+pub struct BackgroundSandboxProcess {
+    pid: u32,
+    child: Mutex<Option<std::process::Child>>,
+    started_at: Instant,
+    timeout: Duration,
+    log_state: Arc<Mutex<BackgroundLogState>>,
+    exit_code: Mutex<Option<i32>>,
+    timed_out: AtomicBool,
+    finished: AtomicBool,
+    stdout_done: Arc<AtomicBool>,
+    stderr_done: Arc<AtomicBool>,
+    _stdout_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    _stderr_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    _keepalive_dirs: Mutex<Vec<tempfile::TempDir>>,
+}
+
+impl BackgroundSandboxProcess {
+    pub fn spawn(
+        cmd: &mut Command,
+        timeout: Duration,
+        keepalive_dirs: Vec<tempfile::TempDir>,
+    ) -> Result<Self, SandboxError> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let log_state = Arc::new(Mutex::new(BackgroundLogState {
+            bytes: Vec::new(),
+            read_cursor: 0,
+            truncated: false,
+        }));
+        let stdout_done = Arc::new(AtomicBool::new(false));
+        let stderr_done = Arc::new(AtomicBool::new(false));
+
+        let spawn_reader = |pipe: Option<Box<dyn Read + Send>>,
+                            state: Arc<Mutex<BackgroundLogState>>,
+                            done: Arc<AtomicBool>| {
+            std::thread::spawn(move || {
+                let Some(mut reader) = pipe else {
+                    done.store(true, Ordering::SeqCst);
+                    return;
+                };
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.bytes.len() < MAX_CAPTURE_BYTES {
+                                let room = MAX_CAPTURE_BYTES - guard.bytes.len();
+                                guard.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                            } else {
+                                guard.truncated = true;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let stdout_thread = spawn_reader(
+            stdout_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            Arc::clone(&log_state),
+            Arc::clone(&stdout_done),
+        );
+        let stderr_thread = spawn_reader(
+            stderr_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            Arc::clone(&log_state),
+            Arc::clone(&stderr_done),
+        );
+
+        Ok(Self {
+            pid,
+            child: Mutex::new(Some(child)),
+            started_at: Instant::now(),
+            timeout,
+            log_state,
+            exit_code: Mutex::new(None),
+            timed_out: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            stdout_done,
+            stderr_done,
+            _stdout_thread: Mutex::new(Some(stdout_thread)),
+            _stderr_thread: Mutex::new(Some(stderr_thread)),
+            _keepalive_dirs: Mutex::new(keepalive_dirs),
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn refresh_status(&self) {
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(child) = child_guard.as_mut() else {
+            self.finished.store(true, Ordering::SeqCst);
+            return;
+        };
+        if let Ok(Some(status)) = child.try_wait() {
+            *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = status.code();
+            self.finished.store(true, Ordering::SeqCst);
+            let _ = child_guard.take();
+            return;
+        }
+        if self.started_at.elapsed() >= self.timeout {
+            self.timed_out.store(true, Ordering::SeqCst);
+            kill_process_tree(self.pid);
+            let _ = child.kill();
+            let code = child.wait().ok().and_then(|s| s.code());
+            *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = code;
+            self.finished.store(true, Ordering::SeqCst);
+            let _ = child_guard.take();
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.refresh_status();
+        !self.finished.load(Ordering::SeqCst)
+    }
+
+    fn drain_delta(&self, max_bytes: usize) -> (String, usize) {
+        let mut guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
+        let total = guard.bytes.len();
+        if guard.read_cursor >= total {
+            return (String::new(), total);
+        }
+        let end = guard
+            .read_cursor
+            .saturating_add(max_bytes.max(1))
+            .min(total);
+        let chunk = String::from_utf8_lossy(&guard.bytes[guard.read_cursor..end]).into_owned();
+        guard.read_cursor = end;
+        (chunk, total)
+    }
+
+    fn snapshot(&self, max_bytes: usize) -> BackgroundPollSnapshot {
+        let (output_delta, total_bytes) = self.drain_delta(max_bytes);
+        BackgroundPollSnapshot {
+            running: !self.finished.load(Ordering::SeqCst),
+            exit_code: *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()),
+            timed_out: self.timed_out.load(Ordering::SeqCst),
+            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+            output_delta,
+            total_bytes,
+        }
+    }
+
+    pub fn poll(&self, wait_ms: u64, max_bytes: usize) -> BackgroundPollSnapshot {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms.min(10_000));
+        loop {
+            self.refresh_status();
+            let has_unread = {
+                let guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.read_cursor < guard.bytes.len()
+            };
+            if has_unread || self.finished.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(WAIT_POLL_INTERVAL);
+        }
+        self.snapshot(max_bytes)
+    }
+
+    pub fn stop(&self) -> BackgroundPollSnapshot {
+        if !self.finished.load(Ordering::SeqCst) {
+            let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut child) = child_guard.take() {
+                kill_process_tree(self.pid);
+                let _ = child.kill();
+                let code = child.wait().ok().and_then(|s| s.code());
+                *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = code;
+            }
+            self.finished.store(true, Ordering::SeqCst);
+        }
+        let drain_deadline = Instant::now() + Duration::from_millis(300);
+        while (!self.stdout_done.load(Ordering::SeqCst) || !self.stderr_done.load(Ordering::SeqCst))
+            && Instant::now() < drain_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.stdout_done.load(Ordering::SeqCst)
+            && let Some(h) = self
+                ._stdout_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            let _ = h.join();
+        }
+        if self.stderr_done.load(Ordering::SeqCst)
+            && let Some(h) = self
+                ._stderr_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            let _ = h.join();
+        }
+        self._keepalive_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.snapshot(24 * 1024)
+    }
+}
+
+impl Drop for BackgroundSandboxProcess {
+    fn drop(&mut self) {
+        if !self.finished.load(Ordering::SeqCst) {
+            let _ = self.stop();
+        }
+    }
+}
+
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -353,6 +595,22 @@ pub trait SandboxBackend: Send + Sync {
         _opts: &CommandRunOptions,
     ) -> Result<CommandOutput, SandboxError> {
         self.run(policy, cwd, program, args)
+    }
+
+    /// 在同一沙箱策略下启动后台长驻进程（默认拒绝，仅真实 OS 沙箱后端实现）。
+    fn spawn_background(
+        &self,
+        _policy: &SandboxPolicy,
+        _cwd: &Path,
+        _program: &str,
+        _args: &[&str],
+        _timeout: Duration,
+        _keepalive_dirs: Vec<tempfile::TempDir>,
+    ) -> Result<BackgroundSandboxProcess, SandboxError> {
+        Err(SandboxError::UnavailableFailClosed(format!(
+            "后端 {} 不支持后台长驻沙箱进程",
+            self.name()
+        )))
     }
 }
 
@@ -638,6 +896,64 @@ pub fn run_with_degrade_gate_with_options(
                 cmd.env(k, v);
             }
             spawn_and_wait_cancellable(&mut cmd, opts)
+        }
+    }
+}
+
+/// 通过两档降级门控在 OS 沙箱内启动后台长驻进程（保活隔离临时目录，停止时统一回收）。
+pub fn spawn_background_with_degrade_gate(
+    backend: &dyn SandboxBackend,
+    degrade: DegradePolicy,
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<BackgroundSandboxProcess, SandboxError> {
+    if backend.is_available() {
+        #[cfg(unix)]
+        if offline_cargo(program, args)
+            && let Some(home) = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| std::env::var_os("HOME").map(|root| PathBuf::from(root).join(".cargo")))
+        {
+            let mut isolated = policy.clone();
+            let dir = isolated_cargo_home(&mut isolated, &home)?;
+            return backend.spawn_background(&isolated, cwd, program, args, timeout, vec![dir]);
+        }
+        #[cfg(unix)]
+        if isolated_go_command(program, args) {
+            let mut isolated = policy.clone();
+            let dir = isolated_go_env(&mut isolated)?;
+            return backend.spawn_background(&isolated, cwd, program, args, timeout, vec![dir]);
+        }
+        return backend.spawn_background(policy, cwd, program, args, timeout, Vec::new());
+    }
+
+    match degrade {
+        DegradePolicy::FailClosed => Err(SandboxError::UnavailableFailClosed(format!(
+            "后端 {} 在当前环境不可用",
+            backend.name()
+        ))),
+        DegradePolicy::OuterIsolationExplicitAccept {
+            outer_isolation_verified,
+            user_approved,
+        } => {
+            if !outer_isolation_verified || !user_approved {
+                return Err(SandboxError::UnavailableFailClosed(format!(
+                    "后端 {} 不可用，且未满足第二档前提（outer_isolation_verified={}, user_approved={}）",
+                    backend.name(),
+                    outer_isolation_verified,
+                    user_approved
+                )));
+            }
+            let mut cmd = Command::new(program);
+            cmd.args(args).current_dir(cwd).env_clear();
+            for (k, v) in build_scrubbed_env(policy) {
+                cmd.env(k, v);
+            }
+            BackgroundSandboxProcess::spawn(&mut cmd, timeout, Vec::new())
         }
     }
 }

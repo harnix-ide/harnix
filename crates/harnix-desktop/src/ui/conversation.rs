@@ -468,6 +468,26 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
             .on_press(|s: &mut DesktopState| s.show_tab(DrawerTab::Launcher)),
         )
         .child(
+            tool(
+                p,
+                "composer-attach-image-btn",
+                s.tr("添加图片", "Attach image"),
+                &i::IMAGE,
+            )
+            .disabled(!can_send)
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                let options = rune::FileDialogOptions {
+                    directory: Some(s.workspace_root.clone()),
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut DesktopState, result, _| match result {
+                    Ok(Some(paths)) => s.attach_workspace_image_paths(paths),
+                    Err(e) => s.status_notice = e.to_string(),
+                    _ => {}
+                });
+            }),
+        )
+        .child(
             row()
                 .key("agent-mode-toggle-btn")
                 .disabled(!can_send)
@@ -614,7 +634,48 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
     } else {
         card.shadow(6., 24., p.fg_primary.alpha(0.06))
     };
-    card.child(top).child(line(p)).child(input).child(bottom)
+    let mut card_final = card.child(top).child(line(p));
+    if !s.agent_attached_images.is_empty() {
+        let mut bar = row()
+            .key("composer-image-bar")
+            .w_full()
+            .px(12.)
+            .py(6.)
+            .gap(6.)
+            .scroll_x()
+            .center_y();
+        for (idx, rel) in s.agent_attached_images.iter().enumerate() {
+            let name = std::path::Path::new(rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(rel.as_str())
+                .to_string();
+            let chip = row()
+                .key(format!("composer-image-chip-{idx}"))
+                .h(24.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(p.canvas)
+                .border(1., p.border_strong)
+                .child(glyph(&i::IMAGE, p.fg_secondary))
+                .child(small(name, p.fg_primary).max_w(140.).truncate())
+                .child(
+                    el().key(format!("composer-image-remove-{idx}"))
+                        .size(16., 16.)
+                        .center()
+                        .radius(4.)
+                        .hover_fill(p.hover)
+                        .label(s.tr("移除图片", "Remove image"))
+                        .on_press(move |s: &mut DesktopState| s.remove_attached_image(idx))
+                        .child(glyph(&i::CLOSE, p.fg_muted)),
+                );
+            bar = bar.child(chip);
+        }
+        card_final = card_final.child(bar);
+    }
+    card_final.child(input).child(bottom)
 }
 
 pub(super) fn picker(s: &DesktopState, p: &Palette) -> El {

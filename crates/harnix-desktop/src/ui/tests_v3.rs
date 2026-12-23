@@ -1509,3 +1509,68 @@ fn settings_copy_contains_no_internal_dev_jargon() {
         );
     }
 }
+
+#[test]
+fn composer_image_attachments_validate_remove_and_send() {
+    let dir = std::env::temp_dir().join(format!("harnix-composer-images-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    for i in 1..=5 {
+        std::fs::write(dir.join(format!("img{i}.png")), png).unwrap();
+    }
+    std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+    let outside = std::env::temp_dir().join(format!("harnix-outside-{}.png", std::process::id()));
+    std::fs::write(&outside, png).unwrap();
+
+    let mut s = state();
+    s.workspace_root = dir.clone();
+
+    s.attach_workspace_image_paths(vec![outside.clone()]);
+    assert!(s.agent_attached_images.is_empty());
+    assert!(s.status_notice.contains("当前项目文件夹内"));
+
+    s.attach_workspace_image_paths(vec![dir.join("note.txt")]);
+    assert!(s.agent_attached_images.is_empty());
+    assert!(s.status_notice.contains("PNG"));
+
+    s.attach_workspace_image_paths((1..=5).map(|i| dir.join(format!("img{i}.png"))).collect());
+    assert_eq!(s.agent_attached_images.len(), 4);
+    assert!(s.status_notice.contains("4 张"));
+
+    s.remove_attached_image(1);
+    assert_eq!(
+        s.agent_attached_images,
+        vec!["img1.png", "img3.png", "img4.png"]
+    );
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "composer-attach-image-btn").is_some());
+    assert!(rect(&rt, "composer-image-bar").is_some());
+    assert!(rect(&rt, "composer-image-chip-0").is_some());
+
+    click(&mut rt, "composer-image-remove-0");
+    assert_eq!(rt.state.agent_attached_images, vec!["img3.png", "img4.png"]);
+
+    // 模拟发送并检查实际下发的 AgentSessionTurnReq.image_paths
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    rt.update(|s, _| {
+        s.snapshot.connected = true;
+        s.snapshot.sftp_only = false;
+        s.client = Some(client);
+        s.agent_prompt_input = TextEdit::new("请检查截图");
+        s.trigger_agent_run();
+    });
+    assert!(rt.state.agent_attached_images.is_empty());
+    assert_eq!(
+        rt.state.agent_timeline.last().unwrap().body,
+        "请检查截图\n[附件图片: img3.png, img4.png]"
+    );
+    let req = rx
+        .next_session_turn()
+        .expect("expected AgentSessionTurn command");
+    assert_eq!(req.image_paths, vec!["img3.png", "img4.png"]);
+
+    let _ = std::fs::remove_file(outside);
+    let _ = std::fs::remove_dir_all(dir);
+}

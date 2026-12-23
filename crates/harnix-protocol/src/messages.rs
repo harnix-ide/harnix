@@ -1519,6 +1519,8 @@ pub struct AgentSessionTurnReq {
     pub enable_package_proxy: bool,
     #[prost(bool, tag = "15")]
     pub proxy_offline_only: bool,
+    #[prost(string, repeated, tag = "16")]
+    pub image_paths: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]

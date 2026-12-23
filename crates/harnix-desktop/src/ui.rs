@@ -446,6 +446,7 @@ pub struct DesktopState {
     turn: turn::Turn,
     pub agent_active_session_id: String,
     pub agent_prompt_input: TextEdit,
+    pub agent_attached_images: Vec<String>,
     pub agent_model_input: TextEdit,
     pub agent_base_url_input: TextEdit,
     pub agent_api_key_input: TextEdit,
@@ -668,6 +669,7 @@ impl DesktopState {
             turn: turn::Turn::default(),
             agent_active_session_id: String::new(),
             agent_prompt_input: TextEdit::new(""),
+            agent_attached_images: Vec::new(),
             agent_model_input: TextEdit::new("deepseek-chat"),
             agent_base_url_input: TextEdit::new("https://api.deepseek.com"),
             agent_api_key_input: TextEdit::new("").secure(),
@@ -2414,9 +2416,15 @@ impl DesktopState {
         }
         self.turn = turn::Turn::submitted(&prompt);
         self.agent_prompt_input = TextEdit::new("");
+        let attached_images = std::mem::take(&mut self.agent_attached_images);
+        let timeline_body = if attached_images.is_empty() {
+            prompt.clone()
+        } else {
+            format!("{prompt}\n[附件图片: {}]", attached_images.join(", "))
+        };
         self.agent_timeline.push(AgentTimelineEntry {
             role_tag: "user".to_string(),
-            body: prompt.clone(),
+            body: timeline_body,
             reasoning: String::new(),
             meta: format!(
                 "{} · {} · {}/{}",
@@ -2469,8 +2477,69 @@ impl DesktopState {
                     max_steps: 0,
                     enable_package_proxy: true,
                     proxy_offline_only: true,
+                    image_paths: attached_images,
                 },
             );
+        }
+    }
+
+    pub fn attach_workspace_image_paths(&mut self, paths: Vec<PathBuf>) {
+        const MAX_IMAGES: usize = 4;
+        let ws_canon = self
+            .workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let mut added = 0usize;
+        let mut skipped_outside = 0usize;
+        let mut skipped_format = 0usize;
+        let mut skipped_limit = 0usize;
+
+        for raw in paths {
+            if self.agent_attached_images.len() >= MAX_IMAGES {
+                skipped_limit += 1;
+                continue;
+            }
+            let abs = if raw.is_absolute() {
+                raw
+            } else {
+                ws_canon.join(raw)
+            };
+            let canon = abs.canonicalize().unwrap_or(abs);
+            let Ok(rel_path) = canon.strip_prefix(&ws_canon) else {
+                skipped_outside += 1;
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            let valid_ext = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".gif")
+                || lower.ends_with(".webp");
+            if !valid_ext || !canon.is_file() {
+                skipped_format += 1;
+                continue;
+            }
+            if !self.agent_attached_images.contains(&rel) {
+                self.agent_attached_images.push(rel);
+                added += 1;
+            }
+        }
+
+        if skipped_outside > 0 {
+            self.status_notice = "只能添加当前项目文件夹内的图片".to_string();
+        } else if skipped_format > 0 {
+            self.status_notice = "仅支持 PNG、JPEG、GIF 或 WebP 图片文件".to_string();
+        } else if skipped_limit > 0 {
+            self.status_notice = "单条消息最多可添加 4 张图片".to_string();
+        } else if added > 0 {
+            self.status_notice = format!("已添加 {added} 张图片附件");
+        }
+    }
+
+    pub fn remove_attached_image(&mut self, index: usize) {
+        if index < self.agent_attached_images.len() {
+            self.agent_attached_images.remove(index);
         }
     }
 
