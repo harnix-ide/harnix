@@ -2100,3 +2100,39 @@ fn editor_inline_edit_opens_previews_applies_with_single_undo_and_cancels() {
     click(&mut rt, "inline-edit-cancel-btn");
     assert!(rt.state.inline_edit.is_none());
 }
+
+#[test]
+fn mcp_settings_supports_http_transport_and_displays_resources_and_prompts() {
+    let mut s = state();
+    s.open_settings(SettingsSection::Extensions);
+    s.mcp_form_open = true;
+    s.mcp_servers = vec![harnix_protocol::AgentMcpServerInfo {
+        name: "docs".into(),
+        scope: "project".into(),
+        transport: "http".into(),
+        url: "http://127.0.0.1:9999/mcp".into(),
+        command_preview: "http://127.0.0.1:9999/mcp".into(),
+        capabilities: vec!["tools".into(), "resources".into(), "prompts".into()],
+        trusted: true,
+        status: "running".into(),
+        fingerprint: "abcdef0123456789".into(),
+        resources: vec![harnix_protocol::AgentMcpResourceInfo {
+            uri: "doc://readme".into(),
+            name: "项目说明".into(),
+            description: "README".into(),
+            mime_type: "text/markdown".into(),
+        }],
+        prompts: vec![harnix_protocol::AgentMcpPromptInfo {
+            name: "review-guide".into(),
+            description: "审查模板".into(),
+            arguments: vec![],
+        }],
+        ..Default::default()
+    }];
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "mcp-card-docs").is_some());
+    assert!(rect(&rt, "mcp-transport-http").is_some());
+    click(&mut rt, "mcp-transport-http");
+    assert_eq!(rt.state.mcp_draft_transport, "http");
+    assert!(rect(&rt, "mcp-draft-url-input").is_some());
+}

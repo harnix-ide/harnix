@@ -308,6 +308,7 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             allow_network: false,
             enabled: true,
             timeout_ms: 5000,
+            ..Default::default()
         }),
     )
     .await
@@ -417,6 +418,7 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             allow_network: false,
             enabled: true,
             timeout_ms: 5000,
+            ..Default::default()
         }),
     )
     .await
@@ -462,6 +464,213 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
     };
     assert!(del_resp.ok);
 
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn m4b2_mcp_resources_prompts_and_http_transport_e2e() {
+    let dir = unique_test_dir("http-res");
+    let _cleanup = DirCleanup(dir.clone());
+    let ws = dir.join("ws");
+    let rt_dir = dir.join("rt");
+    fs::create_dir_all(&ws).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mcp_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut body = String::new();
+            let mut is_delete = false;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                    is_delete = hdr.starts_with("DELETE ");
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + cl {
+                        body = String::from_utf8_lossy(&data[pos + 4..pos + 4 + cl]).into_owned();
+                        break;
+                    }
+                }
+            }
+            if is_delete {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let req: serde_json::Value =
+                serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+            let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let req_id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let resp = match method {
+                "initialize" => {
+                    let j = serde_json::json!({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}}}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: rpc-sess\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                        j.len()
+                    )
+                }
+                "notifications/initialized" => {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                "tools/list" => {
+                    let j = serde_json::json!({"jsonrpc":"2.0","id":req_id,"result":{"tools":[]}})
+                        .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                        j.len()
+                    )
+                }
+                "resources/list" => {
+                    let j = serde_json::json!({"jsonrpc":"2.0","id":req_id,"result":{"resources":[{"uri":"doc://spec","name":"Spec","description":"Spec doc","mimeType":"text/markdown"}]}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                        j.len()
+                    )
+                }
+                "resources/read" => {
+                    let j = serde_json::json!({"jsonrpc":"2.0","id":req_id,"result":{"contents":[{"uri":"doc://spec","mimeType":"text/markdown","text":"SPEC_CONTENT_OK"}]}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                        j.len()
+                    )
+                }
+                "prompts/list" => {
+                    let j = serde_json::json!({"jsonrpc":"2.0","id":req_id,"result":{"prompts":[{"name":"checklist","description":"PR checklist","arguments":[{"name":"area","required":false}]}]}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                        j.len()
+                    )
+                }
+                "prompts/get" => {
+                    let j = serde_json::json!({"jsonrpc":"2.0","id":req_id,"result":{"description":"PR","messages":[{"role":"user","content":{"type":"text","text":"CHECKLIST_PROMPT_OK"}}]}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                        j.len()
+                    )
+                }
+                _ => {
+                    let j =
+                        serde_json::json!({"jsonrpc":"2.0","id":req_id,"result":{}}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                        j.len()
+                    )
+                }
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
+    let mut id = 1u64;
+    let ws_str = ws.display().to_string();
+
+    let upsert = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentMcpUpsertReq(AgentMcpUpsertReq {
+            workspace_root: ws_str.clone(),
+            name: "docs".into(),
+            scope: "project".into(),
+            transport: "http".into(),
+            url: format!("http://{addr}/mcp"),
+            header_pairs: vec!["X-Token=demo-secret".into()],
+            capabilities: vec!["tools".into(), "resources".into(), "prompts".into()],
+            allow_network: false,
+            enabled: true,
+            timeout_ms: 5000,
+            ..Default::default()
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentMcpUpsertResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(upsert.ok, "{}", upsert.message);
+    assert_eq!(upsert.server.unwrap().transport, "http");
+
+    let trust = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentMcpTrustReq(AgentMcpTrustReq {
+            workspace_root: ws_str.clone(),
+            name: "docs".into(),
+            trusted: true,
+            enabled: true,
+            is_trusted_input: true,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentMcpTrustResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(trust.ok, "{}", trust.message);
+    let srv = trust.server.unwrap();
+    assert_eq!(srv.status, "running");
+    assert_eq!(srv.resources.len(), 1);
+    assert_eq!(srv.prompts.len(), 1);
+
+    let res_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentMcpResourceReadReq(
+            harnix_protocol::AgentMcpResourceReadReq {
+                workspace_root: ws_str.clone(),
+                server_name: "docs".into(),
+                uri: "doc://spec".into(),
+            },
+        ),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentMcpResourceReadResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(res_resp.ok, "{}", res_resp.message);
+    assert!(res_resp.content.contains("SPEC_CONTENT_OK"));
+
+    let prompt_resp = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentMcpPromptGetReq(harnix_protocol::AgentMcpPromptGetReq {
+            workspace_root: ws_str,
+            server_name: "docs".into(),
+            prompt_name: "checklist".into(),
+            arg_pairs: vec!["area=agent".into()],
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentMcpPromptGetResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(prompt_resp.ok, "{}", prompt_resp.message);
+    assert!(prompt_resp.content.contains("CHECKLIST_PROMPT_OK"));
+
+    mcp_srv.abort();
     let _ = shutdown_tx.send(());
     let _ = server.await;
 }

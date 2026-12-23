@@ -249,6 +249,16 @@ impl AgentToolCard {
             "独立代码审查".to_owned()
         } else if tool == "subagent_worktree" {
             "隔离分支子任务".to_owned()
+        } else if tool == "mcp_list_resources" {
+            "查看扩展资源".to_owned()
+        } else if tool == "mcp_read_resource" {
+            let uri = args["uri"].as_str().unwrap_or_default();
+            format!("读取扩展资源 {uri}").trim_end().to_owned()
+        } else if tool == "mcp_list_prompts" {
+            "查看扩展模板".to_owned()
+        } else if tool == "mcp_get_prompt" {
+            let name = args["name"].as_str().unwrap_or_default();
+            format!("获取扩展模板 {name}").trim_end().to_owned()
         } else if tool == "code_index_query" {
             let mode = args["mode"].as_str().unwrap_or("symbols");
             let q = args["query"].as_str().unwrap_or_default().trim();

@@ -755,6 +755,18 @@ async fn dispatch_control_payload(
                 Err(msg) => error_payload("AGENT_MCP_DELETE_FAILED", msg),
             }
         }
+        Some(control_envelope::Payload::AgentMcpResourceReadReq(req)) => {
+            match st.agent.handle_mcp_resource_read(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentMcpResourceReadResp(resp),
+                Err(msg) => error_payload("AGENT_MCP_RESOURCE_READ_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentMcpPromptGetReq(req)) => {
+            match st.agent.handle_mcp_prompt_get(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentMcpPromptGetResp(resp),
+                Err(msg) => error_payload("AGENT_MCP_PROMPT_GET_FAILED", msg),
+            }
+        }
         Some(control_envelope::Payload::AgentSessionCompactReq(req)) => {
             match st.agent.handle_session_compact(&req, &st.events).await {
                 Ok(resp) => control_envelope::Payload::AgentSessionCompactResp(resp),

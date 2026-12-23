@@ -526,8 +526,10 @@ pub struct DesktopState {
     pub mcp_servers: Vec<AgentMcpServerInfo>,
     mcp_form_open: bool,
     pub mcp_draft_name: TextEdit,
+    pub mcp_draft_transport: String,
     pub mcp_draft_command: TextEdit,
     pub mcp_draft_args: TextEdit,
+    pub mcp_draft_url: TextEdit,
     pub mcp_draft_scope: String,
     pub mcp_draft_capabilities: TextEdit,
     pub client: Option<DaemonClientHandle>,
@@ -758,10 +760,12 @@ impl DesktopState {
             mcp_servers: Vec::new(),
             mcp_form_open: false,
             mcp_draft_name: TextEdit::new(""),
+            mcp_draft_transport: "stdio".to_string(),
             mcp_draft_command: TextEdit::new(""),
             mcp_draft_args: TextEdit::new(""),
+            mcp_draft_url: TextEdit::new(""),
             mcp_draft_scope: "project".to_string(),
-            mcp_draft_capabilities: TextEdit::new("tools.read"),
+            mcp_draft_capabilities: TextEdit::new("tools.read,resources.read,prompts.read"),
             access: access::Access::new(client.is_some()),
             client,
             measure_startup,
@@ -813,6 +817,7 @@ impl DesktopState {
             || self.mcp_draft_name.focused
             || self.mcp_draft_command.focused
             || self.mcp_draft_args.focused
+            || self.mcp_draft_url.focused
             || self.mcp_draft_capabilities.focused
             || self.agent_task_max_steps_input.focused
             || self.agent_task_token_budget_input.focused
@@ -848,6 +853,7 @@ impl DesktopState {
         self.mcp_draft_name.focused = false;
         self.mcp_draft_command.focused = false;
         self.mcp_draft_args.focused = false;
+        self.mcp_draft_url.focused = false;
         self.mcp_draft_capabilities.focused = false;
         self.agent_task_max_steps_input.focused = false;
         self.agent_task_token_budget_input.focused = false;
@@ -2249,9 +2255,24 @@ impl DesktopState {
             return;
         }
         let name = self.mcp_draft_name.text.trim().to_string();
+        let transport = if self.mcp_draft_transport == "http" {
+            "http".to_string()
+        } else {
+            "stdio".to_string()
+        };
         let command = self.mcp_draft_command.text.trim().to_string();
-        if name.is_empty() || command.is_empty() {
-            self.status_notice = "MCP 名称与启动命令不能为空".to_string();
+        let url = self.mcp_draft_url.text.trim().to_string();
+        if name.is_empty() {
+            self.status_notice = "请填写服务名称".to_string();
+            return;
+        }
+        if transport == "http" {
+            if url.is_empty() {
+                self.status_notice = "请填写远程服务地址".to_string();
+                return;
+            }
+        } else if command.is_empty() {
+            self.status_notice = "请填写启动命令".to_string();
             return;
         }
         let args = self
@@ -2272,11 +2293,14 @@ impl DesktopState {
                 workspace_root: self.workspace_root_str(),
                 name,
                 scope: self.mcp_draft_scope.clone(),
+                transport: transport.clone(),
                 command,
                 args,
                 env_pairs: Vec::new(),
+                url,
+                header_pairs: Vec::new(),
                 capabilities,
-                allow_network: false,
+                allow_network: transport == "http",
                 enabled: true,
                 timeout_ms: 15_000,
             });
@@ -4176,6 +4200,7 @@ impl DesktopState {
                     self.mcp_draft_name = TextEdit::new("");
                     self.mcp_draft_command = TextEdit::new("");
                     self.mcp_draft_args = TextEdit::new("");
+                    self.mcp_draft_url = TextEdit::new("");
                 }
                 self.trigger_agent_mcp_list();
             }
@@ -4186,6 +4211,22 @@ impl DesktopState {
             ClientEvent::AgentMcpDeleted(resp) => {
                 self.status_notice = resp.message;
                 self.trigger_agent_mcp_list();
+            }
+            ClientEvent::AgentMcpResourceRead(resp) => {
+                self.status_notice = if resp.ok {
+                    let preview: String = resp.content.chars().take(120).collect();
+                    format!("已读取扩展内容：{preview}")
+                } else {
+                    resp.message
+                };
+            }
+            ClientEvent::AgentMcpPromptGet(resp) => {
+                self.status_notice = if resp.ok {
+                    let preview: String = resp.content.chars().take(120).collect();
+                    format!("已获取扩展模板：{preview}")
+                } else {
+                    resp.message
+                };
             }
             ClientEvent::AgentSessionCompacted(resp) => {
                 self.status_notice = if resp.ok {
@@ -6028,6 +6069,17 @@ fn build_settings_page(
                             .child(details)
                     };
                     card = card
+                        .child(info(
+                            s.tr("方式", "Mode"),
+                            vec![
+                                if srv.transport == "http" {
+                                    s.tr("远程地址", "Remote URL")
+                                } else {
+                                    s.tr("本地程序", "Local program")
+                                }
+                                .into(),
+                            ],
+                        ))
                         .child(info(s.tr("指纹", "Digest"), vec![fp_short]))
                         .child(info(
                             s.tr("权限", "Access"),
@@ -6048,6 +6100,23 @@ fn build_settings_page(
                                 .iter()
                                 .map(|t| t.namespaced_name.clone())
                                 .collect(),
+                        ));
+                    }
+                    if !srv.resources.is_empty() || !srv.resource_templates.is_empty() {
+                        let mut items: Vec<String> = srv
+                            .resources
+                            .iter()
+                            .map(|r| format!("{} ({})", r.name, r.uri))
+                            .collect();
+                        for tpl in &srv.resource_templates {
+                            items.push(format!("{} ({})", tpl.name, tpl.uri_template));
+                        }
+                        card = card.child(info(s.tr("可访问内容", "Content"), items));
+                    }
+                    if !srv.prompts.is_empty() {
+                        card = card.child(info(
+                            s.tr("快捷模板", "Templates"),
+                            srv.prompts.iter().map(|pt| pt.name.clone()).collect(),
                         ));
                     }
                     if !srv.last_error.is_empty() {
@@ -6164,7 +6233,59 @@ fn build_settings_page(
                             .child(text("全局用户").font(style_xs).color(p.fg_primary)),
                     );
 
-                let add_card = col()
+                let transport_row = row()
+                    .gap(8.0)
+                    .child(
+                        el().key("mcp-transport-stdio")
+                            .px(10.0)
+                            .py(6.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(if s.mcp_draft_transport != "http" {
+                                p.elevated
+                            } else {
+                                p.canvas
+                            })
+                            .border(
+                                1.0,
+                                if s.mcp_draft_transport != "http" {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                },
+                            )
+                            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                                s.blur_text_inputs(Some(tx));
+                                s.mcp_draft_transport = "stdio".to_string();
+                            })
+                            .child(text("本地程序").font(style_xs).color(p.fg_primary)),
+                    )
+                    .child(
+                        el().key("mcp-transport-http")
+                            .px(10.0)
+                            .py(6.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(if s.mcp_draft_transport == "http" {
+                                p.elevated
+                            } else {
+                                p.canvas
+                            })
+                            .border(
+                                1.0,
+                                if s.mcp_draft_transport == "http" {
+                                    p.accent
+                                } else {
+                                    p.border_subtle
+                                },
+                            )
+                            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                                s.blur_text_inputs(Some(tx));
+                                s.mcp_draft_transport = "http".to_string();
+                            })
+                            .child(text("远程地址").font(style_xs).color(p.fg_primary)),
+                    );
+
+                let is_http = s.mcp_draft_transport == "http";
+                let mut add_card = col()
                     .key("mcp-add-card")
                     .w_full()
                     .px(10.0)
@@ -6183,9 +6304,19 @@ fn build_settings_page(
                         style_sm_med,
                     ))
                     .child(setting_row(
+                        "mcp-draft-transport",
+                        "连接方式",
+                        "选择启动本地程序或连接远程服务地址",
+                        transport_row,
+                        true,
+                        p,
+                        style_xs,
+                        style_sm_med,
+                    ))
+                    .child(setting_row(
                         "mcp-draft-name-row",
                         "服务名称",
-                        "扩展的唯一名称，用于区分不同服务提供的工具",
+                        "扩展的唯一名称，用于区分不同服务提供的功能",
                         el().w_full()
                             .h(30.0)
                             .px(10.0)
@@ -6204,11 +6335,12 @@ fn build_settings_page(
                         p,
                         style_xs,
                         style_sm_med,
-                    ))
-                    .child(setting_row(
-                        "mcp-draft-cmd-row",
-                        "启动命令",
-                        "要运行的程序路径或命令名（自动隐藏敏感环境变量）",
+                    ));
+                if is_http {
+                    add_card = add_card.child(setting_row(
+                        "mcp-draft-url-row",
+                        "服务地址",
+                        "填写可访问的 HTTP 或 HTTPS 地址，连接前需手动确认信任",
                         el().w_full()
                             .h(30.0)
                             .px(10.0)
@@ -6216,41 +6348,68 @@ fn build_settings_page(
                             .fill(p.canvas)
                             .border(1.0, p.border_subtle)
                             .child(single_line_field(
-                                &s.mcp_draft_command,
+                                &s.mcp_draft_url,
                                 style_sm,
-                                "mcp-draft-cmd-input",
-                                "npx / uvx / /bin/sh",
+                                "mcp-draft-url-input",
+                                "https://example.com/mcp",
                                 p,
-                                |s: &mut DesktopState| &mut s.mcp_draft_command,
+                                |s: &mut DesktopState| &mut s.mcp_draft_url,
                             )),
                         true,
                         p,
                         style_xs,
                         style_sm_med,
-                    ))
-                    .child(setting_row(
-                        "mcp-draft-args-row",
-                        "启动参数",
-                        "以空格分隔的参数列表",
-                        el().w_full()
-                            .h(30.0)
-                            .px(10.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.canvas)
-                            .border(1.0, p.border_subtle)
-                            .child(single_line_field(
-                                &s.mcp_draft_args,
-                                style_sm,
-                                "mcp-draft-args-input",
-                                "-y @modelcontextprotocol/server-...",
-                                p,
-                                |s: &mut DesktopState| &mut s.mcp_draft_args,
-                            )),
-                        true,
-                        p,
-                        style_xs,
-                        style_sm_med,
-                    ))
+                    ));
+                } else {
+                    add_card = add_card
+                        .child(setting_row(
+                            "mcp-draft-cmd-row",
+                            "启动命令",
+                            "要运行的程序路径或命令名（自动隐藏敏感环境变量）",
+                            el().w_full()
+                                .h(30.0)
+                                .px(10.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .child(single_line_field(
+                                    &s.mcp_draft_command,
+                                    style_sm,
+                                    "mcp-draft-cmd-input",
+                                    "npx / uvx / /bin/sh",
+                                    p,
+                                    |s: &mut DesktopState| &mut s.mcp_draft_command,
+                                )),
+                            true,
+                            p,
+                            style_xs,
+                            style_sm_med,
+                        ))
+                        .child(setting_row(
+                            "mcp-draft-args-row",
+                            "启动参数",
+                            "以空格分隔的参数列表",
+                            el().w_full()
+                                .h(30.0)
+                                .px(10.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .child(single_line_field(
+                                    &s.mcp_draft_args,
+                                    style_sm,
+                                    "mcp-draft-args-input",
+                                    "-y @modelcontextprotocol/server-...",
+                                    p,
+                                    |s: &mut DesktopState| &mut s.mcp_draft_args,
+                                )),
+                            true,
+                            p,
+                            style_xs,
+                            style_sm_med,
+                        ));
+                }
+                let add_card = add_card
                     .child(setting_row(
                         "mcp-draft-caps-row",
                         "权限说明",
@@ -6265,7 +6424,7 @@ fn build_settings_page(
                                 &s.mcp_draft_capabilities,
                                 style_sm,
                                 "mcp-draft-caps-input",
-                                "tools.read",
+                                "tools.read,resources.read,prompts.read",
                                 p,
                                 |s: &mut DesktopState| &mut s.mcp_draft_capabilities,
                             )),

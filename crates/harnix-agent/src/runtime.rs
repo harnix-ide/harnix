@@ -768,13 +768,14 @@ impl AgentRuntime {
             )
             .with_degrade_policy(degrade_policy),
         );
+        mcp.set_egress_mode(config.egress_mode);
         let code_index = Arc::new(CodeIndexManager::open(
             workspace_canon.clone(),
             state_dir.clone(),
         ));
 
         let (events_tx, _) = broadcast::channel(512);
-        Ok(Arc::new(Self {
+        let runtime = Arc::new(Self {
             workspace_root,
             workspace_canon,
             state_dir,
@@ -796,14 +797,25 @@ impl AgentRuntime {
             proxy: Mutex::new(None),
             bg_procs: Mutex::new(HashMap::new()),
             bg_counter: std::sync::atomic::AtomicU64::new(0),
-            mcp,
+            mcp: Arc::clone(&mcp),
             code_index,
             lsp_bridge: Mutex::new(None),
             events_tx,
             sandbox_override: None,
             running_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             session_io_lock: std::sync::Mutex::new(()),
-        }))
+        });
+        let weak_rt = Arc::downgrade(&runtime);
+        mcp.set_sampling_handler(Arc::new(move |req| {
+            let weak = weak_rt.clone();
+            Box::pin(async move {
+                let rt = weak
+                    .upgrade()
+                    .ok_or_else(|| "Agent 运行时已关闭，无法响应 sampling".to_string())?;
+                rt.handle_mcp_sampling(req).await
+            })
+        }));
+        Ok(runtime)
     }
 
     async fn capture_snapshot_async(&self, label: String) -> io::Result<ShadowSnapshot> {
@@ -892,14 +904,122 @@ impl AgentRuntime {
         self.audit.lock().await.verify()
     }
 
+    async fn handle_mcp_sampling(
+        &self,
+        req: crate::mcp::McpSamplingRequest,
+    ) -> Result<(String, String), String> {
+        let cfg = self.config.lock().await.clone();
+        let prepared = self.prepare_turn_context(
+            &cfg,
+            ExecutionMode::Plan,
+            "implementer",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        );
+        crate::provider::check_egress_allowed(
+            &prepared.provider_cfg.base_url,
+            prepared.egress_mode,
+        )
+        .map_err(|e| e.to_string())?;
+        let model_name = prepared.provider_cfg.model.clone();
+        let mut msgs = Vec::new();
+        if let Some(sys) = req.system_prompt.filter(|s| !s.trim().is_empty()) {
+            msgs.push(ChatMessage::text(ChatRole::System, sys));
+        }
+        for m in &req.messages {
+            let role = match m.get("role").and_then(Value::as_str).unwrap_or("user") {
+                "assistant" => ChatRole::Assistant,
+                "system" => ChatRole::System,
+                _ => ChatRole::User,
+            };
+            let content = m.get("content").unwrap_or(&Value::Null);
+            let text = if let Some(t) = content.get("text").and_then(Value::as_str) {
+                t.to_string()
+            } else if let Some(s) = content.as_str() {
+                s.to_string()
+            } else {
+                content.to_string()
+            };
+            msgs.push(ChatMessage::text(role, text));
+        }
+        let chat_req = ChatRequest {
+            messages: msgs,
+            tools: Vec::new(),
+            max_tokens: req.max_tokens.clamp(1, 2048),
+            temperature: req.temperature,
+            stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
+        };
+        let mut resilient = ResilientProvider::new(prepared.provider_cfg);
+        let resp =
+            tokio::time::timeout(Duration::from_secs(30), resilient.complete(&chat_req, None))
+                .await
+                .map_err(|_| "MCP sampling 请求超时（30 秒）".to_string())?
+                .map_err(|e| e.to_string())?;
+        let text = resp.text_concat();
+        let _ = self.audit.lock().await.append(
+            "mcp_sampling",
+            "system",
+            json!({
+                "server": req.server_name,
+                "model": model_name,
+                "input_tokens": resp.usage.input_tokens,
+                "output_tokens": resp.usage.output_tokens,
+            }),
+        );
+        Ok((model_name, text))
+    }
+
     pub async fn mcp_list_servers(&self) -> Vec<McpServerSnapshot> {
+        let egress = self.config.lock().await.egress_mode;
+        self.mcp.set_egress_mode(egress);
         self.mcp.list_servers().await
+    }
+
+    pub async fn mcp_read_resource(&self, server_name: &str, uri: &str) -> Result<String, String> {
+        let egress = self.config.lock().await.egress_mode;
+        self.mcp.set_egress_mode(egress);
+        let res = self.mcp.read_resource(server_name, uri).await?;
+        let _ = self.audit.lock().await.append(
+            "mcp_resource_read",
+            "system",
+            json!({ "server": server_name, "uri": uri, "bytes": res.len() }),
+        );
+        Ok(res)
+    }
+
+    pub async fn mcp_get_prompt(
+        &self,
+        server_name: &str,
+        prompt_name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let egress = self.config.lock().await.egress_mode;
+        self.mcp.set_egress_mode(egress);
+        let res = self
+            .mcp
+            .get_prompt(server_name, prompt_name, arguments)
+            .await?;
+        let _ = self.audit.lock().await.append(
+            "mcp_prompt_get",
+            "system",
+            json!({ "server": server_name, "prompt": prompt_name, "bytes": res.len() }),
+        );
+        Ok(res)
     }
 
     pub async fn mcp_upsert_server(
         &self,
         cfg: McpServerConfig,
     ) -> Result<McpServerSnapshot, String> {
+        let egress = self.config.lock().await.egress_mode;
+        self.mcp.set_egress_mode(egress);
         let res = self.mcp.upsert_server(cfg).await?;
         let _ = self.audit.lock().await.append(
             "mcp_server_upserted",
@@ -907,6 +1027,7 @@ impl AgentRuntime {
             json!({
                 "name": res.name,
                 "scope": res.scope,
+                "transport": res.transport,
                 "fingerprint": res.fingerprint,
                 "trusted": res.trusted,
                 "status": res.status,
@@ -922,6 +1043,8 @@ impl AgentRuntime {
         enabled: bool,
         is_trusted_input: bool,
     ) -> Result<McpServerSnapshot, String> {
+        let egress = self.config.lock().await.egress_mode;
+        self.mcp.set_egress_mode(egress);
         let res = self
             .mcp
             .set_trust_and_enabled(name, trusted, enabled, is_trusted_input)
@@ -3757,6 +3880,131 @@ impl AgentRuntime {
                     exit_code: None,
                 },
             },
+            "mcp_list_resources" => {
+                let server = args.get("server").and_then(Value::as_str);
+                let items = self.mcp.list_resources(server).await;
+                let mut out = String::new();
+                for (srv, res_list, tpl_list) in items {
+                    if res_list.is_empty() && tpl_list.is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!("[MCP:{srv}]\n"));
+                    for r in res_list {
+                        out.push_str(&format!("- {} ({}): {}\n", r.uri, r.name, r.description));
+                    }
+                    for t in tpl_list {
+                        out.push_str(&format!(
+                            "- template {} ({}): {}\n",
+                            t.uri_template, t.name, t.description
+                        ));
+                    }
+                }
+                ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: args.clone(),
+                    output: if out.is_empty() {
+                        "当前已启用的 MCP 服务未暴露资源。".to_string()
+                    } else {
+                        out
+                    },
+                    is_error: false,
+                    sandbox_backend: Some("mcp".to_string()),
+                    exit_code: None,
+                }
+            }
+            "mcp_read_resource" => {
+                let server = args.get("server").and_then(Value::as_str).unwrap_or("");
+                let uri = args.get("uri").and_then(Value::as_str).unwrap_or("");
+                match self.mcp_read_resource(server, uri).await {
+                    Ok(out) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: out,
+                        is_error: false,
+                        sandbox_backend: Some("mcp".to_string()),
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: Some("mcp".to_string()),
+                        exit_code: None,
+                    },
+                }
+            }
+            "mcp_list_prompts" => {
+                let server = args.get("server").and_then(Value::as_str);
+                let items = self.mcp.list_prompts(server).await;
+                let mut out = String::new();
+                for (srv, list) in items {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!("[MCP:{srv}]\n"));
+                    for p in list {
+                        let arg_names: Vec<String> =
+                            p.arguments.iter().map(|a| a.name.clone()).collect();
+                        out.push_str(&format!(
+                            "- {} (args: [{}]): {}\n",
+                            p.name,
+                            arg_names.join(", "),
+                            p.description
+                        ));
+                    }
+                }
+                ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: args.clone(),
+                    output: if out.is_empty() {
+                        "当前已启用的 MCP 服务未暴露提示词模板。".to_string()
+                    } else {
+                        out
+                    },
+                    is_error: false,
+                    sandbox_backend: Some("mcp".to_string()),
+                    exit_code: None,
+                }
+            }
+            "mcp_get_prompt" => {
+                let server = args.get("server").and_then(Value::as_str).unwrap_or("");
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+                let mut prompt_args = BTreeMap::new();
+                if let Some(obj) = args.get("arguments").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        let val = v
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string());
+                        prompt_args.insert(k.clone(), val);
+                    }
+                }
+                match self.mcp_get_prompt(server, name, &prompt_args).await {
+                    Ok(out) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: out,
+                        is_error: false,
+                        sandbox_backend: Some("mcp".to_string()),
+                        exit_code: None,
+                    },
+                    Err(err) => ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: err,
+                        is_error: true,
+                        sandbox_backend: Some("mcp".to_string()),
+                        exit_code: None,
+                    },
+                }
+            }
             "project_context" => {
                 let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
                 match self.tool_project_context(rel) {
@@ -6924,6 +7172,10 @@ impl AgentRuntime {
                     | "lsp_navigate"
                     | "code_index_query"
                     | "project_context"
+                    | "mcp_list_resources"
+                    | "mcp_read_resource"
+                    | "mcp_list_prompts"
+                    | "mcp_get_prompt"
             )
         });
         let mut sub_messages = vec![
@@ -10380,6 +10632,10 @@ fn is_readonly_agent_tool(name: &str) -> bool {
             | "lsp_symbols"
             | "code_index_query"
             | "project_context"
+            | "mcp_list_resources"
+            | "mcp_read_resource"
+            | "mcp_list_prompts"
+            | "mcp_get_prompt"
             | "git_prepare_commit"
             | "memory_read"
             | "web_fetch"
@@ -10801,6 +11057,51 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "mcp_list_resources".to_string(),
+            description: "列出已信任且启用中的 MCP 服务暴露的资源与资源模板".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "可选：只查看指定 MCP 服务" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "mcp_read_resource".to_string(),
+            description: "读取指定已信任 MCP 服务的资源内容（遵守能力门禁与 512 KiB 上限）".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "MCP 服务名称" },
+                    "uri": { "type": "string", "description": "资源 URI" }
+                },
+                "required": ["server", "uri"]
+            }),
+        },
+        ToolSpec {
+            name: "mcp_list_prompts".to_string(),
+            description: "列出已信任且启用中的 MCP 服务暴露的提示词模板".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "可选：只查看指定 MCP 服务" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "mcp_get_prompt".to_string(),
+            description: "获取并渲染指定已信任 MCP 服务的提示词模板内容".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "MCP 服务名称" },
+                    "name": { "type": "string", "description": "提示词模板名" },
+                    "arguments": { "type": "object", "description": "可选模板参数键值对" }
+                },
+                "required": ["server", "name"]
+            }),
+        },
+        ToolSpec {
             name: "project_context".to_string(),
             description: "只读分析工作区项目结构、crate 内部依赖、反向影响面、集成测试清单和推荐验证命令".to_string(),
             input_schema: json!({
@@ -11002,6 +11303,10 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                     | "lsp_diagnostics"
                     | "code_index_query"
                     | "project_context"
+                    | "mcp_list_resources"
+                    | "mcp_read_resource"
+                    | "mcp_list_prompts"
+                    | "mcp_get_prompt"
                     | "memory_read"
                     | "web_fetch"
                     | "web_search"

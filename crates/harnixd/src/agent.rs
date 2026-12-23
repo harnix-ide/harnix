@@ -1549,12 +1549,28 @@ impl AgentManager {
                 }
             }
         }
+        let mut headers = BTreeMap::new();
+        for pair in &req.header_pairs {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    headers.insert(key.to_string(), v.to_string());
+                }
+            }
+        }
         let cfg = McpServerConfig {
             name: req.name.clone(),
             scope: req.scope.clone(),
+            transport: if req.transport.trim().is_empty() {
+                "stdio".to_string()
+            } else {
+                req.transport.clone()
+            },
             command: req.command.clone(),
             args: req.args.clone(),
             env,
+            url: req.url.clone(),
+            headers,
             capabilities: req.capabilities.clone(),
             allow_network: req.allow_network,
             enabled: req.enabled,
@@ -1645,6 +1661,56 @@ impl AgentManager {
             }
             Err(err) => Ok(harnix_protocol::AgentMcpDeleteResp {
                 ok: false,
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_mcp_resource_read(
+        &self,
+        req: &harnix_protocol::AgentMcpResourceReadReq,
+    ) -> Result<harnix_protocol::AgentMcpResourceReadResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt.mcp_read_resource(&req.server_name, &req.uri).await {
+            Ok(content) => Ok(harnix_protocol::AgentMcpResourceReadResp {
+                ok: true,
+                content,
+                message: "ok".to_string(),
+            }),
+            Err(err) => Ok(harnix_protocol::AgentMcpResourceReadResp {
+                ok: false,
+                content: String::new(),
+                message: err,
+            }),
+        }
+    }
+
+    pub async fn handle_mcp_prompt_get(
+        &self,
+        req: &harnix_protocol::AgentMcpPromptGetReq,
+    ) -> Result<harnix_protocol::AgentMcpPromptGetResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let mut args = BTreeMap::new();
+        for pair in &req.arg_pairs {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    args.insert(key.to_string(), v.to_string());
+                }
+            }
+        }
+        match rt
+            .mcp_get_prompt(&req.server_name, &req.prompt_name, &args)
+            .await
+        {
+            Ok(content) => Ok(harnix_protocol::AgentMcpPromptGetResp {
+                ok: true,
+                content,
+                message: "ok".to_string(),
+            }),
+            Err(err) => Ok(harnix_protocol::AgentMcpPromptGetResp {
+                ok: false,
+                content: String::new(),
                 message: err,
             }),
         }
@@ -1913,6 +1979,46 @@ fn map_mcp_snapshot_to_proto(snap: McpServerSnapshot) -> harnix_protocol::AgentM
                 input_schema_json: t.input_schema_json,
             })
             .collect(),
+        transport: snap.transport,
+        url: snap.url,
+        resources: snap
+            .resources
+            .into_iter()
+            .map(|r| harnix_protocol::AgentMcpResourceInfo {
+                uri: r.uri,
+                name: r.name,
+                description: r.description,
+                mime_type: r.mime_type,
+            })
+            .collect(),
+        resource_templates: snap
+            .resource_templates
+            .into_iter()
+            .map(|t| harnix_protocol::AgentMcpResourceTemplateInfo {
+                uri_template: t.uri_template,
+                name: t.name,
+                description: t.description,
+                mime_type: t.mime_type,
+            })
+            .collect(),
+        prompts: snap
+            .prompts
+            .into_iter()
+            .map(|p| harnix_protocol::AgentMcpPromptInfo {
+                name: p.name,
+                description: p.description,
+                arguments: p
+                    .arguments
+                    .into_iter()
+                    .map(|a| harnix_protocol::AgentMcpPromptArgInfo {
+                        name: a.name,
+                        description: a.description,
+                        required: a.required,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        recent_logs: snap.recent_logs,
     }
 }
 

@@ -1,11 +1,17 @@
-//! 外部 MCP（Model Context Protocol）工具服务托管：stdio JSON-RPC 2.0 客户端、来源指纹锁定与熔断监管（D32 / D46 / FR-F29 / FR-F31）。
+//! 外部 MCP（Model Context Protocol）完整协议托管：
+//! - 双传输：沙箱化 `stdio`（双向 JSON-RPC 2.0）与受控 `Streamable HTTP / SSE`；
+//! - 原语：`tools`、`resources`、`resources/templates`、`prompts`、`roots/list`、`sampling/createMessage`、`logging` 与 `list_changed` 通知；
+//! - 分页：支持 `nextCursor` 自动分页（上限 20 页）；
+//! - 安全：来源指纹锁定（D46 / FR-F31）、人工显式授信、能力门禁、D60 出境校验、SSRF 防护与故障熔断。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -13,16 +19,24 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+use url::Url;
 
 use crate::crypto::sha256_hex;
 use crate::permissions::now_unix_ms;
-use crate::provider::ToolSpec;
+use crate::provider::{DataEgressMode, ToolSpec, check_egress_allowed};
+use crate::runtime::BoxFuture;
 use crate::sandbox::{DegradePolicy, SandboxPolicy, build_scrubbed_env};
+use crate::web::is_forbidden_ip;
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 const MIN_TIMEOUT_MS: u64 = 1_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+const MAX_LIST_PAGES: usize = 20;
+const MAX_RESOURCE_BYTES: usize = 512 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SAMPLING_PER_REQUEST: usize = 2;
+const MAX_RECENT_LOGS: usize = 20;
 
 fn default_true() -> bool {
     true
@@ -32,11 +46,23 @@ fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
+fn default_transport() -> String {
+    "stdio".to_string()
+}
+
 fn clamp_timeout_ms(raw: u64) -> u64 {
     if raw == 0 {
         DEFAULT_TIMEOUT_MS
     } else {
         raw.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+    }
+}
+
+/// 归一化传输协议名（`"stdio"` 或 `"http"`）。
+pub fn normalize_transport(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "http" | "sse" | "streamable-http" | "streamable_http" => "http",
+        _ => "stdio",
     }
 }
 
@@ -49,15 +75,73 @@ pub struct McpToolInfo {
     pub input_schema_json: String,
 }
 
+/// 单个 MCP 资源描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceInfo {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: String,
+}
+
+/// 单个 MCP 资源模板描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResourceTemplateInfo {
+    pub uri_template: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: String,
+}
+
+/// 单个 MCP 提示词模板参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptArgInfo {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
+
+/// 单个 MCP 提示词模板描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptInfo {
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<McpPromptArgInfo>,
+}
+
+/// 服务端通过 `sampling/createMessage` 发起的采样请求。
+#[derive(Debug, Clone)]
+pub struct McpSamplingRequest {
+    pub server_name: String,
+    pub messages: Vec<Value>,
+    pub system_prompt: Option<String>,
+    pub max_tokens: u32,
+    pub temperature: Option<f32>,
+}
+
+/// 注入给 `McpManager` 的采样回调：返回 `(model_name, response_text)`。
+pub type McpSamplingHandler = Arc<
+    dyn Fn(McpSamplingRequest) -> BoxFuture<'static, Result<(String, String), String>>
+        + Send
+        + Sync,
+>;
+
 /// MCP 配置文件中的单个服务条目（兼容主流 `mcpServers` JSON 约定）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerEntry {
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -80,13 +164,45 @@ pub struct McpFileSchema {
 pub struct McpServerConfig {
     pub name: String,
     pub scope: String,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
     pub allow_network: bool,
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            scope: "project".to_string(),
+            transport: "stdio".to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: String::new(),
+            headers: BTreeMap::new(),
+            capabilities: Vec::new(),
+            allow_network: false,
+            enabled: true,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }
+    }
 }
 
 impl McpServerConfig {
@@ -97,8 +213,14 @@ impl McpServerConfig {
         }
     }
 
+    pub fn normalized_transport(&self) -> &'static str {
+        normalize_transport(&self.transport)
+    }
+
     pub fn command_preview(&self) -> String {
-        if self.args.is_empty() {
+        if self.normalized_transport() == "http" {
+            self.url.clone()
+        } else if self.args.is_empty() {
             self.command.clone()
         } else {
             format!("{} {}", self.command, self.args.join(" "))
@@ -116,11 +238,14 @@ pub struct McpTrustRecord {
     pub capabilities: Vec<String>,
 }
 
-/// 对外暴露的 MCP 服务运行状态快照（不含任何 `env` 明文）。
+/// 对外暴露的 MCP 服务运行状态快照（不含任何 `env` 或 `headers` 明文）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSnapshot {
     pub name: String,
     pub scope: String,
+    pub transport: String,
+    pub url: String,
+    pub header_keys: Vec<String>,
     pub command_preview: String,
     pub env_keys: Vec<String>,
     pub capabilities: Vec<String>,
@@ -132,6 +257,10 @@ pub struct McpServerSnapshot {
     pub consecutive_failures: u32,
     pub last_error: Option<String>,
     pub tools: Vec<McpToolInfo>,
+    pub resources: Vec<McpResourceInfo>,
+    pub resource_templates: Vec<McpResourceTemplateInfo>,
+    pub prompts: Vec<McpPromptInfo>,
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,28 +271,62 @@ struct McpDiscoveredTool {
     input_schema: Value,
 }
 
-/// 计算 MCP 服务的来源完整性指纹（命令、参数、环境、能力、网络声明与本地脚本/二进制哈希）。
+#[derive(Default)]
+struct McpSharedState {
+    tools_dirty: AtomicBool,
+    resources_dirty: AtomicBool,
+    prompts_dirty: AtomicBool,
+    recent_logs: std::sync::Mutex<VecDeque<String>>,
+}
+
+impl McpSharedState {
+    fn push_log(&self, line: String) {
+        let mut q = self.recent_logs.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= MAX_RECENT_LOGS {
+            q.pop_front();
+        }
+        q.push_back(line);
+    }
+
+    fn logs_snapshot(&self) -> Vec<String> {
+        self.recent_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// 计算 MCP 服务的来源完整性指纹（传输方式、地址/命令、参数、环境、请求头、能力、网络声明与本地脚本/二进制哈希）。
 pub fn compute_server_fingerprint(cfg: &McpServerConfig, workspace_root: &Path) -> String {
-    let command_path = Path::new(&cfg.command);
-    let candidate = if command_path.is_absolute() {
-        Some(command_path.to_path_buf())
-    } else if cfg.command.contains('/') || cfg.command.contains('\\') {
-        Some(workspace_root.join(command_path))
+    let transport = cfg.normalized_transport();
+    let binary_sha256 = if transport == "stdio" {
+        let command_path = Path::new(&cfg.command);
+        let candidate = if command_path.is_absolute() {
+            Some(command_path.to_path_buf())
+        } else if cfg.command.contains('/') || cfg.command.contains('\\') {
+            Some(workspace_root.join(command_path))
+        } else {
+            None
+        };
+        candidate
+            .as_deref()
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read(p).ok())
+            .map(|bytes| sha256_hex(&bytes))
+            .unwrap_or_default()
     } else {
-        None
+        String::new()
     };
 
-    let binary_sha256 = candidate
-        .as_deref()
-        .filter(|p| p.is_file())
-        .and_then(|p| fs::read(p).ok())
-        .map(|bytes| sha256_hex(&bytes))
-        .unwrap_or_default();
-
     let canonical = json!({
+        "transport": transport,
         "command": cfg.command,
         "args": cfg.args,
         "env": cfg.env,
+        "url": cfg.url,
+        "headers": cfg.headers,
         "capabilities": cfg.capabilities,
         "allow_network": cfg.allow_network,
         "binary_sha256": binary_sha256,
@@ -201,8 +364,157 @@ fn format_namespaced_tool(server: &str, tool: &str) -> String {
     }
 }
 
-/// 单个正在运行的 MCP stdio 子进程客户端。
+fn capability_allows(caps: &[String], target: &str, require_explicit: bool) -> bool {
+    if caps.is_empty() {
+        return !require_explicit;
+    }
+    caps.iter().any(|c| {
+        let lc = c.trim().to_ascii_lowercase();
+        lc == "*"
+            || lc == "all"
+            || lc == target
+            || lc.starts_with(&format!("{target}."))
+            || lc.starts_with(&format!("{target}:"))
+    })
+}
+
+fn workspace_root_uri(workspace_root: &Path) -> String {
+    Url::from_directory_path(workspace_root)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| format!("file://{}", workspace_root.display()))
+}
+
+fn sanitize_log_line(raw: &str) -> String {
+    let compact: String = raw
+        .chars()
+        .take(300)
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    compact
+}
+
+fn is_method_not_found(err: &str) -> bool {
+    err.contains("(-32601)") || err.to_ascii_lowercase().contains("method not found")
+}
+
+/// 校验 HTTP MCP 端点 URL：始终拦截未指定与链路本地/元数据地址；
+/// 非回环地址要求 `allow_network=true`、满足 D60 出境策略，且 DNS 解析结果不包含私网/回环 IP。
+async fn validate_http_mcp_url(
+    raw_url: &str,
+    allow_network: bool,
+    egress_mode: DataEgressMode,
+) -> Result<Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("MCP 服务 URL 非法: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "MCP 服务 URL 仅支持 http/https，当前为 {}",
+            parsed.scheme()
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "MCP 服务 URL 缺少主机名".to_string())?;
+    let host_unbracketed = host.trim_matches(|c| c == '[' || c == ']');
+    let is_loopback = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        if ip.is_unspecified() {
+            return Err(format!("安全拒绝：禁止连接未指定地址 {ip}"));
+        }
+        if is_link_local_or_metadata(ip) {
+            return Err(format!("安全拒绝：禁止连接链路本地/元数据地址 {ip}"));
+        }
+        ip.is_loopback()
+    } else {
+        host_unbracketed.eq_ignore_ascii_case("localhost")
+    };
+
+    if is_loopback {
+        return Ok(parsed);
+    }
+    if !allow_network {
+        return Err(format!(
+            "安全拒绝：远程 MCP 服务 {host} 需要显式开启 allow_network"
+        ));
+    }
+    check_egress_allowed(trimmed, egress_mode).map_err(|e| e.to_string())?;
+
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let lookup_target = format!("{host_unbracketed}:{port}");
+    let addrs = tokio::net::lookup_host(lookup_target)
+        .await
+        .map_err(|e| format!("解析 MCP 服务主机 {host} 失败: {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_forbidden_ip(addr.ip(), false) {
+            return Err(format!(
+                "安全拒绝：远程 MCP 主机 {host} 解析到受限地址 {}",
+                addr.ip()
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(format!("无法解析远程 MCP 主机 {host}"));
+    }
+    Ok(parsed)
+}
+
+fn is_link_local_or_metadata(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+enum McpTransportClient {
+    Stdio(Box<McpStdioClient>),
+    Http(McpHttpClient),
+}
+
+impl McpTransportClient {
+    fn shared(&self) -> &Arc<McpSharedState> {
+        match self {
+            Self::Stdio(c) => &c.shared,
+            Self::Http(c) => &c.shared,
+        }
+    }
+
+    async fn is_alive(&self) -> bool {
+        match self {
+            Self::Stdio(c) => c.is_alive().await,
+            Self::Http(_) => true,
+        }
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            Self::Stdio(c) => c.shutdown().await,
+            Self::Http(c) => c.shutdown().await,
+        }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        match self {
+            Self::Stdio(c) => c.request(method, params).await,
+            Self::Http(c) => c.request(method, params).await,
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        match self {
+            Self::Stdio(c) => c.notify(method, params).await,
+            Self::Http(c) => c.notify(method, params).await,
+        }
+    }
+}
+
+/// 单个正在运行的 MCP stdio 子进程客户端（支持双向请求与通知）。
 struct McpStdioClient {
+    server_name: String,
+    workspace_canon: PathBuf,
+    capabilities: Vec<String>,
+    sampling_handler: Option<McpSamplingHandler>,
+    shared: Arc<McpSharedState>,
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     stdout: Mutex<BufReader<ChildStdout>>,
@@ -216,7 +528,8 @@ impl McpStdioClient {
         workspace_root: &Path,
         state_dir: &Path,
         degrade_policy: DegradePolicy,
-    ) -> Result<(Self, Vec<McpDiscoveredTool>), String> {
+        sampling_handler: Option<McpSamplingHandler>,
+    ) -> Result<Self, String> {
         let cmd_str = cfg.command.trim();
         if cmd_str.is_empty() {
             return Err("MCP 启动命令不能为空".to_string());
@@ -269,7 +582,9 @@ impl McpStdioClient {
             .stdout
             .take()
             .ok_or_else(|| format!("MCP 服务 `{}` 缺少 stdout 管道", cfg.name))?;
+        let shared = Arc::new(McpSharedState::default());
         if let Some(stderr) = child.stderr.take() {
+            let shared_err = Arc::clone(&shared);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
                 let mut line = String::new();
@@ -277,73 +592,27 @@ impl McpStdioClient {
                     if n == 0 {
                         break;
                     }
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        shared_err.push_log(format!("[stderr] {}", sanitize_log_line(t)));
+                    }
                     line.clear();
                 }
             });
         }
 
-        let client = Self {
+        Ok(Self {
+            server_name: cfg.name.clone(),
+            workspace_canon: workspace_root.to_path_buf(),
+            capabilities: cfg.capabilities.clone(),
+            sampling_handler,
+            shared,
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             stdout: Mutex::new(BufReader::new(stdout)),
             next_id: Mutex::new(1),
             timeout_ms: clamp_timeout_ms(cfg.timeout_ms),
-        };
-
-        // 1. initialize
-        let _init_res = client
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": "2024-11-05",
-                    "clientInfo": { "name": "harnix", "version": "0.1.0" },
-                    "capabilities": {}
-                }),
-            )
-            .await?;
-
-        // 2. notifications/initialized
-        client
-            .notify("notifications/initialized", json!({}))
-            .await?;
-
-        // 3. tools/list
-        let tools_val = client.request("tools/list", json!({})).await?;
-        let raw_tools = tools_val
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        let mut discovered = Vec::new();
-        for item in raw_tools {
-            let Some(tool_name) = item.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let tool_name = tool_name.trim();
-            if tool_name.is_empty() {
-                continue;
-            }
-            let desc = item
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let input_schema = item
-                .get("inputSchema")
-                .cloned()
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-            discovered.push(McpDiscoveredTool {
-                name: tool_name.to_string(),
-                namespaced_name: format_namespaced_tool(&cfg.name, tool_name),
-                description: desc,
-                input_schema,
-            });
-        }
-
-        Ok((client, discovered))
+        })
     }
 
     async fn is_alive(&self) -> bool {
@@ -357,14 +626,9 @@ impl McpStdioClient {
         let _ = child.wait().await;
     }
 
-    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
+    async fn send_raw(&self, frame: &Value, label: &str) -> Result<(), String> {
         let mut payload =
-            serde_json::to_vec(&frame).map_err(|e| format!("序列化 MCP 通知失败: {e}"))?;
+            serde_json::to_vec(frame).map_err(|e| format!("序列化 MCP 消息失败: {e}"))?;
         payload.push(b'\n');
 
         let mut stdin = self.stdin.lock().await;
@@ -373,9 +637,119 @@ impl McpStdioClient {
             stdin.flush().await
         })
         .await
-        .map_err(|_| format!("发送 MCP 通知 `{method}` 超时"))?
+        .map_err(|_| format!("发送 MCP 消息 `{label}` 超时"))?
         .map_err(|e| format!("写入 MCP stdin 失败: {e}"))?;
         Ok(())
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.send_raw(&frame, method).await
+    }
+
+    async fn handle_server_request(&self, msg: &Value, sampling_count: &mut usize) {
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let reply = match method {
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "roots/list" => {
+                let uri = workspace_root_uri(&self.workspace_canon);
+                let name = self
+                    .workspace_canon
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("workspace");
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "roots": [{ "uri": uri, "name": name }]
+                    }
+                })
+            }
+            "sampling/createMessage" => {
+                if !capability_allows(&self.capabilities, "sampling", true) {
+                    self.shared.push_log(
+                        "已拦截 sampling/createMessage：服务未获显式 sampling 授权".to_string(),
+                    );
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "未授权 sampling 能力" }
+                    })
+                } else if *sampling_count >= MAX_SAMPLING_PER_REQUEST {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "单次请求 sampling 次数已达上限" }
+                    })
+                } else if let Some(handler) = &self.sampling_handler {
+                    *sampling_count += 1;
+                    let messages = params
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let system_prompt = params
+                        .get("systemPrompt")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let max_tokens = params
+                        .get("maxTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(512)
+                        .clamp(1, 2048) as u32;
+                    let temperature = params
+                        .get("temperature")
+                        .and_then(Value::as_f64)
+                        .map(|t| t as f32);
+                    match handler(McpSamplingRequest {
+                        server_name: self.server_name.clone(),
+                        messages,
+                        system_prompt,
+                        max_tokens,
+                        temperature,
+                    })
+                    .await
+                    {
+                        Ok((model, text)) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "role": "assistant",
+                                "content": { "type": "text", "text": text },
+                                "model": model,
+                                "stopReason": "endTurn"
+                            }
+                        }),
+                        Err(err) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32603, "message": err }
+                        }),
+                    }
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "未配置 sampling 回调" }
+                    })
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported client method: {method}") }
+            }),
+        };
+
+        let _ = self.send_raw(&reply, method).await;
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -391,22 +765,10 @@ impl McpStdioClient {
             "method": method,
             "params": params,
         });
-        let mut payload =
-            serde_json::to_vec(&frame).map_err(|e| format!("序列化 MCP 请求失败: {e}"))?;
-        payload.push(b'\n');
-
-        {
-            let mut stdin = self.stdin.lock().await;
-            tokio::time::timeout(Duration::from_millis(self.timeout_ms), async {
-                stdin.write_all(&payload).await?;
-                stdin.flush().await
-            })
-            .await
-            .map_err(|_| format!("发送 MCP 请求 `{method}` 超时"))?
-            .map_err(|e| format!("写入 MCP stdin 失败: {e}"))?;
-        }
+        self.send_raw(&frame, method).await?;
 
         let mut stdout = self.stdout.lock().await;
+        let mut sampling_count = 0usize;
         let wait_fut = async {
             let mut line = String::new();
             loop {
@@ -426,8 +788,16 @@ impl McpStdioClient {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                if msg.get("method").is_some() {
+                    if msg.get("id").is_some() {
+                        // 服务端反向请求（如 roots/list、ping、sampling/createMessage）
+                        self.handle_server_request(&msg, &mut sampling_count).await;
+                    } else {
+                        handle_server_notification(&self.shared, &msg);
+                    }
+                    continue;
+                }
                 let Some(resp_id) = msg.get("id").and_then(Value::as_u64) else {
-                    // 忽略服务端单向通知
                     continue;
                 };
                 if resp_id != req_id {
@@ -449,28 +819,447 @@ impl McpStdioClient {
             .await
             .map_err(|_| format!("等待 MCP 请求 `{method}` 响应超时 ({} ms)", self.timeout_ms))?
     }
+}
 
-    async fn call_tool(
-        &self,
-        tool_name: &str,
-        arguments: &Value,
-    ) -> Result<(String, bool), String> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({
-                    "name": tool_name,
-                    "arguments": arguments,
-                }),
-            )
-            .await?;
-        let is_error = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let text = extract_tool_result_text(&result);
-        Ok((text, is_error))
+/// Streamable HTTP / SSE 传输客户端（禁用自动重定向 + SSRF/D60 出境校验）。
+struct McpHttpClient {
+    http: reqwest::Client,
+    url: String,
+    headers: BTreeMap<String, String>,
+    session_id: Mutex<Option<String>>,
+    shared: Arc<McpSharedState>,
+    next_id: Mutex<u64>,
+    timeout_ms: u64,
+}
+
+impl McpHttpClient {
+    async fn connect(cfg: &McpServerConfig, egress_mode: DataEgressMode) -> Result<Self, String> {
+        let validated = validate_http_mcp_url(&cfg.url, cfg.allow_network, egress_mode).await?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_millis(clamp_timeout_ms(cfg.timeout_ms)))
+            .build()
+            .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
+        Ok(Self {
+            http,
+            url: validated.to_string(),
+            headers: cfg.headers.clone(),
+            session_id: Mutex::new(None),
+            shared: Arc::new(McpSharedState::default()),
+            next_id: Mutex::new(1),
+            timeout_ms: clamp_timeout_ms(cfg.timeout_ms),
+        })
     }
+
+    async fn apply_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req = req
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        for (k, v) in &self.headers {
+            if !k.trim().is_empty() {
+                req = req.header(k.trim(), v.as_str());
+            }
+        }
+        if let Some(sid) = self.session_id.lock().await.as_deref() {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        req
+    }
+
+    async fn save_session_header(&self, headers: &reqwest::header::HeaderMap) {
+        if let Some(sid) = headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.session_id.lock().await = Some(sid.to_string());
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let body = serde_json::to_vec(&frame).map_err(|e| format!("序列化 MCP 通知失败: {e}"))?;
+        let req = self
+            .apply_headers(self.http.post(&self.url))
+            .await
+            .body(body);
+        let resp = tokio::time::timeout(Duration::from_millis(self.timeout_ms), req.send())
+            .await
+            .map_err(|_| format!("发送 HTTP MCP 通知 `{method}` 超时"))?
+            .map_err(|e| format!("HTTP MCP 通知 `{method}` 失败: {e}"))?;
+        self.save_session_header(resp.headers()).await;
+        if !resp.status().is_success()
+            && resp.status().as_u16() != 202
+            && resp.status().as_u16() != 204
+        {
+            return Err(format!(
+                "HTTP MCP 通知 `{method}` 返回状态 {}",
+                resp.status()
+            ));
+        }
+        Ok(())
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let req_id = {
+            let mut guard = self.next_id.lock().await;
+            let id = *guard;
+            *guard = guard.saturating_add(1);
+            id
+        };
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+        let body = serde_json::to_vec(&frame).map_err(|e| format!("序列化 MCP 请求失败: {e}"))?;
+        let req = self
+            .apply_headers(self.http.post(&self.url))
+            .await
+            .body(body);
+        let resp = tokio::time::timeout(Duration::from_millis(self.timeout_ms), req.send())
+            .await
+            .map_err(|_| format!("等待 HTTP MCP `{method}` 超时"))?
+            .map_err(|e| format!("HTTP MCP `{method}` 请求失败: {e}"))?;
+        self.save_session_header(resp.headers()).await;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "安全拒绝：HTTP MCP `{method}` 返回重定向 ({status})"
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP MCP `{method}` 返回 HTTP {status}"));
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let raw_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取 HTTP MCP 响应失败: {e}"))?;
+        if raw_bytes.len() > MAX_HTTP_BODY_BYTES {
+            return Err("HTTP MCP 响应体积超过 4 MiB 上限".to_string());
+        }
+        let text = std::str::from_utf8(&raw_bytes)
+            .map_err(|_| "HTTP MCP 响应不是合法 UTF-8 文本".to_string())?;
+
+        if ct.contains("text/event-stream") {
+            parse_sse_jsonrpc_response(text, req_id, method, &self.shared)
+        } else {
+            let msg: Value = serde_json::from_str(text)
+                .map_err(|e| format!("解析 HTTP MCP JSON 响应失败: {e}"))?;
+            extract_jsonrpc_result(&msg, method)
+        }
+    }
+
+    async fn shutdown(&self) {
+        let sid = self.session_id.lock().await.take();
+        if let Some(sid) = sid {
+            let mut req = self.http.delete(&self.url).header("Mcp-Session-Id", sid);
+            for (k, v) in &self.headers {
+                if !k.trim().is_empty() {
+                    req = req.header(k.trim(), v.as_str());
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), req.send()).await;
+        }
+    }
+}
+
+fn parse_sse_jsonrpc_response(
+    sse: &str,
+    req_id: u64,
+    method: &str,
+    shared: &Arc<McpSharedState>,
+) -> Result<Value, String> {
+    let mut data_buf = Vec::new();
+    let mut matched: Option<Value> = None;
+
+    let flush_event = |buf: &mut Vec<&str>, matched: &mut Option<Value>| {
+        if buf.is_empty() {
+            return;
+        }
+        let joined = buf.join("\n");
+        buf.clear();
+        let Ok(msg) = serde_json::from_str::<Value>(joined.trim()) else {
+            return;
+        };
+        if msg.get("method").is_some() && msg.get("id").is_none() {
+            handle_server_notification(shared, &msg);
+            return;
+        }
+        if msg.get("id").and_then(Value::as_u64) == Some(req_id) {
+            *matched = Some(msg);
+        }
+    };
+
+    for line in sse.lines() {
+        let t = line.trim_end_matches('\r');
+        if t.is_empty() {
+            flush_event(&mut data_buf, &mut matched);
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("data:") {
+            data_buf.push(rest.trim_start());
+        }
+    }
+    flush_event(&mut data_buf, &mut matched);
+
+    let msg =
+        matched.ok_or_else(|| format!("SSE 响应中未找到请求 `{method}` (id={req_id}) 的结果"))?;
+    extract_jsonrpc_result(&msg, method)
+}
+
+fn extract_jsonrpc_result(msg: &Value, method: &str) -> Result<Value, String> {
+    if let Some(err_obj) = msg.get("error").filter(|v| !v.is_null()) {
+        let err_msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知 MCP JSON-RPC 错误");
+        let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        return Err(format!("MCP `{method}` 返回错误 ({code}): {err_msg}"));
+    }
+    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn handle_server_notification(shared: &Arc<McpSharedState>, msg: &Value) {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    match method {
+        "notifications/tools/list_changed" => shared.tools_dirty.store(true, Ordering::Release),
+        "notifications/resources/list_changed" => {
+            shared.resources_dirty.store(true, Ordering::Release)
+        }
+        "notifications/prompts/list_changed" => shared.prompts_dirty.store(true, Ordering::Release),
+        "notifications/message" => {
+            let params = msg.get("params").unwrap_or(&Value::Null);
+            let level = params
+                .get("level")
+                .and_then(Value::as_str)
+                .unwrap_or("info");
+            let data = params
+                .get("data")
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .unwrap_or_default();
+            if !data.is_empty() {
+                shared.push_log(format!("[{level}] {}", sanitize_log_line(&data)));
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn fetch_paginated_array(
+    client: &McpTransportClient,
+    method: &str,
+    array_key: &str,
+) -> Result<Vec<Value>, String> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let res = match client.request(method, params).await {
+            Ok(v) => v,
+            Err(e) if is_method_not_found(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        if let Some(arr) = res.get(array_key).and_then(Value::as_array) {
+            items.extend(arr.iter().cloned());
+        }
+        let next = res
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    Ok(items)
+}
+
+async fn fetch_tools_list(
+    server_name: &str,
+    client: &McpTransportClient,
+) -> Result<Vec<McpDiscoveredTool>, String> {
+    let raw_tools = fetch_paginated_array(client, "tools/list", "tools").await?;
+    let mut discovered = Vec::new();
+    for item in raw_tools {
+        let Some(tool_name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let tool_name = tool_name.trim();
+        if tool_name.is_empty() {
+            continue;
+        }
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let input_schema = item
+            .get("inputSchema")
+            .cloned()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        discovered.push(McpDiscoveredTool {
+            name: tool_name.to_string(),
+            namespaced_name: format_namespaced_tool(server_name, tool_name),
+            description: desc,
+            input_schema,
+        });
+    }
+    Ok(discovered)
+}
+
+async fn fetch_resources_lists(
+    client: &McpTransportClient,
+) -> (Vec<McpResourceInfo>, Vec<McpResourceTemplateInfo>) {
+    let raw_res = fetch_paginated_array(client, "resources/list", "resources")
+        .await
+        .unwrap_or_default();
+    let resources = raw_res
+        .into_iter()
+        .filter_map(|item| {
+            let uri = item.get("uri").and_then(Value::as_str)?.trim().to_string();
+            if uri.is_empty() {
+                return None;
+            }
+            Some(McpResourceInfo {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&uri)
+                    .trim()
+                    .to_string(),
+                description: item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                mime_type: item
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                uri,
+            })
+        })
+        .collect();
+
+    let raw_tpl = fetch_paginated_array(client, "resources/templates/list", "resourceTemplates")
+        .await
+        .unwrap_or_default();
+    let templates = raw_tpl
+        .into_iter()
+        .filter_map(|item| {
+            let uri_template = item
+                .get("uriTemplate")
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            if uri_template.is_empty() {
+                return None;
+            }
+            Some(McpResourceTemplateInfo {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&uri_template)
+                    .trim()
+                    .to_string(),
+                description: item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                mime_type: item
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                uri_template,
+            })
+        })
+        .collect();
+
+    (resources, templates)
+}
+
+async fn fetch_prompts_list(client: &McpTransportClient) -> Vec<McpPromptInfo> {
+    let raw = fetch_paginated_array(client, "prompts/list", "prompts")
+        .await
+        .unwrap_or_default();
+    raw.into_iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let arguments = item
+                .get("arguments")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| {
+                            let aname = a.get("name").and_then(Value::as_str)?.trim().to_string();
+                            if aname.is_empty() {
+                                return None;
+                            }
+                            Some(McpPromptArgInfo {
+                                name: aname,
+                                description: a
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string(),
+                                required: a
+                                    .get("required")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(McpPromptInfo {
+                name,
+                description: item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                arguments,
+            })
+        })
+        .collect()
 }
 
 fn extract_tool_result_text(result: &Value) -> String {
@@ -494,11 +1283,82 @@ fn extract_tool_result_text(result: &Value) -> String {
     serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
 }
 
+fn format_resource_contents(result: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(contents) = result.get("contents").and_then(Value::as_array) {
+        for item in contents {
+            let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
+            let mime = item
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("text/plain");
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                let capped = if text.len() > MAX_RESOURCE_BYTES {
+                    let mut end = MAX_RESOURCE_BYTES;
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...(已截断，上限 512 KiB)", &text[..end])
+                } else {
+                    text.to_string()
+                };
+                if uri.is_empty() {
+                    parts.push(capped);
+                } else {
+                    parts.push(format!("[{uri} | {mime}]\n{capped}"));
+                }
+            } else if let Some(blob) = item.get("blob").and_then(Value::as_str) {
+                parts.push(format!(
+                    "[{uri} | {mime}] 二进制资源（base64 长度 {} 字节）",
+                    blob.len()
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+    } else {
+        parts.join("\n\n")
+    }
+}
+
+fn format_prompt_result(result: &Value) -> String {
+    let mut out = Vec::new();
+    if let Some(desc) = result.get("description").and_then(Value::as_str)
+        && !desc.trim().is_empty()
+    {
+        out.push(format!("说明: {}", desc.trim()));
+    }
+    if let Some(msgs) = result.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = msg.get("content").unwrap_or(&Value::Null);
+            let text = if let Some(t) = content.get("text").and_then(Value::as_str) {
+                t.to_string()
+            } else if let Some(s) = content.as_str() {
+                s.to_string()
+            } else {
+                content.to_string()
+            };
+            out.push(format!("[{role}] {text}"));
+        }
+    }
+    if out.is_empty() {
+        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+    } else {
+        out.join("\n")
+    }
+}
+
 struct ManagedServerState {
     config: McpServerConfig,
     fingerprint: String,
-    client: Option<Arc<McpStdioClient>>,
+    client: Option<Arc<McpTransportClient>>,
     tools: Vec<McpDiscoveredTool>,
+    resources: Vec<McpResourceInfo>,
+    resource_templates: Vec<McpResourceTemplateInfo>,
+    prompts: Vec<McpPromptInfo>,
+    recent_logs: Vec<String>,
     consecutive_failures: u32,
     circuit_open: bool,
     last_error: Option<String>,
@@ -511,12 +1371,14 @@ struct McpInner {
     tool_index: HashMap<String, (String, String)>,
 }
 
-/// 工作区级 MCP 托管控制器：加载 `mcp.json`、校验指纹与显式信任、监管 stdio 进程并熔断故障服务。
+/// 工作区级 MCP 托管控制器：加载 `mcp.json`、校验指纹与显式信任、监管 stdio / HTTP 传输并熔断故障服务。
 pub struct McpManager {
     workspace_root: PathBuf,
     state_dir: PathBuf,
     user_config_dir: Option<PathBuf>,
     degrade_policy: DegradePolicy,
+    egress_mode: std::sync::Mutex<DataEgressMode>,
+    sampling_handler: std::sync::Mutex<Option<McpSamplingHandler>>,
     inner: Mutex<McpInner>,
 }
 
@@ -531,6 +1393,8 @@ impl McpManager {
             state_dir,
             user_config_dir,
             degrade_policy: DegradePolicy::FailClosed,
+            egress_mode: std::sync::Mutex::new(DataEgressMode::LocalOnly),
+            sampling_handler: std::sync::Mutex::new(None),
             inner: Mutex::new(McpInner::default()),
         }
     }
@@ -538,6 +1402,28 @@ impl McpManager {
     pub fn with_degrade_policy(mut self, policy: DegradePolicy) -> Self {
         self.degrade_policy = policy;
         self
+    }
+
+    pub fn set_egress_mode(&self, mode: DataEgressMode) {
+        *self.egress_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    pub fn set_sampling_handler(&self, handler: McpSamplingHandler) {
+        *self
+            .sampling_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    fn current_egress_mode(&self) -> DataEgressMode {
+        *self.egress_mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn current_sampling_handler(&self) -> Option<McpSamplingHandler> {
+        self.sampling_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn user_mcp_path(&self) -> Option<PathBuf> {
@@ -574,37 +1460,11 @@ impl McpManager {
         let mut merged = BTreeMap::new();
         if let Some(user_path) = self.user_mcp_path() {
             for (name, entry) in read_mcp_file(&user_path) {
-                merged.insert(
-                    name.clone(),
-                    McpServerConfig {
-                        name,
-                        scope: "user".to_string(),
-                        command: entry.command,
-                        args: entry.args,
-                        env: entry.env,
-                        capabilities: entry.capabilities,
-                        allow_network: entry.allow_network,
-                        enabled: entry.enabled,
-                        timeout_ms: clamp_timeout_ms(entry.timeout_ms),
-                    },
-                );
+                merged.insert(name.clone(), entry_to_config(name, "user", entry));
             }
         }
         for (name, entry) in read_mcp_file(&self.project_mcp_path()) {
-            merged.insert(
-                name.clone(),
-                McpServerConfig {
-                    name,
-                    scope: "project".to_string(),
-                    command: entry.command,
-                    args: entry.args,
-                    env: entry.env,
-                    capabilities: entry.capabilities,
-                    allow_network: entry.allow_network,
-                    enabled: entry.enabled,
-                    timeout_ms: clamp_timeout_ms(entry.timeout_ms),
-                },
-            );
+            merged.insert(name.clone(), entry_to_config(name, "project", entry));
         }
         merged
     }
@@ -613,7 +1473,6 @@ impl McpManager {
         inner.trust_records = self.load_trust_records();
         let configs = self.load_merged_configs();
 
-        // 移除已删除的服务并关闭其子进程
         let existing_names: Vec<String> = inner.servers.keys().cloned().collect();
         for name in existing_names {
             if !configs.contains_key(&name)
@@ -637,12 +1496,18 @@ impl McpManager {
                     }
                     if fp_changed {
                         existing.tools.clear();
+                        existing.resources.clear();
+                        existing.resource_templates.clear();
+                        existing.prompts.clear();
                         existing.consecutive_failures = 0;
                         existing.circuit_open = false;
                         existing.last_error = None;
                     }
                     if !is_trusted_valid || !cfg.enabled {
                         existing.tools.clear();
+                        existing.resources.clear();
+                        existing.resource_templates.clear();
+                        existing.prompts.clear();
                     }
                 }
                 existing.config = cfg;
@@ -655,6 +1520,10 @@ impl McpManager {
                         fingerprint: fp,
                         client: None,
                         tools: Vec::new(),
+                        resources: Vec::new(),
+                        resource_templates: Vec::new(),
+                        prompts: Vec::new(),
+                        recent_logs: Vec::new(),
                         consecutive_failures: 0,
                         circuit_open: false,
                         last_error: None,
@@ -665,13 +1534,28 @@ impl McpManager {
         rebuild_tool_index(inner);
     }
 
-    /// 如果服务已显式信任、启用、指纹匹配且未熔断，按需拉起或重连并返回就绪客户端。
     async fn ensure_started_all(&self) {
-        let candidates: Vec<(String, McpServerConfig, String)> = {
+        struct DirtyRefresh {
+            name: String,
+            fp: String,
+            client: Arc<McpTransportClient>,
+            tools_dirty: bool,
+            resources_dirty: bool,
+            prompts_dirty: bool,
+        }
+
+        let egress_mode = self.current_egress_mode();
+        let sampling_handler = self.current_sampling_handler();
+
+        let (candidates, dirty_clients): (
+            Vec<(String, McpServerConfig, String)>,
+            Vec<DirtyRefresh>,
+        ) = {
             let mut inner = self.inner.lock().await;
             self.sync_from_disk_locked(&mut inner).await;
 
-            let mut list = Vec::new();
+            let mut spawn_list = Vec::new();
+            let mut refresh_list = Vec::new();
             let McpInner {
                 servers,
                 trust_records,
@@ -685,49 +1569,116 @@ impl McpManager {
                 {
                     continue;
                 }
-                let need_spawn = match &st.client {
-                    Some(c) => !c.is_alive().await,
-                    None => true,
-                };
-                if need_spawn {
-                    st.client = None;
-                    list.push((name.clone(), st.config.clone(), st.fingerprint.clone()));
+                match &st.client {
+                    Some(c) if c.is_alive().await => {
+                        let shared = c.shared();
+                        let t_dirty = shared.tools_dirty.swap(false, Ordering::AcqRel);
+                        let r_dirty = shared.resources_dirty.swap(false, Ordering::AcqRel);
+                        let p_dirty = shared.prompts_dirty.swap(false, Ordering::AcqRel);
+                        st.recent_logs = shared.logs_snapshot();
+                        if t_dirty || r_dirty || p_dirty {
+                            refresh_list.push(DirtyRefresh {
+                                name: name.clone(),
+                                fp: st.fingerprint.clone(),
+                                client: Arc::clone(c),
+                                tools_dirty: t_dirty,
+                                resources_dirty: r_dirty,
+                                prompts_dirty: p_dirty,
+                            });
+                        }
+                    }
+                    _ => {
+                        st.client = None;
+                        spawn_list.push((name.clone(), st.config.clone(), st.fingerprint.clone()));
+                    }
                 }
             }
-            list
+            (spawn_list, refresh_list)
         };
 
+        for item in dirty_clients {
+            let DirtyRefresh {
+                name,
+                fp,
+                client,
+                tools_dirty: t_dirty,
+                resources_dirty: r_dirty,
+                prompts_dirty: p_dirty,
+            } = item;
+            let tools = if t_dirty {
+                fetch_tools_list(&name, &client).await.ok()
+            } else {
+                None
+            };
+            let resources = if r_dirty {
+                Some(fetch_resources_lists(&client).await)
+            } else {
+                None
+            };
+            let prompts = if p_dirty {
+                Some(fetch_prompts_list(&client).await)
+            } else {
+                None
+            };
+            let mut inner = self.inner.lock().await;
+            if let Some(st) = inner.servers.get_mut(&name)
+                && st.fingerprint == fp
+            {
+                if let Some(t) = tools {
+                    st.tools = t;
+                }
+                if let Some((r, rt)) = resources {
+                    st.resources = r;
+                    st.resource_templates = rt;
+                }
+                if let Some(p) = prompts {
+                    st.prompts = p;
+                }
+                rebuild_tool_index(&mut inner);
+            }
+        }
+
         for (name, cfg, fp) in candidates {
-            let spawn_res = McpStdioClient::spawn(
+            let init_res = initialize_mcp_client(
                 &cfg,
                 &self.workspace_root,
                 &self.state_dir,
                 self.degrade_policy,
+                egress_mode,
+                sampling_handler.clone(),
             )
             .await;
+
             let mut inner = self.inner.lock().await;
             let Some(st) = inner.servers.get_mut(&name) else {
-                if let Ok((client, _)) = spawn_res {
+                if let Ok((client, _, _, _, _)) = init_res {
                     client.shutdown().await;
                 }
                 continue;
             };
             if st.fingerprint != fp || !st.config.enabled || st.circuit_open {
-                if let Ok((client, _)) = spawn_res {
+                if let Ok((client, _, _, _, _)) = init_res {
                     client.shutdown().await;
                 }
                 continue;
             }
-            match spawn_res {
-                Ok((client, tools)) => {
+            match init_res {
+                Ok((client, tools, resources, resource_templates, prompts)) => {
+                    st.recent_logs = client.shared().logs_snapshot();
                     st.client = Some(Arc::new(client));
                     st.tools = tools;
+                    st.resources = resources;
+                    st.resource_templates = resource_templates;
+                    st.prompts = prompts;
                     st.consecutive_failures = 0;
                     st.last_error = None;
                 }
                 Err(err) => {
                     st.client = None;
                     st.tools.clear();
+                    st.resources.clear();
+                    st.resource_templates.clear();
+                    st.prompts.clear();
                     st.consecutive_failures = st.consecutive_failures.saturating_add(1);
                     if st.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
                         st.circuit_open = true;
@@ -736,6 +1687,77 @@ impl McpManager {
                 }
             }
             rebuild_tool_index(&mut inner);
+        }
+    }
+
+    async fn get_ready_client(
+        &self,
+        server_name: &str,
+        required_capability: Option<&str>,
+    ) -> Result<(Arc<McpTransportClient>, String), String> {
+        self.ensure_started_all().await;
+        let inner = self.inner.lock().await;
+        let st = inner
+            .servers
+            .get(server_name)
+            .ok_or_else(|| format!("MCP 服务 `{server_name}` 不存在"))?;
+        let trust_rec = inner.trust_records.get(server_name);
+        if !is_trust_valid(trust_rec, &st.fingerprint) {
+            return Err(format!(
+                "安全拒绝：MCP 服务 `{server_name}` 未信任或来源指纹已变更，需在设置中重新信任"
+            ));
+        }
+        if !st.config.enabled {
+            return Err(format!("MCP 服务 `{server_name}` 已被停用"));
+        }
+        if st.circuit_open {
+            return Err(format!(
+                "MCP 服务 `{server_name}` 已熔断（连续失败 >= {CIRCUIT_BREAKER_THRESHOLD} 次），请在设置中重置"
+            ));
+        }
+        if let Some(cap) = required_capability
+            && !capability_allows(&st.config.capabilities, cap, false)
+        {
+            return Err(format!(
+                "权限拒绝：MCP 服务 `{server_name}` 未声明 `{cap}` 能力"
+            ));
+        }
+        let client = st
+            .client
+            .clone()
+            .ok_or_else(|| format!("MCP 服务 `{server_name}` 尚未就绪"))?;
+        Ok((client, st.fingerprint.clone()))
+    }
+
+    async fn record_call_outcome(&self, server_name: &str, fp: &str, err: Option<&str>) {
+        let mut inner = self.inner.lock().await;
+        if let Some(st) = inner.servers.get_mut(server_name)
+            && st.fingerprint == fp
+        {
+            if let Some(c) = &st.client {
+                st.recent_logs = c.shared().logs_snapshot();
+            }
+            match err {
+                None => {
+                    st.consecutive_failures = 0;
+                    st.last_error = None;
+                }
+                Some(msg) => {
+                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                    st.last_error = Some(msg.to_string());
+                    if st.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
+                        st.circuit_open = true;
+                        if let Some(c) = st.client.take() {
+                            c.shutdown().await;
+                        }
+                        st.tools.clear();
+                        st.resources.clear();
+                        st.resource_templates.clear();
+                        st.prompts.clear();
+                        rebuild_tool_index(&mut inner);
+                    }
+                }
+            }
         }
     }
 
@@ -816,33 +1838,136 @@ impl McpManager {
             (server_name, tool_name, client, st.fingerprint.clone())
         };
 
-        let call_res = client.call_tool(&tool_name, arguments).await;
+        let call_res = client
+            .request(
+                "tools/call",
+                json!({ "name": tool_name, "arguments": arguments }),
+            )
+            .await
+            .map(|result| {
+                let is_error = result
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                (extract_tool_result_text(&result), is_error)
+            });
 
-        let mut inner = self.inner.lock().await;
-        if let Some(st) = inner.servers.get_mut(&server_name)
-            && st.fingerprint == fp
-        {
-            match &call_res {
-                Ok(_) => {
-                    st.consecutive_failures = 0;
-                    st.last_error = None;
-                }
-                Err(err) => {
-                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                    st.last_error = Some(err.clone());
-                    if st.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
-                        st.circuit_open = true;
-                        if let Some(c) = st.client.take() {
-                            c.shutdown().await;
-                        }
-                        st.tools.clear();
-                        rebuild_tool_index(&mut inner);
-                    }
-                }
-            }
-        }
-
+        self.record_call_outcome(
+            &server_name,
+            &fp,
+            call_res.as_ref().err().map(String::as_str),
+        )
+        .await;
         call_res
+    }
+
+    /// 列出所有已信任且运行中服务暴露的 MCP Resources 及模板。
+    pub async fn list_resources(
+        &self,
+        server_filter: Option<&str>,
+    ) -> Vec<(String, Vec<McpResourceInfo>, Vec<McpResourceTemplateInfo>)> {
+        self.ensure_started_all().await;
+        let inner = self.inner.lock().await;
+        let mut out = Vec::new();
+        for (name, st) in &inner.servers {
+            if let Some(f) = server_filter.filter(|s| !s.trim().is_empty())
+                && name != f.trim()
+            {
+                continue;
+            }
+            let trust_rec = inner.trust_records.get(name);
+            if !is_trust_valid(trust_rec, &st.fingerprint)
+                || !st.config.enabled
+                || st.circuit_open
+                || st.client.is_none()
+            {
+                continue;
+            }
+            out.push((
+                name.clone(),
+                st.resources.clone(),
+                st.resource_templates.clone(),
+            ));
+        }
+        out
+    }
+
+    /// 读取指定 MCP 服务的资源内容（校验信任与能力门禁，单次输出上限 512 KiB）。
+    pub async fn read_resource(&self, server_name: &str, uri: &str) -> Result<String, String> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err("资源 URI 不能为空".to_string());
+        }
+        let (client, fp) = self
+            .get_ready_client(server_name, Some("resources"))
+            .await?;
+        let res = client
+            .request("resources/read", json!({ "uri": uri }))
+            .await
+            .map(|v| format_resource_contents(&v));
+        self.record_call_outcome(server_name, &fp, res.as_ref().err().map(String::as_str))
+            .await;
+        res
+    }
+
+    /// 列出所有已信任且运行中服务暴露的 MCP Prompts 模板。
+    pub async fn list_prompts(
+        &self,
+        server_filter: Option<&str>,
+    ) -> Vec<(String, Vec<McpPromptInfo>)> {
+        self.ensure_started_all().await;
+        let inner = self.inner.lock().await;
+        let mut out = Vec::new();
+        for (name, st) in &inner.servers {
+            if let Some(f) = server_filter.filter(|s| !s.trim().is_empty())
+                && name != f.trim()
+            {
+                continue;
+            }
+            let trust_rec = inner.trust_records.get(name);
+            if !is_trust_valid(trust_rec, &st.fingerprint)
+                || !st.config.enabled
+                || st.circuit_open
+                || st.client.is_none()
+            {
+                continue;
+            }
+            out.push((name.clone(), st.prompts.clone()));
+        }
+        out
+    }
+
+    /// 获取并渲染指定 MCP 服务的 Prompt 模板内容（校验信任与能力门禁）。
+    pub async fn get_prompt(
+        &self,
+        server_name: &str,
+        prompt_name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let prompt_name = prompt_name.trim();
+        if prompt_name.is_empty() {
+            return Err("Prompt 名称不能为空".to_string());
+        }
+        let (client, fp) = self.get_ready_client(server_name, Some("prompts")).await?;
+        let res = client
+            .request(
+                "prompts/get",
+                json!({ "name": prompt_name, "arguments": arguments }),
+            )
+            .await
+            .map(|v| format_prompt_result(&v));
+        self.record_call_outcome(server_name, &fp, res.as_ref().err().map(String::as_str))
+            .await;
+        res
+    }
+
+    /// 设置指定 MCP 服务的日志级别（`logging/setLevel`）。
+    pub async fn set_logging_level(&self, server_name: &str, level: &str) -> Result<(), String> {
+        let (client, _fp) = self.get_ready_client(server_name, None).await?;
+        let _ = client
+            .request("logging/setLevel", json!({ "level": level.trim() }))
+            .await?;
+        Ok(())
     }
 
     /// 新增或更新一条 MCP 服务配置（写入用户或项目 `mcp.json`；默认不自动授信）。
@@ -854,10 +1979,23 @@ impl McpManager {
         if name.is_empty() {
             return Err("MCP 服务名称不能为空".to_string());
         }
-        if cfg.command.trim().is_empty() {
+        let transport = cfg.normalized_transport().to_string();
+        if transport == "http" {
+            if cfg.url.trim().is_empty() {
+                return Err("HTTP MCP 服务地址不能为空".to_string());
+            }
+            let parsed =
+                Url::parse(cfg.url.trim()).map_err(|e| format!("MCP 服务 URL 非法: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err("HTTP MCP 服务 URL 仅支持 http/https".to_string());
+            }
+            cfg.url = parsed.to_string();
+        } else if cfg.command.trim().is_empty() {
             return Err("MCP 启动命令不能为空".to_string());
         }
+
         cfg.name = name.clone();
+        cfg.transport = transport;
         cfg.scope = McpServerConfig::normalized_scope(&cfg.scope).to_string();
         cfg.timeout_ms = clamp_timeout_ms(cfg.timeout_ms);
 
@@ -875,6 +2013,9 @@ impl McpManager {
                 command: cfg.command.clone(),
                 args: cfg.args.clone(),
                 env: cfg.env.clone(),
+                transport: cfg.transport.clone(),
+                url: cfg.url.clone(),
+                headers: cfg.headers.clone(),
                 capabilities: cfg.capabilities.clone(),
                 allow_network: cfg.allow_network,
                 enabled: cfg.enabled,
@@ -915,7 +2056,6 @@ impl McpManager {
         };
         let (mut cfg, fp) = target_cfg;
 
-        // 同步更新对应作用域文件中的 enabled 标记
         cfg.enabled = enabled;
         let target_path = if cfg.scope == "user" {
             self.user_mcp_path()
@@ -929,32 +2069,18 @@ impl McpManager {
             let _ = write_mcp_file_schema(&target_path, &schema);
         }
 
-        // 更新 mcp_trust.json 锁文件
         {
             let mut inner = self.inner.lock().await;
-            if trusted {
-                inner.trust_records.insert(
-                    name.to_string(),
-                    McpTrustRecord {
-                        fingerprint: fp,
-                        trusted: true,
-                        trusted_at_ms: now_unix_ms(),
-                        command_preview: cfg.command_preview(),
-                        capabilities: cfg.capabilities.clone(),
-                    },
-                );
-            } else {
-                inner.trust_records.insert(
-                    name.to_string(),
-                    McpTrustRecord {
-                        fingerprint: fp,
-                        trusted: false,
-                        trusted_at_ms: now_unix_ms(),
-                        command_preview: cfg.command_preview(),
-                        capabilities: cfg.capabilities.clone(),
-                    },
-                );
-            }
+            inner.trust_records.insert(
+                name.to_string(),
+                McpTrustRecord {
+                    fingerprint: fp,
+                    trusted,
+                    trusted_at_ms: now_unix_ms(),
+                    command_preview: cfg.command_preview(),
+                    capabilities: cfg.capabilities.clone(),
+                },
+            );
             self.save_trust_records(&inner.trust_records)
                 .map_err(|e| format!("保存 MCP 信任锁文件失败: {e}"))?;
 
@@ -967,6 +2093,9 @@ impl McpManager {
                 {
                     c.shutdown().await;
                     st.tools.clear();
+                    st.resources.clear();
+                    st.resource_templates.clear();
+                    st.prompts.clear();
                 }
             }
             rebuild_tool_index(&mut inner);
@@ -980,7 +2109,7 @@ impl McpManager {
             .ok_or_else(|| format!("更新后未能定位 MCP 服务 `{name}`"))
     }
 
-    /// 删除指定作用域下的 MCP 服务并停止其子进程。
+    /// 删除指定作用域下的 MCP 服务并停止其连接/子进程。
     pub async fn delete_server(&self, scope: &str, name: &str) -> Result<bool, String> {
         let norm_scope = McpServerConfig::normalized_scope(scope);
         let target_path = if norm_scope == "user" {
@@ -1011,7 +2140,7 @@ impl McpManager {
         Ok(removed)
     }
 
-    /// 停止所有正在运行的 MCP 子进程。
+    /// 停止所有正在运行的 MCP 子进程与 HTTP 会话。
     pub async fn shutdown_all(&self) {
         let mut inner = self.inner.lock().await;
         for st in inner.servers.values_mut() {
@@ -1019,8 +2148,114 @@ impl McpManager {
                 c.shutdown().await;
             }
             st.tools.clear();
+            st.resources.clear();
+            st.resource_templates.clear();
+            st.prompts.clear();
         }
         rebuild_tool_index(&mut inner);
+    }
+}
+
+async fn initialize_mcp_client(
+    cfg: &McpServerConfig,
+    workspace_root: &Path,
+    state_dir: &Path,
+    degrade_policy: DegradePolicy,
+    egress_mode: DataEgressMode,
+    sampling_handler: Option<McpSamplingHandler>,
+) -> Result<
+    (
+        McpTransportClient,
+        Vec<McpDiscoveredTool>,
+        Vec<McpResourceInfo>,
+        Vec<McpResourceTemplateInfo>,
+        Vec<McpPromptInfo>,
+    ),
+    String,
+> {
+    let client = if cfg.normalized_transport() == "http" {
+        McpTransportClient::Http(McpHttpClient::connect(cfg, egress_mode).await?)
+    } else {
+        McpTransportClient::Stdio(Box::new(
+            McpStdioClient::spawn(
+                cfg,
+                workspace_root,
+                state_dir,
+                degrade_policy,
+                sampling_handler,
+            )
+            .await?,
+        ))
+    };
+
+    let init_res = client
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "clientInfo": { "name": "harnix", "version": "0.2.2" },
+                "capabilities": {
+                    "roots": { "listChanged": true },
+                    "sampling": {}
+                }
+            }),
+        )
+        .await;
+    let init_val = match init_res {
+        Ok(v) => v,
+        Err(e) => {
+            client.shutdown().await;
+            return Err(e);
+        }
+    };
+    let _ = client.notify("notifications/initialized", json!({})).await;
+
+    let srv_caps = init_val.get("capabilities").unwrap_or(&Value::Null);
+    let has_explicit_caps =
+        srv_caps.is_object() && !srv_caps.as_object().is_none_or(|m| m.is_empty());
+
+    let tools = if !has_explicit_caps || srv_caps.get("tools").is_some() {
+        match fetch_tools_list(&cfg.name, &client).await {
+            Ok(t) => t,
+            Err(e) => {
+                client.shutdown().await;
+                return Err(e);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let (resources, resource_templates) =
+        if !has_explicit_caps || srv_caps.get("resources").is_some() {
+            fetch_resources_lists(&client).await
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+    let prompts = if !has_explicit_caps || srv_caps.get("prompts").is_some() {
+        fetch_prompts_list(&client).await
+    } else {
+        Vec::new()
+    };
+
+    Ok((client, tools, resources, resource_templates, prompts))
+}
+
+fn entry_to_config(name: String, scope: &str, entry: McpServerEntry) -> McpServerConfig {
+    McpServerConfig {
+        name,
+        scope: scope.to_string(),
+        transport: normalize_transport(&entry.transport).to_string(),
+        command: entry.command,
+        args: entry.args,
+        env: entry.env,
+        url: entry.url,
+        headers: entry.headers,
+        capabilities: entry.capabilities,
+        allow_network: entry.allow_network,
+        enabled: entry.enabled,
+        timeout_ms: clamp_timeout_ms(entry.timeout_ms),
     }
 }
 
@@ -1251,9 +2486,17 @@ fn build_snapshots(inner: &McpInner) -> Vec<McpServerSnapshot> {
                         .unwrap_or_else(|_| "{}".to_string()),
                 })
                 .collect();
+            let logs = st
+                .client
+                .as_ref()
+                .map(|c| c.shared().logs_snapshot())
+                .unwrap_or_else(|| st.recent_logs.clone());
             McpServerSnapshot {
                 name: st.config.name.clone(),
                 scope: st.config.scope.clone(),
+                transport: st.config.normalized_transport().to_string(),
+                url: st.config.url.clone(),
+                header_keys: st.config.headers.keys().cloned().collect(),
                 command_preview: st.config.command_preview(),
                 env_keys: st.config.env.keys().cloned().collect(),
                 capabilities: st.config.capabilities.clone(),
@@ -1265,6 +2508,10 @@ fn build_snapshots(inner: &McpInner) -> Vec<McpServerSnapshot> {
                 consecutive_failures: st.consecutive_failures,
                 last_error: st.last_error.clone(),
                 tools,
+                resources: st.resources.clone(),
+                resource_templates: st.resource_templates.clone(),
+                prompts: st.prompts.clone(),
+                recent_logs: logs,
             }
         })
         .collect()
@@ -1274,6 +2521,8 @@ fn build_snapshots(inner: &McpInner) -> Vec<McpServerSnapshot> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1328,7 +2577,6 @@ done
 
         let script = write_mock_mcp_script(&ws, false);
 
-        // 用户级配置一个同名服务（随后会被项目级覆盖）
         write_mcp_file_schema(
             &user_dir.join("mcp.json"),
             &McpFileSchema {
@@ -1338,6 +2586,9 @@ done
                         command: "/bin/echo".to_string(),
                         args: vec!["user".to_string()],
                         env: BTreeMap::new(),
+                        transport: "stdio".to_string(),
+                        url: String::new(),
+                        headers: BTreeMap::new(),
                         capabilities: vec!["read".to_string()],
                         allow_network: false,
                         enabled: true,
@@ -1365,6 +2616,7 @@ done
                 allow_network: false,
                 enabled: true,
                 timeout_ms: 5000,
+                ..Default::default()
             })
             .await
             .expect("upsert");
@@ -1373,14 +2625,12 @@ done
         assert!(!added.trusted);
         assert!(mgr.list_active_tool_specs().await.is_empty());
 
-        // 非人工输入不允许授信
         let untrusted_err = mgr
             .set_trust_and_enabled("demo", true, true, false)
             .await
             .unwrap_err();
         assert!(untrusted_err.contains("安全拒绝"));
 
-        // 人工确认授信并启动
         let trusted = mgr
             .set_trust_and_enabled("demo", true, true, true)
             .await
@@ -1401,7 +2651,18 @@ done
         assert!(!is_err);
         assert_eq!(out, "MOCK_UPPER_OK");
 
-        // 修改参数 -> 指纹变更，自动下线并拒绝继续调用
+        // 能力门禁：仅声明 tools.echo 时应拒绝读取 resources / prompts
+        let res_err = mgr
+            .read_resource("demo", "file:///README.md")
+            .await
+            .unwrap_err();
+        assert!(res_err.contains("权限拒绝"));
+        let pr_err = mgr
+            .get_prompt("demo", "review", &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert!(pr_err.contains("权限拒绝"));
+
         let changed = mgr
             .upsert_server(McpServerConfig {
                 name: "demo".to_string(),
@@ -1413,6 +2674,7 @@ done
                 allow_network: false,
                 enabled: true,
                 timeout_ms: 5000,
+                ..Default::default()
             })
             .await
             .expect("upsert changed");
@@ -1443,11 +2705,8 @@ done
             scope: "project".to_string(),
             command: "/bin/sh".to_string(),
             args: vec![script.to_string_lossy().into_owned()],
-            env: BTreeMap::new(),
-            capabilities: Vec::new(),
-            allow_network: false,
-            enabled: true,
             timeout_ms: 1000,
+            ..Default::default()
         })
         .await
         .expect("upsert");
@@ -1476,6 +2735,379 @@ done
         assert!(open_err.contains("未找到") || open_err.contains("熔断"));
 
         mgr.shutdown_all().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn mcp_full_stdio_protocol_resources_prompts_roots_sampling_pagination_and_notifications()
+    {
+        let root = temp_dir("full-stdio");
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(&ws).unwrap();
+
+        let script = ws.join("full_mcp.sh");
+        let body = r#"#!/bin/sh
+tool_refreshed=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{},"logging":{}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ "$tool_refreshed" = "1" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"t_new","description":"New tool","inputSchema":{"type":"object"}}]}}\n' "$id"
+      else
+        case "$line" in
+          *'"cursor":"p2"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"t2","description":"Second","inputSchema":{"type":"object"}}]}}\n' "$id"
+            ;;
+          *)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"t1","description":"First","inputSchema":{"type":"object"}}],"nextCursor":"p2"}}\n' "$id"
+            ;;
+        esac
+      fi
+      ;;
+    *'"method":"resources/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"doc://guide","name":"Guide","description":"Project guide","mimeType":"text/markdown"}]}}\n' "$id"
+      ;;
+    *'"method":"resources/templates/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resourceTemplates":[{"uriTemplate":"doc://{id}","name":"DocById","description":"Template","mimeType":"text/plain"}]}}\n' "$id"
+      ;;
+    *'"method":"prompts/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[{"name":"review","description":"Code review","arguments":[{"name":"target","description":"File","required":true}]}]}}\n' "$id"
+      ;;
+    *'"method":"resources/read"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":901,"method":"roots/list","params":{}}\n'
+      IFS= read -r roots_resp
+      printf '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"roots_checked"}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"uri":"doc://guide","mimeType":"text/markdown","text":"GUIDE_BODY:%s"}]}}\n' "$id" "$(printf '%s' "$roots_resp" | tr -d '"' | cut -c1-40)"
+      ;;
+    *'"method":"prompts/get"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":902,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"ping"}}],"maxTokens":64}}\n'
+      IFS= read -r samp_resp
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"description":"Rendered","messages":[{"role":"user","content":{"type":"text","text":"SAMP:%s"}}]}}\n' "$id" "$(printf '%s' "$samp_resp" | tr -d '"' | cut -c1-60)"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      tool_refreshed=1
+      printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"TRIGGERED"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        fs::write(&script, body).unwrap();
+
+        let mgr = McpManager::open(ws.clone(), state, None).with_degrade_policy(
+            DegradePolicy::OuterIsolationExplicitAccept {
+                outer_isolation_verified: true,
+                user_approved: true,
+            },
+        );
+        mgr.set_sampling_handler(Arc::new(|req| {
+            Box::pin(async move {
+                Ok((
+                    "mock-model".to_string(),
+                    format!("SAMPLED:{}", req.server_name),
+                ))
+            })
+        }));
+
+        // 未声明 sampling 时，sampling/createMessage 应被拒绝
+        mgr.upsert_server(McpServerConfig {
+            name: "full".to_string(),
+            scope: "project".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+            capabilities: vec!["tools".into(), "resources".into(), "prompts".into()],
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let snap = mgr
+            .set_trust_and_enabled("full", true, true, true)
+            .await
+            .unwrap();
+        assert_eq!(snap.tools.len(), 2, "pagination should merge 2 pages");
+        assert_eq!(snap.resources.len(), 1);
+        assert_eq!(snap.resource_templates.len(), 1);
+        assert_eq!(snap.prompts.len(), 1);
+
+        let res_text = mgr.read_resource("full", "doc://guide").await.unwrap();
+        assert!(res_text.contains("GUIDE_BODY:"));
+        assert!(
+            res_text.contains("roots"),
+            "expected roots/list reply echoed: {res_text}"
+        );
+        let servers = mgr.list_servers().await;
+        assert!(
+            servers[0]
+                .recent_logs
+                .iter()
+                .any(|l| l.contains("roots_checked")),
+            "expected notification log: {:?}",
+            servers[0].recent_logs
+        );
+
+        let denied_prompt = mgr
+            .get_prompt(
+                "full",
+                "review",
+                &BTreeMap::from([("target".into(), "a.rs".into())]),
+            )
+            .await
+            .unwrap();
+        assert!(
+            denied_prompt.contains("-32603"),
+            "expected sampling denied: {denied_prompt}"
+        );
+
+        // 授予 sampling 能力后重新信任，sampling 应成功
+        mgr.upsert_server(McpServerConfig {
+            name: "full".to_string(),
+            scope: "project".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![script.to_string_lossy().into_owned()],
+            capabilities: vec![
+                "tools".into(),
+                "resources".into(),
+                "prompts".into(),
+                "sampling".into(),
+            ],
+            timeout_ms: 5000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        mgr.set_trust_and_enabled("full", true, true, true)
+            .await
+            .unwrap();
+        let ok_prompt = mgr
+            .get_prompt("full", "review", &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(ok_prompt.contains("SAMPLED:full"), "got: {ok_prompt}");
+
+        // 触发 tools/list_changed 后自动刷新工具表
+        let (out, _) = mgr
+            .call_namespaced_tool("mcp__full__t1", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out, "TRIGGERED");
+        let refreshed = mgr.list_active_tool_specs().await;
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].name, "mcp__full__t_new");
+
+        mgr.shutdown_all().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn mcp_streamable_http_and_sse_transport_with_egress_and_fingerprint_lock() {
+        let root = temp_dir("http-sse");
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut body = String::new();
+                let mut is_delete = false;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                        is_delete = hdr.starts_with("DELETE ");
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + cl {
+                            body =
+                                String::from_utf8_lossy(&data[pos + 4..pos + 4 + cl]).into_owned();
+                            break;
+                        }
+                    }
+                }
+                if is_delete {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let resp = match method {
+                    "initialize" => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}}}}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                            j.len()
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "tools/list" => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"http_ping","description":"HTTP ping","inputSchema":{"type":"object"}}]}}).to_string();
+                        let sse = format!("event: message\ndata: {j}\n\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        )
+                    }
+                    "tools/call" => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"HTTP_SSE_OK"}]}}).to_string();
+                        let sse = format!("data: {j}\n\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        )
+                    }
+                    "resources/list" => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{"resources":[{"uri":"http://doc/1","name":"Doc1","mimeType":"text/plain"}]}}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                            j.len()
+                        )
+                    }
+                    "resources/read" => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{"contents":[{"uri":"http://doc/1","text":"HTTP_RESOURCE_OK"}]}}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                            j.len()
+                        )
+                    }
+                    "prompts/list" => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{"prompts":[{"name":"hello","description":"Say hi","arguments":[]}]}}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                            j.len()
+                        )
+                    }
+                    "prompts/get" => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{"messages":[{"role":"user","content":{"type":"text","text":"HTTP_PROMPT_OK"}}]}}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                            j.len()
+                        )
+                    }
+                    _ => {
+                        let j = json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{j}",
+                            j.len()
+                        )
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mgr = McpManager::open(ws, state, None);
+        // 远端地址在 allow_network=false / local_only 下均应被拦截
+        let err_net = validate_http_mcp_url(
+            "https://example.com/mcp",
+            false,
+            DataEgressMode::CloudDirect,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_net.contains("allow_network"));
+        let err_egress =
+            validate_http_mcp_url("https://example.com/mcp", true, DataEgressMode::LocalOnly)
+                .await
+                .unwrap_err();
+        assert!(err_egress.contains("local_only"));
+
+        let added = mgr
+            .upsert_server(McpServerConfig {
+                name: "remote".to_string(),
+                scope: "project".to_string(),
+                transport: "http".to_string(),
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer secret-tok".into())]),
+                capabilities: vec!["tools".into(), "resources".into(), "prompts".into()],
+                allow_network: false,
+                enabled: true,
+                timeout_ms: 5000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(added.status, "untrusted");
+        assert_eq!(added.header_keys, vec!["Authorization".to_string()]);
+
+        let running = mgr
+            .set_trust_and_enabled("remote", true, true, true)
+            .await
+            .unwrap();
+        assert_eq!(running.status, "running");
+        assert_eq!(running.tools[0].namespaced_name, "mcp__remote__http_ping");
+
+        let (tool_out, _) = mgr
+            .call_namespaced_tool("mcp__remote__http_ping", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(tool_out, "HTTP_SSE_OK");
+        assert!(
+            mgr.read_resource("remote", "http://doc/1")
+                .await
+                .unwrap()
+                .contains("HTTP_RESOURCE_OK")
+        );
+        assert!(
+            mgr.get_prompt("remote", "hello", &BTreeMap::new())
+                .await
+                .unwrap()
+                .contains("HTTP_PROMPT_OK")
+        );
+
+        // 修改请求头 -> 指纹变更自动下线
+        let changed = mgr
+            .upsert_server(McpServerConfig {
+                name: "remote".to_string(),
+                scope: "project".to_string(),
+                transport: "http".to_string(),
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer rotated".into())]),
+                capabilities: vec!["tools".into(), "resources".into(), "prompts".into()],
+                timeout_ms: 5000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(changed.status, "fingerprint_changed");
+
+        mgr.shutdown_all().await;
+        srv.abort();
         let _ = fs::remove_dir_all(root);
     }
 }

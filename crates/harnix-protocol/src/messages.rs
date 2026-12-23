@@ -1933,6 +1933,50 @@ pub struct AgentMcpToolInfo {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpResourceInfo {
+    #[prost(string, tag = "1")]
+    pub uri: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub description: String,
+    #[prost(string, tag = "4")]
+    pub mime_type: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpResourceTemplateInfo {
+    #[prost(string, tag = "1")]
+    pub uri_template: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub description: String,
+    #[prost(string, tag = "4")]
+    pub mime_type: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpPromptArgInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub description: String,
+    #[prost(bool, tag = "3")]
+    pub required: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpPromptInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub description: String,
+    #[prost(message, repeated, tag = "3")]
+    pub arguments: Vec<AgentMcpPromptArgInfo>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct AgentMcpServerInfo {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1960,6 +2004,18 @@ pub struct AgentMcpServerInfo {
     pub last_error: String,
     #[prost(message, repeated, tag = "13")]
     pub tools: Vec<AgentMcpToolInfo>,
+    #[prost(string, tag = "14")]
+    pub transport: String,
+    #[prost(string, tag = "15")]
+    pub url: String,
+    #[prost(message, repeated, tag = "16")]
+    pub resources: Vec<AgentMcpResourceInfo>,
+    #[prost(message, repeated, tag = "17")]
+    pub resource_templates: Vec<AgentMcpResourceTemplateInfo>,
+    #[prost(message, repeated, tag = "18")]
+    pub prompts: Vec<AgentMcpPromptInfo>,
+    #[prost(string, repeated, tag = "19")]
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -2000,6 +2056,12 @@ pub struct AgentMcpUpsertReq {
     pub enabled: bool,
     #[prost(uint64, tag = "10")]
     pub timeout_ms: u64,
+    #[prost(string, tag = "11")]
+    pub transport: String,
+    #[prost(string, tag = "12")]
+    pub url: String,
+    #[prost(string, repeated, tag = "13")]
+    pub header_pairs: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -2051,6 +2113,48 @@ pub struct AgentMcpDeleteResp {
     #[prost(bool, tag = "1")]
     pub ok: bool,
     #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpResourceReadReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub server_name: String,
+    #[prost(string, tag = "3")]
+    pub uri: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpResourceReadResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub content: String,
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpPromptGetReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub server_name: String,
+    #[prost(string, tag = "3")]
+    pub prompt_name: String,
+    #[prost(string, repeated, tag = "4")]
+    pub arg_pairs: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentMcpPromptGetResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub content: String,
+    #[prost(string, tag = "3")]
     pub message: String,
 }
 
@@ -2160,7 +2264,7 @@ pub struct ControlEnvelope {
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -2171,7 +2275,8 @@ pub mod control_envelope {
         AgentBgProcStopReq, AgentBgProcStopResp, AgentCancelReq, AgentCancelResp, AgentGitDraftReq,
         AgentGitDraftResp, AgentGrantDecisionReq, AgentGrantDecisionResp, AgentInlineEditReq,
         AgentInlineEditResp, AgentMcpDeleteReq, AgentMcpDeleteResp, AgentMcpListReq,
-        AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq,
+        AgentMcpListResp, AgentMcpPromptGetReq, AgentMcpPromptGetResp, AgentMcpResourceReadReq,
+        AgentMcpResourceReadResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq,
         AgentMcpUpsertResp, AgentPatchBatchDecisionReq, AgentPatchBatchDecisionResp,
         AgentPatchDecisionReq, AgentPatchDecisionResp, AgentPatchRebaseReq, AgentPatchRebaseResp,
         AgentProvenanceReq, AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp,
@@ -2375,6 +2480,14 @@ pub mod control_envelope {
         AgentInlineEditReq(AgentInlineEditReq),
         #[prost(message, tag = "105")]
         AgentInlineEditResp(AgentInlineEditResp),
+        #[prost(message, tag = "106")]
+        AgentMcpResourceReadReq(AgentMcpResourceReadReq),
+        #[prost(message, tag = "107")]
+        AgentMcpResourceReadResp(AgentMcpResourceReadResp),
+        #[prost(message, tag = "108")]
+        AgentMcpPromptGetReq(AgentMcpPromptGetReq),
+        #[prost(message, tag = "109")]
+        AgentMcpPromptGetResp(AgentMcpPromptGetResp),
     }
 }
 

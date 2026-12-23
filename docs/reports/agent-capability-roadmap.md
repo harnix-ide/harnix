@@ -298,3 +298,21 @@
   - Anthropic / OpenAI / Gemini 真实视觉端点及桌面端真实剪贴板截图粘贴交互联调尚未实测。
   - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）与 Windows 真机沙箱回归待补测。
   - 本地模型支持 / Ollama 专项调优继续按计划暂缓。
+
+## 9. 大仓库持久化索引与 MCP 完整协议补全（2026-12-24）
+
+在 `105879c` 之后按两阶段完成本地实现、全量验证与 `-s` 签名提交（暂未推送远端或打新 tag）：
+
+| 阶段 | 提交 | 主要改动 |
+| --- | --- | --- |
+| A | `2600ffe` | 大仓库持久化增量代码与符号索引（`crates/harnix-agent/src/index.rs`）：离线复用 `tree-sitter-rust`/`tree-sitter-go` + TS/JS/Python 提取，存入 `<state_dir>/code_index.json`，按 `(size_bytes, mtime_ms)` 增量复用与原子写盘；新增只读工具 `code_index_query`（`symbols`/`search`/`repo_map`/`stats`/`refresh`）与 `AgentStatusResp.code_index_summary`（tag `15`） |
+| B | 当前提交 | MCP 完整协议能力：升级为 `stdio` 双向 JSON-RPC + `Streamable HTTP/SSE` 双传输，补齐 `resources`/`resources/templates`/`prompts`/`roots/list`/`sampling/createMessage`/`logging`/`list_changed`、`nextCursor` 自动分页（上限 20 页）、指纹纳入 `transport`/`url`/`headers`、HTTP SSRF/D60 出境校验、能力门禁、4 个只读工具（`mcp_list_resources`/`mcp_read_resource`/`mcp_list_prompts`/`mcp_get_prompt`）、daemon RPC（tags `106..=109`）及设置弹窗“本地程序 / 远程地址”表单与资源/模板展示 |
+
+- **全仓验证结果（2026-12-24，macOS x86_64，Rust `1.100.1`）**：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均零警告通过。
+  - `cargo test --workspace --all-features -- --nocapture`：**32 套、273 通过、0 失败、0 忽略**（阶段 A 新增 `incremental_multilang_index_persists_reuses_updates_and_ranks`、`code_index_query_runs_in_plan_mode_and_blocks_escape`；阶段 B 新增 `mcp_full_stdio_protocol_resources_prompts_roots_sampling_pagination_and_notifications`、`mcp_streamable_http_and_sse_transport_with_egress_and_fingerprint_lock`、`m4b2_mcp_resources_prompts_and_http_transport_e2e`、`mcp_settings_supports_http_transport_and_displays_resources_and_prompts`）。
+  - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
+- **诚实说明（仍待补测或暂缓）**：
+  - 大型真实外部仓库（万级文件）索引冷启动/热启动基准耗时尚未实测。
+  - 真实公网 HTTPS Streamable HTTP MCP 端点尚未在线联调（目前由本机 loopback HTTP+SSE 服务与 daemon RPC E2E 验证）。
+  - Anthropic / OpenAI / Gemini 真实视觉端点、桌面真实剪贴板粘贴联调、Linux VM `bwrap` 复测与 Windows 真机沙箱回归待补测；本地 Ollama 暂缓。

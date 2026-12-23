@@ -16,8 +16,9 @@ use harnix_protocol::{
     AgentBgProcStopReq, AgentBgProcStopResp, AgentCancelReq, AgentCancelResp, AgentEventsSubReq,
     AgentGitDraftReq, AgentGitDraftResp, AgentGrantDecisionReq, AgentGrantDecisionResp,
     AgentInlineEditReq, AgentInlineEditResp, AgentMcpDeleteReq, AgentMcpDeleteResp,
-    AgentMcpListReq, AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq,
-    AgentMcpUpsertResp, AgentPatchBatchDecisionReq, AgentPatchBatchDecisionResp,
+    AgentMcpListReq, AgentMcpListResp, AgentMcpPromptGetReq, AgentMcpPromptGetResp,
+    AgentMcpResourceReadReq, AgentMcpResourceReadResp, AgentMcpTrustReq, AgentMcpTrustResp,
+    AgentMcpUpsertReq, AgentMcpUpsertResp, AgentPatchBatchDecisionReq, AgentPatchBatchDecisionResp,
     AgentPatchDecisionReq, AgentPatchDecisionResp, AgentPatchRebaseReq, AgentPatchRebaseResp,
     AgentProvenanceReq, AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp,
     AgentQuestionAnswerReq, AgentQuestionAnswerResp, AgentRollbackReq, AgentRollbackResp,
@@ -194,6 +195,8 @@ pub enum ClientEvent {
     AgentMcpUpserted(AgentMcpUpsertResp),
     AgentMcpTrusted(AgentMcpTrustResp),
     AgentMcpDeleted(AgentMcpDeleteResp),
+    AgentMcpResourceRead(AgentMcpResourceReadResp),
+    AgentMcpPromptGet(AgentMcpPromptGetResp),
     AgentSessionCompacted(AgentSessionCompactResp),
     AgentSessionSearchResult(AgentSessionSearchResp),
     AgentSessionBranched(AgentSessionBranchResp),
@@ -260,6 +263,8 @@ enum ClientCommand {
     AgentMcpUpsert(AgentMcpUpsertReq),
     AgentMcpTrust(AgentMcpTrustReq),
     AgentMcpDelete(AgentMcpDeleteReq),
+    AgentMcpResourceRead(AgentMcpResourceReadReq),
+    AgentMcpPromptGet(AgentMcpPromptGetReq),
     AgentSessionCompact(AgentSessionCompactReq),
     AgentSessionSearch(AgentSessionSearchReq),
     AgentSessionBranch(AgentSessionBranchReq),
@@ -853,6 +858,14 @@ impl DaemonClientHandle {
                 scope,
                 name,
             }));
+    }
+
+    pub fn request_agent_mcp_resource_read(&self, req: AgentMcpResourceReadReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentMcpResourceRead(req));
+    }
+
+    pub fn request_agent_mcp_prompt_get(&self, req: AgentMcpPromptGetReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentMcpPromptGet(req));
     }
 
     pub fn request_agent_session_compact(
@@ -2144,6 +2157,40 @@ async fn dispatch_connected_command(
                     let _ = ev_tx.send(ClientEvent::AgentMcpDeleted(r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpDelete", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentMcpResourceRead(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentMcpResourceReadReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentMcpResourceReadResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentMcpResourceRead(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpResourceRead", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentMcpPromptGet(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentMcpPromptGetReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentMcpPromptGetResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentMcpPromptGet(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentMcpPromptGet", other),
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }

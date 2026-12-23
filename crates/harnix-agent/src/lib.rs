@@ -24,8 +24,10 @@ pub use extensions::{
 };
 pub use index::{CodeIndexManager, CodeIndexStats, CodeSearchHit, IndexedSymbol, SymbolSearchHit};
 pub use mcp::{
-    McpFileSchema, McpManager, McpServerConfig, McpServerEntry, McpServerSnapshot, McpToolInfo,
-    McpTrustRecord, compute_server_fingerprint,
+    McpFileSchema, McpManager, McpPromptArgInfo, McpPromptInfo, McpResourceInfo,
+    McpResourceTemplateInfo, McpSamplingHandler, McpSamplingRequest, McpServerConfig,
+    McpServerEntry, McpServerSnapshot, McpToolInfo, McpTrustRecord, compute_server_fingerprint,
+    normalize_transport,
 };
 pub use memory::{
     MAX_MEMORY_BYTES, PersistentMemoryBundle, contains_secret_like_pattern, load_persistent_memory,

@@ -32,7 +32,7 @@ fn web_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-fn is_forbidden_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+pub(crate) fn is_forbidden_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             if v4.is_loopback() {

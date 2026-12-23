@@ -79,10 +79,10 @@ D16 修订为六层模型「默认沙箱+显式授予+不可逆硬阻断+分级�
 
 ### MCP 接入（D32）
 
-- **形态**：harnixd 负责拉起、监管、重启 MCP server 进程，通过 stdio 与其通信，并把 server 暴露的工具注册进工具目录。
-- **权限**：MCP 工具不自动获得能力，按能力模型逐项授权（FR-F29 / FR-B3）；每个 server 需声明其请求的能力。
-- **范围**：V1 只实现 tools 能力；resources / prompts / sampling 不做。
-- **信任（D46 / FR-F31，v0.19 修订）**：官方不维护内置推荐清单，也不为任何第三方 server 背书。MCP server 等同第三方插件，以来源锁定（lockfile 完整性哈希）+用户显式信任+能力声明逐项授权+运行时监管（默认无网络、文件按能力、可熔断审计）为启用条件；签名通过可简化确认，未签名不禁止但确认更强。
+- **形态**：harnixd 负责托管 MCP server：同时支持沙箱化 `stdio` 双向 JSON-RPC 2.0 进程与受控 `Streamable HTTP / SSE` 远程地址（支持 `Mcp-Session-Id` 会话保持、`DELETE` 退出清理与禁用自动重定向），并将暴露的工具注册进工具目录。
+- **权限**：MCP 工具、资源和模板不自动获得能力，按能力模型逐项授权（FR-F29 / FR-B3）；`resources` / `prompts` 若已声明能力列表则须显式包含对应项，`sampling/createMessage` 始终强制要求显式声明 `"sampling"`（否则直接拒绝，且单次请求上限 2 次并走 D60 出境校验与审计）。
+- **范围**：已完整支持 `tools`（含分页）、`resources` 与 `resources/templates`（单次上限 512 KiB）、`prompts`、`roots/list`、`sampling/createMessage`、`logging/setLevel` + `notifications/message`（环形脱敏缓存最多 20 条）以及 `notifications/*/list_changed` 自动刷新。`nextCursor` 自动分页上限 20 页，服务端返回 `-32601` 时平滑降级为空列表。
+- **信任（D46 / FR-F31，v0.19 修订）**：官方不维护内置推荐清单，也不为任何第三方 server 背书。MCP server 等同第三方插件，以来源锁定（lockfile 完整性哈希覆盖 `transport`/`url`/`headers`/`command`/`args`/`env`/`capabilities`/`allow_network` 与本地二进制哈希）+用户显式信任+能力声明逐项授权+运行时监管（默认无网络、HTTP 非回环强制要求 `allow_network=true` + D60 出境校验 + DNS/IP SSRF 黑名单、文件按能力、可熔断审计）为启用条件；快照绝不暴露 `env` 或 `headers` 明文值。
 
 ## 从诊断修复已保存的代码
 
@@ -110,5 +110,10 @@ D16 修订为六层模型「默认沙箱+显式授予+不可逆硬阻断+分级�
   - **Git 提交与 PR 草案辅助**：新增只读工具 `git_prepare_commit`、`generate_git_draft`、`AgentGitDraftReq/Resp`（tags `102`/`103`）及内置斜杠命令 `/commit`；优先调用模型输出提交说明、PR 标题/正文与是否建议 `Signed-off-by`，离线或失败时回退为确定性本地草案。桌面端 Git 面板提供“AI 生成草稿”按钮并展示 PR 草案卡片，**绝不自动提交或推送**，始终由用户人工核对后手动提交。
   - **独立代码审查与隔离 Worktree 子代理**：新增 `subagent_review`（`Plan`/`Advisor`/`Execute` 均可用，按 reviewer 角色路由并隔离写/命令/联网/嵌套，只读输出审查意见并汇总 Token）和 `subagent_worktree`（仅 `Advisor`/`Execute` 可用，在独立 detached `git worktree` 中执行子任务并用 `Drop` 守卫保证退出清理；结束后将改动文件通过 `tool_propose_patch` 汇总进父任务 `pending_patches`，HMAC 令牌不进入模型上下文）。
   - **编辑器内联 AI 改写（`Cmd/Ctrl+I`）**：新增 `AgentInlineEditReq/Resp`（tags `104`/`105`）、`AgentRuntime::run_inline_edit`（遵守 D60 出境检查、前后各截取最多 4 KiB UTF-8 安全上下文、30 秒超时、剥离外层 Markdown 代码围栏、生成 unified diff 并记入 `inline_edit` 审计）、命令 `agent.inline_edit` 与快捷键 `Cmd/Ctrl+I`。桌面端浮层展示改写要求与 diff 预览；点击“接受改写”先核对选区原文未变再通过 `apply_edits` 写入缓冲区（**不自动写盘，支持单次 Undo 完整还原**）。
+- **大仓库持久化代码与符号索引（`index.rs`）**：
+  - 索引文件存放在沙箱外 `<state_dir>/code_index.json`（带版本号与 `.tmp` + `rename` 原子写入），跳过符号链接、`.git`/`target`/`node_modules`/`dist`/`build`/`.harnix` 等目录、含 NUL 字节二进制和超过 1 MiB 的文件（上限 20,000 文件）。
+  - 增量复用策略对比 `(size_bytes, mtime_ms)`：未变动文件不读盘不重解析，新增/修改重解析，已删除自动清理，仅在发生变动时写盘。
+  - 符号与依赖提取离线复用工作区既有的 `tree-sitter-rust` / `tree-sitter-go`，并对 TS/JS 和 Python 做行级/缩进级提取；所有已索引文件保留 Top 128 分词词频以支撑 BM25 风格代码检索与按引用入度加权的仓库骨架图。
+  - 通过只读工具 `code_index_query`（`symbols`/`search`/`repo_map`/`stats`/`refresh`）接入主 Agent、`Plan` 模式、`subagent_explore` 与 `subagent_review`（通过 `spawn_blocking` 执行并严格拦截越界与 `.git`），并通过 `AgentStatusResp.code_index_summary`（tag `15`）上报摘要。
 
 [自用步骤与验收记录](../reports/agent-self-development.md)
