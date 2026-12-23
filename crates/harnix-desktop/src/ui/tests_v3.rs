@@ -1981,3 +1981,36 @@ fn slash_memory_displays_saved_memory_summary() {
     rt.frame(1.0 / 60.0);
     assert!(rect(&rt, "memory-dialog").is_some());
 }
+
+#[test]
+fn git_panel_ai_draft_button_fills_commit_input_without_committing() {
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.show_tab(DrawerTab::Git);
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "git-ai-draft-btn").is_some());
+    click(&mut rt, "git-ai-draft-btn");
+    assert!(rx.next_git_draft().is_some());
+
+    rt.update(|st, _| {
+        st.handle_client_event(ClientEvent::AgentGitDraft(
+            harnix_protocol::AgentGitDraftResp {
+                ok: true,
+                commit_message: "fix: 修复边界条件".into(),
+                pr_title: "修复边界".into(),
+                pr_body: "补充了边界检查".into(),
+                suggest_signoff: true,
+                changed_summary: "M src/lib.rs".into(),
+                message: "已生成草案".into(),
+            },
+        ));
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.git_commit_input.text, "fix: 修复边界条件");
+    assert!(rt.state.git_signoff);
+    assert!(rect(&rt, "git-pr-draft-card").is_some());
+}

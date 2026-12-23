@@ -263,6 +263,8 @@ impl AgentToolCard {
         } else if tool == "web_search" {
             let q = args["query"].as_str().unwrap_or_default();
             format!("搜索网络 {q}").trim_end().to_owned()
+        } else if tool == "git_prepare_commit" {
+            "生成提交草案".to_owned()
         } else {
             let path = args["path"].as_str().unwrap_or_default();
             let action = if tool == "lsp_navigate" {

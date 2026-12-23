@@ -510,6 +510,16 @@ pub struct AgentStatusSnapshot {
     pub memory_summary: String,
 }
 
+/// 工作区未提交改动生成的提交与 PR 草案（仅供人工审阅后手动提交）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitDraft {
+    pub commit_message: String,
+    pub pr_title: String,
+    pub pr_body: String,
+    pub suggest_signoff: bool,
+    pub changed_summary: String,
+}
+
 /// 后台沙箱进程状态摘要（供桌面端管理面板展示）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundProcessInfo {
@@ -3685,6 +3695,26 @@ impl AgentRuntime {
                     exit_code: None,
                 }
             }
+            "git_prepare_commit" => match self.tool_git_prepare_commit(task_id, None, args).await {
+                Ok(msg) => ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: args.clone(),
+                    output: msg,
+                    is_error: false,
+                    sandbox_backend: Some("git-readonly".to_string()),
+                    exit_code: Some(0),
+                },
+                Err(err) => ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: args.clone(),
+                    output: err,
+                    is_error: true,
+                    sandbox_backend: Some("git-readonly".to_string()),
+                    exit_code: Some(1),
+                },
+            },
             "project_context" => {
                 let rel = args.get("path").and_then(Value::as_str).unwrap_or("");
                 match self.tool_project_context(rel) {
@@ -5701,6 +5731,211 @@ impl AgentRuntime {
             "已删除 `{rel}`（已保存删前外部快照 {} 供随时回滚）",
             snap.id
         ))
+    }
+
+    async fn tool_git_prepare_commit(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+    ) -> Result<String, String> {
+        let message = args
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if message.is_empty() {
+            return Err("git_prepare_commit 缺少非空 message".to_string());
+        }
+        let status = self.run_readonly_git(&["status", "--short"]).await?;
+        let trimmed_status = status.trim();
+        if trimmed_status.is_empty() {
+            return Err("当前工作区没有未提交改动，无法生成提交草案".to_string());
+        }
+        let signoff = args
+            .get("signoff")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| self.repo_suggests_signoff());
+        let pr_title = args
+            .get("pr_title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(message.lines().next().unwrap_or(&message))
+            .to_string();
+        let pr_body = args
+            .get("pr_body")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("## 变更内容\n{trimmed_status}"));
+
+        let sensitive_hits: Vec<&str> = trimmed_status
+            .lines()
+            .filter(|line| {
+                let low = line.to_ascii_lowercase();
+                low.contains(".env")
+                    || low.contains("credentials.json")
+                    || low.contains(".pem")
+                    || low.contains("id_rsa")
+            })
+            .collect();
+        let warning = if sensitive_hits.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n警告：检测到疑似敏感文件（{}），提交前请务必移除。",
+                sensitive_hits.join(", ")
+            )
+        };
+        let _ = self.audit.lock().await.append(
+            "git_commit_draft",
+            task_id,
+            json!({
+                "session_id": session_id.unwrap_or(""),
+                "signoff": signoff,
+                "files": trimmed_status.lines().count(),
+            }),
+        );
+        self.emit_event(
+            task_id,
+            "commit_draft_ready",
+            "已生成提交与 PR 草案，请人工核对后手动提交",
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "commit_message": message,
+                "signoff": signoff,
+                "pr_title": pr_title,
+                "pr_body": pr_body,
+                "changed_summary": trimmed_status,
+            }),
+        );
+        Ok(format!(
+            "提交草案已填入 Git 面板（尚未执行 git commit）：\n提交说明：{message}\n建议 -s 签名：{}\n改动文件数：{}\n{warning}",
+            if signoff { "是" } else { "否" },
+            trimmed_status.lines().count()
+        ))
+    }
+
+    fn repo_suggests_signoff(&self) -> bool {
+        let contrib = self.workspace_canon.join("CONTRIBUTING.md");
+        fs::read_to_string(contrib)
+            .map(|txt| txt.contains("-s") || txt.contains("Signed-off-by"))
+            .unwrap_or(false)
+    }
+
+    /// 生成工作区未提交改动的 Git 提交说明与 PR 草案（优先调用模型，失败时回退为本地确定性草案；绝不自动提交）。
+    pub async fn generate_git_draft(
+        &self,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+        base_url_override: Option<&str>,
+        api_key_override: Option<&str>,
+        egress_mode_override: Option<DataEgressMode>,
+    ) -> Result<GitCommitDraft, String> {
+        let status = self.run_readonly_git(&["status", "--short"]).await?;
+        let trimmed_status = status.trim().to_string();
+        if trimmed_status.is_empty() {
+            return Err("当前工作区没有未提交改动".to_string());
+        }
+        let staged_diff = self
+            .run_readonly_git(&["diff", "--cached"])
+            .await
+            .unwrap_or_default();
+        let diff_raw = if !staged_diff.trim().is_empty() {
+            staged_diff
+        } else {
+            self.run_readonly_git(&["diff"]).await.unwrap_or_default()
+        };
+        let diff_excerpt = truncate_command_output(&diff_raw, 6 * 1024, 6 * 1024);
+        let recent_log = self
+            .run_readonly_git(&["log", "-n", "5", "--format=%s%n%b"])
+            .await
+            .unwrap_or_default();
+        let suggest_signoff = recent_log.contains("Signed-off-by:") || self.repo_suggests_signoff();
+
+        let fallback_files: Vec<String> = trimmed_status
+            .lines()
+            .filter_map(|l| l.split_whitespace().last())
+            .take(5)
+            .map(str::to_string)
+            .collect();
+        let fallback_msg = if fallback_files.is_empty() {
+            "更新工作区改动".to_string()
+        } else {
+            format!("更新 {}", fallback_files.join("、"))
+        };
+        let fallback_body = format!(
+            "## 变更文件\n{}\n\n## 校验说明\n- 请补充已运行的测试结果。",
+            trimmed_status
+        );
+
+        let cfg = self.config.lock().await.clone();
+        let prepared = self.prepare_turn_context(
+            &cfg,
+            ExecutionMode::Plan,
+            "implementer",
+            None,
+            provider_override,
+            model_override,
+            base_url_override,
+            api_key_override,
+            egress_mode_override,
+            &[],
+            None,
+        );
+        let mut resilient = ResilientProvider::new(prepared.provider_cfg);
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(
+                    ChatRole::System,
+                    "你是严谨的软件工程助手。根据 Git 状态和 diff，用简洁中文白话生成提交说明和 PR 草案。只输出 JSON：{\"commit_message\":\"...\",\"pr_title\":\"...\",\"pr_body\":\"...\"}，不要额外解释。",
+                ),
+                ChatMessage::text(
+                    ChatRole::User,
+                    format!("git status --short:\n{trimmed_status}\n\ngit diff:\n{diff_excerpt}"),
+                ),
+            ],
+            tools: Vec::new(),
+            max_tokens: 768,
+            temperature: Some(0.2),
+            stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
+        };
+
+        let mut draft = GitCommitDraft {
+            commit_message: fallback_msg.clone(),
+            pr_title: fallback_msg,
+            pr_body: fallback_body,
+            suggest_signoff,
+            changed_summary: trimmed_status,
+        };
+        if let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(25), resilient.complete(&req, None)).await
+        {
+            let txt = resp.text_concat();
+            let cleaned = strip_json_fence(&txt);
+            if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
+                if let Some(m) = val.get("commit_message").and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    draft.commit_message = m.trim().to_string();
+                }
+                if let Some(t) = val.get("pr_title").and_then(Value::as_str)
+                    && !t.trim().is_empty()
+                {
+                    draft.pr_title = t.trim().to_string();
+                }
+                if let Some(b) = val.get("pr_body").and_then(Value::as_str)
+                    && !b.trim().is_empty()
+                {
+                    draft.pr_body = b.trim().to_string();
+                }
+            }
+        }
+        Ok(draft)
     }
 
     async fn run_readonly_git(&self, args: &[&str]) -> Result<String, String> {
@@ -9134,6 +9369,7 @@ fn is_readonly_agent_tool(name: &str) -> bool {
             | "lsp_navigate"
             | "lsp_symbols"
             | "project_context"
+            | "git_prepare_commit"
             | "memory_read"
             | "web_fetch"
             | "web_search"
@@ -9502,6 +9738,20 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "git_prepare_commit".to_string(),
+            description: "准备 Git 提交说明与 PR 草案（只读，绝不自动执行 git commit 或 git push；生成后请用户核对并手动提交）。".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "建议的提交说明" },
+                    "signoff": { "type": "boolean", "description": "是否建议带上 -s Signed-off-by" },
+                    "pr_title": { "type": "string", "description": "建议的 PR 标题，可选" },
+                    "pr_body": { "type": "string", "description": "建议的 PR 变更说明，可选" }
+                },
+                "required": ["message"]
+            }),
+        },
+        ToolSpec {
             name: "git_log".to_string(),
             description: "只读查看近期 Git 提交历史".to_string(),
             input_schema: json!({
@@ -9697,6 +9947,7 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                     | "git_status"
                     | "git_diff"
                     | "git_log"
+                    | "git_prepare_commit"
                     | "lsp_diagnostics"
                     | "project_context"
                     | "memory_read"
@@ -12083,6 +12334,15 @@ async fn summarize_slice_or_fallback(
         build_local_fallback_summary(slice, touched_files, prev_summary, focus_hint),
         "local_fallback",
     )
+}
+
+fn strip_json_fence(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")) {
+        rest.trim_end().trim_end_matches("```").trim().to_string()
+    } else {
+        t.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -16545,6 +16805,127 @@ mod tests {
         assert!(audit_text.contains("web_search"));
 
         srv.abort();
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn git_draft_generation_and_prepare_commit_tool_never_auto_commits() {
+        let root =
+            std::env::temp_dir().join(format!("harnix-gitdraft-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+            String::from_utf8_lossy(&st.stdout).trim().to_string()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(ws.join("CONTRIBUTING.md"), "请使用 git commit -s 提交\n").unwrap();
+        fs::write(ws.join("a.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-s", "-m", "init"]);
+        let before_count = git(&["rev-list", "--count", "HEAD"]);
+
+        fs::write(ws.join("a.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let payload = json!({
+                    "choices": [{
+                        "message": {
+                            "content": "{\"commit_message\":\"fix: 返回值改为 2\",\"pr_title\":\"调整 v() 返回值\",\"pr_body\":\"将 v() 从 1 改为 2\"}"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 15 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let cfg = AgentRuntimeConfig {
+            egress_mode: DataEgressMode::LocalOnly,
+            ..Default::default()
+        };
+        let rt =
+            AgentRuntime::open(ws.clone(), root.join("state"), root.join("cp.json"), cfg).unwrap();
+        let mut rx = rt.subscribe();
+
+        let draft = rt
+            .generate_git_draft(
+                Some("custom"),
+                Some("mock"),
+                Some(&format!("http://{addr}/v1")),
+                None,
+                Some(DataEgressMode::LocalOnly),
+            )
+            .await
+            .expect("generate git draft");
+        assert_eq!(draft.commit_message, "fix: 返回值改为 2");
+        assert_eq!(draft.pr_title, "调整 v() 返回值");
+        assert!(draft.suggest_signoff);
+
+        let tool_rec = rt
+            .execute_readonly_agent_tool(
+                "t-git",
+                "g1",
+                "git_prepare_commit",
+                &json!({"message": draft.commit_message, "pr_title": draft.pr_title, "pr_body": draft.pr_body}),
+                DataEgressMode::LocalOnly,
+            )
+            .await;
+        assert!(!tool_rec.is_error, "{}", tool_rec.output);
+        let mut saw_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.kind == "commit_draft_ready" {
+                saw_event = true;
+            }
+        }
+        assert!(saw_event);
+
+        // 绝不自动提交
+        assert_eq!(git(&["rev-list", "--count", "HEAD"]), before_count);
+        srv.abort();
+
+        // 离线兜底草案同样可用
+        let fallback = rt
+            .generate_git_draft(
+                Some("custom"),
+                Some("mock"),
+                Some("http://127.0.0.1:9/v1"),
+                None,
+                Some(DataEgressMode::LocalOnly),
+            )
+            .await
+            .expect("offline fallback draft");
+        assert!(fallback.commit_message.contains("a.rs"));
+        assert!(fallback.suggest_signoff);
+
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }

@@ -406,6 +406,9 @@ pub struct DesktopState {
     pub git_status: Option<GitStatusResp>,
     pub git_diff: Option<GitDiffResp>,
     pub git_commit_input: TextEdit,
+    pub git_pr_title: String,
+    pub git_pr_body: String,
+    pub git_draft_loading: bool,
     pub git_message: String,
     pub git_signoff: bool,
     pub git_commits: Vec<GitCommitSummary>,
@@ -628,6 +631,9 @@ impl DesktopState {
             git_status: None,
             git_diff: None,
             git_commit_input: TextEdit::new(""),
+            git_pr_title: String::new(),
+            git_pr_body: String::new(),
+            git_draft_loading: false,
             git_message: String::new(),
             git_signoff: true,
             git_commits: Vec::new(),
@@ -1592,6 +1598,26 @@ impl DesktopState {
         }
     }
 
+    pub fn trigger_git_draft(&mut self) {
+        if !self.snapshot.connected || self.snapshot.sftp_only {
+            self.status_notice = "请先连接工作区再生成提交草稿".to_string();
+            return;
+        }
+        let Some(client) = &self.client else {
+            return;
+        };
+        self.git_draft_loading = true;
+        self.status_notice = "正在根据改动生成提交说明与 PR 草案…".to_string();
+        client.request_agent_git_draft(harnix_protocol::AgentGitDraftReq {
+            workspace_root: self.workspace_root_str(),
+            provider_override: self.agent_provider.clone(),
+            model_override: self.agent_model.clone(),
+            base_url_override: self.agent_base_url_input.text.trim().to_string(),
+            api_key_override: self.agent_api_key_input.text.trim().to_string(),
+            egress_mode_override: self.agent_egress_mode.clone(),
+        });
+    }
+
     fn trigger_git_action(&self, action: &str, paths: Vec<String>, arg: String) {
         if !self.whole_workspace() && !matches!(action, "log" | "branches") {
             return;
@@ -2474,6 +2500,10 @@ impl DesktopState {
                             .to_string();
                 }
             }
+            "/commit" => {
+                self.show_tab(DrawerTab::Git);
+                self.trigger_git_draft();
+            }
             "/diff" => {
                 self.show_tab(DrawerTab::Review);
                 self.status_notice = "已打开待审补丁与 Diff 视图".to_string();
@@ -3136,7 +3166,23 @@ impl DesktopState {
                 self.git_message = resp.message;
                 if resp.ok && !self.git_message.contains("提交记录") {
                     self.git_commit_input = TextEdit::new("");
+                    self.git_pr_title.clear();
+                    self.git_pr_body.clear();
                     self.trigger_git_status();
+                }
+            }
+            ClientEvent::AgentGitDraft(resp) => {
+                self.git_draft_loading = false;
+                if resp.ok {
+                    self.git_commit_input = TextEdit::new(&resp.commit_message);
+                    self.git_signoff = resp.suggest_signoff;
+                    self.git_pr_title = resp.pr_title;
+                    self.git_pr_body = resp.pr_body;
+                    self.git_message = resp.message.clone();
+                    self.status_notice = resp.message;
+                } else {
+                    self.git_message = resp.message.clone();
+                    self.status_notice = resp.message;
                 }
             }
             ClientEvent::LspEnsured(resp) => {
@@ -3489,6 +3535,26 @@ impl DesktopState {
                         self.trigger_agent_refresh();
                     }
                     "hook_executed" => {
+                        self.status_notice = ev.delta;
+                    }
+                    "commit_draft_ready" => {
+                        if let Ok(detail) =
+                            serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                        {
+                            if let Some(m) = detail["commit_message"].as_str()
+                                && !m.trim().is_empty()
+                            {
+                                self.git_commit_input = TextEdit::new(m);
+                            }
+                            if let Some(s) = detail["signoff"].as_bool() {
+                                self.git_signoff = s;
+                            }
+                            self.git_pr_title =
+                                detail["pr_title"].as_str().unwrap_or_default().to_string();
+                            self.git_pr_body =
+                                detail["pr_body"].as_str().unwrap_or_default().to_string();
+                            self.show_tab(DrawerTab::Git);
+                        }
                         self.status_notice = ev.delta;
                     }
                     "user_question_requested" => {
@@ -8561,6 +8627,26 @@ fn build_drawer_git(
                         )),
                 )
                 .child(
+                    el().key("git-ai-draft-btn")
+                        .px(6.0)
+                        .py(4.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.elevated)
+                        .hover_fill(p.hover)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.trigger_git_draft();
+                        })
+                        .child(
+                            text(if s.git_draft_loading {
+                                "生成中…"
+                            } else {
+                                "AI 草稿"
+                            })
+                            .font(style_xs)
+                            .color(p.fg_primary),
+                        ),
+                )
+                .child(
                     el().key("git-stage-all-btn")
                         .px(6.0)
                         .py(4.0)
@@ -8597,6 +8683,54 @@ fn build_drawer_git(
                 .font(style_xs)
                 .color(p.safe)
                 .truncate(),
+        );
+    }
+
+    if !s.git_pr_body.is_empty() {
+        panel = panel.child(
+            col()
+                .key("git-pr-draft-card")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(4.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(if s.git_pr_title.is_empty() {
+                                "PR 草案".to_string()
+                            } else {
+                                format!("PR：{}", s.git_pr_title)
+                            })
+                            .font(style_xs)
+                            .color(p.fg_primary)
+                            .grow(1.0)
+                            .truncate(),
+                        )
+                        .child(
+                            el().key("git-pr-draft-dismiss")
+                                .px(4.0)
+                                .py(2.0)
+                                .hover_fill(p.hover)
+                                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                    s.git_pr_title.clear();
+                                    s.git_pr_body.clear();
+                                })
+                                .child(text("关闭").font(style_xs).color(p.fg_muted)),
+                        ),
+                )
+                .child(
+                    text(s.git_pr_body.clone())
+                        .font(style_xs)
+                        .color(p.fg_secondary)
+                        .wrap_anywhere(),
+                ),
         );
     }
 
@@ -9695,6 +9829,7 @@ fn slash_command_suggestions(
         ("/mode", "切换规划/顾问/执行模式"),
         ("/effort", "切换思考深度"),
         ("/memory", "查看长期记忆"),
+        ("/commit", "生成提交与 PR 草案"),
         ("/role", "切换角色"),
         ("/diff", "打开待审 Diff"),
         ("/undo", "回滚最近快照"),
@@ -10070,7 +10205,14 @@ mod tests {
         let compact_hits = slash_command_suggestions("/com", &[]);
         assert_eq!(
             compact_hits,
-            vec![("/compact".to_string(), "压缩早先对话".to_string(), false)]
+            vec![
+                ("/compact".to_string(), "压缩早先对话".to_string(), false),
+                (
+                    "/commit".to_string(),
+                    "生成提交与 PR 草案".to_string(),
+                    false
+                ),
+            ]
         );
         assert!(rt.state.try_handle_slash_command("/compact 保留报错"));
         assert!(rt.state.try_handle_slash_command("/mode execute"));

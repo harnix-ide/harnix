@@ -912,6 +912,47 @@ impl AgentManager {
         })
     }
 
+    pub(crate) async fn handle_git_draft(
+        &self,
+        req: &harnix_protocol::AgentGitDraftReq,
+    ) -> Result<harnix_protocol::AgentGitDraftResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let egress = if req.egress_mode_override.trim().is_empty() {
+            None
+        } else {
+            DataEgressMode::parse_str(&req.egress_mode_override)
+        };
+        match rt
+            .generate_git_draft(
+                (!req.provider_override.trim().is_empty()).then_some(&req.provider_override),
+                (!req.model_override.trim().is_empty()).then_some(&req.model_override),
+                (!req.base_url_override.trim().is_empty()).then_some(&req.base_url_override),
+                (!req.api_key_override.trim().is_empty()).then_some(&req.api_key_override),
+                egress,
+            )
+            .await
+        {
+            Ok(draft) => Ok(harnix_protocol::AgentGitDraftResp {
+                ok: true,
+                commit_message: draft.commit_message,
+                pr_title: draft.pr_title,
+                pr_body: draft.pr_body,
+                suggest_signoff: draft.suggest_signoff,
+                changed_summary: draft.changed_summary,
+                message: "已生成提交与 PR 草案，请人工核对后手动提交".to_string(),
+            }),
+            Err(err) => Ok(harnix_protocol::AgentGitDraftResp {
+                ok: false,
+                commit_message: String::new(),
+                pr_title: String::new(),
+                pr_body: String::new(),
+                suggest_signoff: false,
+                changed_summary: String::new(),
+                message: err,
+            }),
+        }
+    }
+
     pub(crate) async fn handle_bg_proc_stop(
         &self,
         req: &harnix_protocol::AgentBgProcStopReq,

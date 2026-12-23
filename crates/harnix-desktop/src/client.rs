@@ -14,26 +14,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use harnix_protocol::{
     AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
     AgentBgProcStopReq, AgentBgProcStopResp, AgentCancelReq, AgentCancelResp, AgentEventsSubReq,
-    AgentGrantDecisionReq, AgentGrantDecisionResp, AgentMcpDeleteReq, AgentMcpDeleteResp,
-    AgentMcpListReq, AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq,
-    AgentMcpUpsertResp, AgentPatchBatchDecisionReq, AgentPatchBatchDecisionResp,
-    AgentPatchDecisionReq, AgentPatchDecisionResp, AgentPatchRebaseReq, AgentPatchRebaseResp,
-    AgentProvenanceReq, AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp,
-    AgentQuestionAnswerReq, AgentQuestionAnswerResp, AgentRollbackReq, AgentRollbackResp,
-    AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,
-    AgentSessionCompactReq, AgentSessionCompactResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
-    AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
-    AgentSessionSearchReq, AgentSessionSearchResp, AgentSessionTurnReq, AgentSessionTurnResp,
-    AgentStatusReq, AgentStatusResp, AgentSteerReq, AgentSteerResp, AgentStreamEvent,
-    ConfigInspectReq, ConfigInspectResp, ControlEnvelope, EndpointKind, EventPollReq,
-    EventPollResp, FsEntry, FsListReq, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp,
-    GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, HelloResp,
-    LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq,
-    LspQueryResp, MuxClient, MuxStream, PingReq, PortForwardReq, PortForwardResp, ProviderCheckReq,
-    ProviderCheckResp, PtyFrame, PtyKillReq, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp,
-    PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq, SearchResp, ServerInfoReq,
-    ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir, pty_frame, read_frame,
-    read_runtime_info, write_frame,
+    AgentGitDraftReq, AgentGitDraftResp, AgentGrantDecisionReq, AgentGrantDecisionResp,
+    AgentMcpDeleteReq, AgentMcpDeleteResp, AgentMcpListReq, AgentMcpListResp, AgentMcpTrustReq,
+    AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp, AgentPatchBatchDecisionReq,
+    AgentPatchBatchDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp,
+    AgentPatchRebaseReq, AgentPatchRebaseResp, AgentProvenanceReq, AgentProvenanceResp,
+    AgentProviderConfigReq, AgentProviderConfigResp, AgentQuestionAnswerReq,
+    AgentQuestionAnswerResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
+    AgentSessionBranchReq, AgentSessionBranchResp, AgentSessionCompactReq, AgentSessionCompactResp,
+    AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq, AgentSessionGetResp,
+    AgentSessionListReq, AgentSessionListResp, AgentSessionSearchReq, AgentSessionSearchResp,
+    AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, AgentSteerReq,
+    AgentSteerResp, AgentStreamEvent, ConfigInspectReq, ConfigInspectResp, ControlEnvelope,
+    EndpointKind, EventPollReq, EventPollResp, FsEntry, FsListReq, FsReadReq, FsReadResp,
+    FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq,
+    GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp, LspEnsureReq,
+    LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream, PingReq, PortForwardReq,
+    PortForwardResp, ProviderCheckReq, ProviderCheckResp, PtyFrame, PtyKillReq, PtyListReq,
+    PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq,
+    SearchResp, ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir,
+    pty_frame, read_frame, read_runtime_info, write_frame,
 };
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio::task::JoinHandle;
@@ -199,6 +199,7 @@ pub enum ClientEvent {
     AgentSteerResult(AgentSteerResp),
     AgentQuestionAnswerResult(AgentQuestionAnswerResp),
     AgentBgProcStopped(AgentBgProcStopResp),
+    AgentGitDraft(AgentGitDraftResp),
     BackendError(String),
 }
 
@@ -263,6 +264,7 @@ enum ClientCommand {
     AgentSteer(AgentSteerReq),
     AgentQuestionAnswer(AgentQuestionAnswerReq),
     AgentBgProcStop(AgentBgProcStopReq),
+    AgentGitDraft(AgentGitDraftReq),
     SftpList {
         target: RemoteTarget,
         remote_dir: String,
@@ -454,6 +456,15 @@ impl TestClientCommands {
     pub(crate) fn next_provider_config(&mut self) -> Option<AgentProviderConfigReq> {
         while let Ok(cmd) = self.0.try_recv() {
             if let ClientCommand::AgentProviderConfig(req) = cmd {
+                return Some(req);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn next_git_draft(&mut self) -> Option<AgentGitDraftReq> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::AgentGitDraft(req) = cmd {
                 return Some(req);
             }
         }
@@ -870,6 +881,10 @@ impl DaemonClientHandle {
 
     pub fn request_agent_bg_proc_stop(&self, req: AgentBgProcStopReq) {
         let _ = self.cmd_tx.send(ClientCommand::AgentBgProcStop(req));
+    }
+
+    pub fn request_agent_git_draft(&self, req: AgentGitDraftReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentGitDraft(req));
     }
 
     pub fn request_sftp_list(&self, target: RemoteTarget, remote_dir: String) {
@@ -2215,6 +2230,23 @@ async fn dispatch_connected_command(
                     let _ = ev_tx.send(ClientEvent::AgentBgProcStopped(r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentBgProcStop", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentGitDraft(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentGitDraftReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentGitDraftResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentGitDraft(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentGitDraft", other),
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }

@@ -791,6 +791,12 @@ async fn dispatch_control_payload(
                 Err(msg) => error_payload("AGENT_BG_PROC_STOP_FAILED", msg),
             }
         }
+        Some(control_envelope::Payload::AgentGitDraftReq(req)) => {
+            match st.agent.handle_git_draft(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentGitDraftResp(resp),
+                Err(msg) => error_payload("AGENT_GIT_DRAFT_FAILED", msg),
+            }
+        }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
     };
     DispatchReply::Send(Box::new(reply))
