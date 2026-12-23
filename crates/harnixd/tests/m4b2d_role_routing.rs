@@ -403,6 +403,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -444,6 +445,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -520,6 +522,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -586,6 +589,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -618,6 +622,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await

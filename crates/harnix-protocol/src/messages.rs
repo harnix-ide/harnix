@@ -1623,6 +1623,18 @@ pub struct AgentSessionTurnReq {
     pub proxy_offline_only: bool,
     #[prost(string, repeated, tag = "16")]
     pub image_paths: Vec<String>,
+    #[prost(message, repeated, tag = "17")]
+    pub inline_images: Vec<AgentInlineImageProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentInlineImageProto {
+    #[prost(string, tag = "1")]
+    pub filename: String,
+    #[prost(string, tag = "2")]
+    pub mime: String,
+    #[prost(bytes, tag = "3")]
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]

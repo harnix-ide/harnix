@@ -400,6 +400,30 @@ pub(super) fn drop_files(s: &mut DesktopState, paths: &[PathBuf], tx: &mut Tx) {
         s.open_project(root.clone());
         return;
     }
+    if s.center_mode == CenterMode::Agent {
+        let (images, others): (Vec<PathBuf>, Vec<PathBuf>) = paths
+            .iter()
+            .filter(|p| p.is_file())
+            .cloned()
+            .partition(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
+            });
+        if !images.is_empty() {
+            s.attach_workspace_image_paths(images);
+            if others.is_empty() {
+                return;
+            }
+            if !s.snapshot.is_remote {
+                for path in others {
+                    s.open_file(&path);
+                }
+            }
+            return;
+        }
+    }
     if s.snapshot.is_remote {
         s.status_notice = "请先打开本地项目，或用传输面板上传文件".into();
         return;

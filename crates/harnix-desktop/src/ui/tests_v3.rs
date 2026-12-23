@@ -1526,9 +1526,13 @@ fn composer_image_attachments_validate_remove_and_send() {
     let mut s = state();
     s.workspace_root = dir.clone();
 
+    // 工作区外的合法截图（如桌面截图）自动以内联方式附带
     s.attach_workspace_image_paths(vec![outside.clone()]);
+    assert_eq!(s.agent_attached_images.len(), 1);
+    assert!(s.agent_attached_images[0].workspace_rel_path.is_none());
+    assert!(s.agent_attached_images[0].inline_bytes.is_some());
+    s.remove_attached_image(0);
     assert!(s.agent_attached_images.is_empty());
-    assert!(s.status_notice.contains("当前项目文件夹内"));
 
     s.attach_workspace_image_paths(vec![dir.join("note.txt")]);
     assert!(s.agent_attached_images.is_empty());
@@ -1539,10 +1543,12 @@ fn composer_image_attachments_validate_remove_and_send() {
     assert!(s.status_notice.contains("4 张"));
 
     s.remove_attached_image(1);
-    assert_eq!(
-        s.agent_attached_images,
-        vec!["img1.png", "img3.png", "img4.png"]
-    );
+    let names: Vec<&str> = s
+        .agent_attached_images
+        .iter()
+        .map(|i| i.display_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["img1.png", "img3.png", "img4.png"]);
 
     let mut rt = runtime(s, 1280.);
     assert!(rect(&rt, "composer-attach-image-btn").is_some());
@@ -1550,7 +1556,13 @@ fn composer_image_attachments_validate_remove_and_send() {
     assert!(rect(&rt, "composer-image-chip-0").is_some());
 
     click(&mut rt, "composer-image-remove-0");
-    assert_eq!(rt.state.agent_attached_images, vec!["img3.png", "img4.png"]);
+    let names_after: Vec<&str> = rt
+        .state
+        .agent_attached_images
+        .iter()
+        .map(|i| i.display_name.as_str())
+        .collect();
+    assert_eq!(names_after, vec!["img3.png", "img4.png"]);
 
     // 模拟发送并检查实际下发的 AgentSessionTurnReq.image_paths
     let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
@@ -1570,8 +1582,68 @@ fn composer_image_attachments_validate_remove_and_send() {
         .next_session_turn()
         .expect("expected AgentSessionTurn command");
     assert_eq!(req.image_paths, vec!["img3.png", "img4.png"]);
+    assert!(req.inline_images.is_empty());
 
     let _ = std::fs::remove_file(outside);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn clipboard_paste_and_remote_drag_drop_attach_inline_images() {
+    let dir = std::env::temp_dir().join(format!("harnix-remote-img-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x01";
+    let drop_png = dir.join("screen.png");
+    std::fs::write(&drop_png, png).unwrap();
+
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.workspace_root = dir.clone();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.is_remote = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+
+    // 无效字节拒绝粘贴；超 4 MiB 拒绝粘贴
+    assert!(!s.paste_image_bytes("bad.png".into(), b"not png".to_vec()));
+    let mut huge = png.to_vec();
+    huge.resize(4 * 1024 * 1024 + 1, 0);
+    assert!(!s.paste_image_bytes("huge.png".into(), huge));
+
+    // 合法截图粘贴为内联图片
+    assert!(s.paste_image_bytes("clipboard.png".into(), png.to_vec()));
+    assert_eq!(s.agent_attached_images.len(), 1);
+
+    // SSH 远端模式下拖入本机图片同样以内联方式上传
+    let mut rt = runtime(s, 1280.);
+    rt.drop_files(vec![drop_png], None);
+    rt.frame(0.);
+    assert_eq!(
+        rt.state.agent_attached_images.len(),
+        2,
+        "status_notice={} center_mode={:?} dialog={} pending={}",
+        rt.state.status_notice,
+        rt.state.center_mode,
+        rt.state.dialog.is_some(),
+        rt.state.files.pending.is_some(),
+    );
+
+    rt.update(|s, _| {
+        s.agent_prompt_input = TextEdit::new("分析远端截图");
+        s.trigger_agent_run();
+    });
+    let req = rx
+        .next_session_turn()
+        .expect("expected AgentSessionTurn command");
+    assert!(req.image_paths.is_empty());
+    assert_eq!(req.inline_images.len(), 2);
+    assert_eq!(req.inline_images[0].filename, "clipboard.png");
+    assert_eq!(req.inline_images[1].filename, "screen.png");
+    assert_eq!(req.inline_images[0].mime, "image/png");
+    assert_eq!(req.inline_images[0].data, png);
+
     let _ = std::fs::remove_dir_all(dir);
 }
 

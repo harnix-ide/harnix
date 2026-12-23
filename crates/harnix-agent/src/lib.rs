@@ -35,7 +35,7 @@ pub use roles::{
 pub use runtime::{
     AgentEvent, AgentLspBridge, AgentLspCodeAction, AgentLspTextEdit, AgentRunRequest,
     AgentRuntime, AgentRuntimeConfig, AgentSession, AgentSessionSummary, AgentStatusSnapshot,
-    BackgroundProcessInfo, BoxFuture, CompactionState, ExecutionMode, PatchBatchItem,
+    BackgroundProcessInfo, BoxFuture, CompactionState, ExecutionMode, InlineImage, PatchBatchItem,
     PendingGrantRequest, PendingPatch, PendingUserQuestion, PlanStep, RoleRoutingEntry,
     SessionBranchAction, SessionSearchHit, SessionTurnRequest, TaskProvenance, ToolExecutionRecord,
     TurnCheckpoint, UserQuestionAnswer, apply_lsp_text_edits, apply_selected_hunks,

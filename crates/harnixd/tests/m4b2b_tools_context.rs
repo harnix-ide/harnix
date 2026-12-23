@@ -343,6 +343,7 @@ async fn m4b2b_tools_and_at_mention_e2e() {
             enable_package_proxy: false,
             proxy_offline_only: false,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -645,6 +646,7 @@ async fn cancel_during_command_skips_queued_edit() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         })
         .await
         .unwrap();
@@ -2471,6 +2473,132 @@ async fn lsp_rename_and_bg_proc_stop_rpc_e2e() {
         assert!(helper.contains("fn new_name"), "helper={helper}");
         assert!(lib.contains("helper::new_name()"), "lib={lib}");
     }
+
+    let _ = end.send(());
+    let _ = server.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn inline_image_over_mux_rpc_e2e() {
+    let dir = unique_test_dir("inline-img-rpc");
+    let ws = dir.join("ws");
+    let rt_dir = dir.join("runtime");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+    let expected_b64 = harnix_agent::encode_base64(png);
+
+    let received = Arc::new(std::sync::Mutex::new(String::new()));
+    let rec_srv = Arc::clone(&received);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                let cl = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + cl {
+                    *rec_srv.lock().unwrap() =
+                        String::from_utf8_lossy(&data[pos + 4..pos + 4 + cl]).into_owned();
+                    break;
+                }
+            }
+        }
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"image ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
+    let ws_str = ws.display().to_string();
+    let mut seq = 1u64;
+    async fn call(
+        ctrl: &mut MuxStream,
+        seq: &mut u64,
+        p: control_envelope::Payload,
+    ) -> control_envelope::Payload {
+        let env = ControlEnvelope {
+            id: *seq,
+            payload: Some(p),
+        };
+        *seq += 1;
+        write_frame(ctrl, &env, &mut Vec::new()).await.unwrap();
+        let resp: ControlEnvelope = read_frame(ctrl, &mut Vec::new()).await.unwrap().unwrap();
+        resp.payload.unwrap()
+    }
+    let control_envelope::Payload::AgentSessionTurnResp(turn) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            prompt: "inspect pasted screenshot".into(),
+            mode: "advisor".into(),
+            role: "implementer".into(),
+            provider_override: "openai".into(),
+            model_override: "gpt-4.1".into(),
+            base_url_override: format!("http://{mock_addr}/v1"),
+            egress_mode_override: "local_only".into(),
+            max_steps: 2,
+            inline_images: vec![harnix_protocol::AgentInlineImageProto {
+                filename: "clip.png".into(),
+                mime: "image/png".into(),
+                data: png.to_vec(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!("expected turn resp");
+    };
+    assert!(turn.ok);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let control_envelope::Payload::AgentStatusResp(st) = call(
+            &mut client,
+            &mut seq,
+            control_envelope::Payload::AgentStatusReq(harnix_protocol::AgentStatusReq {
+                workspace_root: ws_str.clone(),
+            }),
+        )
+        .await
+            && st.active_task_status == "completed"
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "inline image task timed out");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let body = received.lock().unwrap().clone();
+    assert!(
+        body.contains(&format!("data:image/png;base64,{expected_b64}")),
+        "expected inline base64 PNG in model request"
+    );
 
     let _ = end.send(());
     let _ = server.await;

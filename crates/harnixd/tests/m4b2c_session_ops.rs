@@ -355,6 +355,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
                 enable_package_proxy: false,
                 proxy_offline_only: false,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             }),
         )
         .await

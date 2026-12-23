@@ -309,9 +309,18 @@ pub enum DrawerTab {
 
 /// 桌面工作台核心 UI 状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachedImage {
+    pub display_name: String,
+    pub workspace_rel_path: Option<String>,
+    pub inline_mime: Option<String>,
+    pub inline_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueuedPrompt {
     pub prompt: String,
     pub image_paths: Vec<String>,
+    pub inline_images: Vec<harnix_protocol::AgentInlineImageProto>,
 }
 
 pub struct PendingQuestionUi {
@@ -462,7 +471,7 @@ pub struct DesktopState {
     turn: turn::Turn,
     pub agent_active_session_id: String,
     pub agent_prompt_input: TextEdit,
-    pub agent_attached_images: Vec<String>,
+    pub agent_attached_images: Vec<AttachedImage>,
     pub agent_queued_prompts: Vec<QueuedPrompt>,
     pub agent_pending_question: Option<PendingQuestionUi>,
     pub agent_model_input: TextEdit,
@@ -2439,15 +2448,27 @@ impl DesktopState {
         }
         self.agent_prompt_input = TextEdit::new("");
         let attached_images = std::mem::take(&mut self.agent_attached_images);
-        self.submit_agent_prompt(prompt, attached_images);
+        let (image_paths, inline_images, labels) = split_attached_images(attached_images);
+        self.submit_agent_prompt_with_images(prompt, image_paths, inline_images, labels);
     }
 
     pub fn submit_agent_prompt(&mut self, prompt: String, attached_images: Vec<String>) {
+        let labels = attached_images.clone();
+        self.submit_agent_prompt_with_images(prompt, attached_images, Vec::new(), labels);
+    }
+
+    pub fn submit_agent_prompt_with_images(
+        &mut self,
+        prompt: String,
+        image_paths: Vec<String>,
+        inline_images: Vec<harnix_protocol::AgentInlineImageProto>,
+        labels: Vec<String>,
+    ) {
         self.turn = turn::Turn::submitted(&prompt);
-        let timeline_body = if attached_images.is_empty() {
+        let timeline_body = if labels.is_empty() {
             prompt.clone()
         } else {
-            format!("{prompt}\n[附件图片: {}]", attached_images.join(", "))
+            format!("{prompt}\n[附件图片: {}]", labels.join(", "))
         };
         self.agent_timeline.push(AgentTimelineEntry {
             role_tag: "user".to_string(),
@@ -2504,7 +2525,8 @@ impl DesktopState {
                     max_steps: 0,
                     enable_package_proxy: true,
                     proxy_offline_only: true,
-                    image_paths: attached_images,
+                    image_paths,
+                    inline_images,
                 },
             );
         }
@@ -2566,11 +2588,13 @@ impl DesktopState {
             self.status_notice = "待发队列已满（最多 8 条）".to_string();
             return;
         }
-        let image_paths = std::mem::take(&mut self.agent_attached_images);
+        let (image_paths, inline_images, _) =
+            split_attached_images(std::mem::take(&mut self.agent_attached_images));
         self.agent_prompt_input = TextEdit::new("");
         self.agent_queued_prompts.push(QueuedPrompt {
             prompt,
             image_paths,
+            inline_images,
         });
         self.status_notice = format!(
             "已加入下一轮待发队列（当前 {} 条）",
@@ -2592,7 +2616,9 @@ impl DesktopState {
             self.status_notice = "当前任务未在运行，请等待启动或直接发送".to_string();
             return;
         }
-        if !self.agent_queued_prompts[idx].image_paths.is_empty() {
+        if !self.agent_queued_prompts[idx].image_paths.is_empty()
+            || !self.agent_queued_prompts[idx].inline_images.is_empty()
+        {
             self.status_notice = "含图片附件的消息暂不支持插话，将在本轮完成后发送".to_string();
             return;
         }
@@ -2710,14 +2736,21 @@ impl DesktopState {
 
     pub fn attach_workspace_image_paths(&mut self, paths: Vec<PathBuf>) {
         const MAX_IMAGES: usize = 4;
+        const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_TOTAL_INLINE_BYTES: usize = 10 * 1024 * 1024;
         let ws_canon = self
             .workspace_root
             .canonicalize()
             .unwrap_or_else(|_| self.workspace_root.clone());
+        let mut inline_total: usize = self
+            .agent_attached_images
+            .iter()
+            .filter_map(|img| img.inline_bytes.as_ref().map(Vec::len))
+            .sum();
         let mut added = 0usize;
-        let mut skipped_outside = 0usize;
         let mut skipped_format = 0usize;
         let mut skipped_limit = 0usize;
+        let mut skipped_size = 0usize;
 
         for raw in paths {
             if self.agent_attached_images.len() >= MAX_IMAGES {
@@ -2730,36 +2763,129 @@ impl DesktopState {
                 ws_canon.join(raw)
             };
             let canon = abs.canonicalize().unwrap_or(abs);
-            let Ok(rel_path) = canon.strip_prefix(&ws_canon) else {
-                skipped_outside += 1;
-                continue;
-            };
-            let rel = rel_path.to_string_lossy().replace('\\', "/");
-            let lower = rel.to_ascii_lowercase();
-            let valid_ext = lower.ends_with(".png")
-                || lower.ends_with(".jpg")
-                || lower.ends_with(".jpeg")
-                || lower.ends_with(".gif")
-                || lower.ends_with(".webp");
-            if !valid_ext || !canon.is_file() {
+            let ext_ok = canon
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"));
+            if !ext_ok || !canon.is_file() {
                 skipped_format += 1;
                 continue;
             }
-            if !self.agent_attached_images.contains(&rel) {
-                self.agent_attached_images.push(rel);
+            let Ok(bytes) = std::fs::read(&canon) else {
+                skipped_format += 1;
+                continue;
+            };
+            let Some(mime) = detect_local_image_mime(&bytes) else {
+                skipped_format += 1;
+                continue;
+            };
+            if bytes.len() > MAX_IMAGE_BYTES {
+                skipped_size += 1;
+                continue;
+            }
+
+            let name = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image.png")
+                .to_string();
+            let in_local_ws = if !self.snapshot.is_remote {
+                canon
+                    .strip_prefix(&ws_canon)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            } else {
+                None
+            };
+            if let Some(rel) = in_local_ws {
+                if self
+                    .agent_attached_images
+                    .iter()
+                    .any(|i| i.workspace_rel_path.as_deref() == Some(rel.as_str()))
+                {
+                    continue;
+                }
+                self.agent_attached_images.push(AttachedImage {
+                    display_name: name,
+                    workspace_rel_path: Some(rel),
+                    inline_mime: None,
+                    inline_bytes: None,
+                });
+                added += 1;
+            } else {
+                if inline_total.saturating_add(bytes.len()) > MAX_TOTAL_INLINE_BYTES {
+                    skipped_size += 1;
+                    continue;
+                }
+                inline_total = inline_total.saturating_add(bytes.len());
+                self.agent_attached_images.push(AttachedImage {
+                    display_name: name,
+                    workspace_rel_path: None,
+                    inline_mime: Some(mime.to_string()),
+                    inline_bytes: Some(bytes),
+                });
                 added += 1;
             }
         }
 
-        if skipped_outside > 0 {
-            self.status_notice = "只能添加当前项目文件夹内的图片".to_string();
-        } else if skipped_format > 0 {
-            self.status_notice = "仅支持 PNG、JPEG、GIF 或 WebP 图片文件".to_string();
+        if skipped_format > 0 {
+            self.status_notice = "仅支持有效的 PNG、JPEG、GIF 或 WebP 图片文件".to_string();
+        } else if skipped_size > 0 {
+            self.status_notice = "图片过大（单张上限 4 MB，总计上限 10 MB）".to_string();
         } else if skipped_limit > 0 {
             self.status_notice = "单条消息最多可添加 4 张图片".to_string();
         } else if added > 0 {
             self.status_notice = format!("已添加 {added} 张图片附件");
         }
+    }
+
+    pub fn paste_image_bytes(&mut self, filename: String, bytes: Vec<u8>) -> bool {
+        const MAX_IMAGES: usize = 4;
+        const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_TOTAL_INLINE_BYTES: usize = 10 * 1024 * 1024;
+        if self.agent_attached_images.len() >= MAX_IMAGES {
+            self.status_notice = "单条消息最多可添加 4 张图片".to_string();
+            return false;
+        }
+        let Some(mime) = detect_local_image_mime(&bytes) else {
+            self.status_notice = "剪贴板图片格式不支持（仅支持 PNG/JPEG/GIF/WebP）".to_string();
+            return false;
+        };
+        if bytes.len() > MAX_IMAGE_BYTES {
+            self.status_notice = "截图超过单张 4 MB 上限".to_string();
+            return false;
+        }
+        let inline_total: usize = self
+            .agent_attached_images
+            .iter()
+            .filter_map(|img| img.inline_bytes.as_ref().map(Vec::len))
+            .sum();
+        if inline_total.saturating_add(bytes.len()) > MAX_TOTAL_INLINE_BYTES {
+            self.status_notice = "附件图片总大小超过 10 MB 上限".to_string();
+            return false;
+        }
+        let display_name = std::path::Path::new(&filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("clipboard.png")
+            .to_string();
+        self.agent_attached_images.push(AttachedImage {
+            display_name: display_name.clone(),
+            workspace_rel_path: None,
+            inline_mime: Some(mime.to_string()),
+            inline_bytes: Some(bytes),
+        });
+        self.status_notice = format!("已粘贴图片：{display_name}");
+        true
+    }
+
+    pub fn try_paste_clipboard_image(&mut self) -> bool {
+        if let Some((name, bytes)) = read_clipboard_image_bytes() {
+            return self.paste_image_bytes(name, bytes);
+        }
+        false
     }
 
     pub fn remove_attached_image(&mut self, index: usize) {
@@ -3473,7 +3599,14 @@ impl DesktopState {
                             && self.client.is_some()
                         {
                             let next = self.agent_queued_prompts.remove(0);
-                            self.submit_agent_prompt(next.prompt, next.image_paths);
+                            let mut labels = next.image_paths.clone();
+                            labels.extend(next.inline_images.iter().map(|i| i.filename.clone()));
+                            self.submit_agent_prompt_with_images(
+                                next.prompt,
+                                next.image_paths,
+                                next.inline_images,
+                                labels,
+                            );
                         }
                     }
                     _ => {}
@@ -9192,6 +9325,111 @@ pub fn run_window(state: DesktopState) {
     if exit_code.get() != 0 {
         std::process::exit(exit_code.get());
     }
+}
+
+fn split_attached_images(
+    items: Vec<AttachedImage>,
+) -> (
+    Vec<String>,
+    Vec<harnix_protocol::AgentInlineImageProto>,
+    Vec<String>,
+) {
+    let mut paths = Vec::new();
+    let mut inline = Vec::new();
+    let mut labels = Vec::new();
+    for item in items {
+        labels.push(item.display_name.clone());
+        if let Some(rel) = item.workspace_rel_path {
+            paths.push(rel);
+        } else if let Some(data) = item.inline_bytes {
+            inline.push(harnix_protocol::AgentInlineImageProto {
+                filename: item.display_name,
+                mime: item.inline_mime.unwrap_or_else(|| "image/png".to_string()),
+                data,
+            });
+        }
+    }
+    (paths, inline, labels)
+}
+
+fn detect_local_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_clipboard_image_bytes() -> Option<(String, Vec<u8>)> {
+    use std::process::Command;
+    let info = Command::new("osascript")
+        .args(["-e", "clipboard info"])
+        .output()
+        .ok()?;
+    if !info.status.success() {
+        return None;
+    }
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    if !info_text.contains("«class PNGf»") {
+        return None;
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "harnix-clip-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let script = format!(
+        "set f to open for access (POSIX file \"{}\") with write permission\ntry\nset eof of f to 0\nwrite (the clipboard as «class PNGf») to f\non error\nclose access f\nreturn \"err\"\nend try\nclose access f\nreturn \"ok\"",
+        tmp.display()
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok();
+    let bytes = if out.is_some_and(|o| o.status.success() && o.stdout.starts_with(b"ok")) {
+        std::fs::read(&tmp).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp);
+    bytes
+        .filter(|b| !b.is_empty())
+        .map(|b| ("clipboard.png".to_string(), b))
+}
+
+#[cfg(target_os = "linux")]
+fn read_clipboard_image_bytes() -> Option<(String, Vec<u8>)> {
+    use std::process::Command;
+    for (bin, args) in [
+        ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
+        (
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-o"][..],
+        ),
+    ] {
+        if let Ok(out) = Command::new(bin).args(args).output()
+            && out.status.success()
+            && !out.stdout.is_empty()
+        {
+            return Some(("clipboard.png".to_string(), out.stdout));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_clipboard_image_bytes() -> Option<(String, Vec<u8>)> {
+    None
 }
 
 fn slash_command_suggestions(input: &str) -> Vec<(&'static str, &'static str)> {

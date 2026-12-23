@@ -530,6 +530,7 @@ impl AgentManager {
             enable_package_proxy: req.enable_package_proxy,
             proxy_offline_only: req.proxy_offline_only,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         };
 
         events.record(
@@ -1180,6 +1181,15 @@ impl AgentManager {
             enable_package_proxy: req.enable_package_proxy,
             proxy_offline_only: req.proxy_offline_only,
             image_paths: req.image_paths.clone(),
+            inline_images: req
+                .inline_images
+                .iter()
+                .map(|img| harnix_agent::InlineImage {
+                    filename: img.filename.clone(),
+                    mime: img.mime.clone(),
+                    data: img.data.clone(),
+                })
+                .collect(),
         };
 
         match rt.start_session_turn_with_guard(turn_req, permit).await {
@@ -1894,6 +1904,7 @@ pub async fn run_headless_agent_task(
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         })
         .await?;
 

@@ -443,6 +443,12 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .caret_color(p.accent)
                 .on_edit(|s: &mut DesktopState| &mut s.agent_prompt_input)
                 .on_input_key(|s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx| {
+                    if (ev.mods.cmd || ev.mods.ctrl)
+                        && matches!(ev.key, Key::Command(ch) if ch.eq_ignore_ascii_case(&'v'))
+                        && s.try_paste_clipboard_image()
+                    {
+                        return true;
+                    }
                     if matches!(ev.key, Key::Enter) && !ev.mods.shift {
                         s.blur_text_inputs(Some(tx));
                         if s.agent_running {
@@ -699,12 +705,8 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
             .gap(6.)
             .scroll_x()
             .center_y();
-        for (idx, rel) in s.agent_attached_images.iter().enumerate() {
-            let name = std::path::Path::new(rel)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(rel.as_str())
-                .to_string();
+        for (idx, img) in s.agent_attached_images.iter().enumerate() {
+            let name = img.display_name.clone();
             let chip = row()
                 .key(format!("composer-image-chip-{idx}"))
                 .h(24.)

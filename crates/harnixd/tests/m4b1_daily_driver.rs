@@ -248,6 +248,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -284,6 +285,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -359,6 +361,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -573,6 +576,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await
@@ -656,6 +660,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
+            inline_images: Vec::new(),
         }),
     )
     .await

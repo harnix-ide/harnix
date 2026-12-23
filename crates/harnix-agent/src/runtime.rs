@@ -67,6 +67,15 @@ impl ExecutionMode {
     }
 }
 
+/// 内联上传的图片附件（供剪贴板截图粘贴、拖拽或 SSH 远端传图使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineImage {
+    pub filename: String,
+    #[serde(default)]
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
 /// 异步多轮会话的一轮请求（不阻塞控制通道）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionTurnRequest {
@@ -89,6 +98,8 @@ pub struct SessionTurnRequest {
     pub proxy_offline_only: bool,
     #[serde(default)]
     pub image_paths: Vec<String>,
+    #[serde(default)]
+    pub inline_images: Vec<InlineImage>,
 }
 
 /// 会话级两阶段无损压缩状态（原始 `messages` 仍完整留存磁盘）。
@@ -255,6 +266,8 @@ pub struct AgentRunRequest {
     pub proxy_offline_only: bool,
     #[serde(default)]
     pub image_paths: Vec<String>,
+    #[serde(default)]
+    pub inline_images: Vec<InlineImage>,
 }
 
 fn default_true() -> bool {
@@ -1767,7 +1780,7 @@ impl AgentRuntime {
             }
         }
         let (loaded_images, image_warnings) =
-            load_workspace_images(&self.workspace_canon, &all_image_paths);
+            load_all_turn_images(&self.workspace_canon, &all_image_paths, &req.inline_images);
         let attached_image_paths: Vec<String> = loaded_images
             .iter()
             .map(|(rel, _, _)| rel.clone())
@@ -1973,7 +1986,7 @@ impl AgentRuntime {
             }
         }
         let (loaded_images, image_warnings) =
-            load_workspace_images(&self.workspace_canon, &all_image_paths);
+            load_all_turn_images(&self.workspace_canon, &all_image_paths, &req.inline_images);
         let attached_image_paths: Vec<String> = loaded_images
             .iter()
             .map(|(rel, _, _)| rel.clone())
@@ -9197,6 +9210,55 @@ fn is_image_extension(rel_path: &str) -> bool {
         || lower.ends_with(".webp")
 }
 
+/// 统一校验工作区路径图片与内联上传图片（共享单张 ≤4 MiB、最多 4 张、总计 ≤10 MiB、魔数校验）。
+fn load_all_turn_images(
+    workspace_canon: &Path,
+    paths: &[String],
+    inline: &[InlineImage],
+) -> (Vec<(String, String, String)>, Vec<String>) {
+    const MAX_IMAGES: usize = 4;
+    const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: usize = 10 * 1024 * 1024;
+
+    let (mut loaded, mut warnings) = load_workspace_images(workspace_canon, paths);
+    let mut total_bytes: usize = loaded.iter().map(|(_, _, b64)| (b64.len() * 3) / 4).sum();
+    for img in inline {
+        let label = Path::new(img.filename.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pasted-image.png")
+            .to_string();
+        if loaded.len() >= MAX_IMAGES {
+            warnings.push(format!(
+                "已达到单轮图片上限（最多 {MAX_IMAGES} 张），已跳过 `{label}`"
+            ));
+            continue;
+        }
+        if img.data.is_empty() {
+            warnings.push(format!("已跳过空图片附件：`{label}`"));
+            continue;
+        }
+        if img.data.len() > MAX_IMAGE_BYTES {
+            warnings.push(format!("图片 `{label}` 超过单张 4 MiB 上限，已跳过"));
+            continue;
+        }
+        if total_bytes.saturating_add(img.data.len()) > MAX_TOTAL_BYTES {
+            warnings.push(format!("图片总大小超过 10 MiB 上限，已跳过 `{label}`"));
+            continue;
+        }
+        let Some(mime) = detect_image_mime(&img.data) else {
+            warnings.push(format!(
+                "图片 `{label}` 文件内容与常见图片格式不符（魔数校验未通过），已跳过"
+            ));
+            continue;
+        };
+        total_bytes = total_bytes.saturating_add(img.data.len());
+        loaded.push((label, mime.to_string(), encode_base64(&img.data)));
+    }
+    (loaded, warnings)
+}
+
 /// 校验并读取工作区内图片附件（单张 ≤4 MiB、最多 4 张、总计 ≤10 MiB、魔数校验）。
 fn load_workspace_images(
     workspace_canon: &Path,
@@ -11898,6 +11960,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .expect("loop guard run");
@@ -11989,6 +12052,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .expect("start long session");
@@ -12505,6 +12569,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .unwrap();
@@ -12577,6 +12642,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .unwrap();
@@ -12707,6 +12773,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .unwrap();
@@ -12762,6 +12829,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .unwrap();
@@ -13326,6 +13394,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .expect("advisor run ok");
@@ -13462,6 +13531,7 @@ mod tests {
                     "fake.png".into(),
                     "../outside.png".into(),
                 ],
+                inline_images: Vec::new(),
             })
             .await
             .expect("start multimodal turn");
@@ -13686,6 +13756,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .expect("start steer session");
@@ -13850,6 +13921,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .unwrap();
@@ -13919,6 +13991,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .unwrap();
@@ -13976,6 +14049,7 @@ mod tests {
                 enable_package_proxy: false,
                 proxy_offline_only: true,
                 image_paths: Vec::new(),
+                inline_images: Vec::new(),
             })
             .await
             .unwrap();
@@ -14255,6 +14329,142 @@ mod tests {
         assert!(stopped.contains(&bg_id));
         let procs_after = rt.list_background_procs().await;
         assert!(procs_after.iter().any(|p| p.bg_id == bg_id && !p.running));
+
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn inline_images_validate_magic_size_and_strip_persisted_blobs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let root = std::env::temp_dir().join(format!("harnix-inline-img-{}", now_unix_ms()));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        let valid_b64 = encode_base64(valid_png);
+
+        let received = Arc::new(std::sync::Mutex::new(String::new()));
+        let rec_srv = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + cl {
+                        *rec_srv.lock().unwrap() =
+                            String::from_utf8_lossy(&data[pos + 4..pos + 4 + cl]).into_owned();
+                        break;
+                    }
+                }
+            }
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let cfg = AgentRuntimeConfig {
+            degrade_policy: DegradePolicy::FailClosed,
+            egress_mode: DataEgressMode::LocalOnly,
+            ..Default::default()
+        };
+        let rt =
+            AgentRuntime::open(ws.clone(), root.join("state"), root.join("cp.json"), cfg).unwrap();
+        let mut rx = rt.subscribe();
+
+        let (sid, task_id) = rt
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: ws.clone(),
+                session_id: None,
+                prompt: "check inline screenshot".into(),
+                mode: ExecutionMode::Advisor,
+                role: "implementer".into(),
+                active_file: None,
+                provider_override: Some("openai".into()),
+                model_override: Some("gpt-4.1".into()),
+                base_url_override: Some(format!("http://{addr}/v1")),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                max_steps: Some(2),
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+                image_paths: Vec::new(),
+                inline_images: vec![
+                    InlineImage {
+                        filename: "dir/clip.png".into(),
+                        mime: "text/plain".into(), // 故意传错 MIME，服务端须以魔数为准
+                        data: valid_png.to_vec(),
+                    },
+                    InlineImage {
+                        filename: "bad.png".into(),
+                        mime: "image/png".into(),
+                        data: b"fake data".to_vec(),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        let done_sess = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(s) = rt.load_session(&sid)
+                    && s.status != "running"
+                {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        srv.abort();
+        assert_eq!(done_sess.status, "completed");
+
+        let sent = received.lock().unwrap().clone();
+        assert!(sent.contains(&format!("data:image/png;base64,{valid_b64}")));
+
+        let mut warnings = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev.task_id == task_id && ev.kind == "image_warning" {
+                warnings.push(ev.delta);
+            }
+        }
+        assert!(warnings.iter().any(|w| w.contains("bad.png")));
+
+        let audit_text = fs::read_to_string(root.join("state/logs/audit.jsonl")).unwrap();
+        let sess_text =
+            fs::read_to_string(root.join(format!("state/sessions/{sid}.json"))).unwrap();
+        let prov_text =
+            fs::read_to_string(root.join(format!("state/provenance/{task_id}.json"))).unwrap();
+        assert!(!audit_text.contains(&valid_b64));
+        assert!(!sess_text.contains(&valid_b64));
+        assert!(!prov_text.contains(&valid_b64));
 
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
