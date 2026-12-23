@@ -908,6 +908,7 @@ impl AgentManager {
                     source_path: c.source_path,
                 })
                 .collect(),
+            memory_summary: snap.memory_summary,
         })
     }
 

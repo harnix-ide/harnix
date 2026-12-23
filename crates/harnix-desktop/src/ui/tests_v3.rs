@@ -1959,3 +1959,25 @@ fn reasoning_effort_settings_slash_and_turn_forwarding() {
         "medium"
     );
 }
+
+#[test]
+fn slash_memory_displays_saved_memory_summary() {
+    use harnix_protocol::AgentStatusResp;
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.agent_status = Some(AgentStatusResp {
+        memory_summary: "[项目记忆]\n优先运行 cargo test --offline".into(),
+        ..Default::default()
+    });
+    let mut rt = runtime(s, 1280.);
+    rt.update(|st, tx| {
+        assert!(st.try_handle_slash_command("/memory"));
+        tx.instant();
+    });
+    assert!(matches!(
+        rt.state.dialog,
+        Some(conversation::Dialog::Memory)
+    ));
+    rt.frame(1.0 / 60.0);
+    assert!(rect(&rt, "memory-dialog").is_some());
+}

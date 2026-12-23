@@ -839,6 +839,7 @@ pub(super) enum Dialog {
     Rename,
     Hosts,
     Help,
+    Memory,
     Rewind {
         index: usize,
         snapshot: Option<String>,
@@ -910,6 +911,7 @@ impl Dialog {
             Self::Rename => return rename::view(s, p),
             Self::Hosts => return hosts::view(s, p),
             Self::Help => s.tr("快捷键与斜杠命令", "Shortcuts and slash commands"),
+            Self::Memory => s.tr("长期记忆", "Persistent memory"),
             Self::Rewind { .. } => s.tr("回退与分叉", "Rewind and fork"),
             Self::Rollback(_) => s.tr("恢复写前快照", "Restore snapshot"),
         };
@@ -919,7 +921,7 @@ impl Dialog {
             .center_y()
             .gap(8.)
             .child(glyph(
-                if matches!(self, Self::Help) {
+                if matches!(self, Self::Help | Self::Memory) {
                     &i::INFO
                 } else {
                     &i::REWIND
@@ -953,6 +955,34 @@ impl Dialog {
         match self {
             Self::Hosts | Self::Rename => unreachable!(),
             Self::Help => body = body.child(shortcuts(s, p)),
+            Self::Memory => {
+                let mem = s
+                    .agent_status
+                    .as_ref()
+                    .map(|st| st.memory_summary.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let display = if mem.is_empty() {
+                    s.tr(
+                        "当前项目和个人暂未保存长期记忆",
+                        "No persistent memory saved yet",
+                    )
+                    .to_string()
+                } else {
+                    mem.to_string()
+                };
+                body = body.child(
+                    col()
+                        .key("memory-dialog")
+                        .w_full()
+                        .px(12.)
+                        .py(10.)
+                        .radius(7.)
+                        .fill(p.panel)
+                        .border(1., p.border_subtle)
+                        .child(small(display, p.fg_primary).wrap_anywhere()),
+                );
+            }
             Self::Rewind { index, snapshot } => {
                 let index = *index;
                 let generation = s.session_generation;

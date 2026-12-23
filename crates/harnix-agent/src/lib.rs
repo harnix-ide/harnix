@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod extensions;
 pub mod instructions;
 pub mod mcp;
+pub mod memory;
 pub mod permissions;
 pub mod provider;
 pub mod roles;
@@ -21,6 +22,10 @@ pub use extensions::{
 pub use mcp::{
     McpFileSchema, McpManager, McpServerConfig, McpServerEntry, McpServerSnapshot, McpToolInfo,
     McpTrustRecord, compute_server_fingerprint,
+};
+pub use memory::{
+    MAX_MEMORY_BYTES, PersistentMemoryBundle, contains_secret_like_pattern, load_persistent_memory,
+    project_memory_path, summarize_memory, update_memory_file, user_memory_path,
 };
 pub use permissions::{
     ActiveGrant, ApprovalTokenManager, CommandDecision, GrantProfile, PermissionRules,

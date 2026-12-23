@@ -2497,6 +2497,18 @@ impl DesktopState {
                 let hint = trimmed.strip_prefix("/compact").unwrap_or("").trim();
                 self.trigger_session_compact(hint);
             }
+            "/memory" => {
+                let has_mem = self
+                    .agent_status
+                    .as_ref()
+                    .is_some_and(|st| !st.memory_summary.trim().is_empty());
+                if has_mem {
+                    self.blur_text_inputs(None);
+                    self.dialog = Some(conversation::Dialog::Memory);
+                } else {
+                    self.status_notice = "当前项目和个人暂未保存长期记忆".to_string();
+                }
+            }
             "/help" => {
                 self.blur_text_inputs(None);
                 self.dialog = Some(conversation::Dialog::Help);
@@ -3472,7 +3484,7 @@ impl DesktopState {
                     "task_steered" | "steer_applied" => {
                         self.status_notice = ev.delta;
                     }
-                    "bg_proc_started" | "bg_proc_stopped" => {
+                    "bg_proc_started" | "bg_proc_stopped" | "memory_updated" => {
                         self.status_notice = ev.delta;
                         self.trigger_agent_refresh();
                     }
@@ -9682,6 +9694,7 @@ fn slash_command_suggestions(
         ("/plan", "进入只读规划模式"),
         ("/mode", "切换规划/顾问/执行模式"),
         ("/effort", "切换思考深度"),
+        ("/memory", "查看长期记忆"),
         ("/role", "切换角色"),
         ("/diff", "打开待审 Diff"),
         ("/undo", "回滚最近快照"),
@@ -9983,6 +9996,7 @@ mod tests {
             pending_questions: Vec::new(),
             background_procs: Vec::new(),
             custom_commands: Vec::new(),
+            memory_summary: String::new(),
         });
         rt.state.execute_command("agent.review_drawer", None);
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
