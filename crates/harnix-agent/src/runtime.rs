@@ -16,6 +16,9 @@ use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 
 use crate::audit::{AuditVerificationReport, TamperEvidentAuditLog};
 use crate::crypto::{load_or_create_key, sha256_hex};
+use crate::extensions::{
+    CustomSlashCommand, hook_matches, load_custom_commands, load_post_tool_use_hooks,
+};
 use crate::instructions::{
     InstructionBundle, ensure_inside_workspace, load_project_instructions,
     sanitize_instruction_text,
@@ -322,6 +325,8 @@ pub struct AgentRuntimeConfig {
     pub require_verification_before_finish: bool,
     #[serde(default = "default_true")]
     pub interactive_questions: bool,
+    #[serde(default)]
+    pub enable_project_hooks: bool,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -347,6 +352,7 @@ impl Default for AgentRuntimeConfig {
             user_config_dir: None,
             require_verification_before_finish: false,
             interactive_questions: true,
+            enable_project_hooks: false,
         }
     }
 }
@@ -478,6 +484,8 @@ pub struct AgentStatusSnapshot {
     pub pending_questions: Vec<PendingUserQuestion>,
     #[serde(default)]
     pub background_procs: Vec<BackgroundProcessInfo>,
+    #[serde(default)]
+    pub custom_commands: Vec<CustomSlashCommand>,
 }
 
 /// 后台沙箱进程状态摘要（供桌面端管理面板展示）。
@@ -921,6 +929,8 @@ impl AgentRuntime {
             "idle".to_string()
         };
         let roles = load_roles(&self.workspace_canon);
+        let user_cfg_dir = self.config.lock().await.user_config_dir.clone();
+        let custom_commands = load_custom_commands(&self.workspace_canon, user_cfg_dir.as_deref());
         let patches = self.pending_patches.lock().await.clone();
         let grants_req = self.pending_grants.lock().await.clone();
         let active_grants = self.grants.lock().await.active.clone();
@@ -947,6 +957,7 @@ impl AgentRuntime {
             audit_ok,
             pending_questions,
             background_procs,
+            custom_commands,
         }
     }
 
@@ -3605,7 +3616,8 @@ impl AgentRuntime {
             &json!({ "session_id": session_id.unwrap_or(""), "tool": tool_name, "args": args }),
         );
 
-        let rec = if is_readonly_agent_tool(tool_name) {
+        let mut written_paths_for_hooks: Vec<String> = Vec::new();
+        let mut rec = if is_readonly_agent_tool(tool_name) {
             self.execute_readonly_agent_tool(task_id, call_id, tool_name, args)
                 .await
         } else {
@@ -3657,15 +3669,23 @@ impl AgentRuntime {
                         )
                         .await
                     {
-                        Ok(msg) => ToolExecutionRecord {
-                            call_id: call_id.to_string(),
-                            tool_name: tool_name.to_string(),
-                            arguments: args.clone(),
-                            output: msg,
-                            is_error: false,
-                            sandbox_backend: None,
-                            exit_code: None,
-                        },
+                        Ok(msg) => {
+                            if mode == ExecutionMode::Execute
+                                && msg.starts_with("已删除 ")
+                                && !rel_path.trim().is_empty()
+                            {
+                                written_paths_for_hooks.push(rel_path.trim().replace('\\', "/"));
+                            }
+                            ToolExecutionRecord {
+                                call_id: call_id.to_string(),
+                                tool_name: tool_name.to_string(),
+                                arguments: args.clone(),
+                                output: msg,
+                                is_error: false,
+                                sandbox_backend: None,
+                                exit_code: None,
+                            }
+                        }
                         Err(err) => ToolExecutionRecord {
                             call_id: call_id.to_string(),
                             tool_name: tool_name.to_string(),
@@ -3824,15 +3844,18 @@ impl AgentRuntime {
                     .tool_lsp_rename(task_id, session_id, mode, args, dirty_files, prov)
                     .await
                 {
-                    Ok(msg) => ToolExecutionRecord {
-                        call_id: call_id.to_string(),
-                        tool_name: tool_name.to_string(),
-                        arguments: args.clone(),
-                        output: msg,
-                        is_error: false,
-                        sandbox_backend: Some("lsp-rename".to_string()),
-                        exit_code: None,
-                    },
+                    Ok((msg, changed)) => {
+                        written_paths_for_hooks.extend(changed);
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: msg,
+                            is_error: false,
+                            sandbox_backend: Some("lsp-rename".to_string()),
+                            exit_code: None,
+                        }
+                    }
                     Err(err) => ToolExecutionRecord {
                         call_id: call_id.to_string(),
                         tool_name: tool_name.to_string(),
@@ -3847,15 +3870,18 @@ impl AgentRuntime {
                     .tool_lsp_code_actions(task_id, session_id, mode, args, dirty_files, prov)
                     .await
                 {
-                    Ok(msg) => ToolExecutionRecord {
-                        call_id: call_id.to_string(),
-                        tool_name: tool_name.to_string(),
-                        arguments: args.clone(),
-                        output: msg,
-                        is_error: false,
-                        sandbox_backend: Some("lsp-code-action".to_string()),
-                        exit_code: None,
-                    },
+                    Ok((msg, changed)) => {
+                        written_paths_for_hooks.extend(changed);
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: msg,
+                            is_error: false,
+                            sandbox_backend: Some("lsp-code-action".to_string()),
+                            exit_code: None,
+                        }
+                    }
                     Err(err) => ToolExecutionRecord {
                         call_id: call_id.to_string(),
                         tool_name: tool_name.to_string(),
@@ -3908,15 +3934,24 @@ impl AgentRuntime {
                                 )
                                 .await
                             {
-                                Ok(msg) => ToolExecutionRecord {
-                                    call_id: call_id.to_string(),
-                                    tool_name: tool_name.to_string(),
-                                    arguments: args.clone(),
-                                    output: msg,
-                                    is_error: false,
-                                    sandbox_backend: None,
-                                    exit_code: None,
-                                },
+                                Ok(msg) => {
+                                    if mode == ExecutionMode::Execute
+                                        && msg.starts_with("已写入 ")
+                                        && !rel_path.trim().is_empty()
+                                    {
+                                        written_paths_for_hooks
+                                            .push(rel_path.trim().replace('\\', "/"));
+                                    }
+                                    ToolExecutionRecord {
+                                        call_id: call_id.to_string(),
+                                        tool_name: tool_name.to_string(),
+                                        arguments: args.clone(),
+                                        output: msg,
+                                        is_error: false,
+                                        sandbox_backend: None,
+                                        exit_code: None,
+                                    }
+                                }
                                 Err(err) => ToolExecutionRecord {
                                     call_id: call_id.to_string(),
                                     tool_name: tool_name.to_string(),
@@ -3959,15 +3994,23 @@ impl AgentRuntime {
                         )
                         .await
                     {
-                        Ok(msg) => ToolExecutionRecord {
-                            call_id: call_id.to_string(),
-                            tool_name: tool_name.to_string(),
-                            arguments: args.clone(),
-                            output: msg,
-                            is_error: false,
-                            sandbox_backend: None,
-                            exit_code: None,
-                        },
+                        Ok(msg) => {
+                            if mode == ExecutionMode::Execute
+                                && msg.starts_with("已写入 ")
+                                && !rel_path.trim().is_empty()
+                            {
+                                written_paths_for_hooks.push(rel_path.trim().replace('\\', "/"));
+                            }
+                            ToolExecutionRecord {
+                                call_id: call_id.to_string(),
+                                tool_name: tool_name.to_string(),
+                                arguments: args.clone(),
+                                output: msg,
+                                is_error: false,
+                                sandbox_backend: None,
+                                exit_code: None,
+                            }
+                        }
                         Err(err) => ToolExecutionRecord {
                             call_id: call_id.to_string(),
                             tool_name: tool_name.to_string(),
@@ -4095,7 +4138,282 @@ impl AgentRuntime {
                 "sandbox_backend": rec.sandbox_backend,
             }),
         );
+        if cfg.enable_project_hooks
+            && mode == ExecutionMode::Execute
+            && !rec.is_error
+            && !written_paths_for_hooks.is_empty()
+            && matches!(
+                rec.tool_name.as_str(),
+                "fs_edit" | "fs_write" | "fs_delete" | "lsp_rename" | "lsp_code_actions"
+            )
+        {
+            let hook_summary = self
+                .run_post_tool_use_hooks(
+                    task_id,
+                    session_id,
+                    call_id,
+                    &rec.tool_name,
+                    &written_paths_for_hooks,
+                    cfg,
+                    proxy_port,
+                )
+                .await;
+            if !hook_summary.is_empty() {
+                rec.output.push_str(&hook_summary);
+            }
+        }
         rec
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_post_tool_use_hooks(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        call_id: &str,
+        tool_name: &str,
+        changed_paths: &[String],
+        cfg: &AgentRuntimeConfig,
+        proxy_port: Option<u16>,
+    ) -> String {
+        let hooks = load_post_tool_use_hooks(&self.workspace_canon);
+        let matching: Vec<_> = hooks
+            .into_iter()
+            .filter(|h| hook_matches(h, tool_name, changed_paths))
+            .take(3)
+            .collect();
+        if matching.is_empty() {
+            return String::new();
+        }
+        let first_file = changed_paths
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default();
+        let joined_files = changed_paths.join(" ");
+        let ws_str = self.workspace_canon.display().to_string();
+        let mut sections = Vec::with_capacity(matching.len());
+
+        for (idx, hook) in matching.iter().enumerate() {
+            let expanded_args: Vec<String> = hook
+                .args
+                .iter()
+                .map(|a| {
+                    a.replace("${file}", first_file)
+                        .replace("${files}", &joined_files)
+                })
+                .collect();
+            let arg_refs: Vec<&str> = expanded_args.iter().map(String::as_str).collect();
+
+            // 先只读评估 6 层权限，避免未授权钩子消耗授权预算或塞入无人值守审批队列。
+            let pre_decision = {
+                let grants = self.grants.lock().await;
+                evaluate_command(
+                    &hook.program,
+                    &arg_refs,
+                    &ws_str,
+                    &cfg.permission_rules,
+                    &grants.active,
+                    grants.requested_count(task_id),
+                    cfg.max_grants_per_task,
+                    now_unix_ms(),
+                )
+            };
+            if !matches!(
+                pre_decision,
+                CommandDecision::AllowDefault { .. } | CommandDecision::AllowByGrant { .. }
+            ) {
+                let reason = match pre_decision {
+                    CommandDecision::HardDenied {
+                        matched_layer,
+                        reason,
+                    } => format!("权限拒绝 [{matched_layer}]: {reason}"),
+                    CommandDecision::NeedsGrant { reason, .. } => {
+                        format!("需要人工授权，已跳过自动执行: {reason}")
+                    }
+                    _ => "权限未放行".to_string(),
+                };
+                let _ = self.audit.lock().await.append(
+                    "post_tool_hook",
+                    task_id,
+                    json!({
+                        "name": hook.name,
+                        "tool": tool_name,
+                        "program": hook.program,
+                        "args": expanded_args,
+                        "status": "skipped_policy",
+                        "reason": reason,
+                    }),
+                );
+                self.emit_event(
+                    task_id,
+                    "hook_executed",
+                    &format!("项目检查脚本已跳过：{}（{reason}）", hook.name),
+                    &json!({
+                        "session_id": session_id.unwrap_or(""),
+                        "name": hook.name,
+                        "tool": tool_name,
+                        "program": hook.program,
+                        "status": "skipped_policy",
+                        "summary": reason,
+                    }),
+                );
+                sections.push(format!(
+                    "\n[PostToolUse Hook `{}`: skipped_policy]\n{reason}",
+                    hook.name
+                ));
+                continue;
+            }
+
+            let hook_call_id = format!("{call_id}-hook-{idx}");
+            let prepared = self
+                .prepare_sandbox_command_policy(
+                    "post_tool_hook",
+                    task_id,
+                    &hook_call_id,
+                    &hook.program,
+                    &expanded_args,
+                    "",
+                    cfg,
+                    proxy_port,
+                )
+                .await;
+            let PreparedCommand::Ready {
+                exec_cwd,
+                policy,
+                backend,
+                backend_name,
+                degrade,
+                ..
+            } = prepared
+            else {
+                let reason = "安全策略未放行，已跳过自动执行".to_string();
+                let _ = self.audit.lock().await.append(
+                    "post_tool_hook",
+                    task_id,
+                    json!({
+                        "name": hook.name,
+                        "tool": tool_name,
+                        "program": hook.program,
+                        "status": "skipped_policy",
+                    }),
+                );
+                sections.push(format!(
+                    "\n[PostToolUse Hook `{}`: skipped_policy]\n{reason}",
+                    hook.name
+                ));
+                continue;
+            };
+
+            let executable = hook.program.clone();
+            let args_owned = expanded_args.clone();
+            let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, 60));
+            let res = tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                let opts = CommandRunOptions {
+                    timeout: Some(timeout),
+                    cancel_flag: None,
+                    on_output: None,
+                };
+                run_with_degrade_gate_with_options(
+                    backend.as_ref(),
+                    degrade,
+                    &policy,
+                    &exec_cwd,
+                    &executable,
+                    &refs,
+                    &opts,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(crate::sandbox::SandboxError::Io(io::Error::other(e))));
+
+            match res {
+                Ok(out) => {
+                    let combined = if out.stderr.trim().is_empty() {
+                        out.stdout.clone()
+                    } else if out.stdout.trim().is_empty() {
+                        out.stderr.clone()
+                    } else {
+                        format!("{}\n{}", out.stdout, out.stderr)
+                    };
+                    let snippet = truncate_command_output(&combined, 8 * 1024, 8 * 1024);
+                    let status = if out.exit_code == 0 { "ok" } else { "failed" };
+                    let _ = self.audit.lock().await.append(
+                        "post_tool_hook",
+                        task_id,
+                        json!({
+                            "name": hook.name,
+                            "tool": tool_name,
+                            "program": hook.program,
+                            "args": expanded_args,
+                            "backend": backend_name,
+                            "status": status,
+                            "exit_code": out.exit_code,
+                        }),
+                    );
+                    let delta = if out.exit_code == 0 {
+                        format!("项目检查脚本已完成：{}", hook.name)
+                    } else {
+                        format!(
+                            "项目检查脚本未通过：{}（退出码 {}）",
+                            hook.name, out.exit_code
+                        )
+                    };
+                    self.emit_event(
+                        task_id,
+                        "hook_executed",
+                        &delta,
+                        &json!({
+                            "session_id": session_id.unwrap_or(""),
+                            "name": hook.name,
+                            "tool": tool_name,
+                            "program": hook.program,
+                            "status": status,
+                            "exit_code": out.exit_code,
+                            "summary": snippet.chars().take(200).collect::<String>(),
+                        }),
+                    );
+                    sections.push(format!(
+                        "\n[PostToolUse Hook `{}`: exit_code={}]\n{}",
+                        hook.name,
+                        out.exit_code,
+                        snippet.trim()
+                    ));
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    let _ = self.audit.lock().await.append(
+                        "post_tool_hook",
+                        task_id,
+                        json!({
+                            "name": hook.name,
+                            "tool": tool_name,
+                            "program": hook.program,
+                            "status": "error",
+                            "error": err_msg,
+                        }),
+                    );
+                    self.emit_event(
+                        task_id,
+                        "hook_executed",
+                        &format!("项目检查脚本执行失败：{}", hook.name),
+                        &json!({
+                            "session_id": session_id.unwrap_or(""),
+                            "name": hook.name,
+                            "tool": tool_name,
+                            "program": hook.program,
+                            "status": "error",
+                            "summary": err_msg,
+                        }),
+                    );
+                    sections.push(format!(
+                        "\n[PostToolUse Hook `{}`: error]\n{err_msg}",
+                        hook.name
+                    ));
+                }
+            }
+        }
+        sections.join("\n")
     }
 
     fn tool_task_plan(
@@ -4865,7 +5183,7 @@ impl AgentRuntime {
         planned_inputs: Vec<(String, PathBuf, String, String)>,
         dirty_files: &[String],
         prov: &mut TaskProvenance,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Vec<String>), String> {
         struct PlannedEdit {
             rel: String,
             target: PathBuf,
@@ -4927,7 +5245,7 @@ impl AgentRuntime {
                     planned.len()
                 )
             };
-            return Ok(format!("{header}\n{}", notes.join("\n")));
+            return Ok((format!("{header}\n{}", notes.join("\n")), Vec::new()));
         }
 
         // Execute 模式且全部为普通干净文件：单次外部快照 + 原子写盘，任一失败整批回滚。
@@ -4996,6 +5314,7 @@ impl AgentRuntime {
             .map(|p| p.rel.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let written_paths: Vec<String> = planned.iter().map(|p| p.rel.clone()).collect();
         let body = format!(
             "已原子写入 {} 个文件（{}，单次写前外部快照 {} 供整体回滚）\n{}",
             planned.len(),
@@ -5003,7 +5322,10 @@ impl AgentRuntime {
             snap.id,
             diffs.join("\n")
         );
-        Ok(truncate_command_output(&body, 12 * 1024, 12 * 1024))
+        Ok((
+            truncate_command_output(&body, 12 * 1024, 12 * 1024),
+            written_paths,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5017,7 +5339,7 @@ impl AgentRuntime {
         dirty_files: &[String],
         dry_run: bool,
         prov: &mut TaskProvenance,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Vec<String>), String> {
         if edits.is_empty() {
             return Err("语言服务未返回任何可应用的文本修改".to_string());
         }
@@ -5066,7 +5388,7 @@ impl AgentRuntime {
             }
         }
         if planned_inputs.is_empty() {
-            return Ok("语义修改未产生实际文本变化。".to_string());
+            return Ok(("语义修改未产生实际文本变化。".to_string(), Vec::new()));
         }
         if dry_run {
             let body = format!(
@@ -5074,7 +5396,10 @@ impl AgentRuntime {
                 planned_inputs.len(),
                 preview_diffs.join("\n")
             );
-            return Ok(truncate_command_output(&body, 12 * 1024, 12 * 1024));
+            return Ok((
+                truncate_command_output(&body, 12 * 1024, 12 * 1024),
+                Vec::new(),
+            ));
         }
         self.apply_multi_file_contents(
             task_id,
@@ -5096,7 +5421,7 @@ impl AgentRuntime {
         args: &Value,
         dirty_files: &[String],
         prov: &mut TaskProvenance,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Vec<String>), String> {
         let rel_path = args
             .get("path")
             .and_then(Value::as_str)
@@ -5166,7 +5491,7 @@ impl AgentRuntime {
         args: &Value,
         dirty_files: &[String],
         prov: &mut TaskProvenance,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Vec<String>), String> {
         let rel_path = args
             .get("path")
             .and_then(Value::as_str)
@@ -5202,8 +5527,9 @@ impl AgentRuntime {
             )
             .await?;
         if actions.is_empty() {
-            return Ok(format!(
-                "位置 `{rel_path}:{line_1}:{col_1}` 未返回可用的代码操作/快速修复"
+            return Ok((
+                format!("位置 `{rel_path}:{line_1}:{col_1}` 未返回可用的代码操作/快速修复"),
+                Vec::new(),
             ));
         }
         if let Some(idx_u64) = apply_index {
@@ -5240,7 +5566,7 @@ impl AgentRuntime {
                 files.len()
             ));
         }
-        Ok(lines.join("\n"))
+        Ok((lines.join("\n"), Vec::new()))
     }
 
     async fn tool_fs_multi_edit(
@@ -5349,6 +5675,7 @@ impl AgentRuntime {
             prov,
         )
         .await
+        .map(|(msg, _)| msg)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14225,7 +14552,7 @@ mod tests {
         };
 
         // 1. dry_run 不改盘也不生成补丁
-        let dry = rt
+        let (dry, dry_paths) = rt
             .tool_lsp_rename(
                 "t-ref",
                 None,
@@ -14237,6 +14564,7 @@ mod tests {
             .await
             .expect("dry run");
         assert!(dry.contains("预览"));
+        assert!(dry_paths.is_empty());
         assert!(prov.patch_ids.is_empty());
         assert!(
             fs::read_to_string(ws.join("a.rs"))
@@ -14245,7 +14573,7 @@ mod tests {
         );
 
         // 2. Advisor 模式只进待审队列
-        let adv = rt
+        let (adv, adv_paths) = rt
             .tool_lsp_rename(
                 "t-ref",
                 None,
@@ -14257,6 +14585,7 @@ mod tests {
             .await
             .expect("advisor rename");
         assert!(adv.contains("待审补丁"));
+        assert!(adv_paths.is_empty());
         assert_eq!(prov.patch_ids.len(), 2);
         assert!(
             fs::read_to_string(ws.join("a.rs"))
@@ -14265,7 +14594,7 @@ mod tests {
         );
 
         // 3. Execute 模式（新任务）单次快照原子落盘
-        let exec = rt
+        let (exec, exec_paths) = rt
             .tool_lsp_rename(
                 "t-ref-exec",
                 None,
@@ -14277,6 +14606,7 @@ mod tests {
             .await
             .expect("exec rename");
         assert!(exec.contains("已原子写入 2 个文件"), "exec={exec}");
+        assert_eq!(exec_paths.len(), 2);
         assert_eq!(prov.snapshot_ids.len(), 1);
         assert!(
             fs::read_to_string(ws.join("a.rs"))
@@ -14290,7 +14620,7 @@ mod tests {
         );
 
         // 4. lsp_code_actions 列表与 apply_index 应用
-        let list = rt
+        let (list, list_paths) = rt
             .tool_lsp_code_actions(
                 "t-ref",
                 None,
@@ -14302,6 +14632,7 @@ mod tests {
             .await
             .expect("list actions");
         assert!(list.contains("Add prefix _"));
+        assert!(list_paths.is_empty());
 
         // 5. list_background_procs & stop_background_proc
         let started = rt
@@ -14465,6 +14796,213 @@ mod tests {
         assert!(!audit_text.contains(&valid_b64));
         assert!(!sess_text.contains(&valid_b64));
         assert!(!prov_text.contains(&valid_b64));
+
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_slash_commands_load_render_and_skip_builtin_collisions() {
+        use crate::extensions::{load_custom_commands, render_custom_command};
+
+        let root = std::env::temp_dir().join(format!("harnix-cmd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let user_dir = root.join("user");
+        fs::create_dir_all(ws.join(".harnix/commands")).unwrap();
+        fs::create_dir_all(user_dir.join("commands")).unwrap();
+
+        // 用户级命令 + 同名覆盖测试
+        fs::write(
+            user_dir.join("commands/review.md"),
+            "---\ndescription: 用户审查\n---\n用户模板 $ARGUMENTS",
+        )
+        .unwrap();
+        fs::write(
+            user_dir.join("commands/useronly.md"),
+            "# 标题\n只来自用户的说明\n\n检查用户模块",
+        )
+        .unwrap();
+        fs::write(
+            ws.join(".harnix/commands/review.md"),
+            "---\ndescription: 项目审查\n---\n请审查 $ARGUMENTS 并列出风险",
+        )
+        .unwrap();
+        // 与内置 /help 冲突应跳过
+        fs::write(ws.join(".harnix/commands/help.md"), "覆盖 help").unwrap();
+        // 符号链接应跳过
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            user_dir.join("commands/useronly.md"),
+            ws.join(".harnix/commands/linkcmd.md"),
+        )
+        .unwrap();
+
+        let cmds = load_custom_commands(&ws.canonicalize().unwrap(), Some(&user_dir));
+        assert_eq!(cmds.len(), 2);
+        let review = cmds.iter().find(|c| c.name == "review").unwrap();
+        assert_eq!(review.description, "项目审查");
+        assert_eq!(
+            render_custom_command(review, "src/lib.rs"),
+            "请审查 src/lib.rs 并列出风险"
+        );
+        let useronly = cmds.iter().find(|c| c.name == "useronly").unwrap();
+        assert_eq!(useronly.description, "只来自用户的说明");
+        assert!(render_custom_command(useronly, "额外要求").ends_with("\n\n额外要求"));
+        assert!(!cmds.iter().any(|c| c.name == "help"));
+        assert!(!cmds.iter().any(|c| c.name == "linkcmd"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_hook_runs_in_sandbox_only_when_enabled_and_blocks_hard_denied() {
+        let root = std::env::temp_dir().join(format!("harnix-hook-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".harnix")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let hooks_json = json!({
+            "post_tool_use": [
+                {
+                    "name": "echo-check",
+                    "tools": ["fs_edit", "fs_write"],
+                    "path_globs": ["src/**/*.rs"],
+                    "program": "echo",
+                    "args": ["HOOK_OK:${file}"],
+                    "timeout_secs": 10
+                },
+                {
+                    "name": "blocked-curl",
+                    "tools": ["fs_edit", "fs_write"],
+                    "path_globs": ["src/**/*.rs"],
+                    "program": "curl",
+                    "args": ["https://example.com"],
+                    "timeout_secs": 10
+                }
+            ]
+        });
+        fs::write(
+            ws.join(".harnix/hooks.json"),
+            serde_json::to_string_pretty(&hooks_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = AgentRuntimeConfig {
+            degrade_policy: DegradePolicy::FailClosed,
+            enable_project_hooks: false,
+            ..Default::default()
+        };
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            root.join("state"),
+            root.join("cp.json"),
+            cfg.clone(),
+        )
+        .unwrap();
+        let mut rx = rt.subscribe();
+        let mut prov = TaskProvenance {
+            task_id: "t-hook".into(),
+            workspace_root: ws.display().to_string(),
+            role: "implementer".into(),
+            prompt: "test hook".into(),
+            model_binding: ModelBinding {
+                provider: "mock".into(),
+                model: "mock".into(),
+                source_layer: "test".into(),
+                fallbacks: vec![],
+                warnings: vec![],
+            },
+            egress_mode: DataEgressMode::LocalOnly,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            status: "running".into(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".into(),
+            last_verification_command: None,
+            session_id: None,
+        };
+
+        // 1. 默认关闭时，写入不执行钩子
+        let rec_off = rt
+            .execute_agent_tool_with_provider(
+                "t-hook",
+                None,
+                ExecutionMode::Execute,
+                "c1",
+                "fs_write",
+                &json!({"path": "src/main.rs", "content": "fn main() { let x = 1; }\n"}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(!rec_off.is_error);
+        assert!(!rec_off.output.contains("PostToolUse Hook"));
+
+        // 2. 开启后，安全命令在沙箱执行，危险命令（curl）被拒绝且不会塞入 pending_grants
+        cfg.enable_project_hooks = true;
+        let rec_on = rt
+            .execute_agent_tool_with_provider(
+                "t-hook",
+                None,
+                ExecutionMode::Execute,
+                "c2",
+                "fs_edit",
+                &json!({"path": "src/main.rs", "old_text": "let x = 1;", "new_text": "let x = 2;"}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(!rec_on.is_error);
+        assert!(
+            rec_on
+                .output
+                .contains("[PostToolUse Hook `echo-check`: exit_code=0]"),
+            "output={}",
+            rec_on.output
+        );
+        assert!(rec_on.output.contains("HOOK_OK:src/main.rs"));
+        assert!(
+            rec_on
+                .output
+                .contains("[PostToolUse Hook `blocked-curl`: skipped_policy]"),
+            "output={}",
+            rec_on.output
+        );
+        assert!(rt.pending_grants.lock().await.is_empty());
+
+        let mut saw_hook_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.kind == "hook_executed" {
+                saw_hook_event = true;
+            }
+        }
+        assert!(saw_hook_event);
+        let audit_text = fs::read_to_string(root.join("state/logs/audit.jsonl")).unwrap();
+        assert!(audit_text.contains("post_tool_hook"));
 
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);

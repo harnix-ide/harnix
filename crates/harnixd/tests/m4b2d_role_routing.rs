@@ -354,6 +354,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             task_token_budget: 250_000,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
+            enable_project_hooks: false,
         }),
     )
     .await
@@ -484,6 +485,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             task_token_budget: 250_000,
             ignore_same_model_review_warning: true,
             require_verification_before_finish: false,
+            enable_project_hooks: false,
         }),
     )
     .await
@@ -565,6 +567,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             task_token_budget: 250_000,
             ignore_same_model_review_warning: true,
             require_verification_before_finish: false,
+            enable_project_hooks: false,
         }),
     )
     .await;

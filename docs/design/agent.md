@@ -66,7 +66,9 @@ D16 修订为六层模型「默认沙箱+显式授予+不可逆硬阻断+分级�
 - **约定**：仓库根或任意子目录可放置 AGENTS.md（文件名可配置），内容为 Markdown，自然语言描述项目约定、架构、构建命令与代码风格。
 - **文件名兼容（D45 / FR-F30）**：主文件名为 AGENTS.md；用户可在配置中声明额外文件名列表（如 CLAUDE.md、.cursorrules），命中时一并读取。多文件按固定优先级合并（AGENTS.md 优先），优先级可配。
 - **注入**：按当前文件路径由近及远叠加进 system prompt，层级越近权重越高；用户可在配置中覆盖或整体关闭。
-- **.harnix/ 目录**：项目内可放角色定义（.harnix/agents/*.md）、局部 MCP 配置（.harnix/mcp.json）、项目级设置（.harnix/settings.json）。
+- **.harnix/ 目录**：项目内可放角色定义（.harnix/agents/*.md）、自定义斜杠命令（.harnix/commands/*.md）、自动检查钩子（.harnix/hooks.json）、局部 MCP 配置（.harnix/mcp.json）、项目级设置（.harnix/settings.json）。
+- **自定义斜杠命令（`.harnix/commands/*.md`）**：同时扫描用户配置目录 `commands/*.md` 与项目 `.harnix/commands/*.md`（同名时项目覆盖用户）。命令名限定 `^[a-z0-9][a-z0-9_-]{0,31}$`，禁止覆盖内置命令（`clear`/`new`/`compact`/`mode`/`role`/`diff`/`undo`/`mcp`/`help`），跳过符号链接、非普通文件和超过 32 KiB 的文件，最多加载 32 条。可选 YAML frontmatter `description:` 作为提示说明，正文支持 `$ARGUMENTS` 参数替换（未写占位符时将参数追加到末尾）。桌面端通过 `AgentStatusResp.custom_commands` 拉取并在输入框补全，不让桌面外壳直接依赖 `harnix-agent`。
+- **自动检查钩子（`.harnix/hooks.json`）**：读取 `post_tool_use` 数组（跳过符号链接与超过 64 KiB 的文件，最多 16 条，单条超时限 `1..=60` 秒）。受 `enable_project_hooks` 开关控制且**默认关闭**。开启后，仅在执行模式（`Execute`）真正落盘修改或删除文件（`fs_edit`/`fs_write`/`fs_delete`/`lsp_rename`/`lsp_code_actions` 实际写入）后触发，单次最多跑 3 条匹配钩子；执行前先只读调用 `evaluate_command` 核查六层权限，仅放行默认允许或已有授予的命令，被拒绝或需人工授权的钩子一律跳过（记入审计为 `skipped_policy`），绝不绕过权限或往审批队列塞无人值守申请。通过的钩子继续走 OS 沙箱执行，结果回填工具输出并发送 `hook_executed` 事件。
 - **安全**：指令文件属于仓库内容，注入前须经与用户输入相同的过滤；其本身不携带任何能力授权（FR-F28 / FR-B3）。
 
 ### MCP 接入（D32）

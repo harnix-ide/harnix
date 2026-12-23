@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-23。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`），以及 **`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`）。
+更新时间：2026-12-23。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）、**`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`），以及 **第 3 轮日常工作流与扩展能力补齐**（运行中插话/排队与 `ask_user`、`lsp_rename`/`lsp_code_actions` 与后台进程面板、截图粘贴/拖拽/SSH 远端内联传图、自定义斜杠命令与沙箱化 `PostToolUse` 钩子）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。
 
@@ -236,3 +236,22 @@
   - **Linux 虚拟机 `bwrap::spawn_background` 复测**：已同步修改 `linux_bwrap.rs` 并成功拉取 `reqwest` 依赖，但 Lima VM 内 `CARGO_BUILD_JOBS=1` 编译 `harnix-agent` 时超 6 分钟无输出已中止，本轮未完成 VM 复测（先前 `bwrap 0.11.1` 37/37 回归仍为上一轮记录）。
   - **Windows 真机沙箱回归**：仅完成 `x86_64-pc-windows-msvc` 交叉编译与 `clippy` 零代码警告检查，待 Windows 真机补测。
   - **本地模型支持 / Ollama 专项调优**：按用户要求继续向后放，当前不做。
+
+## 6. 第 3 轮日常工作流与扩展能力补齐（2026-12-23）
+
+在 `v0.2.2`（`ea521fe`）之后按顺序完成了 4 个阶段的本地实现、验证与提交（暂未推送远端或打新 tag）：
+
+| 阶段 | 提交 | 主要改动 |
+| --- | --- | --- |
+| 1 | `b911474` | 运行中插话纠偏（Steering）、队列追问（Follow-up Queue）与 `ask_user` 结构化澄清卡片（`AgentSteerReq`/`AgentQuestionAnswerReq`，无头模式自动回退默认选项） |
+| 2 | `cb88612` | 新增 `lsp_rename` 与 `lsp_code_actions` 工具（复用原子批量写入与顾问模式降级，已通过真实 `rust-analyzer` 跨文件重命名 E2E）及桌面端后台进程管理面板（`agent-bg-procs-bar` 与一键停止） |
+| 3 | `c9abfb5` | 支持剪贴板截图 `Cmd/Ctrl+V` 粘贴、拖拽传图与 SSH 远端内联图片上传（`AgentSessionTurnReq.inline_images`，单张 ≤4 MiB、最多 4 张、总计 ≤10 MiB、魔数校验，落盘时剥离 base64） |
+| 4 | 当前提交 | 新增用户级/项目级 `.harnix/commands/*.md` 自定义斜杠命令（禁止覆盖内置命令、跳过符号链接、`$ARGUMENTS` 替换，通过 `AgentStatusResp.custom_commands` 下发）与默认关闭、沙箱化执行且严格遵守六层权限的 `PostToolUse` 钩子（`.harnix/hooks.json`、`enable_project_hooks` 设置开关） |
+
+- **全仓验证结果（2026-12-23，macOS x86_64，Rust `1.100.1`）**：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均通过。
+  - `cargo test --workspace --all-features -- --nocapture`：**32 套、253 通过、0 失败、0 忽略**（含第 4 阶段新增的 4 项测试：`glob_matching_handles_single_and_double_star`、`custom_slash_commands_load_render_and_skip_builtin_collisions`、`post_tool_use_hook_runs_in_sandbox_only_when_enabled_and_blocks_hard_denied`、`custom_slash_commands_suggest_render_and_project_hooks_toggle_works`）。
+  - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
+- **诚实说明（仍待补测或暂缓）**：
+  - 本机已保存的凭据只有 `deepseek`（纯文本模型，不支持视觉输入），因此**多模态图片/截图粘贴尚未跑过真实视觉模型的在线端到端实测**，目前仅通过协议/魔数/脱敏/模拟接口/桌面端单测验证。
+  - **本地模型支持 / Ollama 专项调优**与 **Windows 真机沙箱回归**仍按计划暂缓。

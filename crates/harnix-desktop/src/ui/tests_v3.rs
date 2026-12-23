@@ -1806,3 +1806,69 @@ fn bg_procs_bar_renders_and_stops_running_process() {
     let stop = rx.next_bg_proc_stop().expect("expected AgentBgProcStopReq");
     assert_eq!(stop.bg_id, "bg-1");
 }
+
+#[test]
+fn custom_slash_commands_suggest_render_and_project_hooks_toggle_works() {
+    use harnix_protocol::{AgentCustomCommandProto, AgentStatusResp};
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.agent_status = Some(AgentStatusResp {
+        custom_commands: vec![AgentCustomCommandProto {
+            name: "review".into(),
+            description: "代码风险审查".into(),
+            template: "请重点审查 $ARGUMENTS 的边界条件".into(),
+            source_path: ".harnix/commands/review.md".into(),
+        }],
+        ..Default::default()
+    });
+    s.agent_prompt_input = TextEdit::new("/rev");
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "slash-opt-/review").is_some());
+    click(&mut rt, "slash-opt-/review");
+    assert_eq!(rt.state.agent_prompt_input.text, "/review ");
+
+    rt.update(|st, _| {
+        st.agent_prompt_input = TextEdit::new("/review src/lib.rs");
+        st.trigger_agent_run();
+    });
+    let turn = rx
+        .next_session_turn()
+        .expect("expected rendered custom command turn");
+    assert_eq!(turn.prompt, "请重点审查 src/lib.rs 的边界条件");
+
+    let mut rt = Runtime::new(
+        {
+            let mut s2 = state();
+            s2.snapshot.connected = true;
+            s2.snapshot.sftp_only = false;
+            let (client2, rx2) = crate::client::DaemonClientHandle::test_connected_client_pair();
+            s2.client = Some(client2);
+            rx = rx2;
+            s2.open_settings(SettingsSection::Models);
+            s2
+        },
+        view_desktop,
+        (1280., 1600.),
+        Env::new(true, 1.),
+    );
+    rt.on_key = Some(on_key);
+    rt.frame(0.);
+    assert!(!rt.state.agent_enable_project_hooks);
+    click(&mut rt, "settings-enable-project-hooks-toggle");
+    assert!(rt.state.agent_enable_project_hooks);
+    click(&mut rt, "settings-save-roles-btn");
+    let mut cfg_req = None;
+    while let Some(req) = rx.next_provider_config() {
+        if req.save_roles {
+            cfg_req = Some(req);
+            break;
+        }
+    }
+    let cfg_req = cfg_req.expect("expected save_roles AgentProviderConfigReq");
+    assert!(cfg_req.enable_project_hooks);
+}

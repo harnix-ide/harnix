@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod crypto;
+pub mod extensions;
 pub mod instructions;
 pub mod mcp;
 pub mod permissions;
@@ -12,6 +13,10 @@ pub mod sandbox;
 
 pub use audit::{
     AuditVerificationReport, DecryptedAuditRecord, SecretRedactor, TamperEvidentAuditLog,
+};
+pub use extensions::{
+    BUILTIN_SLASH_COMMANDS, CustomSlashCommand, PostToolUseHook, hook_matches,
+    load_custom_commands, load_post_tool_use_hooks, render_custom_command,
 };
 pub use mcp::{
     McpFileSchema, McpManager, McpServerConfig, McpServerEntry, McpServerSnapshot, McpToolInfo,

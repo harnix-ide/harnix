@@ -171,6 +171,7 @@ pub struct AgentConfig {
     pub task_token_budget: u64,
     pub ignore_same_model_review_warning: bool,
     pub require_verification_before_finish: bool,
+    pub enable_project_hooks: bool,
     pub checkpoint_interval: u64,
 }
 
@@ -191,6 +192,7 @@ impl Default for AgentConfig {
             task_token_budget: 500_000,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
+            enable_project_hooks: false,
             checkpoint_interval: 1000,
         }
     }
@@ -308,6 +310,7 @@ impl HarnixConfig {
                         "task_token_budget": { "type": "integer", "minimum": 1000, "maximum": 10000000, "default": 500000 },
                         "ignore_same_model_review_warning": { "type": "boolean", "default": false },
                         "require_verification_before_finish": { "type": "boolean", "default": false },
+                        "enable_project_hooks": { "type": "boolean", "default": false },
                         "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 }
                     }
                 }

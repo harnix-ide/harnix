@@ -1332,6 +1332,20 @@ pub struct AgentStatusResp {
     pub pending_questions: Vec<AgentPendingQuestionProto>,
     #[prost(message, repeated, tag = "12")]
     pub background_procs: Vec<AgentBgProcProto>,
+    #[prost(message, repeated, tag = "13")]
+    pub custom_commands: Vec<AgentCustomCommandProto>,
+}
+
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct AgentCustomCommandProto {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub description: String,
+    #[prost(string, tag = "3")]
+    pub template: String,
+    #[prost(string, tag = "4")]
+    pub source_path: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1766,6 +1780,8 @@ pub struct AgentProviderConfigReq {
     pub ignore_same_model_review_warning: bool,
     #[prost(bool, tag = "13")]
     pub require_verification_before_finish: bool,
+    #[prost(bool, tag = "14")]
+    pub enable_project_hooks: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1794,6 +1810,8 @@ pub struct AgentProviderConfigResp {
     pub ignore_same_model_review_warning: bool,
     #[prost(bool, tag = "12")]
     pub require_verification_before_finish: bool,
+    #[prost(bool, tag = "13")]
+    pub enable_project_hooks: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

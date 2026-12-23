@@ -898,6 +898,16 @@ impl AgentManager {
                     total_bytes: p.total_bytes,
                 })
                 .collect(),
+            custom_commands: snap
+                .custom_commands
+                .into_iter()
+                .map(|c| harnix_protocol::AgentCustomCommandProto {
+                    name: c.name,
+                    description: c.description,
+                    template: c.template,
+                    source_path: c.source_path,
+                })
+                .collect(),
         })
     }
 
@@ -1280,6 +1290,7 @@ impl AgentManager {
             }
             agent_cfg.ignore_same_model_review_warning = req.ignore_same_model_review_warning;
             agent_cfg.require_verification_before_finish = req.require_verification_before_finish;
+            agent_cfg.enable_project_hooks = req.enable_project_hooks;
         }
         if req.save || req.save_roles {
             let udir = user_dir
@@ -1378,6 +1389,7 @@ impl AgentManager {
             task_token_budget: agent_cfg.task_token_budget,
             ignore_same_model_review_warning: agent_cfg.ignore_same_model_review_warning,
             require_verification_before_finish: agent_cfg.require_verification_before_finish,
+            enable_project_hooks: agent_cfg.enable_project_hooks,
         })
     }
 
@@ -1818,6 +1830,7 @@ fn map_agent_config(cfg: &AgentConfig) -> AgentRuntimeConfig {
         task_token_budget: cfg.task_token_budget,
         ignore_same_model_review_warning: cfg.ignore_same_model_review_warning,
         require_verification_before_finish: cfg.require_verification_before_finish,
+        enable_project_hooks: cfg.enable_project_hooks,
         checkpoint_interval: cfg.checkpoint_interval,
         degrade_policy: DegradePolicy::FailClosed,
         ..Default::default()

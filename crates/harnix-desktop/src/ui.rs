@@ -463,6 +463,7 @@ pub struct DesktopState {
     pub agent_task_token_budget_input: TextEdit,
     pub agent_ignore_same_model_warning: bool,
     pub agent_require_verification_before_finish: bool,
+    pub agent_enable_project_hooks: bool,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
     pub session_search_input: TextEdit,
     pub session_search_hits: Vec<AgentSessionSearchHitProto>,
@@ -689,6 +690,7 @@ impl DesktopState {
             agent_task_token_budget_input: TextEdit::new("500000"),
             agent_ignore_same_model_warning: false,
             agent_require_verification_before_finish: false,
+            agent_enable_project_hooks: false,
             agent_sessions: Vec::new(),
             session_search_input: TextEdit::new(""),
             session_search_hits: Vec::new(),
@@ -1853,6 +1855,7 @@ impl DesktopState {
                 task_token_budget: 0,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
+                enable_project_hooks: self.agent_enable_project_hooks,
             });
         }
     }
@@ -1914,6 +1917,7 @@ impl DesktopState {
                 task_token_budget: token_budget,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
+                enable_project_hooks: self.agent_enable_project_hooks,
             });
         }
     }
@@ -2402,7 +2406,38 @@ impl DesktopState {
                 self.dialog = Some(conversation::Dialog::Help);
             }
             other => {
-                self.status_notice = format!("未知命令 `{other}`，输入 /help 查看可用命令");
+                let target_name = other.trim_start_matches('/');
+                let custom = self.agent_status.as_ref().and_then(|st| {
+                    st.custom_commands
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(target_name))
+                        .cloned()
+                });
+                if let Some(cc) = custom {
+                    let rest = trimmed.strip_prefix(cmd).unwrap_or("").trim();
+                    let rendered = render_custom_command_template(&cc.template, rest);
+                    if self.agent_running
+                        || !self.snapshot.connected
+                        || self.snapshot.sftp_only
+                        || self.client.is_none()
+                    {
+                        self.agent_prompt_input = TextEdit::new(trimmed);
+                        self.status_notice = self
+                            .tr("当前无法发送，已保留草稿", "Unable to send. Draft saved.")
+                            .into();
+                    } else {
+                        let attached = std::mem::take(&mut self.agent_attached_images);
+                        let (image_paths, inline_images, labels) = split_attached_images(attached);
+                        self.submit_agent_prompt_with_images(
+                            rendered,
+                            image_paths,
+                            inline_images,
+                            labels,
+                        );
+                    }
+                } else {
+                    self.status_notice = format!("未知命令 `{other}`，输入 /help 查看可用命令");
+                }
             }
         }
         true
@@ -3344,6 +3379,9 @@ impl DesktopState {
                         self.status_notice = ev.delta;
                         self.trigger_agent_refresh();
                     }
+                    "hook_executed" => {
+                        self.status_notice = ev.delta;
+                    }
                     "user_question_requested" => {
                         if let Ok(detail) =
                             serde_json::from_str::<serde_json::Value>(&ev.detail_json)
@@ -3700,6 +3738,7 @@ impl DesktopState {
                 self.agent_ignore_same_model_warning = resp.ignore_same_model_review_warning;
                 self.agent_require_verification_before_finish =
                     resp.require_verification_before_finish;
+                self.agent_enable_project_hooks = resp.enable_project_hooks;
                 self.agent_role_binding_inputs.clear();
                 self.agent_role_fallback_inputs.clear();
                 for role in &resp.roles {
@@ -5157,6 +5196,23 @@ fn build_settings_page(
                     style_sm_med,
                 ))
                 .child(setting_row(
+                    "mod-enable-project-hooks",
+                    "启用项目自动检查脚本",
+                    "关闭时不会自动运行项目目录中的检查或格式化脚本；开启后仅在安全隔离环境中运行",
+                    setting_toggle(
+                        "settings-enable-project-hooks-toggle",
+                        s.agent_enable_project_hooks,
+                        p,
+                        |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.agent_enable_project_hooks = !s.agent_enable_project_hooks;
+                        },
+                    ),
+                    false,
+                    p,
+                    style_xs,
+                    style_sm_med,
+                ))
+                .child(setting_row(
                     "mod-save-roles",
                     "保存角色与预算设置",
                     "保存各角色的模型分工、备用切换与用量上限配置",
@@ -6550,7 +6606,12 @@ fn build_center_agent(
         );
     }
 
-    let slash_sugg = slash_command_suggestions(&s.agent_prompt_input.text);
+    let custom_cmds = s
+        .agent_status
+        .as_ref()
+        .map(|st| st.custom_commands.as_slice())
+        .unwrap_or(&[]);
+    let slash_sugg = slash_command_suggestions(&s.agent_prompt_input.text, custom_cmds);
     if !slash_sugg.is_empty() {
         let mut sugg_row = row()
             .scroll_x()
@@ -6562,8 +6623,8 @@ fn build_center_agent(
             .radius(p.tokens.layout.radius_sm)
             .fill(p.panel)
             .border(1.0, p.border_subtle);
-        for (cmd, desc) in slash_sugg {
-            let cmd_owned = cmd.to_string();
+        for (cmd, desc, needs_args) in slash_sugg {
+            let cmd_owned = cmd.clone();
             sugg_row = sugg_row.child(
                 el().key(format!("slash-opt-{cmd}"))
                     .px(8.0)
@@ -6572,8 +6633,8 @@ fn build_center_agent(
                     .fill(p.elevated)
                     .border(1.0, p.border_subtle)
                     .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                        if cmd_owned == "/role" {
-                            s.agent_prompt_input = TextEdit::new("/role ");
+                        if needs_args {
+                            s.agent_prompt_input = TextEdit::new(format!("{cmd_owned} "));
                             s.agent_prompt_input.focused = true;
                         } else {
                             s.agent_prompt_input = TextEdit::new("");
@@ -9432,7 +9493,21 @@ fn read_clipboard_image_bytes() -> Option<(String, Vec<u8>)> {
     None
 }
 
-fn slash_command_suggestions(input: &str) -> Vec<(&'static str, &'static str)> {
+fn render_custom_command_template(template: &str, args: &str) -> String {
+    let trimmed_args = args.trim();
+    if template.contains("$ARGUMENTS") {
+        template.replace("$ARGUMENTS", trimmed_args)
+    } else if !trimmed_args.is_empty() {
+        format!("{}\n\n{trimmed_args}", template.trim())
+    } else {
+        template.trim().to_string()
+    }
+}
+
+fn slash_command_suggestions(
+    input: &str,
+    custom: &[harnix_protocol::AgentCustomCommandProto],
+) -> Vec<(String, String, bool)> {
     const COMMANDS: &[(&str, &str)] = &[
         ("/clear", "新建空白会话"),
         ("/new", "新建空白会话"),
@@ -9449,12 +9524,23 @@ fn slash_command_suggestions(input: &str) -> Vec<(&'static str, &'static str)> {
         return Vec::new();
     }
     let q = trimmed.to_ascii_lowercase();
-    COMMANDS
+    let mut out: Vec<(String, String, bool)> = COMMANDS
         .iter()
-        .copied()
         .filter(|(cmd, _)| cmd.starts_with(&q))
-        .take(6)
-        .collect()
+        .map(|(cmd, desc)| ((*cmd).to_string(), (*desc).to_string(), *cmd == "/role"))
+        .collect();
+    for cc in custom {
+        let cmd = format!("/{}", cc.name.to_ascii_lowercase());
+        if cmd.starts_with(&q) && !out.iter().any(|(existing, _, _)| existing == &cmd) {
+            out.push((
+                cmd,
+                cc.description.clone(),
+                cc.template.contains("$ARGUMENTS"),
+            ));
+        }
+    }
+    out.truncate(8);
+    out
 }
 
 fn at_mention_suggestions(input: &str, tree: Option<&WorkspaceTree>) -> Vec<(String, String)> {
@@ -9727,6 +9813,7 @@ mod tests {
             audit_ok: true,
             pending_questions: Vec::new(),
             background_procs: Vec::new(),
+            custom_commands: Vec::new(),
         });
         rt.state.execute_command("agent.review_drawer", None);
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
@@ -9788,10 +9875,16 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         // 验证 M4b-2b `/` 斜杠命令调度（含 `/compact`）与 `@` 工作区文件补全候选
-        let slash_hits = slash_command_suggestions("/mo");
-        assert_eq!(slash_hits, vec![("/mode", "切换顾问/执行模式")]);
-        let compact_hits = slash_command_suggestions("/com");
-        assert_eq!(compact_hits, vec![("/compact", "压缩早先对话")]);
+        let slash_hits = slash_command_suggestions("/mo", &[]);
+        assert_eq!(
+            slash_hits,
+            vec![("/mode".to_string(), "切换顾问/执行模式".to_string(), false)]
+        );
+        let compact_hits = slash_command_suggestions("/com", &[]);
+        assert_eq!(
+            compact_hits,
+            vec![("/compact".to_string(), "压缩早先对话".to_string(), false)]
+        );
         assert!(rt.state.try_handle_slash_command("/compact 保留报错"));
         assert!(rt.state.try_handle_slash_command("/mode execute"));
         assert_eq!(rt.state.agent_exec_mode, "execute");

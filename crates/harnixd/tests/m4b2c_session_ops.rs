@@ -319,6 +319,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             task_token_budget: 0,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
+            enable_project_hooks: false,
         }),
     )
     .await

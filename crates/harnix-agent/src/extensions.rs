@@ -1,0 +1,282 @@
+//! 自定义斜杠命令（`.harnix/commands/*.md`）与 `PostToolUse` 钩子配置加载。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
+    "clear", "new", "compact", "mode", "role", "diff", "undo", "mcp", "help",
+];
+
+const MAX_COMMAND_BYTES: u64 = 32 * 1024;
+const MAX_COMMANDS: usize = 32;
+const MAX_HOOKS_BYTES: u64 = 64 * 1024;
+const MAX_HOOKS: usize = 16;
+
+fn default_hook_timeout() -> u64 {
+    15
+}
+
+/// 项目级或用户级自定义斜杠命令。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSlashCommand {
+    pub name: String,
+    pub description: String,
+    pub template: String,
+    pub source_path: String,
+}
+
+/// 修改文件后在沙箱里自动执行的钩子配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostToolUseHook {
+    pub name: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub path_globs: Vec<String>,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HooksFile {
+    #[serde(default)]
+    post_tool_use: Vec<PostToolUseHook>,
+}
+
+fn is_valid_command_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| matches!(*b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn parse_command_markdown(raw: &str) -> (String, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut description: Option<String> = None;
+    let body = if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let front = &rest[..end_idx];
+            for line in front.lines() {
+                if let Some(val) = line.trim().strip_prefix("description:") {
+                    let trimmed = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !trimmed.is_empty() {
+                        description = Some(trimmed.to_string());
+                    }
+                }
+            }
+            let after = &rest[end_idx + 4..];
+            after.strip_prefix('\n').unwrap_or(after)
+        } else {
+            normalized.as_str()
+        }
+    } else {
+        normalized.as_str()
+    };
+
+    let desc = description.unwrap_or_else(|| {
+        body.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.chars().take(48).collect::<String>())
+            .unwrap_or_else(|| "自定义斜杠命令".to_string())
+    });
+
+    (desc, body.trim().to_string())
+}
+
+fn scan_commands_dir(dir: &Path, out: &mut BTreeMap<String, CustomSlashCommand>) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(fmeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if fmeta.file_type().is_symlink() || !fmeta.is_file() || fmeta.len() > MAX_COMMAND_BYTES {
+            continue;
+        }
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name = stem.trim().to_ascii_lowercase();
+        if !is_valid_command_name(&name) || BUILTIN_SLASH_COMMANDS.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let (description, template) = parse_command_markdown(&raw);
+        if template.is_empty() {
+            continue;
+        }
+        out.insert(
+            name.clone(),
+            CustomSlashCommand {
+                name,
+                description,
+                template,
+                source_path: path.display().to_string(),
+            },
+        );
+    }
+}
+
+/// 加载用户级和项目级自定义斜杠命令（项目级同名覆盖用户级）。
+pub fn load_custom_commands(
+    workspace_canon: &Path,
+    user_config_dir: Option<&Path>,
+) -> Vec<CustomSlashCommand> {
+    let mut map = BTreeMap::new();
+    if let Some(udir) = user_config_dir {
+        scan_commands_dir(&udir.join("commands"), &mut map);
+    }
+    scan_commands_dir(&workspace_canon.join(".harnix").join("commands"), &mut map);
+    map.into_values().take(MAX_COMMANDS).collect()
+}
+
+/// 把参数填进自定义斜杠命令模板。
+pub fn render_custom_command(cmd: &CustomSlashCommand, args: &str) -> String {
+    let trimmed_args = args.trim();
+    if cmd.template.contains("$ARGUMENTS") {
+        cmd.template.replace("$ARGUMENTS", trimmed_args)
+    } else if !trimmed_args.is_empty() {
+        format!("{}\n\n{trimmed_args}", cmd.template.trim())
+    } else {
+        cmd.template.trim().to_string()
+    }
+}
+
+/// 读取工作区 `.harnix/hooks.json` 中的 `post_tool_use` 钩子列表。
+pub fn load_post_tool_use_hooks(workspace_canon: &Path) -> Vec<PostToolUseHook> {
+    let path = workspace_canon.join(".harnix").join("hooks.json");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_HOOKS_BYTES {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<HooksFile>(&raw) else {
+        return Vec::new();
+    };
+    parsed
+        .post_tool_use
+        .into_iter()
+        .filter(|h| !h.program.trim().is_empty())
+        .map(|mut h| {
+            if h.name.trim().is_empty() {
+                h.name = h.program.clone();
+            }
+            h.timeout_secs = h.timeout_secs.clamp(1, 60);
+            h
+        })
+        .take(MAX_HOOKS)
+        .collect()
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    fn inner(pat: &[char], txt: &[char]) -> bool {
+        let mut pi = 0;
+        let mut ti = 0;
+        let mut star: Option<(usize, usize)> = None;
+        while ti < txt.len() {
+            if pi < pat.len() && pat[pi] == '*' {
+                if pi + 1 < pat.len() && pat[pi + 1] == '*' {
+                    // `**` matches across path separators, optionally consuming following `/`
+                    let next_pi = if pi + 2 < pat.len() && pat[pi + 2] == '/' {
+                        pi + 3
+                    } else {
+                        pi + 2
+                    };
+                    for skip in ti..=txt.len() {
+                        if inner(&pat[next_pi..], &txt[skip..]) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                star = Some((pi, ti));
+                pi += 1;
+            } else if pi < pat.len() && (pat[pi] == txt[ti] || (pat[pi] == '?' && txt[ti] != '/')) {
+                pi += 1;
+                ti += 1;
+            } else if let Some((sp, st)) = star {
+                if txt[st] == '/' {
+                    return false;
+                }
+                let next_st = st + 1;
+                star = Some((sp, next_st));
+                pi = sp + 1;
+                ti = next_st;
+            } else {
+                return false;
+            }
+        }
+        while pi < pat.len() && pat[pi] == '*' {
+            pi += 1;
+        }
+        pi == pat.len()
+    }
+    inner(&pat, &txt)
+}
+
+/// 判断钩子是否匹配当前工具名和被改动的相对路径列表。
+pub fn hook_matches(hook: &PostToolUseHook, tool_name: &str, changed_paths: &[String]) -> bool {
+    if !hook.tools.is_empty() && !hook.tools.iter().any(|t| t == tool_name) {
+        return false;
+    }
+    if hook.path_globs.is_empty() {
+        return !changed_paths.is_empty();
+    }
+    changed_paths.iter().any(|p| {
+        let norm = p.replace('\\', "/");
+        hook.path_globs
+            .iter()
+            .any(|g| glob_match(&g.replace('\\', "/"), &norm))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_matching_handles_single_and_double_star() {
+        assert!(glob_match("*.rs", "lib.rs"));
+        assert!(!glob_match("*.rs", "src/lib.rs"));
+        assert!(glob_match("**/*.rs", "src/nested/lib.rs"));
+        assert!(glob_match("**/*.rs", "lib.rs"));
+        assert!(glob_match("src/*.rs", "src/main.rs"));
+        assert!(!glob_match("src/*.rs", "src/a/main.rs"));
+    }
+}
