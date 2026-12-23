@@ -3860,8 +3860,10 @@ impl AgentRuntime {
         let mut written_paths_for_hooks: Vec<String> = Vec::new();
         let mut rec = if mode == ExecutionMode::Plan
             && !is_readonly_agent_tool(tool_name)
-            && !matches!(tool_name, "task_plan" | "ask_user" | "subagent_explore")
-        {
+            && !matches!(
+                tool_name,
+                "task_plan" | "ask_user" | "subagent_explore" | "subagent_review"
+            ) {
             ToolExecutionRecord {
                 call_id: call_id.to_string(),
                 tool_name: tool_name.to_string(),
@@ -4081,6 +4083,72 @@ impl AgentRuntime {
                             output: err,
                             is_error: true,
                             sandbox_backend: Some("subagent-readonly".to_string()),
+                            exit_code: None,
+                        },
+                    }
+                }
+                "subagent_review" => {
+                    match self
+                        .tool_subagent_review(
+                            task_id,
+                            session_id,
+                            args,
+                            cfg,
+                            active_provider,
+                            cancel_flag,
+                            prov,
+                        )
+                        .await
+                    {
+                        Ok(msg) => ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: msg,
+                            is_error: false,
+                            sandbox_backend: Some("subagent-review".to_string()),
+                            exit_code: None,
+                        },
+                        Err(err) => ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: err,
+                            is_error: true,
+                            sandbox_backend: Some("subagent-review".to_string()),
+                            exit_code: None,
+                        },
+                    }
+                }
+                "subagent_worktree" => {
+                    match self
+                        .tool_subagent_worktree(
+                            task_id,
+                            session_id,
+                            args,
+                            cfg,
+                            active_provider,
+                            cancel_flag,
+                            prov,
+                        )
+                        .await
+                    {
+                        Ok(msg) => ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: msg,
+                            is_error: false,
+                            sandbox_backend: Some("subagent-worktree".to_string()),
+                            exit_code: None,
+                        },
+                        Err(err) => ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: err,
+                            is_error: true,
+                            sandbox_backend: Some("subagent-worktree".to_string()),
                             exit_code: None,
                         },
                     }
@@ -6615,6 +6683,700 @@ impl AgentRuntime {
         )
         .await
         .map(|(msg, _)| msg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn tool_subagent_review(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        cfg: &AgentRuntimeConfig,
+        active_provider: Option<&ProviderConfig>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        prov: &mut TaskProvenance,
+    ) -> Result<String, String> {
+        let scope_raw = args.get("scope").and_then(Value::as_str).unwrap_or(".");
+        let scope = if scope_raw.trim().is_empty() {
+            "."
+        } else {
+            scope_raw.trim()
+        };
+        if scope.starts_with('/')
+            || scope.contains("..")
+            || scope == ".git"
+            || scope.starts_with(".git/")
+        {
+            return Err(format!("非法审查范围 scope: `{scope}`"));
+        }
+        if ensure_inside_workspace(&self.workspace_canon, Path::new(scope)).is_none() {
+            return Err(format!("权限拒绝：审查范围 `{scope}` 越出工作区或不存在"));
+        }
+        let focus = args
+            .get("focus")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("逻辑错误、安全边界、并发风险与缺失测试");
+        let max_steps = args
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(2, 8) as u32;
+
+        let prepared = self.prepare_turn_context(
+            cfg,
+            ExecutionMode::Plan,
+            "reviewer",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(prov.egress_mode),
+            &cfg.extra_instruction_files,
+            Some(&format!(
+                "{}/{}",
+                prov.model_binding.provider, prov.model_binding.model
+            )),
+        );
+        let mut sub_cfg = if let Some(p) = active_provider
+            && prepared.model_binding.source_layer == "default"
+        {
+            p.clone()
+        } else {
+            prepared.provider_cfg
+        };
+        sub_cfg.task_call_limit = max_steps.saturating_add(2);
+        sub_cfg.task_token_budget = (cfg.task_token_budget / 2).clamp(16_000, 120_000);
+        let sub_egress = sub_cfg.egress_mode;
+        let mut resilient = ResilientProvider::new(sub_cfg);
+
+        let sub_id = format!("subrev-{}", now_unix_ms());
+        let _ = self.audit.lock().await.append(
+            "subagent_started",
+            task_id,
+            json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "review",
+                "scope": scope,
+                "focus": focus,
+                "max_steps": max_steps,
+            }),
+        );
+        self.emit_event(
+            task_id,
+            "subagent_started",
+            &format!("启动独立审查子代理（范围 `{scope}`）"),
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "review",
+                "scope": scope,
+                "max_steps": max_steps,
+            }),
+        );
+
+        let mut sub_tools = agent_tool_specs(ExecutionMode::Plan);
+        sub_tools.retain(|t| {
+            matches!(
+                t.name.as_str(),
+                "fs_read"
+                    | "fs_search"
+                    | "fs_find"
+                    | "fs_list"
+                    | "git_status"
+                    | "git_diff"
+                    | "git_log"
+                    | "lsp_diagnostics"
+                    | "lsp_symbols"
+                    | "lsp_navigate"
+                    | "project_context"
+            )
+        });
+        let mut sub_messages = vec![
+            ChatMessage::text(
+                ChatRole::System,
+                "你是独立代码审查子代理（只读，禁止改文件或执行命令）。请实际检查 git diff、源码与诊断信息，按“阻塞 / 风险 / 建议”三档输出简洁中文审查结论，并引用精确的 file:line。",
+            ),
+            ChatMessage::text(
+                ChatRole::User,
+                format!(
+                    "审查范围：{scope}\n审查重点：{focus}\n请先用只读工具查看改动与相关文件，再给出审查结论。"
+                ),
+            ),
+        ];
+
+        let mut sub_in = 0u64;
+        let mut sub_out = 0u64;
+        let mut sub_cache_r = 0u64;
+        let mut sub_cache_w = 0u64;
+        let mut total_tools = 0usize;
+        let mut steps_used = 0u32;
+        let mut final_text = String::new();
+        let mut sub_err: Option<String> = None;
+
+        for step in 0..max_steps {
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+            {
+                sub_err = Some("用户已取消审查子代理".to_string());
+                break;
+            }
+            steps_used = step + 1;
+            let req = ChatRequest {
+                messages: sub_messages.clone(),
+                tools: sub_tools.clone(),
+                max_tokens: 4096,
+                temperature: Some(0.1),
+                stream: false,
+                reasoning_effort: ReasoningEffort::Auto,
+            };
+            let resp = match resilient.complete(&req, None).await {
+                Ok(r) => r,
+                Err(e) => {
+                    sub_err = Some(e.to_string());
+                    break;
+                }
+            };
+            sub_in = sub_in.saturating_add(resp.usage.input_tokens);
+            sub_out = sub_out.saturating_add(resp.usage.output_tokens);
+            sub_cache_r = sub_cache_r.saturating_add(resp.usage.cache_read_tokens);
+            sub_cache_w = sub_cache_w.saturating_add(resp.usage.cache_write_tokens);
+            let calls = resp.tool_calls();
+            sub_messages.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: resp.content.clone(),
+            });
+            if calls.is_empty() {
+                final_text = resp.text_concat();
+                break;
+            }
+            let mut futs: Vec<BoxFuture<'_, ToolExecutionRecord>> = Vec::with_capacity(calls.len());
+            for (cid, tname, targs) in calls {
+                let cid_s = cid.to_string();
+                let tname_s = tname.to_string();
+                let targs_s = targs.clone();
+                if !is_readonly_agent_tool(tname)
+                    || matches!(tname, "web_fetch" | "web_search" | "git_prepare_commit")
+                {
+                    futs.push(Box::pin(async move {
+                        ToolExecutionRecord {
+                            call_id: cid_s,
+                            tool_name: tname_s.clone(),
+                            arguments: targs_s,
+                            output: format!("独立审查子代理禁止调用工具 `{tname_s}`"),
+                            is_error: true,
+                            sandbox_backend: Some("subagent-review".to_string()),
+                            exit_code: None,
+                        }
+                    }));
+                } else {
+                    futs.push(Box::pin(async move {
+                        self.execute_readonly_agent_tool(
+                            task_id, &cid_s, &tname_s, &targs_s, sub_egress,
+                        )
+                        .await
+                    }));
+                }
+            }
+            let recs = join_all_boxed(futs).await;
+            total_tools += recs.len();
+            let tool_blocks: Vec<ContentBlock> = recs
+                .into_iter()
+                .map(|r| ContentBlock::ToolResult {
+                    tool_call_id: r.call_id,
+                    content: truncate_command_output(&r.output, 3 * 1024, 3 * 1024),
+                    is_error: r.is_error,
+                })
+                .collect();
+            sub_messages.push(ChatMessage {
+                role: ChatRole::Tool,
+                content: tool_blocks,
+            });
+            if step + 1 == max_steps {
+                final_text = resp.text_concat();
+            }
+        }
+
+        prov.total_input_tokens = prov.total_input_tokens.saturating_add(sub_in);
+        prov.total_output_tokens = prov.total_output_tokens.saturating_add(sub_out);
+        prov.total_cache_read_tokens = prov.total_cache_read_tokens.saturating_add(sub_cache_r);
+        prov.total_cache_write_tokens = prov.total_cache_write_tokens.saturating_add(sub_cache_w);
+
+        let status_label = if sub_err.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
+        let _ = self.audit.lock().await.append(
+            "subagent_completed",
+            task_id,
+            json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "review",
+                "status": status_label,
+                "steps": steps_used,
+                "tool_calls": total_tools,
+                "input_tokens": sub_in,
+                "output_tokens": sub_out,
+            }),
+        );
+        self.emit_event(
+            task_id,
+            "subagent_completed",
+            &format!("独立审查子代理已完成（{steps_used} 步，{total_tools} 次工具）"),
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "review",
+                "status": status_label,
+                "steps": steps_used,
+                "tool_calls": total_tools,
+                "input_tokens": sub_in,
+                "output_tokens": sub_out,
+            }),
+        );
+        if let Some(err) = sub_err {
+            return Err(format!("独立审查子代理失败: {err}"));
+        }
+        let body = if final_text.trim().is_empty() {
+            "审查已完成，但模型未返回文字结论。".to_string()
+        } else {
+            final_text.trim().to_string()
+        };
+        let warn_note = if prepared.model_binding.warnings.is_empty() {
+            String::new()
+        } else {
+            format!("\n提醒：{}\n", prepared.model_binding.warnings.join("；"))
+        };
+        Ok(format!(
+            "[独立代码审查 {sub_id} | {steps_used} 步 / {total_tools} 工具 / {sub_in}+{sub_out} tokens]{warn_note}\n{body}"
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn tool_subagent_worktree(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        cfg: &AgentRuntimeConfig,
+        active_provider: Option<&ProviderConfig>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        prov: &mut TaskProvenance,
+    ) -> Result<String, String> {
+        let task_desc = args
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "subagent_worktree 缺少非空 task".to_string())?;
+        let scope = args
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or(".");
+        let max_steps = args
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(6)
+            .clamp(2, 10) as u32;
+
+        self.run_readonly_git(&["rev-parse", "--verify", "HEAD"])
+            .await
+            .map_err(|_| {
+                "subagent_worktree 需要当前目录为包含至少一次提交的 Git 仓库".to_string()
+            })?;
+
+        let sub_id = format!("subwt-{}", now_unix_ms());
+        let wt_path = self.scratch_dir.join(format!("wt-{task_id}-{sub_id}"));
+        let state_path = self
+            .scratch_dir
+            .join(format!("wt-state-{task_id}-{sub_id}"));
+        fs::create_dir_all(&self.scratch_dir).map_err(|e| format!("创建隔离目录失败: {e}"))?;
+
+        let add_out = tokio::process::Command::new("git")
+            .current_dir(&self.workspace_canon)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                &wt_path.to_string_lossy(),
+                "HEAD",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("创建 git worktree 失败: {e}"))?;
+        if !add_out.status.success() {
+            return Err(format!(
+                "创建 git worktree 失败: {}",
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            ));
+        }
+
+        struct WorktreeCleanup {
+            repo_root: PathBuf,
+            wt_path: PathBuf,
+            state_path: PathBuf,
+        }
+        impl Drop for WorktreeCleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("git")
+                    .current_dir(&self.repo_root)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args([
+                        "worktree",
+                        "remove",
+                        "--force",
+                        &self.wt_path.to_string_lossy(),
+                    ])
+                    .output();
+                let _ = fs::remove_dir_all(&self.wt_path);
+                let _ = fs::remove_dir_all(&self.state_path);
+            }
+        }
+        let _cleanup = WorktreeCleanup {
+            repo_root: self.workspace_canon.clone(),
+            wt_path: wt_path.clone(),
+            state_path: state_path.clone(),
+        };
+
+        let _ = self.audit.lock().await.append(
+            "subagent_started",
+            task_id,
+            json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "worktree",
+                "scope": scope,
+                "max_steps": max_steps,
+            }),
+        );
+        self.emit_event(
+            task_id,
+            "subagent_started",
+            &format!("启动隔离工作树子任务（范围 `{scope}`）"),
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "worktree",
+                "scope": scope,
+                "max_steps": max_steps,
+            }),
+        );
+
+        let mut child_cfg = cfg.clone();
+        child_cfg.enable_project_hooks = false;
+        let child_rt = AgentRuntime::open(
+            wt_path.clone(),
+            state_path.clone(),
+            state_path.join("cp.json"),
+            child_cfg.clone(),
+        )
+        .map_err(|e| format!("打开隔离子工作树运行时失败: {e}"))?;
+        let child_rt = if let Some(sb) = &self.sandbox_override {
+            match Arc::try_unwrap(child_rt) {
+                Ok(inner) => Arc::new(inner.with_sandbox_override(Arc::clone(sb))),
+                Err(existing) => existing,
+            }
+        } else {
+            child_rt
+        };
+
+        let mut sub_cfg = match active_provider {
+            Some(p) => p.clone(),
+            None => {
+                let api_key = resolve_provider_api_key(cfg, &prov.model_binding.provider, None);
+                ProviderConfig::from_preset_or_default(
+                    &prov.model_binding.provider,
+                    Some(&prov.model_binding.model),
+                    cfg.base_url.as_deref(),
+                    api_key,
+                    prov.egress_mode,
+                )
+            }
+        };
+        sub_cfg.task_call_limit = max_steps.saturating_add(4);
+        sub_cfg.task_token_budget = (cfg.task_token_budget / 2).clamp(16_000, 120_000);
+        let child_provider = sub_cfg.clone();
+        let mut resilient = ResilientProvider::new(sub_cfg);
+
+        let mut sub_tools = agent_tool_specs(ExecutionMode::Execute);
+        sub_tools.retain(|t| {
+            matches!(
+                t.name.as_str(),
+                "fs_read"
+                    | "fs_search"
+                    | "fs_find"
+                    | "fs_list"
+                    | "fs_edit"
+                    | "fs_write"
+                    | "fs_multi_edit"
+                    | "proc_exec"
+            )
+        });
+        let mut sub_messages = vec![
+            ChatMessage::text(
+                ChatRole::System,
+                "你在独立的 Git Worktree 临时副本中完成子任务，不会直接改动主工作区。只修改任务需要的文件，完成后简明总结改动与验证结果。",
+            ),
+            ChatMessage::text(
+                ChatRole::User,
+                format!("范围提示：{scope}\n任务：{task_desc}"),
+            ),
+        ];
+        let mut child_prov = TaskProvenance {
+            task_id: sub_id.clone(),
+            workspace_root: wt_path.display().to_string(),
+            role: "implementer".to_string(),
+            prompt: task_desc.to_string(),
+            model_binding: prov.model_binding.clone(),
+            egress_mode: prov.egress_mode,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            status: "running".to_string(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".to_string(),
+            last_verification_command: None,
+            session_id: None,
+        };
+
+        let mut sub_in = 0u64;
+        let mut sub_out = 0u64;
+        let mut sub_cache_r = 0u64;
+        let mut sub_cache_w = 0u64;
+        let mut total_tools = 0usize;
+        let mut steps_used = 0u32;
+        let mut final_text = String::new();
+        let mut sub_err: Option<String> = None;
+
+        for step in 0..max_steps {
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+            {
+                sub_err = Some("用户已取消隔离子任务".to_string());
+                break;
+            }
+            steps_used = step + 1;
+            let req = ChatRequest {
+                messages: sub_messages.clone(),
+                tools: sub_tools.clone(),
+                max_tokens: 4096,
+                temperature: Some(0.1),
+                stream: false,
+                reasoning_effort: ReasoningEffort::Auto,
+            };
+            let resp = match resilient.complete(&req, None).await {
+                Ok(r) => r,
+                Err(e) => {
+                    sub_err = Some(e.to_string());
+                    break;
+                }
+            };
+            sub_in = sub_in.saturating_add(resp.usage.input_tokens);
+            sub_out = sub_out.saturating_add(resp.usage.output_tokens);
+            sub_cache_r = sub_cache_r.saturating_add(resp.usage.cache_read_tokens);
+            sub_cache_w = sub_cache_w.saturating_add(resp.usage.cache_write_tokens);
+            let calls = resp.tool_calls();
+            sub_messages.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: resp.content.clone(),
+            });
+            if calls.is_empty() {
+                final_text = resp.text_concat();
+                break;
+            }
+            let mut tool_blocks = Vec::with_capacity(calls.len());
+            for (cid, tname, targs) in calls {
+                total_tools += 1;
+                let rec = if !matches!(
+                    tname,
+                    "fs_read"
+                        | "fs_search"
+                        | "fs_find"
+                        | "fs_list"
+                        | "fs_edit"
+                        | "fs_write"
+                        | "fs_multi_edit"
+                        | "proc_exec"
+                ) {
+                    ToolExecutionRecord {
+                        call_id: cid.to_string(),
+                        tool_name: tname.to_string(),
+                        arguments: targs.clone(),
+                        output: format!("隔离工作树子任务禁止调用工具 `{tname}`"),
+                        is_error: true,
+                        sandbox_backend: Some("subagent-worktree".to_string()),
+                        exit_code: None,
+                    }
+                } else {
+                    Box::pin(child_rt.execute_agent_tool_with_provider(
+                        &sub_id,
+                        None,
+                        ExecutionMode::Execute,
+                        cid,
+                        tname,
+                        targs,
+                        &child_cfg,
+                        &[],
+                        None,
+                        cancel_flag.clone(),
+                        Some(&child_provider),
+                        &mut child_prov,
+                    ))
+                    .await
+                };
+                tool_blocks.push(ContentBlock::ToolResult {
+                    tool_call_id: rec.call_id,
+                    content: truncate_command_output(&rec.output, 3 * 1024, 3 * 1024),
+                    is_error: rec.is_error,
+                });
+            }
+            sub_messages.push(ChatMessage {
+                role: ChatRole::Tool,
+                content: tool_blocks,
+            });
+            if step + 1 == max_steps {
+                final_text = resp.text_concat();
+            }
+        }
+        child_rt.shutdown().await;
+
+        let mut staged_patches = Vec::new();
+        if sub_err.is_none()
+            && let Ok(wt_status) = tokio::process::Command::new("git")
+                .current_dir(&wt_path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["status", "--porcelain"])
+                .output()
+                .await
+            && wt_status.status.success()
+        {
+            let text = String::from_utf8_lossy(&wt_status.stdout);
+            for line in text.lines() {
+                if staged_patches.len() >= 10 || line.len() < 4 {
+                    continue;
+                }
+                let raw_rel = line[3..].trim();
+                let rel = raw_rel
+                    .rsplit(" -> ")
+                    .next()
+                    .unwrap_or(raw_rel)
+                    .trim_matches('"')
+                    .replace('\\', "/");
+                if rel.is_empty()
+                    || rel.starts_with('/')
+                    || rel.contains("..")
+                    || rel == ".git"
+                    || rel.starts_with(".git/")
+                    || rel.starts_with("target/")
+                    || rel.starts_with("node_modules/")
+                {
+                    continue;
+                }
+                let src_file = wt_path.join(&rel);
+                let Ok(meta) = fs::symlink_metadata(&src_file) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(&src_file) else {
+                    continue;
+                };
+                let summary = format!(
+                    "[隔离工作树子任务] {}",
+                    task_desc.chars().take(48).collect::<String>()
+                );
+                if let Ok(patch) = self
+                    .tool_propose_patch(task_id, &rel, &content, &summary)
+                    .await
+                {
+                    prov.patch_ids.push(patch.patch_id.clone());
+                    staged_patches.push(format!("{} (`{}`)", patch.patch_id, rel));
+                }
+            }
+        }
+
+        prov.total_input_tokens = prov.total_input_tokens.saturating_add(sub_in);
+        prov.total_output_tokens = prov.total_output_tokens.saturating_add(sub_out);
+        prov.total_cache_read_tokens = prov.total_cache_read_tokens.saturating_add(sub_cache_r);
+        prov.total_cache_write_tokens = prov.total_cache_write_tokens.saturating_add(sub_cache_w);
+
+        let status_label = if sub_err.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
+        let _ = self.audit.lock().await.append(
+            "subagent_completed",
+            task_id,
+            json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "worktree",
+                "status": status_label,
+                "steps": steps_used,
+                "tool_calls": total_tools,
+                "staged_patches": staged_patches.len(),
+                "input_tokens": sub_in,
+                "output_tokens": sub_out,
+            }),
+        );
+        self.emit_event(
+            task_id,
+            "subagent_completed",
+            &format!(
+                "隔离工作树子任务已完成（{} 个待审补丁，临时目录已清理）",
+                staged_patches.len()
+            ),
+            &json!({
+                "session_id": session_id.unwrap_or(""),
+                "subagent_id": sub_id,
+                "kind": "worktree",
+                "status": status_label,
+                "steps": steps_used,
+                "tool_calls": total_tools,
+                "staged_patches": staged_patches.len(),
+                "input_tokens": sub_in,
+                "output_tokens": sub_out,
+            }),
+        );
+        if let Some(err) = sub_err {
+            return Err(format!("隔离工作树子任务失败（临时目录已清理）: {err}"));
+        }
+        let patch_note = if staged_patches.is_empty() {
+            "未产生可提交的待审补丁。".to_string()
+        } else {
+            format!(
+                "已将 {} 处改动转为待审补丁（尚未写入主工作区，请人工审阅确认）：{}",
+                staged_patches.len(),
+                staged_patches.join(", ")
+            )
+        };
+        Ok(format!(
+            "[隔离工作树子任务 {sub_id} | {steps_used} 步 / {total_tools} 工具 / {sub_in}+{sub_out} tokens]\n{patch_note}\n{}",
+            final_text.trim()
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9854,6 +10616,31 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "subagent_review".to_string(),
+            description: "启动独立的只读代码审查子代理（沿用 reviewer 角色模型），按阻塞/风险/建议输出 file:line 审查结论。".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "可选审查目录或文件，默认 ." },
+                    "focus": { "type": "string", "description": "审查重点说明，可选" },
+                    "max_steps": { "type": "integer", "description": "子代理最大步数（2..8），默认 5" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "subagent_worktree".to_string(),
+            description: "在独立临时 Git Worktree 中执行可写子任务，结束后自动清理工作树，并将所有改动安全转为父工作区的待审补丁队列（不直接改主工作区）。".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "要交给隔离工作树完成的子任务描述" },
+                    "scope": { "type": "string", "description": "范围提示，可选" },
+                    "max_steps": { "type": "integer", "description": "子代理最大步数（2..10），默认 6" }
+                },
+                "required": ["task"]
+            }),
+        },
+        ToolSpec {
             name: "proc_exec".to_string(),
             description: "在系统沙箱中运行验证命令（支持相对 cwd 与 timeout_secs 超时、实时输出）。Rust 项目优先用 cargo test --offline -p 包名复用本机只读缓存。".to_string(),
             input_schema: json!({
@@ -9956,6 +10743,7 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                     | "lsp_navigate"
                     | "lsp_symbols"
                     | "subagent_explore"
+                    | "subagent_review"
             )
         });
     }
@@ -16926,6 +17714,202 @@ mod tests {
         assert!(fallback.commit_message.contains("a.rs"));
         assert!(fallback.suggest_signoff);
 
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn subagent_review_and_worktree_isolate_edits_into_pending_patches() {
+        let root = std::env::temp_dir().join(format!("harnix-subrw-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(ws.join("a.rs"), "pub fn orig() -> i32 { 1 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for step in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let payload = match step {
+                    0 => json!({
+                        "choices": [{
+                            "message": { "content": "建议 a.rs:1 补充单元测试" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 30, "completion_tokens": 12 }
+                    }),
+                    1 => json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "wt1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_write",
+                                        "arguments": "{\"path\":\"a.rs\",\"content\":\"pub fn orig() -> i32 { 42 }\\n\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 40, "completion_tokens": 18 }
+                    }),
+                    _ => json!({
+                        "choices": [{
+                            "message": { "content": "已将 orig 返回值改为 42" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 25, "completion_tokens": 10 }
+                    }),
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let cfg = AgentRuntimeConfig {
+            default_provider: "custom".into(),
+            default_model: "mock".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            egress_mode: DataEgressMode::LocalOnly,
+            ..Default::default()
+        };
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            root.join("state"),
+            root.join("cp.json"),
+            cfg.clone(),
+        )
+        .unwrap();
+        let active_provider = ProviderConfig::from_preset_or_default(
+            "custom",
+            Some("mock"),
+            Some(&format!("http://{addr}/v1")),
+            String::new(),
+            DataEgressMode::LocalOnly,
+        );
+        let mut prov = TaskProvenance {
+            task_id: "t-subrw".into(),
+            workspace_root: ws.display().to_string(),
+            role: "implementer".into(),
+            prompt: "test".into(),
+            model_binding: ModelBinding {
+                provider: "custom".into(),
+                model: "mock".into(),
+                source_layer: "default".into(),
+                fallbacks: vec![],
+                warnings: vec![],
+            },
+            egress_mode: DataEgressMode::LocalOnly,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            status: "running".into(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".into(),
+            last_verification_command: None,
+            session_id: None,
+        };
+
+        let rev = rt
+            .execute_agent_tool_with_provider(
+                "t-subrw",
+                None,
+                ExecutionMode::Plan,
+                "r1",
+                "subagent_review",
+                &json!({"scope": ".", "focus": "tests", "max_steps": 3}),
+                &cfg,
+                &[],
+                None,
+                None,
+                Some(&active_provider),
+                &mut prov,
+            )
+            .await;
+        assert!(!rev.is_error, "{}", rev.output);
+        assert!(rev.output.contains("a.rs:1"));
+        assert_eq!(prov.total_input_tokens, 30);
+
+        let wt = rt
+            .execute_agent_tool_with_provider(
+                "t-subrw",
+                None,
+                ExecutionMode::Execute,
+                "w1",
+                "subagent_worktree",
+                &json!({"task": "change return to 42", "max_steps": 3}),
+                &cfg,
+                &[],
+                None,
+                None,
+                Some(&active_provider),
+                &mut prov,
+            )
+            .await;
+        assert!(!wt.is_error, "{}", wt.output);
+        assert!(wt.output.contains("待审补丁"));
+        assert!(fs::read_to_string(ws.join("a.rs")).unwrap().contains("1"));
+        let patches = rt.pending_patches.lock().await.clone();
+        assert_eq!(patches.len(), 1);
+        assert!(!patches[0].approval_token.is_empty());
+        assert!(!wt.output.contains(&patches[0].approval_token));
+        assert_eq!(prov.total_input_tokens, 95);
+        let scratch_entries: Vec<_> = fs::read_dir(&rt.scratch_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("wt-"))
+            .collect();
+        assert!(
+            scratch_entries.is_empty(),
+            "leftover wt: {scratch_entries:?}"
+        );
+
+        srv.abort();
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }

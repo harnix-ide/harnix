@@ -245,6 +245,10 @@ impl AgentToolCard {
         } else if tool == "subagent_explore" {
             let q = args["query"].as_str().unwrap_or_default().trim();
             format!("subagent_explore {q}").trim_end().to_owned()
+        } else if tool == "subagent_review" {
+            "独立代码审查".to_owned()
+        } else if tool == "subagent_worktree" {
+            "隔离分支子任务".to_owned()
         } else if tool == "ask_user" {
             let q = args["question"].as_str().unwrap_or_default().trim();
             format!("ask_user {q}").trim_end().to_owned()
