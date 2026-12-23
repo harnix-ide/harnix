@@ -249,6 +249,14 @@ impl AgentToolCard {
             "独立代码审查".to_owned()
         } else if tool == "subagent_worktree" {
             "隔离分支子任务".to_owned()
+        } else if tool == "code_index_query" {
+            let mode = args["mode"].as_str().unwrap_or("symbols");
+            let q = args["query"].as_str().unwrap_or_default().trim();
+            if q.is_empty() {
+                format!("代码符号索引 ({mode})")
+            } else {
+                format!("代码符号索引 ({mode}): {q}")
+            }
         } else if tool == "ask_user" {
             let q = args["question"].as_str().unwrap_or_default().trim();
             format!("ask_user {q}").trim_end().to_owned()

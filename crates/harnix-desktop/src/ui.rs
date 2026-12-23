@@ -10503,6 +10503,7 @@ mod tests {
             background_procs: Vec::new(),
             custom_commands: Vec::new(),
             memory_summary: String::new(),
+            code_index_summary: String::new(),
         });
         rt.state.execute_command("agent.review_drawer", None);
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);

@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod crypto;
 pub mod extensions;
+pub mod index;
 pub mod instructions;
 pub mod mcp;
 pub mod memory;
@@ -21,6 +22,7 @@ pub use extensions::{
     hook_matches, load_custom_commands, load_post_tool_use_hooks, load_pre_tool_use_hooks,
     load_stop_hooks, pre_tool_hook_matches, render_custom_command,
 };
+pub use index::{CodeIndexManager, CodeIndexStats, CodeSearchHit, IndexedSymbol, SymbolSearchHit};
 pub use mcp::{
     McpFileSchema, McpManager, McpServerConfig, McpServerEntry, McpServerSnapshot, McpToolInfo,
     McpTrustRecord, compute_server_fingerprint,

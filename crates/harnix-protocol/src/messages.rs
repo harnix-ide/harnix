@@ -1336,6 +1336,8 @@ pub struct AgentStatusResp {
     pub custom_commands: Vec<AgentCustomCommandProto>,
     #[prost(string, tag = "14")]
     pub memory_summary: String,
+    #[prost(string, tag = "15")]
+    pub code_index_summary: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

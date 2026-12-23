@@ -1240,6 +1240,9 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-rust",
  "url",
 ]
 

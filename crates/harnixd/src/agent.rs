@@ -909,6 +909,7 @@ impl AgentManager {
                 })
                 .collect(),
             memory_summary: snap.memory_summary,
+            code_index_summary: snap.code_index_summary,
         })
     }
 
