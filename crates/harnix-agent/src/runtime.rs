@@ -48,6 +48,7 @@ use crate::sandbox::{
     default_sandbox_backend, run_with_degrade_gate_with_options,
     spawn_background_with_degrade_gate,
 };
+use crate::web::{fetch_web_page, search_web_docs};
 
 /// Agent 工作模式：`plan`（只读调研并输出方案）、`advisor`（只出待审补丁）与 `execute`（普通源码拍快照直改，触发器/脏缓冲降级待审）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -339,6 +340,10 @@ pub struct AgentRuntimeConfig {
     pub enable_project_hooks: bool,
     #[serde(default)]
     pub reasoning_effort: ReasoningEffort,
+    #[serde(default)]
+    pub allow_loopback_web: bool,
+    #[serde(default)]
+    pub web_search_endpoint: Option<String>,
 }
 
 impl Default for AgentRuntimeConfig {
@@ -366,6 +371,8 @@ impl Default for AgentRuntimeConfig {
             interactive_questions: true,
             enable_project_hooks: false,
             reasoning_effort: ReasoningEffort::Auto,
+            allow_loopback_web: false,
+            web_search_endpoint: None,
         }
     }
 }
@@ -2969,8 +2976,14 @@ impl AgentRuntime {
                             let tname = tname.clone();
                             let targs = targs.clone();
                             futs.push(Box::pin(async move {
-                                self.execute_readonly_agent_tool(task_id, &cid, &tname, &targs)
-                                    .await
+                                self.execute_readonly_agent_tool(
+                                    task_id,
+                                    &cid,
+                                    &tname,
+                                    &targs,
+                                    prepared.egress_mode,
+                                )
+                                .await
                             }));
                         }
                         let recs = join_all_boxed(futs).await;
@@ -3375,8 +3388,102 @@ impl AgentRuntime {
         call_id: &str,
         tool_name: &str,
         args: &Value,
+        egress_mode: DataEgressMode,
     ) -> ToolExecutionRecord {
         match tool_name {
+            "web_fetch" => {
+                let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+                let max_bytes = args
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(16 * 1024) as usize;
+                let allow_lb = self.config.lock().await.allow_loopback_web;
+                match fetch_web_page(url, max_bytes, egress_mode, allow_lb).await {
+                    Ok(out) => {
+                        let _ = self.audit.lock().await.append(
+                            "web_fetch",
+                            task_id,
+                            json!({ "url": url, "status": "ok", "bytes": out.len() }),
+                        );
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: out,
+                            is_error: false,
+                            sandbox_backend: Some("web-proxy".to_string()),
+                            exit_code: None,
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.audit.lock().await.append(
+                            "web_fetch",
+                            task_id,
+                            json!({ "url": url, "status": "error", "error": err }),
+                        );
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: err,
+                            is_error: true,
+                            sandbox_backend: Some("web-proxy".to_string()),
+                            exit_code: None,
+                        }
+                    }
+                }
+            }
+            "web_search" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let max_results =
+                    args.get("max_results").and_then(Value::as_u64).unwrap_or(5) as usize;
+                let (allow_lb, endpoint) = {
+                    let g = self.config.lock().await;
+                    (g.allow_loopback_web, g.web_search_endpoint.clone())
+                };
+                match search_web_docs(
+                    query,
+                    max_results,
+                    endpoint.as_deref(),
+                    egress_mode,
+                    allow_lb,
+                )
+                .await
+                {
+                    Ok(out) => {
+                        let _ = self.audit.lock().await.append(
+                            "web_search",
+                            task_id,
+                            json!({ "query": query, "status": "ok", "bytes": out.len() }),
+                        );
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: out,
+                            is_error: false,
+                            sandbox_backend: Some("web-proxy".to_string()),
+                            exit_code: None,
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.audit.lock().await.append(
+                            "web_search",
+                            task_id,
+                            json!({ "query": query, "status": "error", "error": err }),
+                        );
+                        ToolExecutionRecord {
+                            call_id: call_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            arguments: args.clone(),
+                            output: err,
+                            is_error: true,
+                            sandbox_backend: Some("web-proxy".to_string()),
+                            exit_code: None,
+                        }
+                    }
+                }
+            }
             "fs_find" => {
                 let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
                 let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
@@ -3735,7 +3842,10 @@ impl AgentRuntime {
                 exit_code: None,
             }
         } else if is_readonly_agent_tool(tool_name) {
-            self.execute_readonly_agent_tool(task_id, call_id, tool_name, args)
+            let eff_egress = active_provider
+                .map(|p| p.egress_mode)
+                .unwrap_or(cfg.egress_mode);
+            self.execute_readonly_agent_tool(task_id, call_id, tool_name, args, eff_egress)
                 .await
         } else if let Some(blocked) = self
             .run_pre_tool_use_hooks(
@@ -6332,6 +6442,7 @@ impl AgentRuntime {
         };
         sub_cfg.task_call_limit = max_steps.saturating_add(2);
         sub_cfg.task_token_budget = (cfg.task_token_budget / 2).clamp(16_000, 120_000);
+        let sub_egress = sub_cfg.egress_mode;
 
         let sub_id = format!("sub-explore-{}", now_unix_ms());
         self.emit_event(
@@ -6436,7 +6547,7 @@ impl AgentRuntime {
                     }));
                 } else {
                     futs.push(Box::pin(async move {
-                        self.execute_readonly_agent_tool(task_id, &cid, &tname, &targs)
+                        self.execute_readonly_agent_tool(task_id, &cid, &tname, &targs, sub_egress)
                             .await
                     }));
                 }
@@ -9024,6 +9135,8 @@ fn is_readonly_agent_tool(name: &str) -> bool {
             | "lsp_symbols"
             | "project_context"
             | "memory_read"
+            | "web_fetch"
+            | "web_search"
             | "git_status"
             | "git_diff"
             | "git_log"
@@ -9209,6 +9322,30 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                     "content": { "type": "string", "description": "要保存的简洁 Markdown 内容（clear 可省略）" },
                     "note": { "type": "string", "description": "简短说明，可选" }
                 }
+            }),
+        },
+        ToolSpec {
+            name: "web_fetch".to_string(),
+            description: "受控抓取指定 http/https 网页或文档并转为可读纯文本（遵守 D60 出境策略并拦截内网/元数据地址）。".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "要读取的 http/https 地址" },
+                    "max_bytes": { "type": "integer", "description": "最大返回字节数（1024..32768），默认 16384" }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolSpec {
+            name: "web_search".to_string(),
+            description: "受控搜索外部技术文档或网页（遵守 D60 出境策略）。".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "搜索关键词" },
+                    "max_results": { "type": "integer", "description": "最大结果条数（1..8），默认 5" }
+                },
+                "required": ["query"]
             }),
         },
         ToolSpec {
@@ -9563,6 +9700,8 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                     | "lsp_diagnostics"
                     | "project_context"
                     | "memory_read"
+                    | "web_fetch"
+                    | "web_search"
                     | "lsp_navigate"
                     | "lsp_symbols"
                     | "subagent_explore"
@@ -16283,6 +16422,130 @@ mod tests {
 
         rt.shutdown().await;
         rt2.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn web_tools_enforce_egress_ssrf_redirects_and_extract_readable_text() {
+        let root = std::env::temp_dir().join(format!("harnix-web-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let resp = if first.contains("/redirect-meta") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first.contains("/search") {
+                    let body = "<html><body><a class=\"result__a\" href=\"https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Fserde\">Serde Docs</a><div class=\"result__snippet\">Rust serialization framework.</div></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = "<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello &amp; World</h1><p>Rust docs line.</p></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let cfg = AgentRuntimeConfig {
+            egress_mode: DataEgressMode::LocalOnly,
+            allow_loopback_web: true,
+            web_search_endpoint: Some(format!("http://{addr}/search")),
+            ..Default::default()
+        };
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            root.join("state"),
+            root.join("cp.json"),
+            cfg.clone(),
+        )
+        .unwrap();
+
+        // LocalOnly 阻断外网；SSRF/元数据/file 协议阻断
+        let ext_err = rt
+            .execute_readonly_agent_tool(
+                "t-web",
+                "w1",
+                "web_fetch",
+                &json!({"url": "https://example.com"}),
+                DataEgressMode::LocalOnly,
+            )
+            .await;
+        assert!(ext_err.is_error);
+        assert!(ext_err.output.contains("local_only"));
+
+        for bad_url in [
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            &format!("http://{addr}/redirect-meta"),
+        ] {
+            let res = rt
+                .execute_readonly_agent_tool(
+                    "t-web",
+                    "w-bad",
+                    "web_fetch",
+                    &json!({"url": bad_url}),
+                    DataEgressMode::CloudDirect,
+                )
+                .await;
+            assert!(res.is_error, "expected block for {bad_url}");
+        }
+
+        // 正常 HTML 抓取剥离 script/style 并解码实体
+        let ok = rt
+            .execute_readonly_agent_tool(
+                "t-web",
+                "w-ok",
+                "web_fetch",
+                &json!({"url": format!("http://{addr}/doc")}),
+                DataEgressMode::LocalOnly,
+            )
+            .await;
+        assert!(!ok.is_error, "{}", ok.output);
+        assert!(ok.output.contains("Hello & World"));
+        assert!(ok.output.contains("Rust docs line."));
+        assert!(!ok.output.contains("alert(1)"));
+        assert!(!ok.output.contains("color:red"));
+
+        // web_search 解包 DDG 重定向链接并提取摘要
+        let sr = rt
+            .execute_readonly_agent_tool(
+                "t-web",
+                "w-sr",
+                "web_search",
+                &json!({"query": "serde rust", "max_results": 3}),
+                DataEgressMode::LocalOnly,
+            )
+            .await;
+        assert!(!sr.is_error, "{}", sr.output);
+        assert!(sr.output.contains("Serde Docs"));
+        assert!(sr.output.contains("https://docs.rs/serde"));
+        assert!(sr.output.contains("Rust serialization framework."));
+
+        let audit_text = fs::read_to_string(root.join("state/logs/audit.jsonl")).unwrap();
+        assert!(audit_text.contains("web_fetch"));
+        assert!(audit_text.contains("web_search"));
+
+        srv.abort();
+        rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
 }

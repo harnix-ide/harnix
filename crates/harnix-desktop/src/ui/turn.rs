@@ -257,6 +257,12 @@ impl AgentToolCard {
         } else if tool == "lsp_code_actions" {
             let path = args["path"].as_str().unwrap_or_default();
             format!("lsp_code_actions {path}").trim_end().to_owned()
+        } else if tool == "web_fetch" {
+            let url = args["url"].as_str().unwrap_or_default();
+            format!("读取网页 {url}").trim_end().to_owned()
+        } else if tool == "web_search" {
+            let q = args["query"].as_str().unwrap_or_default();
+            format!("搜索网络 {q}").trim_end().to_owned()
         } else {
             let path = args["path"].as_str().unwrap_or_default();
             let action = if tool == "lsp_navigate" {

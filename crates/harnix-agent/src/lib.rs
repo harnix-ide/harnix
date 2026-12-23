@@ -11,6 +11,7 @@ pub mod provider;
 pub mod roles;
 pub mod runtime;
 pub mod sandbox;
+pub mod web;
 
 pub use audit::{
     AuditVerificationReport, DecryptedAuditRecord, SecretRedactor, TamperEvidentAuditLog,
@@ -60,3 +61,4 @@ pub use sandbox::{
     SandboxError, SandboxPolicy, ShadowSnapshot, ShadowSnapshotManager, default_sandbox_backend,
     is_domain_allowed, spawn_background_with_degrade_gate,
 };
+pub use web::{fetch_web_page, html_to_readable_text, search_web_docs, validate_web_url};
