@@ -2097,3 +2097,202 @@ async fn long_session_over_30_steps_with_compaction_and_recovery() {
             .contains("a * b")
     );
 }
+
+#[tokio::test]
+async fn steer_and_ask_user_rpc_e2e() {
+    let dir = unique_test_dir("steer-ask-e2e");
+    let ws = dir.join("ws");
+    let rt_dir = dir.join("runtime");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+    let ws_str = ws.display().to_string();
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut ready_tx = Some(ready_tx);
+        for idx in 0..2usize {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut data = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            if idx == 0
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            let sse = if idx == 0 {
+                let args = serde_json::json!({
+                    "question": "使用方案 A 还是 B？",
+                    "options": ["A", "B"]
+                })
+                .to_string();
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "q1",
+                                "type": "function",
+                                "function": { "name": "ask_user", "arguments": args }
+                            }]
+                        }
+                    }]
+                });
+                format!(
+                    "data: {chunk}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n"
+                )
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n".to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
+    let mut seq = 1u64;
+    async fn call(
+        ctrl: &mut MuxStream,
+        seq: &mut u64,
+        p: control_envelope::Payload,
+    ) -> control_envelope::Payload {
+        let env = ControlEnvelope {
+            id: *seq,
+            payload: Some(p),
+        };
+        *seq += 1;
+        write_frame(ctrl, &env, &mut Vec::new()).await.unwrap();
+        let resp: ControlEnvelope = read_frame(ctrl, &mut Vec::new()).await.unwrap().unwrap();
+        resp.payload.unwrap()
+    }
+
+    let control_envelope::Payload::AgentSessionTurnResp(turn) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentSessionTurnReq(AgentSessionTurnReq {
+            workspace_root: ws_str.clone(),
+            prompt: "ask and steer".into(),
+            mode: "advisor".into(),
+            role: "implementer".into(),
+            provider_override: "custom".into(),
+            model_override: "mock".into(),
+            base_url_override: format!("http://{mock_addr}/v1"),
+            egress_mode_override: "local_only".into(),
+            max_steps: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!("expected turn resp");
+    };
+    assert!(turn.ok);
+    let _ = ready_rx.await;
+
+    let control_envelope::Payload::AgentSteerResp(steer) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentSteerReq(harnix_protocol::AgentSteerReq {
+            workspace_root: ws_str.clone(),
+            task_id: turn.task_id.clone(),
+            message: "优先保证兼容性".into(),
+        }),
+    )
+    .await
+    else {
+        panic!("expected steer resp");
+    };
+    assert!(steer.ok);
+    assert_eq!(steer.pending_count, 1);
+
+    let qid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let control_envelope::Payload::AgentStatusResp(st) = call(
+                &mut client,
+                &mut seq,
+                control_envelope::Payload::AgentStatusReq(harnix_protocol::AgentStatusReq {
+                    workspace_root: ws_str.clone(),
+                }),
+            )
+            .await
+                && let Some(q) = st.pending_questions.first()
+            {
+                break q.question_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("pending question in status");
+
+    let control_envelope::Payload::AgentQuestionAnswerResp(ans) = call(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentQuestionAnswerReq(
+            harnix_protocol::AgentQuestionAnswerReq {
+                workspace_root: ws_str.clone(),
+                question_id: qid,
+                selected_options: vec!["B".into()],
+                free_text: "保持接口不变".into(),
+                skipped: false,
+            },
+        ),
+    )
+    .await
+    else {
+        panic!("expected answer resp");
+    };
+    assert!(ans.ok);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let control_envelope::Payload::AgentStatusResp(st) = call(
+            &mut client,
+            &mut seq,
+            control_envelope::Payload::AgentStatusReq(harnix_protocol::AgentStatusReq {
+                workspace_root: ws_str.clone(),
+            }),
+        )
+        .await
+            && st.active_task_status == "completed"
+        {
+            assert!(st.pending_questions.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "task did not complete");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let _ = end.send(());
+    let _ = server.await;
+    let _ = fs::remove_dir_all(&dir);
+}

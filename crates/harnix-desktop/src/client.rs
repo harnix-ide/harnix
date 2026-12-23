@@ -18,20 +18,21 @@ use harnix_protocol::{
     AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq, AgentMcpUpsertResp,
     AgentPatchBatchDecisionReq, AgentPatchBatchDecisionResp, AgentPatchDecisionReq,
     AgentPatchDecisionResp, AgentPatchRebaseReq, AgentPatchRebaseResp, AgentProvenanceReq,
-    AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp, AgentRollbackReq,
-    AgentRollbackResp, AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,
-    AgentSessionCompactReq, AgentSessionCompactResp, AgentSessionDeleteReq, AgentSessionDeleteResp,
-    AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp,
-    AgentSessionSearchReq, AgentSessionSearchResp, AgentSessionTurnReq, AgentSessionTurnResp,
-    AgentStatusReq, AgentStatusResp, AgentStreamEvent, ConfigInspectReq, ConfigInspectResp,
-    ControlEnvelope, EndpointKind, EventPollReq, EventPollResp, FsEntry, FsListReq, FsReadReq,
-    FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp,
-    GitStatusReq, GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp,
-    LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream, PingReq,
-    PortForwardReq, PortForwardResp, ProviderCheckReq, ProviderCheckResp, PtyFrame, PtyKillReq,
-    PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME,
-    RuntimeInfo, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp, StreamKind,
-    control_envelope, ensure_secure_dir, pty_frame, read_frame, read_runtime_info, write_frame,
+    AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp, AgentQuestionAnswerReq,
+    AgentQuestionAnswerResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
+    AgentSessionBranchReq, AgentSessionBranchResp, AgentSessionCompactReq, AgentSessionCompactResp,
+    AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq, AgentSessionGetResp,
+    AgentSessionListReq, AgentSessionListResp, AgentSessionSearchReq, AgentSessionSearchResp,
+    AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, AgentSteerReq,
+    AgentSteerResp, AgentStreamEvent, ConfigInspectReq, ConfigInspectResp, ControlEnvelope,
+    EndpointKind, EventPollReq, EventPollResp, FsEntry, FsListReq, FsReadReq, FsReadResp,
+    FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq,
+    GitStatusResp, HelloResp, LOCK_FILENAME, LspDocSyncReq, LspDocSyncResp, LspEnsureReq,
+    LspEnsureResp, LspQueryReq, LspQueryResp, MuxClient, MuxStream, PingReq, PortForwardReq,
+    PortForwardResp, ProviderCheckReq, ProviderCheckResp, PtyFrame, PtyKillReq, PtyListReq,
+    PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize, RUNTIME_INFO_FILENAME, RuntimeInfo, SearchReq,
+    SearchResp, ServerInfoReq, ServerInfoResp, StreamKind, control_envelope, ensure_secure_dir,
+    pty_frame, read_frame, read_runtime_info, write_frame,
 };
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tokio::task::JoinHandle;
@@ -194,6 +195,8 @@ pub enum ClientEvent {
     AgentSessionCompacted(AgentSessionCompactResp),
     AgentSessionSearchResult(AgentSessionSearchResp),
     AgentSessionBranched(AgentSessionBranchResp),
+    AgentSteerResult(AgentSteerResp),
+    AgentQuestionAnswerResult(AgentQuestionAnswerResp),
     BackendError(String),
 }
 
@@ -255,6 +258,8 @@ enum ClientCommand {
     AgentSessionCompact(AgentSessionCompactReq),
     AgentSessionSearch(AgentSessionSearchReq),
     AgentSessionBranch(AgentSessionBranchReq),
+    AgentSteer(AgentSteerReq),
+    AgentQuestionAnswer(AgentQuestionAnswerReq),
     SftpList {
         target: RemoteTarget,
         remote_dir: String,
@@ -408,10 +413,30 @@ pub(crate) struct TestClientCommands(tokio_mpsc::UnboundedReceiver<ClientCommand
 #[cfg(test)]
 impl TestClientCommands {
     pub(crate) fn next_session_turn(&mut self) -> Option<AgentSessionTurnReq> {
-        match self.0.try_recv().ok()? {
-            ClientCommand::AgentSessionTurn(_, req) => Some(req),
-            _ => None,
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::AgentSessionTurn(_, req) = cmd {
+                return Some(req);
+            }
         }
+        None
+    }
+
+    pub(crate) fn next_steer(&mut self) -> Option<AgentSteerReq> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::AgentSteer(req) = cmd {
+                return Some(req);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn next_question_answer(&mut self) -> Option<AgentQuestionAnswerReq> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::AgentQuestionAnswer(req) = cmd {
+                return Some(req);
+            }
+        }
+        None
     }
 }
 
@@ -812,6 +837,14 @@ impl DaemonClientHandle {
 
     pub fn request_agent_session_branch(&self, req: AgentSessionBranchReq) {
         let _ = self.cmd_tx.send(ClientCommand::AgentSessionBranch(req));
+    }
+
+    pub fn request_agent_steer(&self, req: AgentSteerReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentSteer(req));
+    }
+
+    pub fn request_agent_question_answer(&self, req: AgentQuestionAnswerReq) {
+        let _ = self.cmd_tx.send(ClientCommand::AgentQuestionAnswer(req));
     }
 
     pub fn request_sftp_list(&self, target: RemoteTarget, remote_dir: String) {
@@ -2106,6 +2139,40 @@ async fn dispatch_connected_command(
                     let _ = ev_tx.send(ClientEvent::AgentSessionBranched(r));
                 }
                 Ok(other) => emit_unexpected_reply(ev_tx, "AgentSessionBranch", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentSteer(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentSteerReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentSteerResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentSteerResult(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentSteer", other),
+                Err(e) => {
+                    let _ = ev_tx.send(ClientEvent::BackendError(e));
+                }
+            }
+        }
+        ClientCommand::AgentQuestionAnswer(req) => {
+            match send_control_rpc(
+                &mut c.ctrl,
+                next_id,
+                control_envelope::Payload::AgentQuestionAnswerReq(req),
+            )
+            .await
+            {
+                Ok(control_envelope::Payload::AgentQuestionAnswerResp(r)) => {
+                    let _ = ev_tx.send(ClientEvent::AgentQuestionAnswerResult(r));
+                }
+                Ok(other) => emit_unexpected_reply(ev_tx, "AgentQuestionAnswer", other),
                 Err(e) => {
                     let _ = ev_tx.send(ClientEvent::BackendError(e));
                 }

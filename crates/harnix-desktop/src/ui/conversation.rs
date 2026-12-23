@@ -405,15 +405,20 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
         .gap(6.)
         .child(access::applicant(s, p).unwrap_or(controls))
         .child(access::controls(s, p, "composer"));
-    let placeholder = if can_send {
-        s.tr(
-            "输入指令，@ 引用文件，/ 使用快捷命令…",
-            "Enter a prompt, @ for files, / for commands…",
-        )
-    } else {
+    let placeholder = if !can_send {
         s.tr(
             "只读旁观，接管后可发送指令",
             "Read only. Request control to send a message.",
+        )
+    } else if s.agent_running {
+        s.tr(
+            "输入插话纠偏指令（Enter 发送插话），或加入下一轮队列…",
+            "Send guidance (Enter) or queue for next turn…",
+        )
+    } else {
+        s.tr(
+            "输入指令，@ 引用文件，/ 使用快捷命令…",
+            "Enter a prompt, @ for files, / for commands…",
         )
     };
     let input = el()
@@ -440,7 +445,21 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .on_input_key(|s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx| {
                     if matches!(ev.key, Key::Enter) && !ev.mods.shift {
                         s.blur_text_inputs(Some(tx));
-                        s.trigger_agent_run();
+                        if s.agent_running {
+                            let draft = s.agent_prompt_input.text.trim().to_string();
+                            if draft == "/diff" || draft == "/help" {
+                                s.agent_prompt_input = TextEdit::new("");
+                                s.try_handle_slash_command(&draft);
+                            } else if !s.agent_attached_images.is_empty()
+                                || s.agent_active_task_id.is_empty()
+                            {
+                                s.queue_agent_prompt();
+                            } else {
+                                s.trigger_agent_steer();
+                            }
+                        } else {
+                            s.trigger_agent_run();
+                        }
                         return true;
                     }
                     false
@@ -582,15 +601,51 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
     if s.agent_running {
         bottom = bottom.child(el().grow(1.)).child(sandbox).child(
             row()
-                .gap(6.)
+                .gap(5.)
                 .center_y()
+                .child(
+                    el().key("agent-steer-btn")
+                        .label(s.tr("插话", "Steer"))
+                        .h(30.)
+                        .px(8.)
+                        .center()
+                        .radius(7.)
+                        .border(1., p.accent)
+                        .fill(p.canvas)
+                        .hover_fill(p.hover)
+                        .disabled(!can_send)
+                        .opacity(if can_send { 1. } else { 0.45 })
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_agent_steer();
+                        })
+                        .child(small(s.tr("插话", "Steer"), p.accent)),
+                )
+                .child(
+                    el().key("agent-queue-btn")
+                        .label(s.tr("排队", "Queue"))
+                        .h(30.)
+                        .px(8.)
+                        .center()
+                        .radius(7.)
+                        .border(1., p.border_strong)
+                        .fill(p.canvas)
+                        .hover_fill(p.hover)
+                        .disabled(!can_send)
+                        .opacity(if can_send { 1. } else { 0.45 })
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.queue_agent_prompt();
+                        })
+                        .child(small(s.tr("排队", "Queue"), p.fg_primary)),
+                )
                 .child(
                     el().key("agent-pause-btn")
                         .label(s.tr("暂停", "Pause"))
-                        .h(32.)
-                        .px(9.)
+                        .h(30.)
+                        .px(8.)
                         .center()
-                        .radius(8.)
+                        .radius(7.)
                         .border(1., p.border_strong)
                         .fill(p.canvas)
                         .hover_fill(p.hover)
@@ -600,9 +655,9 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                         .child(small(s.tr("暂停", "Pause"), p.fg_primary)),
                 )
                 .child(
-                    send.size(32., 32.)
+                    send.size(30., 30.)
                         .center()
-                        .radius(8.)
+                        .radius(7.)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 }),
                 ),

@@ -537,6 +537,8 @@ fn write_permission(
         P::AgentMcpDeleteReq(r) => &r.workspace_root,
         P::AgentSessionCompactReq(r) => &r.workspace_root,
         P::AgentSessionBranchReq(r) => &r.workspace_root,
+        P::AgentSteerReq(r) => &r.workspace_root,
+        P::AgentQuestionAnswerReq(r) => &r.workspace_root,
         _ => return Ok(None),
     };
     st.access.whole(client, root, true).map(Some)
@@ -768,6 +770,18 @@ async fn dispatch_control_payload(
             match st.agent.handle_session_branch(&req, &st.events).await {
                 Ok(resp) => control_envelope::Payload::AgentSessionBranchResp(resp),
                 Err(msg) => error_payload("AGENT_SESSION_BRANCH_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentSteerReq(req)) => {
+            match st.agent.handle_steer(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentSteerResp(resp),
+                Err(msg) => error_payload("AGENT_STEER_FAILED", msg),
+            }
+        }
+        Some(control_envelope::Payload::AgentQuestionAnswerReq(req)) => {
+            match st.agent.handle_question_answer(&req, &st.events).await {
+                Ok(resp) => control_envelope::Payload::AgentQuestionAnswerResp(resp),
+                Err(msg) => error_payload("AGENT_QUESTION_ANSWER_FAILED", msg),
             }
         }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),

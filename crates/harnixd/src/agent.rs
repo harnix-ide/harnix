@@ -792,7 +792,77 @@ impl AgentManager {
             audit_head_seq: snap.audit_head_seq,
             audit_head_hash: snap.audit_head_hash,
             audit_ok: snap.audit_ok,
+            pending_questions: snap
+                .pending_questions
+                .into_iter()
+                .map(|q| harnix_protocol::AgentPendingQuestionProto {
+                    question_id: q.question_id,
+                    task_id: q.task_id,
+                    session_id: q.session_id,
+                    question: q.question,
+                    options: q.options,
+                    allow_multiple: q.allow_multiple,
+                    created_ms: q.created_ms,
+                })
+                .collect(),
         })
+    }
+
+    pub(crate) async fn handle_steer(
+        &self,
+        req: &harnix_protocol::AgentSteerReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentSteerResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        match rt.steer_task(&req.task_id, &req.message).await {
+            Ok(pending_count) => {
+                events.record(
+                    "agent_steer",
+                    &req.workspace_root,
+                    format!("插话 task={} pending={pending_count}", req.task_id),
+                );
+                Ok(harnix_protocol::AgentSteerResp {
+                    ok: true,
+                    pending_count: pending_count as u32,
+                    message: format!("已排队插话指令（待注入 {pending_count} 条）"),
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentSteerResp {
+                ok: false,
+                pending_count: 0,
+                message: err,
+            }),
+        }
+    }
+
+    pub(crate) async fn handle_question_answer(
+        &self,
+        req: &harnix_protocol::AgentQuestionAnswerReq,
+        events: &EventLog,
+    ) -> Result<harnix_protocol::AgentQuestionAnswerResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let answer = harnix_agent::UserQuestionAnswer {
+            selected_options: req.selected_options.clone(),
+            free_text: req.free_text.clone(),
+            skipped: req.skipped,
+        };
+        match rt.answer_user_question(&req.question_id, answer).await {
+            Ok(()) => {
+                events.record(
+                    "agent_question_answer",
+                    &req.workspace_root,
+                    format!("回复澄清问题 {}", req.question_id),
+                );
+                Ok(harnix_protocol::AgentQuestionAnswerResp {
+                    ok: true,
+                    message: "已发送回复".to_string(),
+                })
+            }
+            Err(err) => Ok(harnix_protocol::AgentQuestionAnswerResp {
+                ok: false,
+                message: err,
+            }),
+        }
     }
 
     pub async fn handle_audit_verify(
@@ -1675,8 +1745,12 @@ pub async fn run_headless_agent_task(
     let mgr = AgentManager::new(opts.runtime_dir, Arc::clone(&lsp));
     let ws_str = opts.workspace_root.display().to_string();
     let rt = mgr.get_or_open(&ws_str).await?;
-    if opts.require_verification {
-        rt.config.lock().await.require_verification_before_finish = true;
+    {
+        let mut cfg = rt.config.lock().await;
+        cfg.interactive_questions = false;
+        if opts.require_verification {
+            cfg.require_verification_before_finish = true;
+        }
     }
 
     let (session_id, task_id) = rt

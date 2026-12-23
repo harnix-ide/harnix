@@ -308,6 +308,22 @@ pub enum DrawerTab {
 }
 
 /// 桌面工作台核心 UI 状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub prompt: String,
+    pub image_paths: Vec<String>,
+}
+
+pub struct PendingQuestionUi {
+    pub question_id: String,
+    pub task_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub allow_multiple: bool,
+    pub selected: Vec<String>,
+    pub free_text_input: TextEdit,
+}
+
 pub struct DesktopState {
     access: access::Access,
     assist: assist::Assist,
@@ -447,6 +463,8 @@ pub struct DesktopState {
     pub agent_active_session_id: String,
     pub agent_prompt_input: TextEdit,
     pub agent_attached_images: Vec<String>,
+    pub agent_queued_prompts: Vec<QueuedPrompt>,
+    pub agent_pending_question: Option<PendingQuestionUi>,
     pub agent_model_input: TextEdit,
     pub agent_base_url_input: TextEdit,
     pub agent_api_key_input: TextEdit,
@@ -670,6 +688,8 @@ impl DesktopState {
             agent_active_session_id: String::new(),
             agent_prompt_input: TextEdit::new(""),
             agent_attached_images: Vec::new(),
+            agent_queued_prompts: Vec::new(),
+            agent_pending_question: None,
             agent_model_input: TextEdit::new("deepseek-chat"),
             agent_base_url_input: TextEdit::new("https://api.deepseek.com"),
             agent_api_key_input: TextEdit::new("").secure(),
@@ -1729,6 +1749,9 @@ impl DesktopState {
         self.agent_context_window_tokens = 0;
         self.agent_last_warnings.clear();
         self.agent_prompt_input = TextEdit::new("");
+        self.agent_attached_images.clear();
+        self.agent_queued_prompts.clear();
+        self.agent_pending_question = None;
         self.agent_running = false;
         self.status_notice = "已开启新会话".to_string();
     }
@@ -2414,9 +2437,13 @@ impl DesktopState {
         if !edited_model.is_empty() {
             self.agent_model = edited_model;
         }
-        self.turn = turn::Turn::submitted(&prompt);
         self.agent_prompt_input = TextEdit::new("");
         let attached_images = std::mem::take(&mut self.agent_attached_images);
+        self.submit_agent_prompt(prompt, attached_images);
+    }
+
+    pub fn submit_agent_prompt(&mut self, prompt: String, attached_images: Vec<String>) {
+        self.turn = turn::Turn::submitted(&prompt);
         let timeline_body = if attached_images.is_empty() {
             prompt.clone()
         } else {
@@ -2481,6 +2508,190 @@ impl DesktopState {
                 },
             );
         }
+    }
+
+    pub fn trigger_agent_steer(&mut self) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        let msg = self.agent_prompt_input.text.trim().to_string();
+        if msg.is_empty() {
+            self.status_notice = "请先输入插话纠偏指令".to_string();
+            return;
+        }
+        if !self.agent_running || self.agent_active_task_id.is_empty() {
+            self.queue_agent_prompt();
+            return;
+        }
+        if !self.agent_attached_images.is_empty() {
+            self.queue_agent_prompt();
+            self.status_notice = "含图片附件的消息已加入下一轮待发队列".to_string();
+            return;
+        }
+        let Some(client) = &self.client else {
+            self.status_notice = "当前未连接服务端，已保留草稿".to_string();
+            return;
+        };
+        client.request_agent_steer(harnix_protocol::AgentSteerReq {
+            workspace_root: self.workspace_root_str(),
+            task_id: self.agent_active_task_id.clone(),
+            message: msg.clone(),
+        });
+        self.agent_prompt_input = TextEdit::new("");
+        self.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "user".to_string(),
+            body: msg,
+            reasoning: String::new(),
+            meta: "运行中插话".to_string(),
+            tool_cards: Vec::new(),
+            message_index: None,
+            checkpoint_snapshot_id: None,
+            ..Default::default()
+        });
+        self.status_notice = "已发送运行中插话指令".to_string();
+    }
+
+    pub fn queue_agent_prompt(&mut self) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        let prompt = self.agent_prompt_input.text.trim().to_string();
+        if prompt.is_empty() {
+            self.status_notice = "请先输入要排队的指令".to_string();
+            return;
+        }
+        if self.agent_queued_prompts.len() >= 8 {
+            self.status_notice = "待发队列已满（最多 8 条）".to_string();
+            return;
+        }
+        let image_paths = std::mem::take(&mut self.agent_attached_images);
+        self.agent_prompt_input = TextEdit::new("");
+        self.agent_queued_prompts.push(QueuedPrompt {
+            prompt,
+            image_paths,
+        });
+        self.status_notice = format!(
+            "已加入下一轮待发队列（当前 {} 条）",
+            self.agent_queued_prompts.len()
+        );
+    }
+
+    pub fn remove_queued_prompt(&mut self, idx: usize) {
+        if idx < self.agent_queued_prompts.len() {
+            self.agent_queued_prompts.remove(idx);
+        }
+    }
+
+    pub fn promote_queued_prompt_to_steer(&mut self, idx: usize) {
+        if idx >= self.agent_queued_prompts.len() {
+            return;
+        }
+        if !self.agent_running || self.agent_active_task_id.is_empty() {
+            self.status_notice = "当前任务未在运行，请等待启动或直接发送".to_string();
+            return;
+        }
+        if !self.agent_queued_prompts[idx].image_paths.is_empty() {
+            self.status_notice = "含图片附件的消息暂不支持插话，将在本轮完成后发送".to_string();
+            return;
+        }
+        let Some(client) = &self.client else {
+            self.status_notice = "当前未连接服务端".to_string();
+            return;
+        };
+        let item = self.agent_queued_prompts.remove(idx);
+        client.request_agent_steer(harnix_protocol::AgentSteerReq {
+            workspace_root: self.workspace_root_str(),
+            task_id: self.agent_active_task_id.clone(),
+            message: item.prompt.clone(),
+        });
+        self.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "user".to_string(),
+            body: item.prompt,
+            reasoning: String::new(),
+            meta: "运行中插话".to_string(),
+            tool_cards: Vec::new(),
+            message_index: None,
+            checkpoint_snapshot_id: None,
+            ..Default::default()
+        });
+        self.status_notice = "已将排队消息提升为运行中插话".to_string();
+    }
+
+    pub fn toggle_question_option(&mut self, option: String) {
+        let Some(q) = &mut self.agent_pending_question else {
+            return;
+        };
+        if q.allow_multiple {
+            if let Some(pos) = q.selected.iter().position(|x| x == &option) {
+                q.selected.remove(pos);
+            } else {
+                q.selected.push(option);
+            }
+        } else {
+            q.selected = vec![option];
+        }
+    }
+
+    pub fn submit_question_answer(&mut self, skipped: bool) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        let Some(q) = self.agent_pending_question.take() else {
+            return;
+        };
+        let free_text = q.free_text_input.text.trim().to_string();
+        let selected_options = if skipped {
+            Vec::new()
+        } else {
+            q.selected.clone()
+        };
+        if let Some(client) = &self.client {
+            client.request_agent_question_answer(harnix_protocol::AgentQuestionAnswerReq {
+                workspace_root: self.workspace_root_str(),
+                question_id: q.question_id,
+                selected_options: selected_options.clone(),
+                free_text: if skipped {
+                    String::new()
+                } else {
+                    free_text.clone()
+                },
+                skipped,
+            });
+        }
+        let summary = if skipped {
+            "已跳过此问题".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if !selected_options.is_empty() {
+                parts.push(selected_options.join(", "));
+            }
+            if !free_text.is_empty() {
+                parts.push(free_text);
+            }
+            if parts.is_empty() {
+                "已确认".to_string()
+            } else {
+                parts.join("；")
+            }
+        };
+        self.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "user".to_string(),
+            body: summary,
+            reasoning: String::new(),
+            meta: "澄清回复".to_string(),
+            tool_cards: Vec::new(),
+            message_index: None,
+            checkpoint_snapshot_id: None,
+            ..Default::default()
+        });
+        self.status_notice = if skipped {
+            "已跳过澄清问题".to_string()
+        } else {
+            "已发送澄清回复".to_string()
+        };
     }
 
     pub fn attach_workspace_image_paths(&mut self, paths: Vec<PathBuf>) {
@@ -2986,6 +3197,52 @@ impl DesktopState {
                     }
                     "text_delta" => self.agent_streaming_text.push_str(&ev.delta),
                     "reasoning_delta" => self.agent_streaming_reasoning.push_str(&ev.delta),
+                    "task_steered" | "steer_applied" => {
+                        self.status_notice = ev.delta;
+                    }
+                    "user_question_requested" => {
+                        if let Ok(detail) =
+                            serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                        {
+                            let qv = &detail["question"];
+                            let qid = qv["question_id"].as_str().unwrap_or_default().to_string();
+                            let question = qv["question"].as_str().unwrap_or(&ev.delta).to_string();
+                            let options: Vec<String> = qv["options"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let allow_multiple = qv["allow_multiple"].as_bool().unwrap_or(false);
+                            if !qid.is_empty() {
+                                self.agent_pending_question = Some(PendingQuestionUi {
+                                    question_id: qid,
+                                    task_id: ev.task_id.clone(),
+                                    question,
+                                    options,
+                                    allow_multiple,
+                                    selected: Vec::new(),
+                                    free_text_input: TextEdit::new(""),
+                                });
+                            }
+                        }
+                        self.status_notice = "Agent 需要你的确认".to_string();
+                    }
+                    "user_question_answered" => {
+                        if let Ok(detail) =
+                            serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            && let Some(qid) = detail["question_id"].as_str()
+                            && self
+                                .agent_pending_question
+                                .as_ref()
+                                .is_some_and(|q| q.question_id == qid)
+                        {
+                            self.agent_pending_question = None;
+                        }
+                    }
                     "patch_proposed" | "grant_requested" => {
                         self.show_tab(DrawerTab::Review);
                         self.status_notice = ev.delta;
@@ -3099,6 +3356,7 @@ impl DesktopState {
                             self.turn.finish(&ev.kind, &ev.delta);
                         }
                         self.agent_running = false;
+                        self.agent_pending_question = None;
                         self.agent_current_step = 0;
                         self.agent_current_max_steps = 0;
                         self.agent_active_tool_label.clear();
@@ -3188,6 +3446,16 @@ impl DesktopState {
                                 self.workspace_root_str(),
                                 self.agent_active_session_id.clone(),
                             );
+                        }
+                        if ev.kind == "task_completed"
+                            && !self.agent_queued_prompts.is_empty()
+                            && self.whole_workspace()
+                            && self.snapshot.connected
+                            && !self.snapshot.sftp_only
+                            && self.client.is_some()
+                        {
+                            let next = self.agent_queued_prompts.remove(0);
+                            self.submit_agent_prompt(next.prompt, next.image_paths);
                         }
                     }
                     _ => {}
@@ -3401,6 +3669,14 @@ impl DesktopState {
                 self.status_notice = resp.message;
                 self.trigger_agent_refresh();
             }
+            ClientEvent::AgentSteerResult(resp) => {
+                self.status_notice = resp.message;
+            }
+            ClientEvent::AgentQuestionAnswerResult(resp) => {
+                if !resp.ok {
+                    self.status_notice = resp.message;
+                }
+            }
             ClientEvent::AgentStatus(resp) => {
                 if !self.agent_active_task_id.is_empty() {
                     self.session_patch_ids.extend(
@@ -3409,6 +3685,24 @@ impl DesktopState {
                             .filter(|p| p.task_id == self.agent_active_task_id)
                             .map(|p| p.patch_id.clone()),
                     );
+                }
+                if self.agent_pending_question.is_none()
+                    && let Some(q) = resp.pending_questions.iter().find(|q| {
+                        (!self.agent_active_task_id.is_empty()
+                            && q.task_id == self.agent_active_task_id)
+                            || (self.agent_active_task_id.is_empty()
+                                && q.task_id == resp.active_task_id)
+                    })
+                {
+                    self.agent_pending_question = Some(PendingQuestionUi {
+                        question_id: q.question_id.clone(),
+                        task_id: q.task_id.clone(),
+                        question: q.question.clone(),
+                        options: q.options.clone(),
+                        allow_multiple: q.allow_multiple,
+                        selected: Vec::new(),
+                        free_text_input: TextEdit::new(""),
+                    });
                 }
                 self.agent_status = Some(resp);
             }
@@ -6183,6 +6477,162 @@ fn build_center_agent(
         }
     }
 
+    if let Some(pq) = &s.agent_pending_question {
+        let mut q_card = col()
+            .key("agent-question-card")
+            .w_full()
+            .px(10.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(p.tokens.layout.radius_md)
+            .fill(p.elevated)
+            .border(1.0, p.accent)
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(text("需要确认").font(style_xs).color(p.accent))
+                    .child(
+                        text(pq.question.clone())
+                            .font(ui_text(13.0, 500.0, 19.0))
+                            .color(p.fg_primary)
+                            .wrap()
+                            .grow(1.0),
+                    ),
+            );
+        if !pq.options.is_empty() {
+            let mut opts_row = row().w_full().gap(6.0).flex_wrap();
+            for (idx, opt) in pq.options.iter().enumerate() {
+                let selected = pq.selected.iter().any(|x| x == opt);
+                let opt_val = opt.clone();
+                opts_row = opts_row.child(
+                    el().key(format!("question-opt-{idx}"))
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if selected { p.accent } else { p.panel })
+                        .border(1.0, if selected { p.accent } else { p.border_strong })
+                        .hover_fill(if selected { p.accent } else { p.hover })
+                        .on_press(move |s: &mut DesktopState| {
+                            s.toggle_question_option(opt_val.clone());
+                        })
+                        .child(text(opt.clone()).font(style_xs).color(if selected {
+                            Color::WHITE
+                        } else {
+                            p.fg_primary
+                        })),
+                );
+            }
+            q_card = q_card.child(opts_row);
+        }
+        q_card = q_card.child(
+            text_input(&pq.free_text_input, ui_text(12.5, 400.0, 18.0))
+                .key("question-free-input")
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .radius(p.tokens.layout.radius_sm)
+                .border(1.0, p.border_subtle)
+                .fill(p.panel)
+                .color(p.fg_primary)
+                .placeholder("补充说明（可选）", p.fg_muted)
+                .on_edit(|s: &mut DesktopState| {
+                    &mut s
+                        .agent_pending_question
+                        .as_mut()
+                        .expect("pending question active")
+                        .free_text_input
+                }),
+        );
+        q_card = q_card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(
+                    el().key("question-skip-btn")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .border(1.0, p.border_strong)
+                        .hover_fill(p.hover)
+                        .on_press(|s: &mut DesktopState| s.submit_question_answer(true))
+                        .child(text("跳过").font(style_xs).color(p.fg_secondary)),
+                )
+                .child(
+                    el().key("question-submit-btn")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent)
+                        .on_press(|s: &mut DesktopState| s.submit_question_answer(false))
+                        .child(text("确认回复").font(style_xs).color(Color::WHITE)),
+                ),
+        );
+        composer_dock = composer_dock.child(q_card);
+    }
+
+    if !s.agent_queued_prompts.is_empty() {
+        let mut q_bar = col()
+            .key("agent-queue-bar")
+            .w_full()
+            .px(8.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(p.tokens.layout.radius_sm)
+            .fill(p.elevated)
+            .border(1.0, p.border_subtle)
+            .child(
+                text(format!("待发队列（{} 条）", s.agent_queued_prompts.len()))
+                    .font(style_xs)
+                    .color(p.fg_muted),
+            );
+        for (idx, item) in s.agent_queued_prompts.iter().enumerate() {
+            let can_steer_item = s.agent_running && item.image_paths.is_empty();
+            let mut item_row = row()
+                .key(format!("agent-queue-item-{idx}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(item.prompt.clone())
+                        .font(style_xs)
+                        .color(p.fg_primary)
+                        .truncate()
+                        .grow(1.0),
+                );
+            if can_steer_item {
+                item_row = item_row.child(
+                    el().key(format!("agent-queue-steer-{idx}"))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .border(1.0, p.accent)
+                        .hover_fill(p.hover)
+                        .on_press(move |s: &mut DesktopState| {
+                            s.promote_queued_prompt_to_steer(idx);
+                        })
+                        .child(text("插话").font(style_xs).color(p.accent)),
+                );
+            }
+            item_row = item_row.child(
+                el().key(format!("agent-queue-remove-{idx}"))
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .border(1.0, p.border_subtle)
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        s.remove_queued_prompt(idx);
+                    })
+                    .child(text("移除").font(style_xs).color(p.fg_secondary)),
+            );
+            q_bar = q_bar.child(item_row);
+        }
+        composer_dock = composer_dock.child(q_bar);
+    }
+
     if s.role_menu || s.mode_menu {
         composer_dock = composer_dock.child(conversation::picker(s, p));
     }
@@ -8946,6 +9396,7 @@ mod tests {
             audit_head_seq: 3,
             audit_head_hash: "0000".to_string(),
             audit_ok: true,
+            pending_questions: Vec::new(),
         });
         rt.state.execute_command("agent.review_drawer", None);
         assert_eq!(rt.state.drawer_tab, DrawerTab::Review);

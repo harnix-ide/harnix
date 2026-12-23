@@ -1574,3 +1574,121 @@ fn composer_image_attachments_validate_remove_and_send() {
     let _ = std::fs::remove_file(outside);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn running_task_supports_steer_queue_and_ask_user_card() {
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.agent_running = true;
+    s.agent_active_task_id = "task-live".into();
+    s.agent_active_session_id = "sess-live".into();
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "agent-steer-btn").is_some());
+    assert!(rect(&rt, "agent-queue-btn").is_some());
+
+    // 插话
+    rt.update(|s, _| {
+        s.agent_prompt_input = TextEdit::new("改用方案 B");
+    });
+    click(&mut rt, "agent-steer-btn");
+    let steer = rx.next_steer().expect("expected steer command");
+    assert_eq!(steer.task_id, "task-live");
+    assert_eq!(steer.message, "改用方案 B");
+    assert!(rt.state.agent_prompt_input.text.is_empty());
+
+    // 排队
+    rt.update(|s, _| {
+        s.agent_prompt_input = TextEdit::new("下一步补测试");
+    });
+    click(&mut rt, "agent-queue-btn");
+    assert_eq!(rt.state.agent_queued_prompts.len(), 1);
+    assert!(rect(&rt, "agent-queue-bar").is_some());
+    assert!(rect(&rt, "agent-queue-item-0").is_some());
+
+    // 澄清问题卡片在 1280px 与 390px 下都能正常渲染
+    let ask_ev = harnix_protocol::AgentStreamEvent {
+        task_id: "task-live".into(),
+        kind: "user_question_requested".into(),
+        delta: "保留旧接口吗？".into(),
+        detail_json: serde_json::json!({
+            "question": {
+                "question_id": "ask-1",
+                "task_id": "task-live",
+                "session_id": "sess-live",
+                "question": "保留旧接口吗？",
+                "options": ["保留", "删除"],
+                "allow_multiple": false,
+                "created_ms": 1
+            }
+        })
+        .to_string(),
+        ..Default::default()
+    };
+    rt.update(|s, _| s.handle_client_event(ClientEvent::AgentStream(ask_ev.clone())));
+    rt.frame(0.016);
+    assert!(rect(&rt, "agent-question-card").is_some());
+    assert!(rect(&rt, "question-opt-0").is_some());
+
+    let mut narrow = state();
+    narrow.agent_running = true;
+    narrow.agent_active_task_id = "task-live".into();
+    narrow.handle_client_event(ClientEvent::AgentStream(ask_ev));
+    let rt_narrow = runtime(narrow, 390.);
+    assert!(rect(&rt_narrow, "agent-question-card").is_some());
+    assert!(rect(&rt_narrow, "question-submit-btn").is_some());
+
+    // 选选项 + 填写补充说明 + 确认回复
+    click(&mut rt, "question-opt-0");
+    rt.update(|s, _| {
+        s.agent_pending_question.as_mut().unwrap().free_text_input =
+            TextEdit::new("下个版本再移除");
+    });
+    click(&mut rt, "question-submit-btn");
+    assert!(rt.state.agent_pending_question.is_none());
+    let ans = rx
+        .next_question_answer()
+        .expect("expected question answer command");
+    assert_eq!(ans.question_id, "ask-1");
+    assert_eq!(ans.selected_options, vec!["保留"]);
+    assert_eq!(ans.free_text, "下个版本再移除");
+    assert!(!ans.skipped);
+
+    // task_failed 保留待发队列，绝不自动重跑
+    rt.update(|s, _| {
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-live".into(),
+                kind: "task_failed".into(),
+                delta: "boom".into(),
+                ..Default::default()
+            },
+        ));
+    });
+    assert!(!rt.state.agent_running);
+    assert_eq!(rt.state.agent_queued_prompts.len(), 1);
+    assert!(rx.next_session_turn().is_none());
+
+    // task_completed 自动派发待发队列首条
+    rt.update(|s, _| {
+        s.agent_running = true;
+        s.agent_active_task_id = "task-2".into();
+        s.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-2".into(),
+                kind: "task_completed".into(),
+                delta: "done".into(),
+                ..Default::default()
+            },
+        ));
+    });
+    assert!(rt.state.agent_queued_prompts.is_empty());
+    assert!(rt.state.agent_running);
+    let next_turn = rx
+        .next_session_turn()
+        .expect("expected queued prompt auto-dispatch");
+    assert_eq!(next_turn.prompt, "下一步补测试");
+}

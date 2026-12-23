@@ -245,6 +245,9 @@ impl AgentToolCard {
         } else if tool == "subagent_explore" {
             let q = args["query"].as_str().unwrap_or_default().trim();
             format!("subagent_explore {q}").trim_end().to_owned()
+        } else if tool == "ask_user" {
+            let q = args["question"].as_str().unwrap_or_default().trim();
+            format!("ask_user {q}").trim_end().to_owned()
         } else {
             let path = args["path"].as_str().unwrap_or_default();
             let action = if tool == "lsp_navigate" {
