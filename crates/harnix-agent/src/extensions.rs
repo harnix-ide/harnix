@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
-    "clear", "new", "compact", "mode", "role", "diff", "undo", "mcp", "help",
+    "clear", "new", "compact", "mode", "plan", "role", "diff", "undo", "mcp", "help",
 ];
 
 const MAX_COMMAND_BYTES: u64 = 32 * 1024;

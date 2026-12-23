@@ -1767,17 +1767,50 @@ impl DesktopState {
         self.status_notice = "已开启新会话".to_string();
     }
 
+    pub fn set_exec_mode(&mut self, mode: &str) {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "plan" => {
+                self.agent_exec_mode = "plan".to_string();
+                self.status_notice = "已切换为规划模式（只读调研并输出方案）".to_string();
+            }
+            "execute" | "exec" => {
+                self.agent_exec_mode = "execute".to_string();
+                self.status_notice =
+                    "已切换为执行模式：普通源码写前自动拍照并直写，高危配置与脏文件仍入待审"
+                        .to_string();
+            }
+            _ => {
+                self.agent_exec_mode = "advisor".to_string();
+                self.status_notice = "已切换为顾问模式：所有写入均进待审补丁队列".to_string();
+            }
+        }
+    }
+
+    pub fn approve_plan_and_run(&mut self, target_mode: &str) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        self.set_exec_mode(target_mode);
+        if self.agent_running
+            || !self.snapshot.connected
+            || self.snapshot.sftp_only
+            || self.client.is_none()
+        {
+            return;
+        }
+        let prompt = "请按已确认的方案开始执行，并在完成后运行针对性验证。".to_string();
+        let attached = std::mem::take(&mut self.agent_attached_images);
+        let (image_paths, inline_images, labels) = split_attached_images(attached);
+        self.submit_agent_prompt_with_images(prompt, image_paths, inline_images, labels);
+    }
+
     fn toggle_exec_mode(&mut self) {
-        self.agent_exec_mode = if self.agent_exec_mode == "execute" {
-            "advisor".to_string()
+        if self.agent_exec_mode == "execute" {
+            self.set_exec_mode("advisor");
         } else {
-            "execute".to_string()
-        };
-        self.status_notice = if self.agent_exec_mode == "execute" {
-            "已切换为执行模式：普通源码写前自动拍照并直写，高危配置与脏文件仍入待审".to_string()
-        } else {
-            "已切换为顾问模式：所有写入均进待审补丁队列".to_string()
-        };
+            self.set_exec_mode("execute");
+        }
     }
 
     fn select_cloud_preset(&mut self, id: &str) {
@@ -2356,14 +2389,39 @@ impl DesktopState {
                 self.status_notice = "已新建空白会话".to_string();
             }
             "/mode" => {
-                if arg.eq_ignore_ascii_case("advisor") {
-                    self.agent_exec_mode = "advisor".to_string();
-                    self.status_notice = "已切换为顾问模式".to_string();
+                if arg.eq_ignore_ascii_case("plan") {
+                    self.set_exec_mode("plan");
+                } else if arg.eq_ignore_ascii_case("advisor") {
+                    self.set_exec_mode("advisor");
                 } else if arg.eq_ignore_ascii_case("execute") || arg.eq_ignore_ascii_case("exec") {
-                    self.agent_exec_mode = "execute".to_string();
-                    self.status_notice = "已切换为执行模式".to_string();
+                    self.set_exec_mode("execute");
                 } else {
                     self.toggle_exec_mode();
+                }
+            }
+            "/plan" => {
+                let rest = trimmed.strip_prefix("/plan").unwrap_or("").trim();
+                self.set_exec_mode("plan");
+                if !rest.is_empty() {
+                    if self.agent_running
+                        || !self.snapshot.connected
+                        || self.snapshot.sftp_only
+                        || self.client.is_none()
+                    {
+                        self.agent_prompt_input = TextEdit::new(rest);
+                        self.status_notice = self
+                            .tr("当前无法发送，已保留草稿", "Unable to send. Draft saved.")
+                            .into();
+                    } else {
+                        let attached = std::mem::take(&mut self.agent_attached_images);
+                        let (image_paths, inline_images, labels) = split_attached_images(attached);
+                        self.submit_agent_prompt_with_images(
+                            rest.to_string(),
+                            image_paths,
+                            inline_images,
+                            labels,
+                        );
+                    }
                 }
             }
             "/role" => {
@@ -4375,7 +4433,11 @@ fn build_settings_page(
 
     match s.settings_section {
         SettingsSection::Preferences => {
-            let is_execute = s.agent_exec_mode == "execute";
+            let mode_label = match s.agent_exec_mode.as_str() {
+                "plan" => "规划模式",
+                "execute" => "执行模式",
+                _ => "顾问模式",
+            };
             let card = col()
                 .key("settings-pref-card")
                 .w_full()
@@ -4387,15 +4449,10 @@ fn build_settings_page(
                 .child(setting_row(
                     "pref-exec-mode",
                     "默认协作模式",
-                    "顾问模式：所有代码改动先进入审阅列表；执行模式：常规改动自动备份后直接应用",
+                    "规划模式：只读调研并先输出方案；顾问模式：所有代码改动先进入审阅列表；执行模式：常规改动自动备份后直接应用",
                     setting_dropdown_pill(
                         "settings-exec-mode-pill",
-                        if is_execute {
-                            "执行模式"
-                        } else {
-                            "顾问模式"
-                        }
-                        .to_string(),
+                        mode_label.to_string(),
                         p,
                         style_sm,
                         |s: &mut DesktopState, _tx: &mut Tx| {
@@ -6400,6 +6457,50 @@ fn build_center_agent(
                                 p.fg_secondary
                             })
                             .wrap_anywhere(),
+                    ),
+            );
+        }
+        if !s.agent_running && s.agent_exec_mode == "plan" {
+            plan_card = plan_card.child(
+                row()
+                    .key("agent-plan-approve-bar")
+                    .w_full()
+                    .pt(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        el().key("plan-approve-execute-btn")
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.blue)
+                            .hover_fill(c(p.tokens.colors.action.primary_hover))
+                            .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                s.approve_plan_and_run("execute");
+                            })
+                            .child(
+                                text(s.tr("按方案执行", "Approve & execute"))
+                                    .font(style_xs)
+                                    .color(Color::WHITE),
+                            ),
+                    )
+                    .child(
+                        el().key("plan-approve-advisor-btn")
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(p.tokens.layout.radius_sm)
+                            .fill(p.elevated)
+                            .border(1.0, p.border_subtle)
+                            .hover_fill(p.hover)
+                            .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                                s.approve_plan_and_run("advisor");
+                            })
+                            .child(
+                                text(s.tr("生成待审补丁", "Propose patches"))
+                                    .font(style_xs)
+                                    .color(p.fg_primary),
+                            ),
                     ),
             );
         }
@@ -9512,7 +9613,8 @@ fn slash_command_suggestions(
         ("/clear", "新建空白会话"),
         ("/new", "新建空白会话"),
         ("/compact", "压缩早先对话"),
-        ("/mode", "切换顾问/执行模式"),
+        ("/plan", "进入只读规划模式"),
+        ("/mode", "切换规划/顾问/执行模式"),
         ("/role", "切换角色"),
         ("/diff", "打开待审 Diff"),
         ("/undo", "回滚最近快照"),
@@ -9878,7 +9980,11 @@ mod tests {
         let slash_hits = slash_command_suggestions("/mo", &[]);
         assert_eq!(
             slash_hits,
-            vec![("/mode".to_string(), "切换顾问/执行模式".to_string(), false)]
+            vec![(
+                "/mode".to_string(),
+                "切换规划/顾问/执行模式".to_string(),
+                false
+            )]
         );
         let compact_hits = slash_command_suggestions("/com", &[]);
         assert_eq!(

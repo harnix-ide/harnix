@@ -150,7 +150,7 @@ async fn main() {
             process::exit(2);
         };
         let Some(mode) = harnix_agent::ExecutionMode::parse_str(&exec_mode) else {
-            eprintln!("未知 --mode 值: {exec_mode}");
+            eprintln!("未知 --mode 值: {exec_mode}（支持 plan / advisor / execute）");
             process::exit(2);
         };
         let rt_dir = runtime_dir.unwrap_or_else(|| {

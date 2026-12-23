@@ -1872,3 +1872,46 @@ fn custom_slash_commands_suggest_render_and_project_hooks_toggle_works() {
     let cfg_req = cfg_req.expect("expected save_roles AgentProviderConfigReq");
     assert!(cfg_req.enable_project_hooks);
 }
+
+#[test]
+fn plan_mode_picker_slash_plan_and_approve_execute_button() {
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.mode_menu = true;
+
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "mode-opt-plan").is_some());
+    assert!(rect(&rt, "mode-opt-advisor").is_some());
+    assert!(rect(&rt, "mode-opt-execute").is_some());
+    click(&mut rt, "mode-opt-plan");
+    assert_eq!(rt.state.agent_exec_mode, "plan");
+
+    rt.update(|st, _| {
+        st.agent_prompt_input = TextEdit::new("/plan 设计缓存层");
+        st.trigger_agent_run();
+    });
+    let plan_turn = rx.next_session_turn().expect("expected plan turn");
+    assert_eq!(plan_turn.mode, "plan");
+    assert_eq!(plan_turn.prompt, "设计缓存层");
+
+    rt.update(|st, _| {
+        st.agent_running = false;
+        st.agent_plan = vec![AgentPlanStep {
+            id: "1".into(),
+            title: "梳理现有调用点".into(),
+            status: "completed".into(),
+            note: String::new(),
+        }];
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "agent-plan-approve-bar").is_some());
+    click(&mut rt, "plan-approve-execute-btn");
+    assert_eq!(rt.state.agent_exec_mode, "execute");
+    let exec_turn = rx.next_session_turn().expect("expected execute turn");
+    assert_eq!(exec_turn.mode, "execute");
+    assert!(exec_turn.prompt.contains("已确认的方案"));
+}

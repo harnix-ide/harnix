@@ -214,6 +214,11 @@ pub(super) fn welcome(s: &DesktopState, p: &Palette) -> El {
             "当前为只读旁观，申请接管后可输入",
             "Read-only observer. Request takeover to type.",
         )
+    } else if s.agent_exec_mode == "plan" {
+        s.tr(
+            "规划模式（只读调研并输出方案）",
+            "Plan mode (read-only research & plan)",
+        )
     } else if s.agent_exec_mode == "execute" {
         s.tr("执行模式", "Execute mode")
     } else {
@@ -471,7 +476,9 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                     false
                 }),
         );
-    let mode = if s.agent_exec_mode == "execute" {
+    let mode = if s.agent_exec_mode == "plan" {
+        s.tr("规划", "Plan")
+    } else if s.agent_exec_mode == "execute" {
         s.tr("执行", "Execute")
     } else {
         s.tr("顾问", "Advisor")
@@ -747,18 +754,18 @@ pub(super) fn picker(s: &DesktopState, p: &Palette) -> El {
         .scroll_x();
     if s.mode_menu {
         for (value, label) in [
+            ("plan", s.tr("规划", "Plan")),
             ("advisor", s.tr("顾问", "Advisor")),
             ("execute", s.tr("执行", "Execute")),
         ] {
             options = options.child(
                 small(label, p.fg_primary)
+                    .key(format!("mode-opt-{value}"))
                     .px(10.)
                     .py(5.)
                     .hover_fill(p.hover)
                     .on_press(move |s: &mut DesktopState| {
-                        if s.agent_exec_mode != value {
-                            s.toggle_exec_mode();
-                        }
+                        s.set_exec_mode(value);
                         s.mode_menu = false;
                     }),
             );

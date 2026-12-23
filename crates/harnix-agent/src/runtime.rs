@@ -44,10 +44,11 @@ use crate::sandbox::{
     spawn_background_with_degrade_gate,
 };
 
-/// Agent 工作模式：`advisor`（只出待审补丁）与 `execute`（普通源码拍快照直改，触发器/脏缓冲降级待审）。
+/// Agent 工作模式：`plan`（只读调研并输出方案）、`advisor`（只出待审补丁）与 `execute`（普通源码拍快照直改，触发器/脏缓冲降级待审）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
+    Plan,
     #[default]
     Advisor,
     Execute,
@@ -56,6 +57,7 @@ pub enum ExecutionMode {
 impl ExecutionMode {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Plan => "plan",
             Self::Advisor => "advisor",
             Self::Execute => "execute",
         }
@@ -63,6 +65,7 @@ impl ExecutionMode {
 
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "plan" => Some(Self::Plan),
             "advisor" => Some(Self::Advisor),
             "execute" | "exec" => Some(Self::Execute),
             _ => None,
@@ -2168,6 +2171,9 @@ impl AgentRuntime {
             .collect();
 
         let mode_note = match mode {
+            ExecutionMode::Plan => {
+                "当前模式为 Plan（只读规划）。严格禁止修改文件或执行命令；请先用只读工具调研代码、必要时用 ask_user 澄清关键歧义，再用 task_plan 列出清晰可执行的步骤方案，最后给出简洁方案等待用户批准后切换到执行模式。"
+            }
             ExecutionMode::Advisor => {
                 "当前模式为 Advisor。fs_edit、fs_write、fs_propose_patch 和 fs_delete 只生成待审补丁。批准前改动未生效，不能声称已验证补丁。"
             }
@@ -2293,7 +2299,9 @@ impl AgentRuntime {
         }
 
         let mut tools = agent_tool_specs(mode);
-        tools.extend(self.mcp.list_active_tool_specs().await);
+        if mode != ExecutionMode::Plan {
+            tools.extend(self.mcp.list_active_tool_specs().await);
+        }
         let mut active_resilient = ResilientProvider::new(prepared.provider_cfg.clone());
         let mut fallback_idx = 0usize;
         let mut step_budget_warned = false;
@@ -3617,7 +3625,20 @@ impl AgentRuntime {
         );
 
         let mut written_paths_for_hooks: Vec<String> = Vec::new();
-        let mut rec = if is_readonly_agent_tool(tool_name) {
+        let mut rec = if mode == ExecutionMode::Plan
+            && !is_readonly_agent_tool(tool_name)
+            && !matches!(tool_name, "task_plan" | "ask_user" | "subagent_explore")
+        {
+            ToolExecutionRecord {
+                call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                arguments: args.clone(),
+                output: "规划模式（Plan）为只读模式，不允许修改文件或执行命令；请先完成调研并用 task_plan 输出方案，等待用户批准后再执行。".to_string(),
+                is_error: true,
+                sandbox_backend: None,
+                exit_code: None,
+            }
+        } else if is_readonly_agent_tool(tool_name) {
             self.execute_readonly_agent_tool(task_id, call_id, tool_name, args)
                 .await
         } else {
@@ -4668,6 +4689,9 @@ impl AgentRuntime {
         if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
             return Err(format!("非法相对路径: `{rel}`"));
         }
+        if mode == ExecutionMode::Plan {
+            return Err("规划模式（Plan）不允许写入或生成修改补丁，请先输出方案。".to_string());
+        }
         let trigger = detect_human_exec_trigger(&rel);
         let is_dirty = dirty_files.iter().any(|d| {
             let dn = d.replace('\\', "/");
@@ -4945,6 +4969,9 @@ impl AgentRuntime {
             return Err(format!("`{rel}` 是目录，fs_delete 仅支持删除单个文件"));
         }
 
+        if mode == ExecutionMode::Plan {
+            return Err("规划模式（Plan）不允许删除文件。".to_string());
+        }
         let trigger = detect_human_exec_trigger(&rel);
         let is_dirty = dirty_files.iter().any(|d| {
             let dn = d.replace('\\', "/");
@@ -5214,6 +5241,9 @@ impl AgentRuntime {
             })
             .collect();
 
+        if mode == ExecutionMode::Plan {
+            return Err("规划模式（Plan）不允许批量修改文件。".to_string());
+        }
         // 阶段 2：Advisor 模式，或任一文件命中触发器/脏缓冲，则整批安全降级进待审队列（绝不返回令牌）。
         let downgrade_reason = planned.iter().find_map(|p| {
             if let Some(warn) = p.trigger {
@@ -8544,12 +8574,13 @@ async fn join_all_boxed<T: Unpin>(futs: Vec<BoxFuture<'_, T>>) -> Vec<T> {
 
 fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
     let write_desc = match mode {
+        ExecutionMode::Plan => "规划模式（只读，不提供写工具）",
         ExecutionMode::Advisor => "顾问模式：生成待审代码修改 Diff 队列，等待人工点击确认后再落盘",
         ExecutionMode::Execute => {
             "执行模式：对普通源码自动拍写前外部快照并落盘（触发器文件与脏缓冲区仍自动进待审队列）"
         }
     };
-    vec![
+    let mut specs = vec![
         ToolSpec {
             name: "ask_user".to_string(),
             description: "需求存在关键歧义或需用户做设计取舍时，暂停当前步并给出简洁选项请用户确认；不要为琐碎细节打断用户。".to_string(),
@@ -8926,7 +8957,29 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                 "required": ["path", "new_content"]
             }),
         },
-    ]
+    ];
+    if mode == ExecutionMode::Plan {
+        specs.retain(|t| {
+            matches!(
+                t.name.as_str(),
+                "ask_user"
+                    | "task_plan"
+                    | "fs_find"
+                    | "fs_list"
+                    | "fs_read"
+                    | "fs_search"
+                    | "git_status"
+                    | "git_diff"
+                    | "git_log"
+                    | "lsp_diagnostics"
+                    | "project_context"
+                    | "lsp_navigate"
+                    | "lsp_symbols"
+                    | "subagent_explore"
+            )
+        });
+    }
+    specs
 }
 
 fn collect_dir_tree(
@@ -15003,6 +15056,163 @@ mod tests {
         assert!(saw_hook_event);
         let audit_text = fs::read_to_string(root.join("state/logs/audit.jsonl")).unwrap();
         assert!(audit_text.contains("post_tool_hook"));
+
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_exposes_readonly_tools_and_blocks_mutations() {
+        let specs = agent_tool_specs(ExecutionMode::Plan);
+        let names: Vec<&str> = specs.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"fs_read"));
+        assert!(names.contains(&"task_plan"));
+        assert!(names.contains(&"ask_user"));
+        assert!(names.contains(&"subagent_explore"));
+        for forbidden in [
+            "fs_edit",
+            "fs_write",
+            "fs_multi_edit",
+            "fs_propose_patch",
+            "fs_delete",
+            "lsp_rename",
+            "lsp_code_actions",
+            "proc_exec",
+            "proc_start",
+        ] {
+            assert!(!names.contains(&forbidden), "unexpected tool {forbidden}");
+        }
+
+        let root = std::env::temp_dir().join(format!("harnix-plan-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.rs"), "pub fn demo() {}\n").unwrap();
+
+        let cfg = AgentRuntimeConfig::default();
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            root.join("state"),
+            root.join("cp.json"),
+            cfg.clone(),
+        )
+        .unwrap();
+        let mut prov = TaskProvenance {
+            task_id: "t-plan".into(),
+            workspace_root: ws.display().to_string(),
+            role: "implementer".into(),
+            prompt: "plan only".into(),
+            model_binding: ModelBinding {
+                provider: "mock".into(),
+                model: "mock".into(),
+                source_layer: "test".into(),
+                fallbacks: vec![],
+                warnings: vec![],
+            },
+            egress_mode: DataEgressMode::LocalOnly,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            status: "running".into(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".into(),
+            last_verification_command: None,
+            session_id: None,
+        };
+
+        let edit_rec = rt
+            .execute_agent_tool_with_provider(
+                "t-plan",
+                None,
+                ExecutionMode::Plan,
+                "c1",
+                "fs_edit",
+                &json!({"path": "a.rs", "old_text": "demo", "new_text": "changed"}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(edit_rec.is_error);
+        assert!(edit_rec.output.contains("规划模式"));
+
+        let exec_rec = rt
+            .execute_agent_tool_with_provider(
+                "t-plan",
+                None,
+                ExecutionMode::Plan,
+                "c2",
+                "proc_exec",
+                &json!({"program": "echo", "args": ["nope"]}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(exec_rec.is_error);
+        assert!(exec_rec.output.contains("规划模式"));
+
+        let read_rec = rt
+            .execute_agent_tool_with_provider(
+                "t-plan",
+                None,
+                ExecutionMode::Plan,
+                "c3",
+                "fs_read",
+                &json!({"path": "a.rs"}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(!read_rec.is_error);
+        assert!(read_rec.output.contains("pub fn demo()"));
+
+        let plan_rec = rt
+            .execute_agent_tool_with_provider(
+                "t-plan",
+                None,
+                ExecutionMode::Plan,
+                "c4",
+                "task_plan",
+                &json!({"steps": [{"title": "调研", "status": "completed"}, {"title": "修改", "status": "pending"}]}),
+                &cfg,
+                &[],
+                None,
+                None,
+                None,
+                &mut prov,
+            )
+            .await;
+        assert!(!plan_rec.is_error);
+        assert_eq!(prov.task_plan.len(), 2);
+        assert!(
+            fs::read_to_string(ws.join("a.rs"))
+                .unwrap()
+                .contains("pub fn demo()")
+        );
+        assert!(prov.patch_ids.is_empty());
 
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
