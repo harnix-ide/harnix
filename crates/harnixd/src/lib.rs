@@ -797,6 +797,12 @@ async fn dispatch_control_payload(
                 Err(msg) => error_payload("AGENT_GIT_DRAFT_FAILED", msg),
             }
         }
+        Some(control_envelope::Payload::AgentInlineEditReq(req)) => {
+            match st.agent.handle_inline_edit(&req).await {
+                Ok(resp) => control_envelope::Payload::AgentInlineEditResp(resp),
+                Err(msg) => error_payload("AGENT_INLINE_EDIT_FAILED", msg),
+            }
+        }
         _ => error_payload("UNSUPPORTED_PAYLOAD", "unsupported control payload"),
     };
     DispatchReply::Send(Box::new(reply))

@@ -166,6 +166,12 @@ impl CommandRegistry {
                 source_module: "core",
             },
             CommandSpec {
+                id: "agent.inline_edit",
+                title_key: TextKey::AgentInlineEditCmd,
+                shortcut_hint: "Cmd/Ctrl+I",
+                source_module: "core",
+            },
+            CommandSpec {
                 id: "lsp.goto_definition",
                 title_key: TextKey::LspGotoDefinitionCmd,
                 shortcut_hint: "F12",

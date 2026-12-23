@@ -953,6 +953,54 @@ impl AgentManager {
         }
     }
 
+    pub(crate) async fn handle_inline_edit(
+        &self,
+        req: &harnix_protocol::AgentInlineEditReq,
+    ) -> Result<harnix_protocol::AgentInlineEditResp, String> {
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let egress = if req.egress_mode_override.trim().is_empty() {
+            None
+        } else {
+            DataEgressMode::parse_str(&req.egress_mode_override)
+        };
+        match rt
+            .run_inline_edit(
+                &req.file_path,
+                &req.selected_text,
+                &req.prefix_context,
+                &req.suffix_context,
+                &req.instruction,
+                (!req.provider_override.trim().is_empty()).then_some(&req.provider_override),
+                (!req.model_override.trim().is_empty()).then_some(&req.model_override),
+                (!req.base_url_override.trim().is_empty()).then_some(&req.base_url_override),
+                (!req.api_key_override.trim().is_empty()).then_some(&req.api_key_override),
+                egress,
+            )
+            .await
+        {
+            Ok(res) => Ok(harnix_protocol::AgentInlineEditResp {
+                ok: true,
+                replacement: res.replacement,
+                unified_diff: res.unified_diff,
+                message: "已生成内联改写建议，请核对后决定是否接受".to_string(),
+                provider: res.provider,
+                model: res.model,
+                input_tokens: res.input_tokens,
+                output_tokens: res.output_tokens,
+            }),
+            Err(err) => Ok(harnix_protocol::AgentInlineEditResp {
+                ok: false,
+                replacement: String::new(),
+                unified_diff: String::new(),
+                message: err,
+                provider: String::new(),
+                model: String::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+            }),
+        }
+    }
+
     pub(crate) async fn handle_bg_proc_stop(
         &self,
         req: &harnix_protocol::AgentBgProcStopReq,

@@ -333,10 +333,27 @@ pub struct PendingQuestionUi {
     pub free_text_input: TextEdit,
 }
 
+/// 编辑器内联 AI 改写浮层状态（仅修改缓冲区并支持单次撤销，绝不自动写盘）。
+pub struct InlineEditState {
+    pub tab_id: u64,
+    pub file_path: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub original_text: String,
+    pub prefix_context: String,
+    pub suffix_context: String,
+    pub loading: bool,
+    pub replacement: Option<String>,
+    pub unified_diff: String,
+    pub error: String,
+}
+
 pub struct DesktopState {
     access: access::Access,
     assist: assist::Assist,
     rename: rename::Rename,
+    pub inline_edit: Option<InlineEditState>,
+    pub inline_edit_input: TextEdit,
     files: files::FileState,
     recovery: Option<recovery::Recovery>,
     last_view: Option<(u64, bool, bool)>,
@@ -652,6 +669,8 @@ impl DesktopState {
             lsp_matches: lsp::Matches::default(),
             assist: assist::Assist::default(),
             rename: rename::Rename::default(),
+            inline_edit: None,
+            inline_edit_input: TextEdit::new(""),
             lsp_indexing: None,
             lsp_last_ms: 0,
             lsp_doc_version: 0,
@@ -771,6 +790,7 @@ impl DesktopState {
     fn text_inputs_focused(&self) -> bool {
         self.palette_input.focused
             || self.rename.input.focused
+            || self.inline_edit_input.focused
             || self.find_input.focused
             || self.replace_input.focused
             || self.search_input.focused
@@ -803,6 +823,7 @@ impl DesktopState {
     fn blur_text_inputs(&mut self, tx: Option<&mut Tx>) {
         self.palette_input.focused = false;
         self.rename.input.focused = false;
+        self.inline_edit_input.focused = false;
         self.find_input.focused = false;
         self.replace_input.focused = false;
         self.search_input.focused = false;
@@ -1231,6 +1252,7 @@ impl DesktopState {
                 self.trigger_lsp_query("workspace_symbol", query);
             }
             "lsp.rename" => self.open_rename(tx),
+            "agent.inline_edit" => self.open_inline_edit(tx),
             "lsp.completion" | "lsp.signature" | "lsp.format" | "lsp.quick_fix" => {
                 self.blur_text_inputs(tx);
                 self.show_tab(DrawerTab::Files);
@@ -1595,6 +1617,197 @@ impl DesktopState {
     fn trigger_git_diff(&self, path: String, staged: bool) {
         if let Some(client) = &self.client {
             client.request_git_diff(self.workspace_root_str(), path, staged);
+        }
+    }
+
+    pub fn open_inline_edit(&mut self, tx: Option<&mut Tx>) {
+        if self.mode != AppMode::FullWorkspace
+            || !self.snapshot.connected
+            || self.snapshot.sftp_only
+        {
+            self.status_notice = self
+                .tr(
+                    "请先连接工作区服务后再使用内联改写",
+                    "Connect to a workspace first before inline edit",
+                )
+                .into();
+            return;
+        }
+        if !self.can_edit() {
+            self.readonly_notice();
+            return;
+        }
+        let Some(tab) = self.active_tab_ref() else {
+            self.status_notice = self
+                .tr("请先打开要改写的代码文件", "Open a code file first")
+                .into();
+            return;
+        };
+        if tab.markdown_preview {
+            self.status_notice = self
+                .tr(
+                    "请切换到源码视图后再使用内联改写",
+                    "Switch to source view before inline edit",
+                )
+                .into();
+            return;
+        }
+        let (start_byte, end_byte) = if let Some(range) = tab.cursors.selection() {
+            (range.start, range.end)
+        } else {
+            let line = tab.caret_pos().line as usize;
+            (
+                tab.doc.line_start_byte(line),
+                tab.doc.line_content_end_byte(line),
+            )
+        };
+        let original_text = tab.doc.slice_string(start_byte..end_byte);
+        let prefix_start = start_byte.saturating_sub(4 * 1024);
+        let suffix_end = (end_byte + 4 * 1024).min(tab.doc.byte_len());
+        let prefix_full = tab.doc.slice_string(prefix_start..start_byte);
+        let suffix_full = tab.doc.slice_string(end_byte..suffix_end);
+        let mut p_start = prefix_full.len().saturating_sub(4 * 1024);
+        while p_start < prefix_full.len() && !prefix_full.is_char_boundary(p_start) {
+            p_start += 1;
+        }
+        let mut s_end = suffix_full.len().min(4 * 1024);
+        while s_end > 0 && !suffix_full.is_char_boundary(s_end) {
+            s_end -= 1;
+        }
+        let state = InlineEditState {
+            tab_id: tab.id,
+            file_path: tab.path.to_string_lossy().into_owned(),
+            start_byte,
+            end_byte,
+            original_text,
+            prefix_context: prefix_full[p_start..].to_string(),
+            suffix_context: suffix_full[..s_end].to_string(),
+            loading: false,
+            replacement: None,
+            unified_diff: String::new(),
+            error: String::new(),
+        };
+        self.assist.close();
+        self.blur_text_inputs(None);
+        self.show_tab(DrawerTab::Files);
+        self.inline_edit = Some(state);
+        self.inline_edit_input = TextEdit::new("");
+        self.inline_edit_input.focused = true;
+        if let Some(tx) = tx {
+            tx.focus("inline-edit-input", true);
+        }
+    }
+
+    pub fn submit_inline_edit(&mut self) {
+        let instruction = self.inline_edit_input.text.trim().to_string();
+        if instruction.is_empty() {
+            let msg = self
+                .tr("请输入改写要求", "Enter an edit instruction")
+                .to_string();
+            if let Some(ie) = self.inline_edit.as_mut() {
+                ie.error = msg;
+            }
+            return;
+        }
+        if self.client.is_none() {
+            let msg = self
+                .tr("尚未连接到工作区服务", "Not connected to daemon")
+                .to_string();
+            if let Some(ie) = self.inline_edit.as_mut() {
+                ie.error = msg;
+            }
+            return;
+        }
+        let workspace_root = self.workspace_root_str();
+        let provider_override = self.agent_provider.clone();
+        let model_override = self.agent_model.clone();
+        let base_url_override = self.agent_base_url_input.text.trim().to_string();
+        let api_key_override = self.agent_api_key_input.text.trim().to_string();
+        let egress_mode_override = self.agent_egress_mode.clone();
+        let Some(ie) = self.inline_edit.as_mut() else {
+            return;
+        };
+        ie.loading = true;
+        ie.error.clear();
+        ie.replacement = None;
+        ie.unified_diff.clear();
+        let req = harnix_protocol::AgentInlineEditReq {
+            workspace_root,
+            file_path: ie.file_path.clone(),
+            selected_text: ie.original_text.clone(),
+            prefix_context: ie.prefix_context.clone(),
+            suffix_context: ie.suffix_context.clone(),
+            instruction,
+            provider_override,
+            model_override,
+            base_url_override,
+            api_key_override,
+            egress_mode_override,
+        };
+        if let Some(client) = &self.client {
+            client.request_agent_inline_edit(req);
+        }
+    }
+
+    pub fn accept_inline_edit(&mut self, tx: Option<&mut Tx>) {
+        let Some(ie) = self.inline_edit.as_ref() else {
+            return;
+        };
+        let Some(replacement) = ie.replacement.clone() else {
+            return;
+        };
+        let tab_id = ie.tab_id;
+        let start_byte = ie.start_byte;
+        let end_byte = ie.end_byte;
+        let original = ie.original_text.clone();
+        let conflict_msg = self
+            .tr(
+                "目标文本已变化，请取消后重新发起内联改写",
+                "Target text changed; cancel and reopen inline edit",
+            )
+            .to_string();
+        let Some(tab) = self.active_tab_mut() else {
+            self.inline_edit = None;
+            return;
+        };
+        if tab.id != tab_id
+            || end_byte > tab.doc.byte_len()
+            || tab.doc.slice_string(start_byte..end_byte) != original
+        {
+            if let Some(st) = self.inline_edit.as_mut() {
+                st.error = conflict_msg;
+            }
+            return;
+        }
+        if let Err(err) = tab
+            .doc
+            .apply_edits(&mut tab.cursors, vec![(start_byte..end_byte, replacement)])
+        {
+            if let Some(st) = self.inline_edit.as_mut() {
+                st.error = err.to_string();
+            }
+            return;
+        }
+        tab.sync_derived();
+        tab.sync_horizontal_window();
+        self.status_notice = self
+            .tr(
+                "已应用内联改写（未保存，可按 Undo 一次撤销）",
+                "Applied inline edit (unsaved; single Undo reverts)",
+            )
+            .into();
+        self.inline_edit = None;
+        self.inline_edit_input.focused = false;
+        if let Some(tx) = tx {
+            tx.blur();
+        }
+    }
+
+    pub fn cancel_inline_edit(&mut self, tx: Option<&mut Tx>) {
+        self.inline_edit = None;
+        self.inline_edit_input.focused = false;
+        if let Some(tx) = tx {
+            tx.blur();
         }
     }
 
@@ -3185,6 +3398,18 @@ impl DesktopState {
                     self.status_notice = resp.message;
                 }
             }
+            ClientEvent::AgentInlineEdit(resp) => {
+                if let Some(ie) = self.inline_edit.as_mut() {
+                    ie.loading = false;
+                    if resp.ok {
+                        ie.replacement = Some(resp.replacement);
+                        ie.unified_diff = resp.unified_diff;
+                        ie.error.clear();
+                    } else {
+                        ie.error = resp.message;
+                    }
+                }
+            }
             ClientEvent::LspEnsured(resp) => {
                 self.lsp_status = Some(resp);
             }
@@ -4192,6 +4417,142 @@ fn ui_text(size: f32, weight: f32, lh: f32) -> TextStyle {
 
 pub fn view_desktop(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     workbench::view(s, cx)
+}
+
+fn inline_edit_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Escape => {
+            s.cancel_inline_edit(Some(tx));
+            true
+        }
+        Key::Enter => {
+            s.submit_inline_edit();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
+    let ie = s.inline_edit.as_ref()?;
+    if ie.tab_id != tab.id {
+        return None;
+    }
+    let side_tree = p.layout.drawer > 550.
+        && if p.layout.mobile {
+            s.tree_mobile_open
+        } else {
+            s.embedded_tree_open
+        };
+    let editor_width = p.layout.drawer - if side_tree { s.tree_width + 1. } else { 0. };
+    let card_w = (editor_width - 24.).clamp(280., 640.);
+    let mut card = col()
+        .key("inline-edit-card")
+        .absolute(12., 12.)
+        .w(card_w)
+        .max_h(340.)
+        .fill(p.overlay)
+        .border(1., p.border_strong)
+        .radius(10.)
+        .px(10.)
+        .py(8.)
+        .gap(8.);
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(small(s.tr("内联 AI 改写", "Inline AI Edit"), p.fg_primary))
+        .child(el().grow(1.))
+        .child(hint("Cmd/Ctrl+I · Esc", p.fg_muted));
+    card = card.child(header);
+
+    let input_row = row()
+        .w_full()
+        .h(32.)
+        .px(8.)
+        .radius(6.)
+        .border(1., p.border_strong)
+        .fill(p.canvas)
+        .center_y()
+        .gap(6.)
+        .child(
+            single_line_field(
+                &s.inline_edit_input,
+                ui_text(13., 400., 18.),
+                "inline-edit-input",
+                s.tr(
+                    "输入改写要求，按 Enter 生成…",
+                    "Describe the edit, Enter to run…",
+                ),
+                p,
+                |s| &mut s.inline_edit_input,
+            )
+            .on_input_key(inline_edit_key),
+        );
+    card = card.child(input_row);
+
+    if !ie.error.is_empty() {
+        card = card.child(
+            hint(&ie.error, p.advisor)
+                .key("inline-edit-error")
+                .wrap_anywhere(),
+        );
+    }
+
+    if ie.replacement.is_some() {
+        let diff_text = if ie.unified_diff.trim().is_empty() {
+            s.tr("无文本变化", "No text changes").to_string()
+        } else {
+            ie.unified_diff.clone()
+        };
+        card = card.child(
+            col()
+                .key("inline-edit-diff")
+                .w_full()
+                .max_h(160.)
+                .px(8.)
+                .py(6.)
+                .radius(6.)
+                .fill(p.canvas)
+                .border(1., p.border_subtle)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(diff_text)
+                        .font(ui_text(12., 400., 17.).mono())
+                        .color(p.fg_primary)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+
+    let mut actions = row().w_full().center_y().gap(6.).child(el().grow(1.));
+    actions = actions.child(
+        files::button(p, "inline-edit-cancel-btn", s.tr("取消", "Cancel"))
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| s.cancel_inline_edit(Some(tx))),
+    );
+    if ie.replacement.is_some() {
+        actions = actions.child(
+            primary(p, s.tr("接受改写", "Accept"))
+                .key("inline-edit-accept-btn")
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| s.accept_inline_edit(Some(tx))),
+        );
+    } else {
+        let label = if ie.loading {
+            s.tr("生成中…", "Generating…")
+        } else {
+            s.tr("生成改写", "Generate")
+        };
+        actions = actions.child(
+            primary(p, label)
+                .key("inline-edit-run-btn")
+                .on_press(|s: &mut DesktopState| s.submit_inline_edit()),
+        );
+    }
+    card = card.child(actions);
+    Some(card)
 }
 
 fn single_line_field(
@@ -7237,6 +7598,9 @@ fn build_center_editor(
             if let Some(menu) = assist::view(s, tab, p) {
                 code = code.child(menu);
             }
+            if let Some(card) = view_inline_edit(s, tab, p) {
+                code = code.child(card);
+            }
             panes = panes.child(code);
         }
         if split {
@@ -9130,6 +9494,10 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.overlay_open = false;
         return true;
     }
+    if matches!(ev.key, Key::Escape) && s.inline_edit.is_some() {
+        s.cancel_inline_edit(Some(tx));
+        return true;
+    }
     if matches!(ev.key, Key::Escape) && (s.command_palette_open || s.find_open) {
         s.command_palette_open = false;
         s.find_open = false;
@@ -9157,7 +9525,10 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.text_inputs_focused() {
         if matches!(ev.key, Key::Enter) {
-            if s.find_input.focused {
+            if s.inline_edit_input.focused {
+                s.submit_inline_edit();
+                return true;
+            } else if s.find_input.focused {
                 s.find_next_in_active(Some(tx));
                 return true;
             } else if s.search_input.focused {

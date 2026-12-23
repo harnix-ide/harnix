@@ -2014,3 +2014,89 @@ fn git_panel_ai_draft_button_fills_commit_input_without_committing() {
     assert!(rt.state.git_signoff);
     assert!(rect(&rt, "git-pr-draft-card").is_some());
 }
+
+#[test]
+fn editor_inline_edit_opens_previews_applies_with_single_undo_and_cancels() {
+    let km = Keymap::default_platform();
+    assert_eq!(
+        km.lookup(&KeyChord::new(true, false, false, KeyCode::Char('i'))),
+        Some("agent.inline_edit")
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().canonicalize().unwrap();
+    let file = ws.join("main.rs");
+    let orig = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+    std::fs::write(&file, orig).unwrap();
+
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.workspace_root = ws;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.open_file(&file);
+    // 光标放到第 2 行 "    a + b"
+    let tab = s.active_tab_mut().unwrap();
+    let line1_start = tab.doc.line_start_byte(1);
+    tab.cursors.set_single(line1_start);
+
+    let mut rt = runtime(s, 1280.);
+    rt.update(|st, tx| {
+        st.execute_command("agent.inline_edit", Some(tx));
+        st.inline_edit_input = TextEdit::new("使用 checked_add 并 unwrap");
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "inline-edit-card").is_some());
+    assert!(rect(&rt, "inline-edit-run-btn").is_some());
+
+    click(&mut rt, "inline-edit-run-btn");
+    let req = rx
+        .next_inline_edit()
+        .expect("should emit AgentInlineEditReq");
+    assert_eq!(req.selected_text, "    a + b");
+    assert_eq!(req.instruction, "使用 checked_add 并 unwrap");
+
+    rt.update(|st, _| {
+        st.handle_client_event(ClientEvent::AgentInlineEdit(
+            harnix_protocol::AgentInlineEditResp {
+                ok: true,
+                replacement: "    a.checked_add(b).unwrap()".into(),
+                unified_diff:
+                    "--- a/main.rs\n+++ b/main.rs\n-    a + b\n+    a.checked_add(b).unwrap()\n"
+                        .into(),
+                message: "ok".into(),
+                provider: "openai-compat".into(),
+                model: "mock".into(),
+                input_tokens: 10,
+                output_tokens: 8,
+            },
+        ));
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "inline-edit-diff").is_some());
+    assert!(rect(&rt, "inline-edit-accept-btn").is_some());
+
+    click(&mut rt, "inline-edit-accept-btn");
+    assert!(rt.state.inline_edit.is_none());
+    let tab = rt.state.active_tab_ref().unwrap();
+    assert!(tab.doc.is_dirty());
+    assert!(tab.doc.export_string().contains("checked_add"));
+    // 绝不自动写盘
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+
+    // 单次 Undo 即可完整还原
+    let tab = rt.state.active_tab_mut().unwrap();
+    assert!(tab.doc.undo(&mut tab.cursors));
+    tab.sync_derived();
+    assert_eq!(tab.doc.export_string(), orig);
+
+    // 再次打开并按取消关闭
+    rt.update(|st, tx| {
+        st.execute_command("agent.inline_edit", Some(tx));
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "inline-edit-card").is_some());
+    click(&mut rt, "inline-edit-cancel-btn");
+    assert!(rt.state.inline_edit.is_none());
+}

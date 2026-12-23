@@ -520,6 +520,17 @@ pub struct GitCommitDraft {
     pub changed_summary: String,
 }
 
+/// 编辑器内联 AI 改写结果（仅返回建议文本与差异，绝不自动写盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineEditResult {
+    pub replacement: String,
+    pub unified_diff: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 /// 后台沙箱进程状态摘要（供桌面端管理面板展示）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundProcessInfo {
@@ -6004,6 +6015,95 @@ impl AgentRuntime {
             }
         }
         Ok(draft)
+    }
+
+    /// 对编辑器选区（或当前行）执行内联 AI 改写，返回替换文本与 diff，绝不写盘。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_inline_edit(
+        &self,
+        file_path: &str,
+        selected_text: &str,
+        prefix_context: &str,
+        suffix_context: &str,
+        instruction: &str,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+        base_url_override: Option<&str>,
+        api_key_override: Option<&str>,
+        egress_mode_override: Option<DataEgressMode>,
+    ) -> Result<InlineEditResult, String> {
+        let instruction = instruction.trim();
+        if instruction.is_empty() {
+            return Err("请输入改写要求".to_string());
+        }
+        let cfg = self.config.lock().await.clone();
+        let prepared = self.prepare_turn_context(
+            &cfg,
+            ExecutionMode::Plan,
+            "implementer",
+            None,
+            provider_override,
+            model_override,
+            base_url_override,
+            api_key_override,
+            egress_mode_override,
+            &[],
+            None,
+        );
+        crate::provider::check_egress_allowed(
+            &prepared.provider_cfg.base_url,
+            prepared.egress_mode,
+        )
+        .map_err(|e| e.to_string())?;
+        let provider_name = prepared.provider_cfg.id.clone();
+        let model_name = prepared.provider_cfg.model.clone();
+        let prefix = truncate_utf8_tail(prefix_context, 4 * 1024);
+        let suffix = truncate_utf8_head(suffix_context, 4 * 1024);
+        let user_prompt = format!(
+            "文件: {file_path}\n改写要求: {instruction}\n\n<prefix>\n{prefix}\n</prefix>\n<selection>\n{selected_text}\n</selection>\n<suffix>\n{suffix}\n</suffix>\n\n请只输出用于替换 <selection> 的最终代码本身，不要输出解释，也不要添加 Markdown 代码围栏。"
+        );
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(
+                    ChatRole::System,
+                    "你是代码内联改写助手。保持原文件风格与缩进，只输出替换选中片段后的代码文本本身，不要输出任何额外说明或 ``` 围栏。",
+                ),
+                ChatMessage::text(ChatRole::User, user_prompt),
+            ],
+            tools: Vec::new(),
+            max_tokens: 2048,
+            temperature: Some(0.1),
+            stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
+        };
+        let mut resilient = ResilientProvider::new(prepared.provider_cfg);
+        let resp = tokio::time::timeout(Duration::from_secs(30), resilient.complete(&req, None))
+            .await
+            .map_err(|_| "内联改写请求超时（30 秒）".to_string())?
+            .map_err(|e| e.to_string())?;
+        let replacement = strip_markdown_code_fence(&resp.text_concat());
+        let unified_diff = build_simple_unified_diff(file_path, selected_text, &replacement);
+        let _ = self.audit.lock().await.append(
+            "inline_edit",
+            "system",
+            json!({
+                "file_path": file_path,
+                "provider": provider_name,
+                "model": model_name,
+                "selected_bytes": selected_text.len(),
+                "replacement_bytes": replacement.len(),
+                "input_tokens": resp.usage.input_tokens,
+                "output_tokens": resp.usage.output_tokens,
+            }),
+        );
+        Ok(InlineEditResult {
+            replacement,
+            unified_diff,
+            provider: provider_name,
+            model: model_name,
+            input_tokens: resp.usage.input_tokens,
+            output_tokens: resp.usage.output_tokens,
+        })
     }
 
     async fn run_readonly_git(&self, args: &[&str]) -> Result<String, String> {
@@ -13131,6 +13231,45 @@ fn strip_json_fence(raw: &str) -> String {
     } else {
         t.to_string()
     }
+}
+
+/// 剥离模型偶发包在返回代码外层的单层 Markdown 代码围栏，尽量保留代码缩进与内部空行。
+pub fn strip_markdown_code_fence(raw: &str) -> String {
+    let trimmed = raw.trim_matches(|c| c == '\r' || c == '\n');
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() >= 2
+        && lines
+            .first()
+            .is_some_and(|l| l.trim_start().starts_with("```"))
+        && lines.last().is_some_and(|l| l.trim() == "```")
+    {
+        let inner = &lines[1..lines.len() - 1];
+        inner.join("\n")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn truncate_utf8_head(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn truncate_utf8_tail(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 #[cfg(test)]

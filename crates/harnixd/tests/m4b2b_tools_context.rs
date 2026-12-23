@@ -2616,3 +2616,100 @@ async fn inline_image_over_mux_rpc_e2e() {
     let _ = server.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn inline_edit_rpc_strips_fences_and_returns_diff() {
+    let dir = unique_test_dir("inline-edit");
+    let _cleanup = DirCleanup(dir.clone());
+    let ws = dir.join("ws");
+    let rt_dir = dir.join("rt");
+    fs::create_dir_all(&ws).unwrap();
+    let file = ws.join("main.rs");
+    let orig = "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+    fs::write(&file, orig).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                let cl = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if data.len() >= pos + 4 + cl {
+                    break;
+                }
+            }
+        }
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "```rust\n    a.checked_add(b).unwrap()\n```"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 7 }
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
+    let mut seq = 1u64;
+    let payload = rpc(
+        &mut client,
+        &mut seq,
+        control_envelope::Payload::AgentInlineEditReq(harnix_protocol::AgentInlineEditReq {
+            workspace_root: ws.display().to_string(),
+            file_path: "main.rs".into(),
+            selected_text: "    a + b".into(),
+            prefix_context: "fn add(a: i32, b: i32) -> i32 {\n".into(),
+            suffix_context: "\n}\n".into(),
+            instruction: "改为 checked_add 并 unwrap".into(),
+            provider_override: "openai".into(),
+            model_override: "gpt-4.1".into(),
+            base_url_override: format!("http://{mock_addr}/v1"),
+            api_key_override: String::new(),
+            egress_mode_override: "local_only".into(),
+        }),
+    )
+    .await;
+
+    let control_envelope::Payload::AgentInlineEditResp(resp) = payload else {
+        panic!("expected AgentInlineEditResp");
+    };
+    assert!(resp.ok, "unexpected failure: {}", resp.message);
+    assert_eq!(resp.replacement, "    a.checked_add(b).unwrap()");
+    assert!(resp.unified_diff.contains("-    a + b"));
+    assert!(resp.unified_diff.contains("+    a.checked_add(b).unwrap()"));
+    assert_eq!(resp.input_tokens, 12);
+    assert_eq!(resp.output_tokens, 7);
+    // 绝不直接写盘
+    assert_eq!(fs::read_to_string(&file).unwrap(), orig);
+
+    let _ = end.send(());
+    let _ = server.await;
+}

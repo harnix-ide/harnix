@@ -93,6 +93,7 @@ pub enum TextKey {
     AgentNewTaskCmd,
     AgentReviewDrawerCmd,
     AgentAuditVerifyCmd,
+    AgentInlineEditCmd,
 }
 
 impl TextKey {
@@ -164,6 +165,7 @@ impl TextKey {
         Self::AgentNewTaskCmd,
         Self::AgentReviewDrawerCmd,
         Self::AgentAuditVerifyCmd,
+        Self::AgentInlineEditCmd,
     ];
 }
 
@@ -308,6 +310,8 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::EnUs, TextKey::AgentReviewDrawerCmd) => "Open Agent Review & Audit Drawer",
         (Locale::ZhCn, TextKey::AgentAuditVerifyCmd) => "校验 Agent 审计哈希链与检查点",
         (Locale::EnUs, TextKey::AgentAuditVerifyCmd) => "Verify Agent Audit Chain & Checkpoint",
+        (Locale::ZhCn, TextKey::AgentInlineEditCmd) => "编辑器内联 AI 改写",
+        (Locale::EnUs, TextKey::AgentInlineEditCmd) => "Inline AI Edit",
     }
 }
 

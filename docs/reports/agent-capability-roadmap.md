@@ -1,6 +1,6 @@
 # Agent 专项开发计划与能力差距清单
 
-更新时间：2026-12-23。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）、**`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`），以及 **第 3 轮日常工作流与扩展能力补齐**（运行中插话/排队与 `ask_user`、`lsp_rename`/`lsp_code_actions` 与后台进程面板、截图粘贴/拖拽/SSH 远端内联传图、自定义斜杠命令与沙箱化 `PostToolUse` 钩子）。
+更新时间：2026-12-24。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）、**`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`）、**第 3 轮日常工作流与扩展能力补齐**（运行中插话/排队与 `ask_user`、`lsp_rename`/`lsp_code_actions` 与后台进程面板、截图粘贴/拖拽/SSH 远端内联传图、自定义斜杠命令与沙箱化 `PostToolUse` 钩子）、**第 4 轮规划/思考深度/记忆/完整钩子与 `deepseek-flash` 视觉验收**，以及 **第 5 轮日常高频缺口收口**（受控联网 `web_fetch`/`web_search`、Git 提交与 PR 草案辅助、独立代码审查与 Worktree 隔离子代理、编辑器内联 AI 改写 `Cmd/Ctrl+I`）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。
 
@@ -276,5 +276,25 @@
     - 纯视觉识别（`Plan` 模式 + `--image clue.png`）：通过，`2,316 ms`，`2,728 / 487` Token，`degradations: []`，准确读出 `4729`、黑字白底。
     - 看图改代码闭环（`Execute` 模式 + `@clue.png`）：通过，`3,783 ms`，5 步 6 工具（0 失败），`25,878 / 532` Token，缓存命中 **`20,352`（`78.6%`）**，`verification_status: verified`，把 `src/lib.rs` 的 `target_code()` 改为 `4729` 并通过 Seatbelt 沙箱 `cargo check --offline`（exit 0）；复核 `sessions/*.json`、`provenance/*.json` 与 `audit.jsonl` 均无 base64 图片残留。
     - 尚未实测 Anthropic/OpenAI/Gemini 真实视觉端点及桌面端真实剪贴板交互回传。
+  - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）与 Windows 真机沙箱回归待补测。
+  - 本地模型支持 / Ollama 专项调优继续按计划暂缓。
+
+## 8. 第 5 轮日常高频缺口收口（2026-12-24）
+
+在 `7b11639` 之后按顺序完成了 4 个阶段的本地实现、验证与 `-s` 签名提交（暂未推送远端或打新 tag）：
+
+| 阶段 | 提交 | 主要改动 |
+| --- | --- | --- |
+| 1 | `ca90995` | 受控联网工具 `web_fetch` / `web_search`：遵守 D60 数据出境门禁、禁用自动重定向并逐跳校验 DNS/IP SSRF 黑名单、限制 1 MiB 流与类型白名单并提取 HTML 正文 |
+| 2 | `82821af` | Git 变更摘要、提交草稿与 PR 草案辅助：`git_prepare_commit`、`AgentGitDraftReq/Resp`（tags `102`/`103`）、`/commit`、Git 面板“AI 生成草稿”与 PR 草案卡片，失败时回退本地确定性草案，绝不自动提交/推送 |
+| 3 | `c3b86db` | 独立代码审查子代理 `subagent_review`（reviewer 角色路由、纯只读子集）与 Git Worktree 隔离可写子代理 `subagent_worktree`（detached worktree + `Drop` 自动清理，改动经 `tool_propose_patch` 汇入待审补丁且不向模型泄露 HMAC 令牌） |
+| 4 | 当前提交 | 编辑器内联 AI 改写（`Cmd/Ctrl+I`）：`AgentInlineEditReq/Resp`（tags `104`/`105`）、`run_inline_edit`（遵守 D60 出境、前后 4 KiB UTF-8 安全上下文、30 秒超时、剥离外层代码围栏、记审计不写盘）、命令 `agent.inline_edit` 与编辑区浮层卡片（diff 预览、应用前核对原文、单次 Undo 还原且不自动写盘） |
+
+- **全仓验证结果（2026-12-24，macOS x86_64，Rust `1.100.1`）**：
+  - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 均零警告通过。
+  - `cargo test --workspace --all-features -- --nocapture`：**32 套、267 通过、0 失败、0 忽略**（含 `web_tools_enforce_egress_ssrf_redirects_and_extract_readable_text`、`git_draft_generation_and_prepare_commit_tool_never_auto_commits`、`git_panel_ai_draft_button_fills_commit_input_without_committing`、`subagent_review_and_worktree_isolate_edits_into_pending_patches`、`inline_edit_rpc_strips_fences_and_returns_diff`、`editor_inline_edit_opens_previews_applies_with_single_undo_and_cancels`）。
+  - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
+- **诚实说明（仍待补测或暂缓）**：
+  - Anthropic / OpenAI / Gemini 真实视觉端点及桌面端真实剪贴板截图粘贴交互联调尚未实测。
   - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）与 Windows 真机沙箱回归待补测。
   - 本地模型支持 / Ollama 专项调优继续按计划暂缓。

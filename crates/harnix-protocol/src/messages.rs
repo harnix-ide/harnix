@@ -1372,6 +1372,52 @@ pub struct AgentGitDraftResp {
     pub message: String,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentInlineEditReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub file_path: String,
+    #[prost(string, tag = "3")]
+    pub selected_text: String,
+    #[prost(string, tag = "4")]
+    pub prefix_context: String,
+    #[prost(string, tag = "5")]
+    pub suffix_context: String,
+    #[prost(string, tag = "6")]
+    pub instruction: String,
+    #[prost(string, tag = "7")]
+    pub provider_override: String,
+    #[prost(string, tag = "8")]
+    pub model_override: String,
+    #[prost(string, tag = "9")]
+    pub base_url_override: String,
+    #[prost(string, tag = "10")]
+    pub api_key_override: String,
+    #[prost(string, tag = "11")]
+    pub egress_mode_override: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentInlineEditResp {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub replacement: String,
+    #[prost(string, tag = "3")]
+    pub unified_diff: String,
+    #[prost(string, tag = "4")]
+    pub message: String,
+    #[prost(string, tag = "5")]
+    pub provider: String,
+    #[prost(string, tag = "6")]
+    pub model: String,
+    #[prost(uint64, tag = "7")]
+    pub input_tokens: u64,
+    #[prost(uint64, tag = "8")]
+    pub output_tokens: u64,
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct AgentCustomCommandProto {
     #[prost(string, tag = "1")]
@@ -2112,7 +2158,7 @@ pub struct ControlEnvelope {
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -2121,24 +2167,24 @@ pub mod control_envelope {
     use super::{
         AgentAuditExportReq, AgentAuditExportResp, AgentAuditVerifyReq, AgentAuditVerifyResp,
         AgentBgProcStopReq, AgentBgProcStopResp, AgentCancelReq, AgentCancelResp, AgentGitDraftReq,
-        AgentGitDraftResp, AgentGrantDecisionReq, AgentGrantDecisionResp, AgentMcpDeleteReq,
-        AgentMcpDeleteResp, AgentMcpListReq, AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp,
-        AgentMcpUpsertReq, AgentMcpUpsertResp, AgentPatchBatchDecisionReq,
-        AgentPatchBatchDecisionResp, AgentPatchDecisionReq, AgentPatchDecisionResp,
-        AgentPatchRebaseReq, AgentPatchRebaseResp, AgentProvenanceReq, AgentProvenanceResp,
-        AgentProviderConfigReq, AgentProviderConfigResp, AgentQuestionAnswerReq,
-        AgentQuestionAnswerResp, AgentRollbackReq, AgentRollbackResp, AgentRunReq, AgentRunResp,
-        AgentSessionBranchReq, AgentSessionBranchResp, AgentSessionCompactReq,
-        AgentSessionCompactResp, AgentSessionDeleteReq, AgentSessionDeleteResp, AgentSessionGetReq,
-        AgentSessionGetResp, AgentSessionListReq, AgentSessionListResp, AgentSessionSearchReq,
-        AgentSessionSearchResp, AgentSessionTurnReq, AgentSessionTurnResp, AgentStatusReq,
-        AgentStatusResp, AgentSteerReq, AgentSteerResp, CancelReq, ConfigInspectReq,
-        ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp, FsListReq, FsListResp,
-        FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq, GitActionResp, GitDiffReq,
-        GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq, LspDocSyncResp, LspEnsureReq,
-        LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp, PortForwardReq,
-        PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, SearchReq, SearchResp,
-        ServerInfoReq, ServerInfoResp,
+        AgentGitDraftResp, AgentGrantDecisionReq, AgentGrantDecisionResp, AgentInlineEditReq,
+        AgentInlineEditResp, AgentMcpDeleteReq, AgentMcpDeleteResp, AgentMcpListReq,
+        AgentMcpListResp, AgentMcpTrustReq, AgentMcpTrustResp, AgentMcpUpsertReq,
+        AgentMcpUpsertResp, AgentPatchBatchDecisionReq, AgentPatchBatchDecisionResp,
+        AgentPatchDecisionReq, AgentPatchDecisionResp, AgentPatchRebaseReq, AgentPatchRebaseResp,
+        AgentProvenanceReq, AgentProvenanceResp, AgentProviderConfigReq, AgentProviderConfigResp,
+        AgentQuestionAnswerReq, AgentQuestionAnswerResp, AgentRollbackReq, AgentRollbackResp,
+        AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,
+        AgentSessionCompactReq, AgentSessionCompactResp, AgentSessionDeleteReq,
+        AgentSessionDeleteResp, AgentSessionGetReq, AgentSessionGetResp, AgentSessionListReq,
+        AgentSessionListResp, AgentSessionSearchReq, AgentSessionSearchResp, AgentSessionTurnReq,
+        AgentSessionTurnResp, AgentStatusReq, AgentStatusResp, AgentSteerReq, AgentSteerResp,
+        CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp,
+        FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq,
+        GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq,
+        LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp,
+        PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp,
+        SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -2323,6 +2369,10 @@ pub mod control_envelope {
         AgentGitDraftReq(AgentGitDraftReq),
         #[prost(message, tag = "103")]
         AgentGitDraftResp(AgentGitDraftResp),
+        #[prost(message, tag = "104")]
+        AgentInlineEditReq(AgentInlineEditReq),
+        #[prost(message, tag = "105")]
+        AgentInlineEditResp(AgentInlineEditResp),
     }
 }
 

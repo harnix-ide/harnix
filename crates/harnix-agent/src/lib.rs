@@ -48,13 +48,13 @@ pub use roles::{
 pub use runtime::{
     AgentEvent, AgentLspBridge, AgentLspCodeAction, AgentLspTextEdit, AgentRunRequest,
     AgentRuntime, AgentRuntimeConfig, AgentSession, AgentSessionSummary, AgentStatusSnapshot,
-    BackgroundProcessInfo, BoxFuture, CompactionState, ExecutionMode, GitCommitDraft, InlineImage,
-    PatchBatchItem, PendingGrantRequest, PendingPatch, PendingUserQuestion, PlanStep,
-    RoleRoutingEntry, SessionBranchAction, SessionSearchHit, SessionTurnRequest, TaskProvenance,
-    ToolExecutionRecord, TurnCheckpoint, UserQuestionAnswer, apply_lsp_text_edits,
-    apply_selected_hunks, build_role_routing_snapshot, estimate_message_tokens,
-    estimate_messages_tokens, expand_at_mentions, expand_at_mentions_with_images,
-    three_way_merge_text,
+    BackgroundProcessInfo, BoxFuture, CompactionState, ExecutionMode, GitCommitDraft,
+    InlineEditResult, InlineImage, PatchBatchItem, PendingGrantRequest, PendingPatch,
+    PendingUserQuestion, PlanStep, RoleRoutingEntry, SessionBranchAction, SessionSearchHit,
+    SessionTurnRequest, TaskProvenance, ToolExecutionRecord, TurnCheckpoint, UserQuestionAnswer,
+    apply_lsp_text_edits, apply_selected_hunks, build_role_routing_snapshot,
+    estimate_message_tokens, estimate_messages_tokens, expand_at_mentions,
+    expand_at_mentions_with_images, strip_markdown_code_fence, three_way_merge_text,
 };
 pub use sandbox::{
     ALLOWED_PACKAGE_DOMAINS, BackgroundPollSnapshot, BackgroundSandboxProcess, CommandOutput,

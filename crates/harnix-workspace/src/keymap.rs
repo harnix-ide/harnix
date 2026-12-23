@@ -163,6 +163,7 @@ impl Keymap {
         for (key, shift, alt, command) in [
             ('k', false, false, "workbench.command_palette"),
             ('p', false, false, "view.files"),
+            ('i', false, false, "agent.inline_edit"),
             ('i', true, false, "lsp.format"),
             ('.', false, false, "lsp.quick_fix"),
             ('r', true, false, "agent.review_drawer"),

@@ -110,6 +110,7 @@ Codex CLI 单题明细（`real_model`）：
 | 第 2 轮对照：Codex CLI `workspace`（`real_model`，`0.178.0`） | **通过** (`done`) | 112850 | - | 17 (3) | 312893 / 3422 | 3-crate 离线工作区，0 人工干预。 |
 | 第 2 轮修复后：`workspace`（`deepseek-reasoner`，`real_model`） | **通过** (`done`) | 14333 | 6 | 10 (0) | 54286 / 2577 | 并发只读 + 1 次 `fs_multi_edit`（1 快照）+ `cache_read=42240 (77.8%)`；较修复前 `115257 ms / 23 步 / 36 工具 / 486126 入 Token` 大幅下降（单次样本，含模型推理随机性）。 |
 | `v0.2.2` P2 收口冒烟：`utf16`（`deepseek-reasoner`，`real_model`） | **通过** (`done`) | 20525 | 5 | 8 (1) | 41730 / 1621 | 切换为原生 `reqwest` + `rustls` 连接池（无 `curl` 子进程）后实跑通过，缓存命中 `32384 (77.6%)`，0 人工干预；全仓 32 套 **239/239 通过**，Python **6/6 通过**。Linux VM `bwrap` 复测因编译超时中止未完成，Windows 真机与本地模型继续暂缓。 |
+| 第 5 轮日常缺口收口（受控联网、Git 草案、双子代理、内联 AI 改写） | - | - | - | - | - | 4 阶段全部落地（`ca90995`、`82821af`、`c3b86db` 与内联 AI 改写 `Cmd/Ctrl+I` 提交）；全仓 32 套 **267/267 通过**、Python **6/6 通过**、`fmt`/`clippy -D warnings` 零警告。Anthropic/OpenAI/Gemini 真实视觉端、桌面真实剪贴板粘贴联调、Linux VM 复测与 Windows 真机沙箱回归仍待补测，本地 Ollama 暂缓。 |
 
 同时修复了并发运行 `m3_remote` 测试时 `tests/support/ssh.rs` 中 `unique_test_dir` 临时目录名偶发碰撞的问题（加入 `AtomicUsize` 递增序号）。第 2 轮全部差距项与验证数据见 [Agent 能力差距清单第 5 节](agent-capability-roadmap.md#5-第-2-轮能力差距与性能实测及修复2026-12-23)。
 
