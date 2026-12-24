@@ -1,7 +1,9 @@
 use super::AgentManager;
 use harnix_agent::{
-    ChatMessage, ChatRequest, ChatRole, DataEgressMode, ProviderConfig, ProviderError,
-    check_egress_allowed, find_preset, provider::adapter_for_kind, resolve_api_key,
+    ChatMessage, ChatRequest, ChatRole, CredentialSnapshot, DataEgressMode, ProviderConfig,
+    ProviderError, check_egress_allowed, find_connection, find_preset,
+    normalize_base_url, provider::adapter_for_kind, resolve_connection_credential,
+    resolve_provider_connections,
 };
 use harnix_protocol::{ProviderCheckReq, ProviderCheckResp};
 use std::time::Duration;
@@ -17,31 +19,94 @@ impl AgentManager {
                 };
             }
             Ok(Err(message)) => message,
-            Err(_) => "等待模型响应超时，请检查网络或稍后重试",
+            Err(_) => "等待模型响应超时，请检查网络或稍后重试".to_string(),
         };
         ProviderCheckResp {
             ok: false,
-            message: message.into(),
+            message,
         }
     }
 
-    async fn try_provider(&self, req: ProviderCheckReq) -> Result<(), &'static str> {
-        let preset = find_preset(&req.provider).ok_or("请选择模型服务商")?;
-        let mode = DataEgressMode::parse_str(&req.egress_mode).ok_or("请选择数据出境策略")?;
-        if req.model.trim().is_empty() {
-            return Err("请填写模型名称");
+    async fn try_provider(&self, req: ProviderCheckReq) -> Result<(), String> {
+        let saved_id = req.saved_connection_id.trim();
+        let draft_kind = req.provider_kind.trim().to_ascii_lowercase();
+        if saved_id.is_empty() == draft_kind.is_empty() {
+            return Err("测试请求必须且只能指定已保存连接或供应商类型".to_string());
         }
-        if req.base_url.trim().is_empty() && preset.id == "custom" {
-            return Err("请填写兼容接口地址");
-        }
-        let mut cfg = ProviderConfig::from_preset_or_default(
-            preset.id,
-            Some(req.model.trim()),
-            Some(req.base_url.trim()),
-            req.api_key.trim().to_owned(),
-            mode,
-        );
-        let url = url::Url::parse(&cfg.base_url).map_err(|_| "请检查模型服务地址")?;
+        let mode = DataEgressMode::parse_str(&req.egress_mode)
+            .ok_or_else(|| "请选择数据出境策略".to_string())?;
+
+        let (cfg, is_local, is_custom) = if !saved_id.is_empty() {
+            let user_dir = self
+                .runtime_dir
+                .parent()
+                .ok_or_else(|| "无法定位用户配置目录".to_string())?;
+            let saved_cfg = harnix_workspace::config::load_user_config(user_dir)
+                .effective
+                .agent;
+            let creds = CredentialSnapshot::load(Some(&user_dir.join("credentials.json")))
+                .map_err(|e| format!("凭据配置不可读，无法测试已保存连接：{e}"))?;
+            let connections = match &saved_cfg.provider_connections {
+                Some(list) => list.clone(),
+                None => resolve_provider_connections(&saved_cfg, &creds).connections,
+            };
+            let (conn, preset) = find_connection(&connections, saved_id)
+                .ok_or_else(|| "供应商连接不存在，请刷新配置后重试".to_string())?;
+            let cached_model = {
+                let cache = self.model_catalog_cache.lock().await;
+                cache.as_ref().and_then(|entry| {
+                    entry
+                        .results
+                        .iter()
+                        .find(|r| r.provider == conn.id)
+                        .and_then(|r| r.models.first().map(|m| m.id.clone()))
+                })
+            };
+            let model = cached_model.unwrap_or_else(|| preset.default_model.to_string());
+            let credential = resolve_connection_credential(conn, &creds);
+            let cfg = ProviderConfig::from_connection(
+                conn,
+                &model,
+                credential.api_key,
+                mode,
+            );
+            (cfg, preset.is_local, preset.id == "custom")
+        } else {
+            let preset = find_preset(&draft_kind)
+                .ok_or_else(|| "请选择有效的供应商类型".to_string())?;
+            let base_raw = req.base_url.trim();
+            if base_raw.is_empty() && is_custom_kind(&preset) {
+                return Err("请填写兼容接口地址".to_string());
+            }
+            let effective = if base_raw.is_empty() {
+                normalize_base_url(preset.default_base_url)
+            } else {
+                normalize_base_url(base_raw)
+            };
+            let mut api_key = req.api_key.trim().to_string();
+            if api_key.is_empty() && effective == normalize_base_url(preset.default_base_url) {
+                if !preset.api_key_env.is_empty()
+                    && let Ok(value) = std::env::var(preset.api_key_env)
+                {
+                    api_key = value.trim().to_string();
+                }
+            }
+            let model = if req.model.trim().is_empty() {
+                preset.default_model.to_string()
+            } else {
+                req.model.trim().to_string()
+            };
+            let cfg = ProviderConfig::from_preset_or_default(
+                &preset.id,
+                Some(&model),
+                Some(&effective),
+                api_key,
+                mode,
+            );
+            (cfg, preset.is_local, is_custom_kind(&preset))
+        };
+
+        let url = url::Url::parse(&cfg.base_url).map_err(|_| "请检查模型服务地址".to_string())?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
@@ -51,43 +116,17 @@ impl AgentManager {
             || cfg.base_url.contains(['\r', '\n', '"', '\\'])
             || cfg.api_key.contains(['\r', '\n'])
         {
-            return Err("请使用不含凭据和查询参数的 HTTP 或 HTTPS 地址");
+            return Err("请使用不含凭据和查询参数的 HTTP 或 HTTPS 地址".to_string());
         }
         check_egress_allowed(&cfg.base_url, mode)
-            .map_err(|_| "仅本机模式无法访问该地址，请检查模型地址和出境策略")?;
+            .map_err(|_| "仅本机模式无法访问该地址，请检查模型地址和出境策略".to_string())?;
         if mode == DataEgressMode::ClientProxy
             && check_egress_allowed(&cfg.base_url, DataEgressMode::LocalOnly).is_err()
         {
-            return Err("请填写客户端代理在本机的监听地址");
+            return Err("请填写客户端代理在本机的监听地址".to_string());
         }
-        // 只有预设地址和用户本人保存的地址能使用已有凭据。
-        if cfg.api_key.is_empty()
-            && let Some(user) = self.runtime_dir.parent()
-        {
-            let saved = harnix_workspace::config::load_user_config(user)
-                .effective
-                .agent;
-            let known = saved.default_provider == preset.id
-                && saved
-                    .base_url
-                    .as_deref()
-                    .is_some_and(|u| u.trim_end_matches('/') == cfg.base_url);
-            let default = cfg.base_url == preset.default_base_url.trim_end_matches('/');
-            let path = user.join("credentials.json");
-            if default || known {
-                let credential = resolve_api_key(preset.id, "", Some(&path));
-                if !default && credential.source.starts_with("env:") {
-                    return Err("地址与预设不同，请手动填写该地址的密钥");
-                }
-                cfg.api_key = credential.api_key;
-            } else if !preset.is_local
-                && check_egress_allowed(&cfg.base_url, DataEgressMode::LocalOnly).is_err()
-            {
-                return Err("这是新地址，请填写该地址的密钥后再测试");
-            }
-        }
-        if cfg.api_key.is_empty() && !preset.is_local && preset.id != "custom" {
-            return Err("没有可用密钥，请填写 API Key");
+        if cfg.api_key.is_empty() && !is_local && !is_custom {
+            return Err("没有可用密钥，请填写 API Key".to_string());
         }
 
         let chat = ChatRequest {
@@ -101,12 +140,16 @@ impl AgentManager {
         let response = adapter_for_kind(cfg.kind)
             .complete(&cfg, &chat, None)
             .await
-            .map_err(check_error)?;
+            .map_err(|e| check_error(e).to_string())?;
         if response.content.is_empty() {
-            return Err("服务未返回有效的模型回复，请检查模型和接口类型");
+            return Err("服务未返回有效的模型回复，请检查模型和接口类型".to_string());
         }
         Ok(())
     }
+}
+
+fn is_custom_kind(preset: &harnix_agent::ProviderPreset) -> bool {
+    preset.id == "custom"
 }
 
 // 服务商的错误正文可能包含原请求或密钥，界面只显示可操作的错误原因。
@@ -128,3 +171,4 @@ fn check_error(error: ProviderError) -> &'static str {
         ProviderError::ContextTooLong { .. } => "模型拒绝了测试消息，请检查模型设置",
     }
 }
+

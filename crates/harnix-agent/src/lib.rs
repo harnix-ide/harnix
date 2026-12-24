@@ -50,8 +50,10 @@ pub use provider::{
     ReasoningEffort, ResilientProvider, ResolvedCredential, StreamDelta, ToolSpec, Usage,
     build_models_endpoint_url, check_egress_allowed, configured_provider_preset_models,
     credential_status, delete_provider_credential, detect_image_mime, encode_base64,
-    fetch_all_configured_provider_models, fetch_provider_models, find_preset,
-    is_chat_capable_model, model_supports_reasoning, model_supports_vision, preset_providers,
+    fallback_models_for_connections, fetch_all_configured_provider_models,
+    fetch_models_for_connections, fetch_provider_models, find_preset,
+    is_chat_capable_model, model_supports_reasoning, model_supports_reasoning_effort,
+    model_supports_vision, preset_providers,
     resolve_api_key, save_provider_credential,
 };
 pub use roles::{

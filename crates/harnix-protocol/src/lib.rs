@@ -20,7 +20,7 @@ pub use messages::{
     AgentPatchBatchDecisionResp, AgentPatchBatchItem, AgentPatchDecisionReq,
     AgentPatchDecisionResp, AgentPatchRebaseReq, AgentPatchRebaseResp, AgentPendingGrant,
     AgentPendingPatch, AgentPendingQuestionProto, AgentProvenanceReq, AgentProvenanceResp,
-    AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderConfigResp,
+    AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderConfigResp, AgentProviderConnectionProto,
     AgentProviderPresetProto, AgentQuestionAnswerReq, AgentQuestionAnswerResp,
     AgentRoleBindingProto, AgentRoleBindingUpdateProto, AgentRoleInfo, AgentRollbackReq,
     AgentRollbackResp, AgentRunReq, AgentRunResp, AgentSessionBranchReq, AgentSessionBranchResp,

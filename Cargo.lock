@@ -454,6 +454,7 @@ version = "0.3.1"
 dependencies = [
  "futures",
  "getrandom 0.3.4",
+ "harnix-workspace",
  "reqwest",
  "serde",
  "serde_json",
