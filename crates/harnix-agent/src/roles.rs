@@ -480,10 +480,7 @@ pub fn normalize_binding_spec(
         let conn_id = conn_id.trim();
         let model = model.trim();
         if conn_id.is_empty() || model.is_empty() {
-            return (
-                None,
-                Some("旧绑定格式不完整，请重新选择模型".to_string()),
-            );
+            return (None, Some("旧绑定格式不完整，请重新选择模型".to_string()));
         }
         if find_connection(connections, conn_id).is_some() {
             return (Some(format!("{conn_id}::{model}")), None);
@@ -511,7 +508,9 @@ pub fn normalize_binding_spec(
         [only] => (Some(format!("{only}::{trimmed}")), None),
         [] => (
             None,
-            Some(format!("旧绑定模型 {trimmed} 找不到所属连接，请重新选择模型")),
+            Some(format!(
+                "旧绑定模型 {trimmed} 找不到所属连接，请重新选择模型"
+            )),
         ),
         _ => (
             None,
@@ -628,11 +627,31 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("reviewer".into(), "reviewer-conn::m-review".into());
         let b = resolve_model_binding(
-            "reviewer", Some("template::m-tpl"), &map, Some("proj-conn::m-proj"),
-            Some("task-conn"), Some("m-task"), vec![], None, true,
+            "reviewer",
+            Some("template::m-tpl"),
+            &map,
+            Some("proj-conn::m-proj"),
+            Some("task-conn"),
+            Some("m-task"),
+            vec![],
+            None,
+            true,
         );
-        assert_eq!((b.provider.as_str(), b.model.as_str()), ("task-conn", "m-task"));
-        let b = resolve_model_binding("reviewer", None, &BTreeMap::new(), None, None, None, vec![], None, true);
+        assert_eq!(
+            (b.provider.as_str(), b.model.as_str()),
+            ("task-conn", "m-task")
+        );
+        let b = resolve_model_binding(
+            "reviewer",
+            None,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            vec![],
+            None,
+            true,
+        );
         assert_eq!((b.provider.as_str(), b.model.as_str()), ("auto", "auto"));
         assert_eq!(b.source_layer, "auto");
     }
@@ -641,24 +660,50 @@ mod tests {
     fn legacy_binding_normalization_refuses_urls_and_unique_matches_plain_models() {
         use harnix_workspace::config::ProviderConnectionConfig;
         let con = |id: &str, kind: &str| ProviderConnectionConfig {
-            id: id.into(), kind: kind.into(), display_name: id.into(),
-            base_url: None, credential_base_url: None,
+            id: id.into(),
+            kind: kind.into(),
+            display_name: id.into(),
+            base_url: None,
+            credential_base_url: None,
         };
         let model = |provider: &str, id: &str| DiscoveredModel {
-            provider: provider.into(), provider_name: provider.into(),
-            provider_kind: provider.into(), supports_reasoning_effort: false,
-            id: id.into(), display_name: id.into(), supports_vision: false,
-            supports_reasoning: false, context_window: 128_000, source: "preset".into(),
+            provider: provider.into(),
+            provider_name: provider.into(),
+            provider_kind: provider.into(),
+            supports_reasoning_effort: false,
+            id: id.into(),
+            display_name: id.into(),
+            supports_vision: false,
+            supports_reasoning: false,
+            context_window: 128_000,
+            source: "preset".into(),
         };
         let conns = vec![con("conn-a", "openai"), con("conn-b", "deepseek")];
         let catalog = vec![model("conn-a", "gpt-4.1"), model("conn-b", "deepseek-chat")];
-        let (norm, warn) = normalize_binding_spec("openai::gpt-4.1@https://evil.example", "openai", &conns, &catalog);
+        let (norm, warn) = normalize_binding_spec(
+            "openai::gpt-4.1@https://evil.example",
+            "openai",
+            &conns,
+            &catalog,
+        );
         assert!(norm.is_none());
         assert!(warn.unwrap().contains("接口地址"));
-        assert_eq!(normalize_binding_spec("deepseek-chat", "deepseek", &conns, &catalog).0.as_deref(),
-            Some("conn-b::deepseek-chat"));
-        assert!(normalize_binding_spec("auto", "deepseek", &conns, &catalog).0.is_none());
-        assert!(normalize_binding_spec("missing::x", "deepseek", &conns, &catalog).0.is_none());
+        assert_eq!(
+            normalize_binding_spec("deepseek-chat", "deepseek", &conns, &catalog)
+                .0
+                .as_deref(),
+            Some("conn-b::deepseek-chat")
+        );
+        assert!(
+            normalize_binding_spec("auto", "deepseek", &conns, &catalog)
+                .0
+                .is_none()
+        );
+        assert!(
+            normalize_binding_spec("missing::x", "deepseek", &conns, &catalog)
+                .0
+                .is_none()
+        );
     }
 
     #[test]

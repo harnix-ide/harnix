@@ -121,6 +121,42 @@ async fn rpc(
     resp.payload.expect("payload")
 }
 
+fn write_test_connections(user_dir: &Path, conns: &[(&str, &str, &str, &str)]) {
+    fs::create_dir_all(user_dir).unwrap();
+    let list: Vec<Value> = conns
+        .iter()
+        .map(|(id, kind, url, key)| {
+            let mut obj = json!({
+                "id": id,
+                "kind": kind,
+                "display_name": id,
+                "base_url": url,
+            });
+            if !key.is_empty() {
+                obj["credential_base_url"] = json!(url);
+            }
+            obj
+        })
+        .collect();
+    fs::write(
+        user_dir.join("config.json"),
+        json!({ "agent": { "provider_connections": list } }).to_string(),
+    )
+    .unwrap();
+    let creds: serde_json::Map<String, Value> = conns
+        .iter()
+        .filter(|(_, _, _, key)| !key.is_empty())
+        .map(|(id, _, _, key)| (id.to_string(), json!(key)))
+        .collect();
+    if !creds.is_empty() {
+        fs::write(
+            user_dir.join("credentials.json"),
+            Value::Object(creds).to_string(),
+        )
+        .unwrap();
+    }
+}
+
 async fn spawn_mock_llm(responses: Vec<(String, String)>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -214,6 +250,13 @@ async fn m4a_gate1_dual_provider_streaming_events_and_egress() {
     ])
     .await;
 
+    write_test_connections(
+        &root,
+        &[
+            ("oa", "openai", &format!("{oa_url}/v1"), ""),
+            ("openai", "openai", "https://api.openai.com/v1", ""),
+        ],
+    );
     let mut rpc_id = 0u64;
     let resp1 = rpc(
         &mut ctrl,
@@ -223,9 +266,9 @@ async fn m4a_gate1_dual_provider_streaming_events_and_egress() {
             prompt: "读取 hello.txt".to_string(),
             role: "implementer".to_string(),
             active_file: String::new(),
-            provider_override: "ollama".to_string(),
+            provider_override: "oa".to_string(),
             model_override: "mock-oa".to_string(),
-            base_url_override: format!("{oa_url}/v1"),
+            base_url_override: String::new(),
             api_key_override: String::new(),
             egress_mode: "local_only".to_string(),
             implementer_model: String::new(),
@@ -271,6 +314,19 @@ async fn m4a_gate1_dual_provider_streaming_events_and_egress() {
     ])
     .await;
 
+    write_test_connections(
+        &root,
+        &[
+            ("oa", "openai", &format!("{oa_url}/v1"), ""),
+            (
+                "anthropic",
+                "anthropic",
+                &an_url,
+                "sk-ant-mock-key-123456789",
+            ),
+            ("openai", "openai", "https://api.openai.com/v1", ""),
+        ],
+    );
     let resp2 = rpc(
         &mut ctrl,
         &mut rpc_id,
@@ -281,7 +337,7 @@ async fn m4a_gate1_dual_provider_streaming_events_and_egress() {
             active_file: String::new(),
             provider_override: "anthropic".to_string(),
             model_override: "claude-mock".to_string(),
-            base_url_override: an_url,
+            base_url_override: String::new(),
             api_key_override: "sk-ant-mock-key-123456789".to_string(),
             egress_mode: "client_proxy".to_string(),
             implementer_model: String::new(),
@@ -307,7 +363,7 @@ async fn m4a_gate1_dual_provider_streaming_events_and_egress() {
             active_file: String::new(),
             provider_override: "openai".to_string(),
             model_override: "gpt-4.1".to_string(),
-            base_url_override: "https://api.openai.com/v1".to_string(),
+            base_url_override: String::new(),
             api_key_override: String::new(),
             egress_mode: "local_only".to_string(),
             implementer_model: String::new(),
@@ -477,6 +533,7 @@ async fn m4a_gate2_advisor_sandbox_cargo_test_proxy_and_out_of_bounds_blocks() {
     ])
     .await;
 
+    write_test_connections(&root, &[("oa", "openai", &format!("{oa_url}/v1"), "")]);
     let mut rpc_id = 0u64;
     let run_resp = rpc(
         &mut ctrl,
@@ -486,9 +543,9 @@ async fn m4a_gate2_advisor_sandbox_cargo_test_proxy_and_out_of_bounds_blocks() {
             prompt: "在沙箱跑 cargo test 并验证越界边界".to_string(),
             role: "implementer".to_string(),
             active_file: String::new(),
-            provider_override: "ollama".to_string(),
+            provider_override: "oa".to_string(),
             model_override: "mock-sandbox".to_string(),
-            base_url_override: format!("{oa_url}/v1"),
+            base_url_override: String::new(),
             api_key_override: String::new(),
             egress_mode: "local_only".to_string(),
             implementer_model: String::new(),
@@ -602,6 +659,7 @@ async fn m4a_gate3_trigger_highlight_hmac_approval_dirty_guard_and_rollback() {
     ])
     .await;
 
+    write_test_connections(&root, &[("oa", "openai", &format!("{oa_url}/v1"), "")]);
     let mut rpc_id = 0u64;
     let run_resp = rpc(
         &mut ctrl,
@@ -611,9 +669,9 @@ async fn m4a_gate3_trigger_highlight_hmac_approval_dirty_guard_and_rollback() {
             prompt: "建议改动".to_string(),
             role: "implementer".to_string(),
             active_file: String::new(),
-            provider_override: "ollama".to_string(),
+            provider_override: "oa".to_string(),
             model_override: "mock".to_string(),
-            base_url_override: format!("{oa_url}/v1"),
+            base_url_override: String::new(),
             api_key_override: String::new(),
             egress_mode: "local_only".to_string(),
             implementer_model: String::new(),
@@ -779,6 +837,10 @@ async fn m4a_gate4_audit_secret_redaction_tamper_truncation_and_export() {
     .await;
 
     let secret_key = "sk-test-secret-1234567890abcdef";
+    write_test_connections(
+        &root,
+        &[("oa", "openai", &format!("{oa_url}/v1"), secret_key)],
+    );
     let mut rpc_id = 0u64;
     let run_resp = rpc(
         &mut ctrl,
@@ -788,9 +850,9 @@ async fn m4a_gate4_audit_secret_redaction_tamper_truncation_and_export() {
             prompt: "校验审计".to_string(),
             role: "implementer".to_string(),
             active_file: String::new(),
-            provider_override: "ollama".to_string(),
+            provider_override: "oa".to_string(),
             model_override: "mock".to_string(),
-            base_url_override: format!("{oa_url}/v1"),
+            base_url_override: String::new(),
             api_key_override: secret_key.to_string(),
             egress_mode: "local_only".to_string(),
             implementer_model: String::new(),
@@ -937,6 +999,7 @@ async fn m4a_gate5_hierarchical_instructions_d26_and_provenance() {
     )])
     .await;
 
+    write_test_connections(&root, &[("ollama", "openai", &format!("{oa_url}/v1"), "")]);
     let mut rpc_id = 0u64;
     let resp = rpc(
         &mut ctrl,
@@ -948,7 +1011,7 @@ async fn m4a_gate5_hierarchical_instructions_d26_and_provenance() {
             active_file: sub.join("lib.rs").display().to_string(),
             provider_override: String::new(),
             model_override: String::new(),
-            base_url_override: format!("{oa_url}/v1"),
+            base_url_override: String::new(),
             api_key_override: String::new(),
             egress_mode: "local_only".to_string(),
             implementer_model: "ollama/mock-impl".to_string(),

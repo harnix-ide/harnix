@@ -352,7 +352,17 @@ fn killed_process_restores_draft_layout_cursor_session_and_flags_external_change
         rt.state.active_tab = 0;
         rt.state.left_rail_width = 221.;
         rt.state.agent_active_session_id = "sess-1".into();
-        rt.state.agent_api_key_input = TextEdit::new("do-not-store");
+        rt.state.connection_editor = Some(ConnectionEditor {
+            connection_id: None,
+            kind: "openai".into(),
+            kind_locked: false,
+            name: TextEdit::new("草稿连接"),
+            base_url: TextEdit::new("https://draft.example/v1"),
+            api_key: TextEdit::new("do-not-store").secure(),
+            clear_key_confirm: false,
+            delete_confirm: false,
+            error: String::new(),
+        });
         rt.state.pty_cmd_input = TextEdit::new("do-not-run");
         press(&mut rt, Key::Text("草稿".into()), Mods::default());
         rt.update(|s, tx| {

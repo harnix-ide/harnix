@@ -16,8 +16,9 @@ use harnix_protocol::{
     AgentAuditExportReq, AgentAuditVerifyResp, AgentAvailableModelProto, AgentCancelReq,
     AgentGrantDecisionReq, AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq,
     AgentPatchBatchDecisionReq, AgentPatchBatchItem, AgentPatchDecisionReq, AgentPatchRebaseReq,
-    AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
-    AgentRoleBindingProto, AgentRoleBindingUpdateProto, AgentRollbackReq, AgentSessionBranchReq,
+    AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq,
+    AgentProviderConnectionProto, AgentProviderPresetProto, AgentRoleBindingProto,
+    AgentRoleBindingUpdateProto, AgentRollbackReq, AgentSessionBranchReq,
     AgentSessionSearchHitProto, AgentSessionSummaryProto, AgentSessionTurnReq, AgentStatusResp,
     ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq, FsWriteReq, GitActionReq,
     GitCommitSummary, GitDiffResp, GitStatusResp, LspDiagnostic, LspDocSyncReq, LspEnsureResp,
@@ -52,6 +53,7 @@ mod icons;
 mod lsp;
 mod rename;
 use lsp::build_drawer_lsp;
+mod model_settings;
 mod palette;
 mod popover;
 mod provider_check;
@@ -223,7 +225,6 @@ impl SettingsSection {
         Self::Preferences,
         Self::Appearance,
         Self::Shortcuts,
-        Self::Providers,
         Self::Models,
         Self::Extensions,
         Self::Security,
@@ -236,8 +237,8 @@ impl SettingsSection {
             Self::Preferences => "偏好设置",
             Self::Appearance => "外观",
             Self::Shortcuts => "快捷键",
-            Self::Providers => "服务商与密钥",
-            Self::Models => "模型与隐私",
+            Self::Providers => "模型",
+            Self::Models => "模型",
             Self::Extensions => "扩展与 MCP",
             Self::Security => "安全与信任",
             Self::Server => "连接与远程",
@@ -250,8 +251,8 @@ impl SettingsSection {
             Self::Preferences => "设置智能助手默认行为与工作台偏好",
             Self::Appearance => "选择界面语言、深浅主题与面板布局",
             Self::Shortcuts => "查看常用快捷键与对话快捷命令",
-            Self::Providers => "管理模型服务商、接口地址与本地加密密钥",
-            Self::Models => "选择默认模型、配置角色分工与数据发送策略",
+            Self::Providers => "管理模型供应商、角色分工与数据发送策略",
+            Self::Models => "管理模型供应商、角色分工与数据发送策略",
             Self::Extensions => "管理外部工具扩展（MCP）；工具默认离线运行，首次启用前需确认来源",
             Self::Security => "管理项目信任范围、代码修改保护与操作记录校验",
             Self::Server => "查看后台服务连接状态并管理远程 SSH 主机",
@@ -375,9 +376,31 @@ pub(super) enum PickerMenu {
     SettingsExecMode,
     SettingsDefaultRole,
     SettingsLocale,
-    SettingsReasoningEffort,
+    ConnectionKind,
 }
 
+/// 设置页里正在编辑的供应商连接；None 表示当前没有展开编辑表单。
+#[derive(Clone, Debug)]
+pub(super) struct ConnectionEditor {
+    pub connection_id: Option<String>,
+    pub kind: String,
+    pub kind_locked: bool,
+    pub name: TextEdit,
+    pub base_url: TextEdit,
+    pub api_key: TextEdit,
+    pub clear_key_confirm: bool,
+    pub delete_confirm: bool,
+    pub error: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfigAction {
+    SaveConnection,
+    ClearKey,
+    DeleteConnection,
+    SaveRoles,
+    RefreshModels,
+}
 pub struct DesktopState {
     access: access::Access,
     assist: assist::Assist,
@@ -499,25 +522,28 @@ pub struct DesktopState {
     pub launcher_open: bool,
     pub global_search_open: bool,
     pub agent_role: String,
-    pub agent_provider: String,
-    pub agent_model: String,
-    pub agent_global_default_provider: String,
-    pub agent_global_default_model: String,
-    agent_default_url: String,
+    pub selected_connection_id: String,
+    pub selected_model: String,
     pub agent_exec_mode: String,
     pub agent_egress_mode: String,
     pub agent_presets: Vec<AgentProviderPresetProto>,
+    pub agent_connections: Vec<AgentProviderConnectionProto>,
+    pub agent_config_notices: Vec<String>,
+    pub agent_config_error: String,
+    pub dismissed_config_notices: HashSet<String>,
+    pub(super) connection_editor: Option<ConnectionEditor>,
+    pending_config_action: Option<ConfigAction>,
     pub agent_available_models: Vec<AgentAvailableModelProto>,
     pub agent_auto_resolved_label: String,
-    pub settings_editing_provider: String,
     pub agent_roles: Vec<AgentRoleBindingProto>,
+    pub expanded_role_fallbacks: HashSet<String>,
     pub agent_role_binding_inputs: HashMap<String, TextEdit>,
     pub agent_role_fallback_inputs: HashMap<String, TextEdit>,
     pub agent_role_empty_input: TextEdit,
     pub agent_ignore_same_model_warning: bool,
     pub agent_require_verification_before_finish: bool,
     pub agent_enable_project_hooks: bool,
-    pub agent_reasoning_effort: String,
+    pub selected_reasoning_effort: String,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
     pub session_search_input: TextEdit,
     pub session_search_hits: Vec<AgentSessionSearchHitProto>,
@@ -529,9 +555,8 @@ pub struct DesktopState {
     pub agent_attached_images: Vec<AttachedImage>,
     pub agent_queued_prompts: Vec<QueuedPrompt>,
     pub agent_pending_question: Option<PendingQuestionUi>,
-    pub agent_model_input: TextEdit,
-    pub agent_base_url_input: TextEdit,
-    pub agent_api_key_input: TextEdit,
+    pub model_menu_effort_row: Option<String>,
+    pub model_menu_index: usize,
     provider_check: provider_check::Check,
     pub agent_running: bool,
     pub agent_active_task_id: String,
@@ -572,6 +597,95 @@ pub struct DesktopState {
     pub proc_start: Instant,
 }
 
+pub(super) fn effort_label(effort: &str) -> &'static str {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "low" => "轻量",
+        "medium" | "med" => "均衡",
+        "high" => "深度",
+        _ => "默认",
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ModelMenuChoice {
+    Auto,
+    Model(String, String),
+    RoleFollow,
+}
+
+fn model_query(s: &DesktopState) -> String {
+    s.model_search_input.text.trim().to_ascii_lowercase()
+}
+
+fn auto_query_matches(query: &str) -> bool {
+    query.is_empty() || "自动".contains(query) || query.contains("自动") || "auto".contains(query)
+}
+
+/// 当前搜索词下可见的菜单项顺序，和 popover 里的渲染顺序保持一致。
+pub(super) fn model_menu_choices(s: &DesktopState) -> Vec<ModelMenuChoice> {
+    let query = model_query(s);
+    let mut out = Vec::new();
+    let model_picker = s.picker_menu == PickerMenu::Model;
+    if model_picker && auto_query_matches(&query) {
+        out.push(ModelMenuChoice::Auto);
+    }
+    if !model_picker {
+        let follow = query.is_empty()
+            || "跟随".contains(&query)
+            || query.contains("跟随")
+            || "自动".contains(&query)
+            || query.contains("自动")
+            || "follow".contains(&query)
+            || "auto".contains(&query);
+        if follow {
+            out.push(ModelMenuChoice::RoleFollow);
+        }
+    }
+    let catalog = s.catalog_models();
+    for conn in &s.agent_connections {
+        let kind_label = s
+            .agent_presets
+            .iter()
+            .find(|p| p.id == conn.kind)
+            .map(|p| p.display_name.to_ascii_lowercase())
+            .unwrap_or_else(|| conn.kind.to_ascii_lowercase());
+        let mut seen = HashSet::new();
+        for m in &catalog {
+            if m.provider != conn.id || !seen.insert(m.id.clone()) {
+                continue;
+            }
+            let matched = query.is_empty()
+                || m.id.to_ascii_lowercase().contains(&query)
+                || m.display_name.to_ascii_lowercase().contains(&query)
+                || conn.display_name.to_ascii_lowercase().contains(&query)
+                || conn.id.to_ascii_lowercase().contains(&query)
+                || conn.kind.to_ascii_lowercase().contains(&query)
+                || kind_label.contains(&query);
+            if matched {
+                out.push(ModelMenuChoice::Model(conn.id.clone(), m.id.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn confirm_model_menu_choice(s: &mut DesktopState, tx: Option<&mut Tx>) {
+    let choices = model_menu_choices(s);
+    if choices.is_empty() {
+        return;
+    }
+    let idx = s.model_menu_index.min(choices.len() - 1);
+    match choices[idx].clone() {
+        ModelMenuChoice::Auto => s.select_active_model("auto", "auto"),
+        ModelMenuChoice::Model(conn, model) => s.select_active_model(&conn, &model),
+        ModelMenuChoice::RoleFollow => {
+            if let PickerMenu::SettingsRoleModel(role) = &s.picker_menu {
+                s.agent_role_binding_inputs
+                    .insert(role.clone(), TextEdit::new(""));
+            }
+        }
+    }
+    s.close_picker(tx);
+}
 /// 与 harnix-agent 的推理等级能力规则保持一致，供无实时目录时的本地回退使用。
 pub(super) fn model_supports_reasoning_effort(kind: &str, model: &str) -> bool {
     match kind.trim().to_ascii_lowercase().as_str() {
@@ -745,25 +859,28 @@ impl DesktopState {
             launcher_open: false,
             global_search_open: false,
             agent_role: "implementer".to_string(),
-            agent_provider: "deepseek".to_string(),
-            agent_model: "deepseek-chat".to_string(),
-            agent_global_default_provider: "deepseek".to_string(),
-            agent_global_default_model: "deepseek-chat".to_string(),
-            agent_default_url: String::new(),
+            selected_connection_id: "auto".to_string(),
+            selected_model: "auto".to_string(),
             agent_exec_mode: "advisor".to_string(),
             agent_egress_mode: "cloud_direct".to_string(),
             agent_presets: Vec::new(),
+            agent_connections: Vec::new(),
+            agent_config_notices: Vec::new(),
+            agent_config_error: String::new(),
+            dismissed_config_notices: HashSet::new(),
+            connection_editor: None,
+            pending_config_action: None,
             agent_available_models: Vec::new(),
             agent_auto_resolved_label: String::new(),
-            settings_editing_provider: "deepseek".to_string(),
             agent_roles: Vec::new(),
+            expanded_role_fallbacks: HashSet::new(),
             agent_role_binding_inputs: HashMap::new(),
             agent_role_fallback_inputs: HashMap::new(),
             agent_role_empty_input: TextEdit::new(""),
             agent_ignore_same_model_warning: false,
             agent_require_verification_before_finish: false,
             agent_enable_project_hooks: false,
-            agent_reasoning_effort: "auto".to_string(),
+            selected_reasoning_effort: "auto".to_string(),
             agent_sessions: Vec::new(),
             session_search_input: TextEdit::new(""),
             session_search_hits: Vec::new(),
@@ -774,9 +891,8 @@ impl DesktopState {
             agent_attached_images: Vec::new(),
             agent_queued_prompts: Vec::new(),
             agent_pending_question: None,
-            agent_model_input: TextEdit::new("deepseek-chat"),
-            agent_base_url_input: TextEdit::new("https://api.deepseek.com"),
-            agent_api_key_input: TextEdit::new("").secure(),
+            model_menu_effort_row: None,
+            model_menu_index: 0,
             provider_check: provider_check::Check::default(),
             agent_running: false,
             agent_active_task_id: String::new(),
@@ -842,10 +958,15 @@ impl DesktopState {
     }
 
     pub(super) fn close_picker(&mut self, tx: Option<&mut Tx>) {
-        let had_model = self.picker_menu == PickerMenu::Model;
+        let had_model = matches!(
+            self.picker_menu,
+            PickerMenu::Model | PickerMenu::SettingsRoleModel(_)
+        );
         self.picker_menu = PickerMenu::None;
         self.model_search_input = TextEdit::new("");
         self.model_search_input.focused = false;
+        self.model_menu_effort_row = None;
+        self.model_menu_index = 0;
         if had_model && let Some(tx) = tx {
             tx.blur();
         }
@@ -855,27 +976,33 @@ impl DesktopState {
         if self.picker_menu == menu {
             return;
         }
-        if self.picker_menu == PickerMenu::Model {
+        if matches!(
+            self.picker_menu,
+            PickerMenu::Model | PickerMenu::SettingsRoleModel(_)
+        ) {
             self.close_picker(tx.as_deref_mut());
         }
+        let wants_search = matches!(menu, PickerMenu::Model | PickerMenu::SettingsRoleModel(_));
         self.picker_menu = menu;
         self.model_search_input = TextEdit::new("");
         self.model_search_input.focused = false;
-        if self.picker_menu == PickerMenu::Model {
+        self.model_menu_effort_row = None;
+        self.model_menu_index = 0;
+        if wants_search {
             self.model_search_input.focused = true;
             if let Some(tx) = tx {
                 tx.focus("model-picker-search", true);
             }
-            if !self
+        }
+        if self.picker_menu == PickerMenu::Model
+            && !self
                 .agent_available_models
                 .iter()
                 .any(|m| m.source == "live")
-            {
-                self.trigger_agent_models_refresh();
-            }
+        {
+            self.trigger_agent_models_refresh();
         }
     }
-
     pub(super) fn toggle_picker(&mut self, menu: PickerMenu, tx: &mut Tx) {
         if self.picker_menu == menu {
             self.close_picker(Some(tx));
@@ -976,9 +1103,7 @@ impl DesktopState {
             || self.pf_bind_input.focused
             || self.pf_target_input.focused
             || self.agent_prompt_input.focused
-            || self.agent_model_input.focused
-            || self.agent_base_url_input.focused
-            || self.agent_api_key_input.focused
+            || self.editor_text_focused()
             || self.tree_filter_input.focused
             || self.settings_search_input.focused
             || self.session_search_input.focused
@@ -1011,9 +1136,7 @@ impl DesktopState {
         self.pf_bind_input.focused = false;
         self.pf_target_input.focused = false;
         self.agent_prompt_input.focused = false;
-        self.agent_model_input.focused = false;
-        self.agent_base_url_input.focused = false;
-        self.agent_api_key_input.focused = false;
+        self.blur_connection_editor();
         self.tree_filter_input.focused = false;
         self.settings_search_input.focused = false;
         self.session_search_input.focused = false;
@@ -1870,8 +1993,16 @@ impl DesktopState {
             replacement: None,
             unified_diff: String::new(),
             error: String::new(),
-            provider: self.agent_provider.clone(),
-            model: self.agent_model.clone(),
+            provider: if self.is_auto_model() {
+                "auto".into()
+            } else {
+                self.selected_connection_id.clone()
+            },
+            model: if self.is_auto_model() {
+                "auto".into()
+            } else {
+                self.selected_model.clone()
+            },
         };
         self.close_picker(None);
         self.assist.close();
@@ -2015,12 +2146,13 @@ impl DesktopState {
         };
         self.git_draft_loading = true;
         self.status_notice = "正在根据改动生成提交说明与 PR 草案…".to_string();
+        let (provider_override, model_override) = self.request_model_overrides();
         client.request_agent_git_draft(harnix_protocol::AgentGitDraftReq {
             workspace_root: self.workspace_root_str(),
-            provider_override: self.agent_provider.clone(),
-            model_override: self.agent_model.clone(),
-            base_url_override: self.agent_base_url_input.text.trim().to_string(),
-            api_key_override: self.agent_api_key_input.text.trim().to_string(),
+            provider_override,
+            model_override,
+            base_url_override: String::new(),
+            api_key_override: String::new(),
             egress_mode_override: self.agent_egress_mode.clone(),
         });
     }
@@ -2249,24 +2381,32 @@ impl DesktopState {
             "high" => "high",
             _ => "auto",
         };
-        self.agent_reasoning_effort = normalized.to_string();
-        let label = match normalized {
-            "low" => "轻量",
-            "medium" => "均衡",
-            "high" => "深度",
-            _ => "默认",
-        };
-        self.status_notice = format!("已切换思考深度：{label}");
+        self.selected_reasoning_effort = normalized.to_string();
+        self.status_notice = format!("已切换推理等级：{}", effort_label(normalized));
     }
 
     pub fn cycle_reasoning_effort(&mut self) {
-        let next = match self.agent_reasoning_effort.as_str() {
+        let next = match self.selected_reasoning_effort.as_str() {
             "auto" => "low",
             "low" => "medium",
             "medium" => "high",
             _ => "auto",
         };
         self.set_reasoning_effort(next);
+    }
+
+    fn editor_text_focused(&self) -> bool {
+        self.connection_editor
+            .as_ref()
+            .is_some_and(|ed| ed.name.focused || ed.base_url.focused || ed.api_key.focused)
+    }
+
+    fn blur_connection_editor(&mut self) {
+        if let Some(ed) = self.connection_editor.as_mut() {
+            ed.name.focused = false;
+            ed.base_url.focused = false;
+            ed.api_key.focused = false;
+        }
     }
 
     fn toggle_exec_mode(&mut self) {
@@ -2277,28 +2417,49 @@ impl DesktopState {
         }
     }
 
-    fn is_auto_model(&self) -> bool {
-        self.agent_provider == "auto"
-            || self.agent_model == "auto"
-            || (self.agent_provider.trim().is_empty() && self.agent_model.trim().is_empty())
+    pub(super) fn is_auto_model(&self) -> bool {
+        self.selected_connection_id.trim().is_empty()
+            || self.selected_connection_id == "auto"
+            || self.selected_model.trim().is_empty()
+            || self.selected_model == "auto"
     }
 
-    fn catalog_models(&self) -> Vec<AgentAvailableModelProto> {
+    pub(super) fn has_connections(&self) -> bool {
+        !self.agent_connections.is_empty()
+    }
+
+    pub(super) fn connection_by_id(&self, id: &str) -> Option<&AgentProviderConnectionProto> {
+        self.agent_connections.iter().find(|c| c.id == id)
+    }
+
+    fn preset_for_kind(&self, kind: &str) -> Option<&AgentProviderPresetProto> {
+        self.agent_presets.iter().find(|p| p.id == kind)
+    }
+
+    /// 只从连接和实时/回退目录合成模型，不再把预设模板当成已配置供应商。
+    pub(super) fn catalog_models(&self) -> Vec<AgentAvailableModelProto> {
         if !self.agent_available_models.is_empty() {
             return self.agent_available_models.clone();
         }
         let mut out = Vec::new();
-        for pr in &self.agent_presets {
-            let include = pr.has_credential
-                || !pr.configured_base_url.trim().is_empty()
-                || (pr.is_local && pr.id == self.agent_provider);
+        for conn in &self.agent_connections {
+            let include = conn.has_credential || !conn.base_url.trim().is_empty() || conn.is_local;
             if !include {
                 continue;
             }
-            let ids: &[String] = if pr.fetched_models.is_empty() {
-                &pr.suggested_models
+            let preset = self.preset_for_kind(&conn.kind);
+            let ids: Vec<String> = if !conn.fetched_models.is_empty() {
+                conn.fetched_models.clone()
+            } else if let Some(pr) = preset {
+                if !pr.suggested_models.is_empty() {
+                    pr.suggested_models.clone()
+                } else if !pr.default_model.trim().is_empty() {
+                    vec![pr.default_model.clone()]
+                } else {
+                    Vec::new()
+                }
             } else {
-                &pr.fetched_models
+                Vec::new()
             };
             for id in ids {
                 let lower = id.to_ascii_lowercase();
@@ -2319,17 +2480,18 @@ impl DesktopState {
                     || lower.contains("sonnet-4")
                     || lower.contains("qwq")
                     || lower.contains("thinking");
+                let supports_effort = model_supports_reasoning_effort(&conn.kind, &id);
                 out.push(AgentAvailableModelProto {
-                    provider: pr.id.clone(),
-                    provider_name: pr.display_name.clone(),
-                    provider_kind: pr.id.clone(),
-                    supports_reasoning_effort: crate::ui::model_supports_reasoning_effort(&pr.id, &id),
+                    provider: conn.id.clone(),
+                    provider_name: conn.display_name.clone(),
+                    provider_kind: conn.kind.clone(),
+                    supports_reasoning_effort: supports_effort,
                     id: id.clone(),
                     display_name: id.clone(),
                     supports_vision: vision,
                     supports_reasoning: reasoning,
                     context_window: 128_000,
-                    source: if pr.models_fetched_live {
+                    source: if conn.models_fetched_live {
                         "live".to_string()
                     } else {
                         "preset".to_string()
@@ -2340,228 +2502,202 @@ impl DesktopState {
         out
     }
 
-    fn select_active_model(&mut self, provider: &str, model: &str) {
+    fn request_model_overrides(&self) -> (String, String) {
+        if self.is_auto_model() {
+            ("auto".to_string(), "auto".to_string())
+        } else {
+            (
+                self.selected_connection_id.clone(),
+                self.selected_model.clone(),
+            )
+        }
+    }
+
+    pub(super) fn session_model_button_label(&self) -> String {
+        if self.agent_connections.is_empty() {
+            return self.tr("配置模型", "Configure model").to_string();
+        }
+        let effort = effort_label(&self.selected_reasoning_effort);
+        if self.is_auto_model() {
+            return format!("{} · {effort}", self.tr("自动选型", "Auto"));
+        }
+        let supports = self
+            .catalog_models()
+            .into_iter()
+            .find(|m| m.provider == self.selected_connection_id && m.id == self.selected_model)
+            .map(|m| m.supports_reasoning_effort)
+            .unwrap_or_else(|| {
+                let kind = self
+                    .connection_by_id(&self.selected_connection_id)
+                    .map(|c| c.kind.as_str())
+                    .unwrap_or("");
+                model_supports_reasoning_effort(kind, &self.selected_model)
+            });
+        if supports {
+            format!("{} · {effort}", self.selected_model)
+        } else {
+            format!("{} · {}", self.selected_model, self.tr("默认", "Default"))
+        }
+    }
+
+    fn select_active_model(&mut self, connection_id: &str, model: &str) {
         self.agent_actual_provider.clear();
         self.agent_actual_model.clear();
-        if provider == "auto" || model == "auto" {
-            self.agent_provider = "auto".to_string();
-            self.agent_model = "auto".to_string();
-            self.agent_model_input = TextEdit::new("auto");
+        if connection_id == "auto" || model == "auto" {
+            self.selected_connection_id = "auto".to_string();
+            self.selected_model = "auto".to_string();
             self.status_notice = "已切换为自动选型模式".to_string();
+        } else if self.connection_by_id(connection_id).is_some() {
+            self.selected_connection_id = connection_id.to_string();
+            self.selected_model = model.to_string();
+            self.status_notice = format!("已切换模型为 {} / {model}", connection_id);
         } else {
-            self.agent_provider = provider.to_string();
-            self.agent_model = model.to_string();
-            self.agent_model_input = TextEdit::new(model);
-            self.status_notice = format!("已切换模型为 {provider}/{model}");
+            self.selected_connection_id = "auto".to_string();
+            self.selected_model = "auto".to_string();
+            self.status_notice = "原连接已不存在，已回退自动选型".to_string();
         }
     }
 
-    fn active_model_badge_label(&self, wide: bool) -> String {
-        if self.is_auto_model() {
-            if wide && !self.agent_auto_resolved_label.is_empty() {
-                let short = self
-                    .agent_auto_resolved_label
-                    .split_once('/')
-                    .map_or(self.agent_auto_resolved_label.as_str(), |(_, m)| m);
-                return format!("自动 · {short}");
-            }
-            return self.tr("自动", "Auto").to_string();
-        }
-        let model = self.active_role_display_model();
-        model
-            .split_once('/')
-            .map_or(model.as_str(), |(_, m)| m)
-            .to_string()
-    }
-
-    fn select_cloud_preset(&mut self, id: &str) {
+    pub(super) fn begin_new_connection(&mut self) {
         self.provider_check.reset();
-        if self.settings_editing_provider != id || self.agent_provider != id {
-            self.agent_api_key_input = TextEdit::new("").secure();
-        }
-        self.settings_editing_provider = id.to_string();
-        if let Some(p) = self.agent_presets.iter().find(|p| p.id == id).cloned() {
-            let url = if !p.configured_base_url.trim().is_empty() {
-                p.configured_base_url
-            } else {
-                p.default_base_url
-            };
-            self.agent_base_url_input = TextEdit::new(&url);
-        } else {
-            let url = match id {
-                "deepseek" => "https://api.deepseek.com",
-                "anthropic" => "https://api.anthropic.com",
-                "openai" => "https://api.openai.com/v1",
-                "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "glm" => "https://open.bigmodel.cn/api/paas/v4",
-                "kimi" => "https://api.moonshot.cn/v1",
-                "custom" => "",
-                _ => "http://127.0.0.1:11434/v1",
-            };
-            self.agent_base_url_input = TextEdit::new(url);
-        }
+        let kind = self
+            .agent_presets
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "openai".to_string());
+        self.connection_editor = Some(ConnectionEditor {
+            connection_id: None,
+            kind,
+            kind_locked: false,
+            name: TextEdit::new(""),
+            base_url: TextEdit::new(""),
+            api_key: TextEdit::new("").secure(),
+            clear_key_confirm: false,
+            delete_confirm: false,
+            error: String::new(),
+        });
     }
 
-    fn trigger_agent_provider_save_only(&mut self) {
-        if !self.whole_workspace() {
-            self.readonly_notice();
+    pub(super) fn begin_edit_connection(&mut self, id: &str) {
+        let Some(conn) = self.connection_by_id(id).cloned() else {
             return;
-        }
-        let target_pid = if self.settings_editing_provider.trim().is_empty()
-            || self.settings_editing_provider == "auto"
-        {
-            self.agent_provider.clone()
-        } else {
-            self.settings_editing_provider.clone()
         };
-        if let Some(client) = &self.client {
-            client.request_agent_provider_config(AgentProviderConfigReq {
-                workspace_root: self.workspace_root_str(),
-                save: false,
-                default_provider: target_pid,
-                default_model: String::new(),
-                base_url: self.agent_base_url_input.text.trim().to_string(),
-                egress_mode: String::new(),
-                api_key: self.agent_api_key_input.text.trim().to_string(),
-                save_roles: false,
-                role_updates: Vec::new(),
-                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
-                require_verification_before_finish: self.agent_require_verification_before_finish,
-                enable_project_hooks: self.agent_enable_project_hooks,
-                reasoning_effort: self.agent_reasoning_effort.clone(),
-                save_provider_only: true,
-                clear_api_key: false,
-                refresh_models: true,
-                connection_save: false,
-                connection_delete: false,
-                connection_id: String::new(),
-                connection_kind: String::new(),
-                connection_display_name: String::new(),
-            });
+        self.provider_check.reset();
+        self.connection_editor = Some(ConnectionEditor {
+            connection_id: Some(conn.id.clone()),
+            kind: conn.kind.clone(),
+            kind_locked: true,
+            name: TextEdit::new(&conn.display_name),
+            base_url: TextEdit::new(&conn.base_url),
+            api_key: TextEdit::new("").secure(),
+            clear_key_confirm: false,
+            delete_confirm: false,
+            error: String::new(),
+        });
+    }
+
+    fn send_provider_config(&mut self, req: AgentProviderConfigReq, action: ConfigAction) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        self.pending_config_action = Some(action);
+        client.request_agent_provider_config(req);
+        true
+    }
+
+    fn base_config_req(&self, workspace_root: String) -> AgentProviderConfigReq {
+        AgentProviderConfigReq {
+            workspace_root,
+            save: false,
+            default_provider: String::new(),
+            default_model: String::new(),
+            base_url: String::new(),
+            egress_mode: String::new(),
+            api_key: String::new(),
+            save_roles: false,
+            role_updates: Vec::new(),
+            ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
+            require_verification_before_finish: self.agent_require_verification_before_finish,
+            enable_project_hooks: self.agent_enable_project_hooks,
+            reasoning_effort: String::new(),
+            save_provider_only: false,
+            clear_api_key: false,
+            refresh_models: false,
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
         }
     }
 
-    fn trigger_agent_provider_clear_key(&mut self) {
+    pub(super) fn save_connection_from_editor(&mut self) {
         if !self.whole_workspace() {
             self.readonly_notice();
             return;
         }
-        let target_pid = self.settings_editing_provider.clone();
-        if target_pid.trim().is_empty() || target_pid == "auto" {
-            return;
-        }
-        if let Some(client) = &self.client {
-            client.request_agent_provider_config(AgentProviderConfigReq {
-                workspace_root: self.workspace_root_str(),
-                save: false,
-                default_provider: target_pid,
-                default_model: String::new(),
-                base_url: String::new(),
-                egress_mode: String::new(),
-                api_key: String::new(),
-                save_roles: false,
-                role_updates: Vec::new(),
-                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
-                require_verification_before_finish: self.agent_require_verification_before_finish,
-                enable_project_hooks: self.agent_enable_project_hooks,
-                reasoning_effort: self.agent_reasoning_effort.clone(),
-                save_provider_only: false,
-                clear_api_key: true,
-                refresh_models: true,
-                connection_save: false,
-                connection_delete: false,
-                connection_id: String::new(),
-                connection_kind: String::new(),
-                connection_display_name: String::new(),
-            });
-        }
-    }
-
-    fn trigger_agent_models_refresh(&mut self) {
-        if let Some(client) = &self.client {
-            client.request_agent_provider_config(AgentProviderConfigReq {
-                workspace_root: self.workspace_root_str(),
-                save: false,
-                default_provider: String::new(),
-                default_model: String::new(),
-                base_url: String::new(),
-                egress_mode: String::new(),
-                api_key: String::new(),
-                save_roles: false,
-                role_updates: Vec::new(),
-                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
-                require_verification_before_finish: self.agent_require_verification_before_finish,
-                enable_project_hooks: self.agent_enable_project_hooks,
-                reasoning_effort: self.agent_reasoning_effort.clone(),
-                save_provider_only: false,
-                clear_api_key: false,
-                refresh_models: true,
-                connection_save: false,
-                connection_delete: false,
-                connection_id: String::new(),
-                connection_kind: String::new(),
-                connection_display_name: String::new(),
-            });
-            self.status_notice = "正在刷新所有已配置供应商的可用模型列表…".to_string();
-        }
-    }
-
-    fn trigger_agent_provider_config(&mut self, save: bool) {
-        self.trigger_agent_provider_config_ex(save, false);
-    }
-
-    fn trigger_agent_provider_config_ex(&mut self, save: bool, refresh_models: bool) {
-        if save && !self.whole_workspace() {
-            self.readonly_notice();
-            return;
-        }
-        if save {
-            let m = self.agent_model_input.text.trim().to_string();
-            if !m.is_empty() {
-                self.agent_model = m;
-                if self.agent_model == "auto" {
-                    self.agent_provider = "auto".to_string();
-                }
+        if !self.agent_config_error.is_empty() {
+            if let Some(ed) = self.connection_editor.as_mut() {
+                ed.error = self.agent_config_error.clone();
             }
+            return;
         }
-        if let Some(client) = &self.client {
-            client.request_agent_provider_config(AgentProviderConfigReq {
-                workspace_root: self.workspace_root_str(),
-                save,
-                default_provider: self.agent_provider.clone(),
-                default_model: self.agent_model_input.text.trim().to_string(),
-                base_url: if self.agent_provider == "auto" {
-                    String::new()
-                } else {
-                    self.agent_base_url_input.text.trim().to_string()
-                },
-                egress_mode: self.agent_egress_mode.clone(),
-                api_key: if save && self.agent_provider != "auto" {
-                    self.agent_api_key_input.text.trim().to_string()
-                } else {
-                    String::new()
-                },
-                save_roles: false,
-                role_updates: Vec::new(),
-                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
-                require_verification_before_finish: self.agent_require_verification_before_finish,
-                enable_project_hooks: self.agent_enable_project_hooks,
-                reasoning_effort: self.agent_reasoning_effort.clone(),
-                save_provider_only: false,
-                clear_api_key: false,
-                refresh_models,
-                connection_save: false,
-                connection_delete: false,
-                connection_id: String::new(),
-                connection_kind: String::new(),
-                connection_display_name: String::new(),
-            });
+        let Some((id, kind, name, base_url, api_key)) = self.connection_editor.as_ref().map(|ed| {
+            (
+                ed.connection_id.clone().unwrap_or_default(),
+                ed.kind.trim().to_string(),
+                ed.name.text.trim().to_string(),
+                ed.base_url.text.trim().to_string(),
+                ed.api_key.text.trim().to_string(),
+            )
+        }) else {
+            return;
+        };
+        let mut req = self.base_config_req(self.workspace_root_str());
+        req.connection_save = true;
+        req.connection_id = id;
+        req.connection_kind = kind;
+        req.connection_display_name = name;
+        req.base_url = base_url;
+        req.api_key = api_key;
+        let ok = self.send_provider_config(req, ConfigAction::SaveConnection);
+        if !ok && let Some(ed) = self.connection_editor.as_mut() {
+            ed.error = "服务端已断开，请重新连接".to_string();
         }
     }
-
-    fn trigger_agent_role_routing_save(&mut self) {
+    pub(super) fn clear_connection_key(&mut self, id: &str) {
         if !self.whole_workspace() {
             self.readonly_notice();
+            return;
+        }
+        if !self.agent_config_error.is_empty() {
+            return;
+        }
+        let mut req = self.base_config_req(self.workspace_root_str());
+        req.connection_id = id.to_string();
+        req.clear_api_key = true;
+        req.refresh_models = true;
+        self.send_provider_config(req, ConfigAction::ClearKey);
+    }
+
+    pub(super) fn delete_connection(&mut self, id: &str) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        let mut req = self.base_config_req(self.workspace_root_str());
+        req.connection_delete = true;
+        req.connection_id = id.to_string();
+        req.refresh_models = true;
+        self.send_provider_config(req, ConfigAction::DeleteConnection);
+    }
+
+    pub(super) fn save_model_roles(&mut self) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        if !self.agent_config_error.is_empty() {
             return;
         }
         let mut updates = Vec::with_capacity(self.agent_roles.len());
@@ -2587,59 +2723,51 @@ impl DesktopState {
                 fallbacks,
             });
         }
-        if let Some(client) = &self.client {
-            client.request_agent_provider_config(AgentProviderConfigReq {
-                workspace_root: self.workspace_root_str(),
-                save: false,
-                default_provider: String::new(),
-                default_model: String::new(),
-                base_url: String::new(),
-                egress_mode: String::new(),
-                api_key: String::new(),
-                save_roles: true,
-                role_updates: updates,
-                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
-                require_verification_before_finish: self.agent_require_verification_before_finish,
-                enable_project_hooks: self.agent_enable_project_hooks,
-                reasoning_effort: self.agent_reasoning_effort.clone(),
-                save_provider_only: false,
-                clear_api_key: false,
-                refresh_models: false,
-                connection_save: false,
-                connection_delete: false,
-                connection_id: String::new(),
-                connection_kind: String::new(),
-                connection_display_name: String::new(),
-            });
+        let mut req = self.base_config_req(self.workspace_root_str());
+        req.save_roles = true;
+        req.role_updates = updates;
+        req.egress_mode = self.agent_egress_mode.clone();
+        self.send_provider_config(req, ConfigAction::SaveRoles);
+    }
+
+    pub(super) fn request_models_refresh(&mut self) {
+        let mut req = self.base_config_req(self.workspace_root_str());
+        req.refresh_models = true;
+        if self.send_provider_config(req, ConfigAction::RefreshModels) {
+            self.status_notice = "正在刷新所有已配置供应商的可用模型列表…".to_string();
+        }
+    }
+
+    fn trigger_agent_models_refresh(&mut self) {
+        self.request_models_refresh();
+    }
+
+    fn trigger_agent_provider_config_ex(&mut self, _save: bool, refresh_models: bool) {
+        let mut req = self.base_config_req(self.workspace_root_str());
+        req.refresh_models = refresh_models;
+        if self.client.is_some() {
+            self.pending_config_action = Some(ConfigAction::RefreshModels);
+            if let Some(client) = &self.client {
+                client.request_agent_provider_config(req);
+            }
         }
     }
 
     fn open_settings(&mut self, section: SettingsSection) {
-        self.settings_section = section;
+        self.settings_section = match section {
+            SettingsSection::Providers => SettingsSection::Models,
+            other => other,
+        };
         self.settings_open = true;
         self.launcher_open = false;
         self.global_search_open = false;
         self.overlay_open = false;
         self.command_palette_open = false;
         self.close_picker(None);
-        if self.settings_editing_provider.trim().is_empty()
-            || self.settings_editing_provider == "auto"
-        {
-            self.settings_editing_provider = if self.agent_provider == "auto" {
-                self.agent_presets
-                    .iter()
-                    .find(|p| p.has_credential)
-                    .map(|p| p.id.clone())
-                    .unwrap_or_else(|| "deepseek".to_string())
-            } else {
-                self.agent_provider.clone()
-            };
-        }
         self.trigger_agent_provider_config_ex(false, true);
         self.trigger_config_inspect(None);
         self.trigger_agent_mcp_list();
     }
-
     fn trigger_agent_mcp_list(&self) {
         if let Some(client) = &self.client {
             client.request_agent_mcp_list(self.workspace_root_str());
@@ -2894,31 +3022,44 @@ impl DesktopState {
         if let Some(m) = val["mode"].as_str() {
             self.agent_exec_mode = m.to_string();
         }
-        if let Some(provider) = val["provider"].as_str()
-            && !provider.is_empty()
-            && self.agent_provider != provider
+        let saved_conn = val["selected_provider"].as_str().unwrap_or("");
+        let saved_model = val["selected_model"].as_str().unwrap_or("");
+        let saved_effort = val["reasoning_effort"].as_str().unwrap_or("auto");
+        self.selected_reasoning_effort = match saved_effort.trim().to_ascii_lowercase().as_str() {
+            "low" => "low",
+            "medium" | "med" => "medium",
+            "high" => "high",
+            _ => "auto",
+        }
+        .to_string();
+        self.provider_check.reset();
+        let has_new_selection = !saved_conn.trim().is_empty() || !saved_model.trim().is_empty();
+        let (candidate_conn, candidate_model) = if has_new_selection {
+            (
+                saved_conn.trim().to_string(),
+                saved_model.trim().to_string(),
+            )
+        } else {
+            (
+                val["provider"].as_str().unwrap_or("").trim().to_string(),
+                val["model"].as_str().unwrap_or("").trim().to_string(),
+            )
+        };
+        if candidate_conn.is_empty()
+            || candidate_conn == "auto"
+            || candidate_model.is_empty()
+            || candidate_model == "auto"
         {
-            // 历史会话只记录服务商和模型，不沿用上一个服务商的密钥和地址。
-            let mode = self.agent_egress_mode.clone();
-            self.agent_base_url_input = TextEdit::new("");
-            self.select_cloud_preset(provider);
-            self.agent_provider = provider.to_string();
-            self.agent_egress_mode = mode;
-            if provider == self.agent_global_default_provider && !self.agent_default_url.is_empty()
-            {
-                self.agent_base_url_input = TextEdit::new(&self.agent_default_url);
-            } else if provider == "custom" {
-                self.agent_base_url_input = TextEdit::new("");
-            }
+            self.selected_connection_id = "auto".to_string();
+            self.selected_model = "auto".to_string();
+        } else if self.connection_by_id(&candidate_conn).is_some() && !candidate_model.is_empty() {
+            self.selected_connection_id = candidate_conn;
+            self.selected_model = candidate_model;
+        } else {
+            self.selected_connection_id = "auto".to_string();
+            self.selected_model = "auto".to_string();
+            self.status_notice = "原会话选择的连接已不存在，已回退自动选型".to_string();
         }
-        if let Some(model) = val["model"].as_str() {
-            if self.agent_model_input.text != model {
-                self.provider_check.reset();
-            }
-            self.agent_model = model.to_string();
-            self.agent_model_input = TextEdit::new(model);
-        }
-
         let mut cp_map: HashMap<usize, Option<String>> = HashMap::new();
         if let Some(cps) = val["turn_checkpoints"].as_array() {
             for cp in cps {
@@ -3035,7 +3176,7 @@ impl DesktopState {
                         role_tag: "user".to_string(),
                         body: text_parts.join("\n"),
                         reasoning: String::new(),
-                        meta: format!("{}/{}", self.agent_provider, self.agent_model),
+                        meta: format!("{}/{}", self.selected_connection_id, self.selected_model),
                         tool_cards: Vec::new(),
                         message_index: Some(raw_idx),
                         checkpoint_snapshot_id: cp_map.get(&raw_idx).cloned().flatten(),
@@ -3053,7 +3194,7 @@ impl DesktopState {
                         reasoning: reason_parts.join("\n"),
                         meta: format!(
                             "{} · {}/{}",
-                            self.agent_exec_mode, self.agent_provider, self.agent_model
+                            self.agent_exec_mode, self.selected_connection_id, self.selected_model
                         ),
                         tool_cards: cards,
                         message_index: None,
@@ -3300,26 +3441,6 @@ impl DesktopState {
                 .into();
             return;
         }
-        if self.agent_provider == "custom"
-            && self
-                .agent_presets
-                .iter()
-                .find(|p| p.id == "custom")
-                .is_none_or(|p| p.configured_base_url.trim().is_empty())
-            && self.agent_base_url_input.text.trim().is_empty()
-        {
-            self.status_notice = self
-                .tr(
-                    "请先填写兼容接口地址，已保留草稿",
-                    "Enter the custom endpoint first. Draft saved.",
-                )
-                .into();
-            return;
-        }
-        let edited_model = self.agent_model_input.text.trim().to_string();
-        if !edited_model.is_empty() {
-            self.agent_model = edited_model;
-        }
         self.agent_prompt_input = TextEdit::new("");
         let attached_images = std::mem::take(&mut self.agent_attached_images);
         let (image_paths, inline_images, labels) = split_attached_images(attached_images);
@@ -3331,6 +3452,53 @@ impl DesktopState {
         self.submit_agent_prompt_with_images(prompt, attached_images, Vec::new(), labels);
     }
 
+    fn build_session_turn_request(
+        &self,
+        prompt: String,
+        active_file: String,
+        image_paths: Vec<String>,
+        inline_images: Vec<harnix_protocol::AgentInlineImageProto>,
+    ) -> AgentSessionTurnReq {
+        let (provider_override, model_override) = if self.is_auto_model() {
+            (String::new(), String::new())
+        } else {
+            (
+                self.selected_connection_id.clone(),
+                self.selected_model.clone(),
+            )
+        };
+        AgentSessionTurnReq {
+            workspace_root: self.workspace_root_str(),
+            session_id: self.agent_active_session_id.clone(),
+            prompt,
+            mode: self.agent_exec_mode.clone(),
+            role: self.agent_role.clone(),
+            active_file,
+            provider_override,
+            model_override,
+            base_url_override: String::new(),
+            api_key_override: String::new(),
+            egress_mode_override: self.agent_egress_mode.clone(),
+            dirty_files: self.dirty_tab_paths(),
+            enable_package_proxy: true,
+            proxy_offline_only: true,
+            image_paths,
+            inline_images,
+            reasoning_effort: self.selected_reasoning_effort.clone(),
+        }
+    }
+
+    fn composer_input_visible(&self) -> bool {
+        self.mode != AppMode::LiteSingleFile
+            && !(self.last_layout.get().mobile && self.mobile_panel)
+            && !self.settings_open
+            && !self.launcher_open
+            && !self.global_search_open
+            && !self.command_palette_open
+            && self.dialog.is_none()
+            && self.files.pending.is_none()
+    }
+
     pub fn submit_agent_prompt_with_images(
         &mut self,
         prompt: String,
@@ -3338,19 +3506,36 @@ impl DesktopState {
         inline_images: Vec<harnix_protocol::AgentInlineImageProto>,
         labels: Vec<String>,
     ) {
+        if self.agent_connections.is_empty() {
+            self.status_notice = "请先添加模型供应商".to_string();
+            if self.composer_input_visible() {
+                self.open_picker(PickerMenu::Model, None);
+            } else {
+                self.open_settings(SettingsSection::Models);
+                if self.connection_editor.is_none() {
+                    self.begin_new_connection();
+                }
+            }
+            return;
+        }
         self.turn = turn::Turn::submitted(&prompt);
         let timeline_body = if labels.is_empty() {
             prompt.clone()
         } else {
             format!("{prompt}\n[附件图片: {}]", labels.join(", "))
         };
+        let selection_meta = if self.is_auto_model() {
+            "自动选型".to_string()
+        } else {
+            format!("{}/{}", self.selected_connection_id, self.selected_model)
+        };
         self.agent_timeline.push(AgentTimelineEntry {
             role_tag: "user".to_string(),
             body: timeline_body,
             reasoning: String::new(),
             meta: format!(
-                "{} · {} · {}/{}",
-                self.agent_exec_mode, self.agent_role, self.agent_provider, self.agent_model
+                "{} · {} · {}",
+                self.agent_exec_mode, self.agent_role, selection_meta
             ),
             tool_cards: Vec::new(),
             message_index: None,
@@ -3367,64 +3552,12 @@ impl DesktopState {
             .active_tab_ref()
             .map(|t| t.path.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let use_role_routing = self.agent_provider == self.agent_global_default_provider
-            && self.agent_model == self.agent_global_default_model
-            && self.agent_roles.iter().any(|r| r.name == self.agent_role);
-        let (provider_override, model_override) = if use_role_routing {
-            (String::new(), String::new())
-        } else if self.is_auto_model() {
-            ("auto".to_string(), "auto".to_string())
-        } else {
-            (self.agent_provider.clone(), self.agent_model.clone())
-        };
-        let is_unsaved_custom = self.agent_provider == "custom"
-            && self
-                .agent_presets
-                .iter()
-                .find(|p| p.id == "custom")
-                .is_none_or(|p| p.configured_base_url.trim().is_empty());
-        let (base_url_override, api_key_override) = if !use_role_routing
-            && !self.is_auto_model()
-            && (is_unsaved_custom || self.agent_provider == self.settings_editing_provider)
-        {
-            (
-                if is_unsaved_custom {
-                    self.agent_base_url_input.text.trim().to_string()
-                } else {
-                    String::new()
-                },
-                self.agent_api_key_input.text.trim().to_string(),
-            )
-        } else {
-            (String::new(), String::new())
-        };
+        let req = self.build_session_turn_request(prompt, active_file, image_paths, inline_images);
         if let Some(client) = &self.client {
             self.session_generation += 1;
-            client.request_agent_session_turn(
-                self.session_generation,
-                AgentSessionTurnReq {
-                    workspace_root: self.workspace_root_str(),
-                    session_id: self.agent_active_session_id.clone(),
-                    prompt,
-                    mode: self.agent_exec_mode.clone(),
-                    role: self.agent_role.clone(),
-                    active_file,
-                    provider_override,
-                    model_override,
-                    base_url_override,
-                    api_key_override,
-                    egress_mode_override: self.agent_egress_mode.clone(),
-                    dirty_files: self.dirty_tab_paths(),
-                    enable_package_proxy: true,
-                    proxy_offline_only: true,
-                    image_paths,
-                    inline_images,
-                    reasoning_effort: self.agent_reasoning_effort.clone(),
-                },
-            );
+            client.request_agent_session_turn(self.session_generation, req);
         }
     }
-
     pub fn trigger_agent_steer(&mut self) {
         if !self.whole_workspace() {
             self.readonly_notice();
@@ -3804,18 +3937,16 @@ impl DesktopState {
             }
             return self.agent_actual_model.clone();
         }
-        if self.agent_provider == self.agent_global_default_provider
-            && self.agent_model == self.agent_global_default_model
-            && let Some(r) = self.agent_roles.iter().find(|r| r.name == self.agent_role)
-        {
-            if r.effective_provider == self.agent_provider {
-                return r.effective_model.clone();
+        if self.is_auto_model() {
+            if let Some(r) = self.agent_roles.iter().find(|r| r.name == self.agent_role)
+                && !r.effective_model.is_empty()
+            {
+                return format!("{}/{}", r.effective_provider, r.effective_model);
             }
-            return format!("{}/{}", r.effective_provider, r.effective_model);
+            return format!("{}/{}", self.selected_connection_id, self.selected_model);
         }
-        self.agent_model.clone()
+        format!("{}/{}", self.selected_connection_id, self.selected_model)
     }
-
     fn trigger_port_forward_add(&mut self) {
         if !self.whole_workspace() {
             self.readonly_notice();
@@ -4555,12 +4686,12 @@ impl DesktopState {
                                 ev.delta
                             };
                             let pv = if self.agent_actual_provider.is_empty() {
-                                self.agent_provider.as_str()
+                                self.selected_connection_id.as_str()
                             } else {
                                 self.agent_actual_provider.as_str()
                             };
                             let md = if self.agent_actual_model.is_empty() {
-                                self.agent_model.as_str()
+                                self.selected_model.as_str()
                             } else {
                                 self.agent_actual_model.as_str()
                             };
@@ -4666,47 +4797,15 @@ impl DesktopState {
             ClientEvent::ProviderChecked(id, resp) => self.provider_check.receive(id, resp),
             ClientEvent::AgentProviderConfig(resp) => {
                 self.provider_check.reset();
-                if !resp.default_provider.is_empty() {
-                    self.agent_provider = resp.default_provider.clone();
-                    self.agent_global_default_provider = resp.default_provider;
-                }
-                if !resp.default_model.is_empty() {
-                    self.agent_model = resp.default_model.clone();
-                    self.agent_global_default_model = resp.default_model.clone();
-                    self.agent_model_input = TextEdit::new(&resp.default_model);
-                }
-                self.agent_default_url = resp.base_url;
+                let action = self.pending_config_action.take();
+                let ok = resp.ok;
+                let message = resp.message.clone();
+                self.agent_presets = resp.presets;
+                self.agent_connections = resp.connections;
+                self.agent_config_notices = resp.config_notices;
+                self.agent_config_error = resp.config_error;
                 self.agent_available_models = resp.available_models;
                 self.agent_auto_resolved_label = resp.auto_resolved_label;
-                if self.settings_editing_provider.trim().is_empty()
-                    || self.settings_editing_provider == "auto"
-                {
-                    self.settings_editing_provider = if self.agent_provider != "auto" {
-                        self.agent_provider.clone()
-                    } else {
-                        resp.presets
-                            .iter()
-                            .find(|p| p.has_credential)
-                            .map(|p| p.id.clone())
-                            .unwrap_or_else(|| "deepseek".to_string())
-                    };
-                }
-                let edit_pid = self.settings_editing_provider.clone();
-                let address = resp
-                    .presets
-                    .iter()
-                    .find(|p| p.id == edit_pid)
-                    .map(|p| {
-                        if !p.configured_base_url.trim().is_empty() {
-                            p.configured_base_url.as_str()
-                        } else if p.id != "custom" {
-                            p.default_base_url.as_str()
-                        } else {
-                            ""
-                        }
-                    })
-                    .unwrap_or(self.agent_default_url.as_str());
-                self.agent_base_url_input = TextEdit::new(address);
                 if !resp.egress_mode.is_empty() {
                     self.agent_egress_mode = resp.egress_mode;
                 }
@@ -4714,24 +4813,56 @@ impl DesktopState {
                 self.agent_require_verification_before_finish =
                     resp.require_verification_before_finish;
                 self.agent_enable_project_hooks = resp.enable_project_hooks;
-                if !resp.reasoning_effort.trim().is_empty() {
-                    self.agent_reasoning_effort = resp.reasoning_effort;
-                }
-                self.agent_role_binding_inputs.clear();
-                self.agent_role_fallback_inputs.clear();
                 for role in &resp.roles {
                     self.agent_role_binding_inputs
-                        .insert(role.name.clone(), TextEdit::new(&role.configured_binding));
-                    self.agent_role_fallback_inputs.insert(
-                        role.name.clone(),
-                        TextEdit::new(role.configured_fallbacks.join(", ")),
-                    );
+                        .entry(role.name.clone())
+                        .or_insert_with(|| TextEdit::new(&role.configured_binding));
+                    self.agent_role_fallback_inputs
+                        .entry(role.name.clone())
+                        .or_insert_with(|| TextEdit::new(role.configured_fallbacks.join(", ")));
                 }
                 self.agent_roles = resp.roles;
-                self.agent_presets = resp.presets;
-                self.agent_api_key_input = TextEdit::new("").secure();
-                if !resp.message.is_empty() {
-                    self.status_notice = resp.message;
+
+                match action {
+                    Some(ConfigAction::SaveConnection) if ok => {
+                        self.connection_editor = None;
+                    }
+                    Some(ConfigAction::ClearKey) if ok => {
+                        if let Some(ed) = self.connection_editor.as_mut() {
+                            ed.api_key = TextEdit::new("").secure();
+                            ed.clear_key_confirm = false;
+                            ed.error.clear();
+                        }
+                    }
+                    Some(ConfigAction::DeleteConnection) if ok => {
+                        self.connection_editor = None;
+                    }
+                    Some(_) if !ok => {
+                        if let Some(ed) = self.connection_editor.as_mut() {
+                            ed.error = message.clone();
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(ed) = self.connection_editor.as_ref()
+                    && let Some(id) = ed.connection_id.as_deref()
+                    && self.connection_by_id(id).is_none()
+                    && action == Some(ConfigAction::DeleteConnection)
+                {
+                    self.connection_editor = None;
+                }
+
+                let had_manual = !self.is_auto_model();
+                let selected_exists = self
+                    .connection_by_id(&self.selected_connection_id)
+                    .is_some();
+                if had_manual && !selected_exists {
+                    self.selected_connection_id = "auto".to_string();
+                    self.selected_model = "auto".to_string();
+                    self.status_notice = "当前选择的连接已被删除，已回退自动选型".to_string();
+                }
+                if !message.is_empty() {
+                    self.status_notice = message;
                 }
             }
             ClientEvent::AgentSessionDeleted(resp) => {
@@ -5487,7 +5618,7 @@ fn build_settings_page(
         SettingsSection::Appearance => s.tr("外观与语言", "Appearance"),
         SettingsSection::Shortcuts => s.tr("快捷键", "Shortcuts"),
         SettingsSection::Providers => s.tr("服务商与密钥", "Providers & keys"),
-        SettingsSection::Models => s.tr("模型与角色", "Models & roles"),
+        SettingsSection::Models => s.tr("模型", "Models"),
         SettingsSection::Extensions => s.tr("扩展与 MCP", "Extensions & MCP"),
         SettingsSection::Security => s.tr("安全与信任", "Security & trust"),
         SettingsSection::Server => s.tr("连接与远程", "Connection & SSH"),
@@ -5504,11 +5635,7 @@ fn build_settings_page(
         ),
         (
             s.tr("智能体", "AGENT"),
-            &[
-                SettingsSection::Models,
-                SettingsSection::Providers,
-                SettingsSection::Extensions,
-            ],
+            &[SettingsSection::Models, SettingsSection::Extensions],
         ),
         (
             s.tr("系统", "SYSTEM"),
@@ -5534,7 +5661,7 @@ fn build_settings_page(
         let mut visible = Vec::new();
         for section in sections {
             let (icon, label) = match section {
-                SettingsSection::Models => (&icons::BRANCH, s.tr("模型与角色", "Models & roles")),
+                SettingsSection::Models => (&icons::BRANCH, s.tr("模型", "Models")),
                 SettingsSection::Extensions => {
                     (&icons::SERVER, s.tr("扩展与 MCP", "Extensions & MCP"))
                 }
@@ -6090,743 +6217,8 @@ fn build_settings_page(
         SettingsSection::Shortcuts => {
             content = content.child(conversation::shortcuts(s, p));
         }
-        SettingsSection::Providers => {
-            let cloud_pills: &[(&str, &str, &str)] = &[
-                ("deepseek", "DeepSeek", "api.deepseek.com"),
-                ("anthropic", "Anthropic (Claude)", "api.anthropic.com"),
-                ("openai", "OpenAI", "api.openai.com"),
-                ("qwen", "通义千问 (Qwen)", "dashscope.aliyuncs.com"),
-                ("glm", "智谱 (GLM)", "open.bigmodel.cn"),
-                ("kimi", "月之暗面 (Kimi)", "api.moonshot.cn"),
-                (
-                    "custom",
-                    "自定义 OpenAI 兼容",
-                    "兼容 OpenAI 接口的自定义地址",
-                ),
-            ];
-            let configured_count = s
-                .agent_presets
-                .iter()
-                .filter(|pr| {
-                    pr.has_credential
-                        || (!pr.is_local && !pr.configured_base_url.trim().is_empty())
-                        || (pr.is_local
-                            && (pr.id == s.agent_provider
-                                || !pr.configured_base_url.trim().is_empty()))
-                })
-                .count();
-            let total_models = s.catalog_models().len();
-            let summary_bar = row()
-                .w_full()
-                .px(16.0)
-                .py(10.0)
-                .center_y()
-                .gap(8.0)
-                .radius(12.0)
-                .fill(p.panel)
-                .border(1.0, p.border_subtle)
-                .child(
-                    text(format!(
-                        "已配置 {configured_count} 个供应商 · 共 {total_models} 个可用模型"
-                    ))
-                    .font(style_sm_med)
-                    .color(p.fg_primary)
-                    .grow(1.),
-                )
-                .child(
-                    el().key("settings-refresh-models-btn")
-                        .h(28.0)
-                        .px(11.0)
-                        .center_y()
-                        .radius(999.0)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .hover_border(p.border_strong)
-                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                            s.trigger_agent_models_refresh();
-                        })
-                        .child(text("刷新全部模型").font(style_xs).color(p.fg_primary)),
-                );
-
-            let mut provider_card = col()
-                .key("settings-providers-list-card")
-                .w_full()
-                .px(0.0)
-                .py(4.0)
-                .radius(12.0)
-                .fill(p.panel)
-                .border(1.0, p.border_subtle);
-
-            let editing_pid = if s.settings_editing_provider.trim().is_empty()
-                || s.settings_editing_provider == "auto"
-            {
-                "deepseek"
-            } else {
-                s.settings_editing_provider.as_str()
-            };
-
-            for (idx, &(pid, pname, domain)) in cloud_pills.iter().enumerate() {
-                let selected = editing_pid == pid;
-                let preset_opt = s.agent_presets.iter().find(|pr| pr.id == pid);
-                let has_cred = preset_opt.is_some_and(|pr| pr.has_credential);
-                let model_count = preset_opt.map_or(0, |pr| pr.fetched_models.len());
-                let fetched_live = preset_opt.is_some_and(|pr| pr.models_fetched_live);
-                let status_txt = if has_cred && model_count > 0 {
-                    if fetched_live {
-                        format!("已就绪 · {model_count} 个模型")
-                    } else {
-                        format!("已配置 · {model_count} 个推荐")
-                    }
-                } else if has_cred {
-                    "已配置密钥".to_string()
-                } else if selected {
-                    "编辑中".to_string()
-                } else {
-                    "配置".to_string()
-                };
-                provider_card = provider_card.child(setting_row(
-                    &format!("provider-row-{pid}"),
-                    pname,
-                    domain,
-                    el().key(format!("settings-preset-{pid}"))
-                        .h(28.0)
-                        .px(11.0)
-                        .center_y()
-                        .radius(999.0)
-                        .fill(if selected { p.accent_soft } else { p.elevated })
-                        .border(1.0, if selected { p.accent } else { p.border_subtle })
-                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.select_cloud_preset(pid);
-                        })
-                        .child(text(status_txt).font(style_xs).color(if selected {
-                            p.fg_primary
-                        } else if has_cred {
-                            p.safe
-                        } else {
-                            p.fg_secondary
-                        })),
-                    idx > 0,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ));
-            }
-
-            let editing_preset = s.agent_presets.iter().find(|pr| pr.id == editing_pid);
-            let editing_has_local_key = editing_preset
-                .is_some_and(|pr| pr.has_credential && pr.credential_source == "credentials");
-            let active_cred_hint = editing_preset.map_or_else(
-                || "填写密钥后点击保存，将仅保存在本机".to_string(),
-                |pr| {
-                    if pr.has_credential {
-                        if pr.credential_source.starts_with("env:") {
-                            "密钥已就绪（来自环境变量）".to_string()
-                        } else {
-                            "密钥已保存在本机".to_string()
-                        }
-                    } else if pr.api_key_env.is_empty() {
-                        "未配置密钥".to_string()
-                    } else {
-                        format!(
-                            "未配置（可直接填写保存，或通过环境变量 {} 提供）",
-                            pr.api_key_env
-                        )
-                    }
-                },
-            );
-
-            let mut key_actions = row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().key("settings-api-key-box")
-                        .grow(1.)
-                        .min_w(0.)
-                        .h(30.0)
-                        .px(10.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.canvas)
-                        .border(1.0, p.border_subtle)
-                        .child(single_line_field(
-                            &s.agent_api_key_input,
-                            style_sm,
-                            "agent-api-key-input",
-                            "留空保留现有密钥",
-                            p,
-                            |s: &mut DesktopState| {
-                                s.provider_check.reset();
-                                &mut s.agent_api_key_input
-                            },
-                        )),
-                )
-                .child(
-                    el().key("settings-save-provider-btn")
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.blue)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.blur_text_inputs(Some(tx));
-                            s.trigger_agent_provider_save_only();
-                        })
-                        .child(text("保存供应商配置").font(style_xs).color(Color::WHITE)),
-                );
-            if editing_has_local_key {
-                key_actions = key_actions.child(
-                    el().key("settings-clear-key-btn")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.canvas)
-                        .border(1.0, p.danger.alpha(0.5))
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.blur_text_inputs(Some(tx));
-                            s.trigger_agent_provider_clear_key();
-                        })
-                        .child(text("清除密钥").font(style_xs).color(p.danger)),
-                );
-            }
-
-            let cred_card = col()
-                .key("settings-cred-card")
-                .w_full()
-                .px(0.0)
-                .py(4.0)
-                .radius(12.0)
-                .fill(p.panel)
-                .border(1.0, p.border_subtle)
-                .child(setting_row(
-                    "prov-base-url",
-                    &format!("接口地址 ({editing_pid})"),
-                    "每个供应商独立保存，也可改为兼容网关地址",
-                    el().key("settings-base-url-box")
-                        .w_full()
-                        .h(30.0)
-                        .px(10.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.canvas)
-                        .border(1.0, p.border_subtle)
-                        .child(single_line_field(
-                            &s.agent_base_url_input,
-                            style_sm,
-                            "agent-base-url-input",
-                            "https://api.deepseek.com",
-                            p,
-                            |s: &mut DesktopState| {
-                                s.provider_check.reset();
-                                &mut s.agent_base_url_input
-                            },
-                        )),
-                    false,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
-                    "prov-api-key",
-                    "API 密钥",
-                    &active_cred_hint,
-                    key_actions,
-                    true,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ));
-
-            content = content
-                .child(summary_bar)
-                .child(cred_card)
-                .child(provider_check::view(s, p, style_xs, style_sm_med))
-                .child(settings_group_title("云端与兼容服务商", p))
-                .child(provider_card);
-        }
-        SettingsSection::Models => {
-            let catalog = s.catalog_models();
-            let auto_selected = s.is_auto_model();
-            let mut sugg_row = row().scroll_x().gap(6.0).center_y();
-            sugg_row = sugg_row.child(
-                el().key("settings-model-auto-btn")
-                    .h(26.0)
-                    .px(10.0)
-                    .center_y()
-                    .radius(999.0)
-                    .fill(if auto_selected {
-                        p.accent_soft
-                    } else {
-                        p.elevated
-                    })
-                    .border(
-                        1.0,
-                        if auto_selected {
-                            p.accent
-                        } else {
-                            p.border_subtle
-                        },
-                    )
-                    .hover_border(p.border_strong)
-                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                        s.provider_check.reset();
-                        s.agent_provider = "auto".to_string();
-                        s.agent_model = "auto".to_string();
-                        s.agent_model_input = TextEdit::new("auto");
-                    })
-                    .child(text("自动 (Auto)").font(style_xs).color(if auto_selected {
-                        p.fg_primary
-                    } else {
-                        p.fg_secondary
-                    })),
-            );
-            for (m_idx, item) in catalog.iter().take(24).enumerate() {
-                let selected = !auto_selected
-                    && s.agent_provider == item.provider
-                    && s.agent_model_input.text.trim() == item.id;
-                let mp = item.provider.clone();
-                let m_clone = item.id.clone();
-                let label = format!("{} · {}", item.provider, item.id);
-                sugg_row = sugg_row.child(
-                    el().key(format!("settings-sugg-model-{m_idx}"))
-                        .h(26.0)
-                        .px(10.0)
-                        .center_y()
-                        .radius(999.0)
-                        .fill(if selected {
-                            p.elevated
-                        } else {
-                            p.elevated.alpha(0.5)
-                        })
-                        .border(1.0, if selected { p.accent } else { p.border_subtle })
-                        .hover_border(p.border_strong)
-                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.agent_provider = mp.clone();
-                            s.agent_model = m_clone.clone();
-                            s.provider_check.reset();
-                            s.agent_model_input = TextEdit::new(&m_clone);
-                        })
-                        .child(text(label).font(style_xs).color(if selected {
-                            p.fg_primary
-                        } else {
-                            p.fg_secondary
-                        })),
-                );
-            }
-            if catalog.is_empty() {
-                sugg_row = sugg_row.child(
-                    text("请先配置供应商密钥或直接输入模型 ID")
-                        .font(style_xs)
-                        .color(p.fg_muted),
-                );
-            }
-            sugg_row = sugg_row.child(
-                el().key("settings-models-refresh-btn")
-                    .h(26.0)
-                    .px(10.0)
-                    .center_y()
-                    .radius(999.0)
-                    .fill(p.elevated)
-                    .border(1.0, p.border_subtle)
-                    .hover_border(p.border_strong)
-                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                        s.trigger_agent_models_refresh();
-                    })
-                    .child(text("刷新列表").font(style_xs).color(p.fg_secondary)),
-            );
-
-            let egress_choices: &[(&str, &str)] = &[
-                ("cloud_direct", "云端直连"),
-                ("client_proxy", "经客户端代理"),
-                ("local_only", "仅限本机"),
-            ];
-            let mut egress_row = row()
-                .gap(2.0)
-                .center_y()
-                .px(3.0)
-                .py(3.0)
-                .radius(999.0)
-                .fill(p.elevated)
-                .border(1.0, p.border_subtle);
-            for &(em_id, em_label) in egress_choices {
-                let active = s.agent_egress_mode == em_id;
-                let chip = el()
-                    .key(format!("settings-egress-{em_id}"))
-                    .h(26.0)
-                    .px(10.0)
-                    .center_y()
-                    .radius(999.0)
-                    .fill(if active { p.accent_soft } else { p.elevated })
-                    .border(1.0, if active { p.accent } else { p.elevated })
-                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                        s.provider_check.reset();
-                        s.agent_egress_mode = em_id.to_string();
-                    })
-                    .child(text(em_label).font(style_xs).color(if active {
-                        p.fg_primary
-                    } else {
-                        p.fg_secondary
-                    }));
-                egress_row = egress_row.child(chip);
-            }
-
-            let card = col()
-                .key("settings-models-card")
-                .w_full()
-                .px(0.0)
-                .py(4.0)
-                .radius(12.0)
-                .fill(p.panel)
-                .border(1.0, p.border_subtle)
-                .child(setting_row(
-                    "mod-name",
-                    "默认模型",
-                    &format!("所属服务商: {}", s.agent_provider),
-                    el().key("settings-model-box")
-                        .w_full()
-                        .h(30.0)
-                        .px(10.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.canvas)
-                        .border(1.0, p.border_subtle)
-                        .child(single_line_field(
-                            &s.agent_model_input,
-                            style_sm,
-                            "agent-model-input",
-                            "deepseek-chat",
-                            p,
-                            |s: &mut DesktopState| {
-                                s.provider_check.reset();
-                                &mut s.agent_model_input
-                            },
-                        )),
-                    false,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
-                    "mod-sugg",
-                    "常用推荐模型",
-                    "点击下方选项快速切换当前服务商的常用模型",
-                    sugg_row,
-                    true,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
-                    "mod-egress",
-                    "数据发送策略",
-                    "控制代码上下文是否直连云端模型、经由客户端代理或仅在本机处理",
-                    egress_row,
-                    true,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(provider_check::view(s, p, style_xs, style_sm_med))
-                .child(setting_row(
-                    "mod-save",
-                    "保存默认模型配置",
-                    "保存为全局默认设置，并立即应用到当前打开的项目",
-                    el().key("settings-save-default-btn")
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.blue)
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.blur_text_inputs(Some(tx));
-                            s.trigger_agent_provider_config(true);
-                        })
-                        .child(text("保存为默认").font(style_xs).color(Color::WHITE)),
-                    true,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ));
-
-            let mut role_card = col()
-                .key("settings-role-routing-card")
-                .w_full()
-                .px(0.0)
-                .py(4.0)
-                .gap(0.0)
-                .radius(12.0)
-                .fill(p.panel)
-                .border(1.0, p.border_subtle);
-
-            if s.agent_roles.is_empty() {
-                role_card = role_card.child(
-                    el().w_full()
-                        .px(16.0)
-                        .py(14.0)
-                        .child(
-                            text("连接服务后将显示各角色的模型分工，可在项目的 .harnix/agents/ 目录自定义角色。")
-                                .font(style_xs)
-                                .color(p.fg_muted)
-                                .wrap_anywhere(),
-                        ),
-                );
-            } else {
-                for role in &s.agent_roles {
-                    let r_name = role.name.clone();
-                    let r_name_bind = r_name.clone();
-                    let r_name_fb = r_name.clone();
-                    let bind_te = s
-                        .agent_role_binding_inputs
-                        .get(&r_name)
-                        .unwrap_or(&s.agent_role_empty_input);
-                    let fb_te = s
-                        .agent_role_fallback_inputs
-                        .get(&r_name)
-                        .unwrap_or(&s.agent_role_empty_input);
-                    let source_tag = if role.source == "builtin" {
-                        "内建角色".to_string()
-                    } else {
-                        format!("模板: {}", role.source)
-                    };
-                    let source_layer_label = match role.source_layer.as_str() {
-                        "global_default" => "全局默认",
-                        s if s.starts_with("role_config") => "自定义配置",
-                        s if s.starts_with("role_template") => "角色模板",
-                        other => other,
-                    };
-                    let mut role_block = col()
-                        .key(format!("role-route-row-{r_name}"))
-                        .w_full()
-                        .px(16.0)
-                        .py(14.0)
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .center_y()
-                                .child(
-                                    col()
-                                        .gap(2.0)
-                                        .child(
-                                            text(format!("{}  [{}]", role.title, source_tag))
-                                                .font(style_sm_med)
-                                                .color(p.fg_primary),
-                                        )
-                                        .child(
-                                            text(role.description.clone())
-                                                .font(style_xs)
-                                                .color(p.fg_muted),
-                                        ),
-                                )
-                                .child(
-                                    el().px(10.0)
-                                        .py(4.0)
-                                        .radius(999.0)
-                                        .fill(p.elevated)
-                                        .border(1.0, p.border_subtle)
-                                        .child(
-                                            text(format!(
-                                                "{}/{} · {}",
-                                                role.effective_provider,
-                                                role.effective_model,
-                                                source_layer_label
-                                            ))
-                                            .font(style_xs)
-                                            .color(p.accent),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .center_y()
-                                .child(
-                                    el().key(format!("role-pick-btn-{r_name}"))
-                                        .h(30.0)
-                                        .px(11.0)
-                                        .gap(6.0)
-                                        .center_y()
-                                        .center()
-                                        .radius(999.0)
-                                        .fill(p.elevated)
-                                        .border(1.0, p.border_subtle)
-                                        .hover_border(p.accent)
-                                        .on_press({
-                                            let rn = r_name.clone();
-                                            move |s: &mut DesktopState, tx: &mut Tx| {
-                                                s.toggle_picker(
-                                                    PickerMenu::SettingsRoleModel(rn.clone()),
-                                                    tx,
-                                                );
-                                            }
-                                        })
-                                        .child(
-                                            row()
-                                                .gap(6.0)
-                                                .center_y()
-                                                .child(
-                                                    text("选择模型")
-                                                        .font(ui_text(12.5, 500.0, 18.0))
-                                                        .color(p.fg_primary),
-                                                )
-                                                .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted)),
-                                        ),
-                                )
-                                .child(
-                                    el().key(format!("role-bind-box-{r_name}"))
-                                        .grow(1.0)
-                                        .h(30.0)
-                                        .px(9.0)
-                                        .radius(8.0)
-                                        .fill(p.canvas)
-                                        .border(1.0, p.border_subtle)
-                                        .child(single_line_field(
-                                            bind_te,
-                                            style_xs,
-                                            format!("role-bind-input-{r_name}"),
-                                            "指定模型（如 deepseek::deepseek-chat，留空用默认）",
-                                            p,
-                                            move |s: &mut DesktopState| {
-                                                s.agent_role_binding_inputs
-                                                    .entry(r_name_bind.clone())
-                                                    .or_insert_with(|| TextEdit::new(""))
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    el().key(format!("role-fb-box-{r_name}"))
-                                        .grow(1.0)
-                                        .h(30.0)
-                                        .px(9.0)
-                                        .radius(8.0)
-                                        .fill(p.canvas)
-                                        .border(1.0, p.border_subtle)
-                                        .child(single_line_field(
-                                            fb_te,
-                                            style_xs,
-                                            format!("role-fb-input-{r_name}"),
-                                            "备用模型列表（逗号分隔，异常时自动切换）",
-                                            p,
-                                            move |s: &mut DesktopState| {
-                                                s.agent_role_fallback_inputs
-                                                    .entry(r_name_fb.clone())
-                                                    .or_insert_with(|| TextEdit::new(""))
-                                            },
-                                        )),
-                                ),
-                        );
-                    if !role.warnings.is_empty() {
-                        role_block = role_block.child(
-                            text(role.warnings.join("；"))
-                                .font(style_xs)
-                                .color(p.advisor),
-                        );
-                    }
-                    role_block = role_block.child(el().w_full().h(1.0).fill(p.border_subtle));
-                    role_card = role_card.child(role_block);
-                }
-            }
-
-            role_card = role_card
-                .child(setting_row(
-                    "mod-same-model-warn",
-                    "隐藏审查与实现同模型提醒",
-                    "开启后不再提示审查角色与实现角色使用了同一模型",
-                    setting_toggle(
-                        "settings-ignore-same-model-warn",
-                        s.agent_ignore_same_model_warning,
-                        p,
-                        |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.agent_ignore_same_model_warning = !s.agent_ignore_same_model_warning;
-                        },
-                    ),
-                    false,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
-                    "mod-require-verification",
-                    "修改代码后自动提醒运行验证",
-                    "开启后，执行模式下改完代码若未运行测试或检查，结束前会提醒补跑验证",
-                    setting_toggle(
-                        "settings-require-verification-toggle",
-                        s.agent_require_verification_before_finish,
-                        p,
-                        |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.agent_require_verification_before_finish =
-                                !s.agent_require_verification_before_finish;
-                        },
-                    ),
-                    false,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
-                    "mod-enable-project-hooks",
-                    "启用项目自动检查脚本",
-                    "关闭时不会自动运行项目目录中的检查或格式化脚本；开启后仅在安全隔离环境中运行",
-                    setting_toggle(
-                        "settings-enable-project-hooks-toggle",
-                        s.agent_enable_project_hooks,
-                        p,
-                        |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.agent_enable_project_hooks = !s.agent_enable_project_hooks;
-                        },
-                    ),
-                    false,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
-                    "mod-reasoning-effort",
-                    "思考深度",
-                    "控制复杂任务时的推理深度；默认跟随模型设置，深度模式更适合复杂排查",
-                    setting_dropdown_pill(
-                        "settings-reasoning-effort-btn",
-                        match s.agent_reasoning_effort.as_str() {
-                            "low" => "轻量",
-                            "medium" => "均衡",
-                            "high" => "深度",
-                            _ => "默认",
-                        }
-                        .to_string(),
-                        p,
-                        style_sm,
-                        |s: &mut DesktopState, tx: &mut Tx| {
-                            s.toggle_picker(PickerMenu::SettingsReasoningEffort, tx);
-                        },
-                    ),
-                    false,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
-                    "mod-save-roles",
-                    "保存角色设置",
-                    "保存各角色的模型分工与备用切换配置",
-                    el().key("settings-save-roles-btn")
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.blue)
-                        .hover_fill(c(p.tokens.colors.action.primary_hover))
-                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                            s.blur_text_inputs(Some(tx));
-                            s.trigger_agent_role_routing_save();
-                        })
-                        .child(text("保存角色配置").font(style_xs).color(Color::WHITE)),
-                    true,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ));
-
-            content = content
-                .child(settings_group_title("模型与隐私策略", p))
-                .child(card)
-                .child(settings_group_title("角色分工与模型配置", p))
-                .child(role_card);
+        SettingsSection::Providers | SettingsSection::Models => {
+            content = content.child(model_settings::view(s, p, style_xs, style_sm, style_sm_med));
         }
         SettingsSection::Extensions => {
             if s.mcp_servers.is_empty() {
@@ -10737,6 +10129,31 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.command_palette_open {
         return palette::key(s, ev, tx);
     }
+    if matches!(
+        s.picker_menu,
+        PickerMenu::Model | PickerMenu::SettingsRoleModel(_)
+    ) {
+        match ev.key {
+            Key::Up | Key::Down => {
+                let count = model_menu_choices(s).len();
+                if count > 0 {
+                    if ev.key == Key::Up {
+                        s.model_menu_index = (s.model_menu_index + count - 1) % count;
+                    } else {
+                        s.model_menu_index = (s.model_menu_index + 1) % count;
+                    }
+                } else {
+                    s.model_menu_index = 0;
+                }
+                return true;
+            }
+            Key::Enter => {
+                confirm_model_menu_choice(s, Some(tx));
+                return true;
+            }
+            _ => {}
+        }
+    }
     if s.text_inputs_focused() {
         if matches!(ev.key, Key::Enter) {
             if s.inline_edit_input.focused {
@@ -11092,7 +10509,7 @@ fn start_workspace_sync(s: &mut DesktopState) {
         s.trigger_config_inspect(None);
         s.trigger_git_status();
         s.sync_active_tab_to_lsp("open");
-        s.trigger_agent_provider_config(false);
+        s.trigger_agent_provider_config_ex(false, false);
         if let Some(client) = &s.client {
             client.request_agent_subscribe(s.workspace_root_str());
             if !s.agent_active_session_id.is_empty() && !s.snapshot.is_remote {
@@ -11412,7 +10829,7 @@ fn slash_command_suggestions(
         ("/compact", "压缩早先对话"),
         ("/plan", "进入只读规划模式"),
         ("/mode", "切换规划/顾问/执行模式"),
-        ("/effort", "切换思考深度"),
+        ("/effort", "调整推理等级（仅当前会话）"),
         ("/memory", "查看长期记忆"),
         ("/commit", "生成提交与 PR 草案"),
         ("/role", "切换角色"),
@@ -11804,8 +11221,9 @@ mod tests {
 
         rt.state.toggle_exec_mode();
         assert_eq!(rt.state.agent_exec_mode, "execute");
-        rt.state.select_cloud_preset("anthropic");
-        assert_eq!(rt.state.settings_editing_provider, "anthropic");
+        rt.state.begin_new_connection();
+        assert!(rt.state.connection_editor.is_some());
+        rt.state.connection_editor = None;
 
         rt.state.open_settings(SettingsSection::Preferences);
         assert!(rt.state.settings_open);
@@ -11906,10 +11324,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         // 验证 M4b-2d 角色模型路由设置渲染、自定义角色切换与展示模型解析
-        rt.state.agent_provider = "deepseek".to_string();
-        rt.state.agent_model = "deepseek-chat".to_string();
-        rt.state.agent_global_default_provider = "deepseek".to_string();
-        rt.state.agent_global_default_model = "deepseek-chat".to_string();
+
         rt.state.agent_roles = vec![
             AgentRoleBindingProto {
                 name: "implementer".to_string(),
@@ -12059,7 +11474,7 @@ mod tests {
             open_picker[1] + open_picker[3] * 0.5,
         );
         rt.frame(1.0 / 60.0);
-        let open_btn = rect_of(&rt, "agent-open-model-settings-btn");
+        let open_btn = rect_of(&rt, "model-manage-btn");
         rt.pointer_down(
             open_btn[0] + open_btn[2] * 0.5,
             open_btn[1] + open_btn[3] * 0.5,
@@ -12070,16 +11485,24 @@ mod tests {
         );
         rt.frame(1.0 / 60.0);
         assert!(rt.state.settings_open);
+        assert!(rt.state.connection_editor.is_some());
 
-        click_and_type(&mut rt, "settings-base-url-box", "/v1");
-        assert!(rt.state.agent_base_url_input.focused);
-        assert!(rt.state.agent_base_url_input.text.contains("/v1"));
+        click_and_type(&mut rt, "connection-url-input", "/v1");
+        {
+            let ed = rt.state.connection_editor.as_ref().expect("editor");
+            assert!(ed.base_url.focused);
+            assert!(ed.base_url.text.contains("/v1"));
+        }
 
-        click_and_type(&mut rt, "settings-api-key-box", "sk-123");
-        assert!(rt.state.agent_api_key_input.focused);
-        assert_eq!(rt.state.agent_api_key_input.text, "sk-123");
+        click_and_type(&mut rt, "connection-key-input", "sk-123");
+        {
+            let ed = rt.state.connection_editor.as_ref().expect("editor");
+            assert!(ed.api_key.focused);
+            assert_eq!(ed.api_key.text, "sk-123");
+            assert!(ed.api_key.is_secure());
+        }
 
-        let models_nav = rect_of(&rt, "settings-nav-模型与隐私");
+        let models_nav = rect_of(&rt, "settings-nav-模型");
         rt.pointer_down(
             models_nav[0] + models_nav[2] * 0.5,
             models_nav[1] + models_nav[3] * 0.5,
@@ -12089,14 +11512,9 @@ mod tests {
             models_nav[1] + models_nav[3] * 0.5,
         );
         rt.frame(1.0 / 60.0);
-
-        click_and_type(&mut rt, "settings-model-box", "-pro");
-        assert!(rt.state.agent_model_input.focused);
-        assert!(rt.state.agent_model_input.text.contains("-pro"));
-
-        click_and_type(&mut rt, "settings-search-box", "隐私");
+        click_and_type(&mut rt, "settings-search-box", "模型");
         assert!(rt.state.settings_search_input.focused);
-        assert_eq!(rt.state.settings_search_input.text, "隐私");
+        assert_eq!(rt.state.settings_search_input.text, "模型");
     }
 }
 

@@ -975,15 +975,21 @@ mod tests {
 
     #[test]
     fn provider_connections_empty_list_survives_toml_roundtrip() {
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = Some(Vec::new());
+        let cfg = AgentConfig {
+            provider_connections: Some(Vec::new()),
+            ..Default::default()
+        };
         let encoded = toml::to_string(&cfg).unwrap();
         assert!(encoded.contains("provider_connections = []"));
         let decoded: AgentConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.provider_connections, Some(Vec::new()));
 
         let none = AgentConfig::default();
-        assert!(!toml::to_string(&none).unwrap().contains("provider_connections"));
+        assert!(
+            !toml::to_string(&none)
+                .unwrap()
+                .contains("provider_connections")
+        );
     }
 
     #[test]

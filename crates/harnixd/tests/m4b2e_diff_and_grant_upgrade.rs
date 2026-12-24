@@ -314,8 +314,21 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     );
     let r3_s2 = sse_reply("同类后续命令已复用授权画像完成");
 
-    let (mock_url, llm_reqs) =
-        spawn_mock_llm_capture(vec![r1_s1, r1_s2, r1_s3, r2_s1, r2_s2, r3_s1, r3_s2]).await;
+    let hdr_json = "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string();
+    let (mock_url, llm_reqs) = spawn_mock_llm_capture(vec![
+        (
+            hdr_json,
+            "{\"data\":[{\"id\":\"deepseek-chat\"}]}".to_string(),
+        ),
+        r1_s1,
+        r1_s2,
+        r1_s3,
+        r2_s1,
+        r2_s2,
+        r3_s1,
+        r3_s2,
+    ])
+    .await;
 
     let (mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
     let events = subscribe_agent_events(&mux, &ws).await;
@@ -326,9 +339,9 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
         &mut id,
         control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
             workspace_root: ws.display().to_string(),
-            save: true,
-            default_provider: "deepseek".to_string(),
-            default_model: "deepseek-chat".to_string(),
+            save: false,
+            default_provider: String::new(),
+            default_model: String::new(),
             base_url: mock_url,
             egress_mode: "cloud_direct".to_string(),
             api_key: "sk-m4b2e-key".to_string(),
@@ -341,12 +354,12 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-            connection_save: false,
+            connection_save: true,
             connection_delete: false,
             connection_id: String::new(),
-            connection_kind: String::new(),
-            connection_display_name: String::new(),
-}),
+            connection_kind: "deepseek".to_string(),
+            connection_display_name: "DeepSeek".to_string(),
+        }),
     )
     .await
     {
@@ -402,11 +415,11 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     // 第 2 步发给模型的工具结果应包含 FR-F32 清晰可读诊断；第 3 步应包含单任务授权申请上限提示
     let reqs = llm_reqs.lock().await;
     assert!(
-        reqs[1].contains("FR-F32")
-            && reqs[1].contains("scratch_write")
-            && reqs[1].contains("test_scratch"),
+        reqs[2].contains("FR-F32")
+            && reqs[2].contains("scratch_write")
+            && reqs[2].contains("test_scratch"),
         "expected FR-F32 readable diagnosis in step 2 payload:\n{}",
-        reqs[1]
+        reqs[2]
     );
     assert!(
         reqs[2].contains("授权申请上限"),
@@ -509,9 +522,9 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     }
 
     let reqs = llm_reqs.lock().await;
-    assert_eq!(reqs.len(), 7);
+    assert_eq!(reqs.len(), 8);
     assert!(
-        reqs[4].contains("profile=test_scratch"),
+        reqs[5].contains("profile=test_scratch"),
         "expected HARNIX_GRANT_PROFILE=test_scratch in re-run tool output:\n{}",
         reqs[4]
     );

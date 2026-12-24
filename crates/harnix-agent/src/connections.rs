@@ -93,10 +93,7 @@ impl CredentialSnapshot {
         Ok(Self { saved, env })
     }
 
-    pub fn with_values(
-        saved: BTreeMap<String, String>,
-        env: BTreeMap<String, String>,
-    ) -> Self {
+    pub fn with_values(saved: BTreeMap<String, String>, env: BTreeMap<String, String>) -> Self {
         Self { saved, env }
     }
 }
@@ -254,7 +251,9 @@ pub fn resolve_provider_connections(
             .saved
             .get(&legacy_id)
             .is_some_and(|v| !v.trim().is_empty());
-        let kind_preset = find_preset(&kind).or_else(|| find_preset("custom")).unwrap();
+        let kind_preset = find_preset(&kind)
+            .or_else(|| find_preset("custom"))
+            .unwrap();
         let has_env = !kind_preset.api_key_env.is_empty()
             && creds
                 .env
@@ -271,11 +270,7 @@ pub fn resolve_provider_connections(
         } else {
             Some(effective.clone())
         };
-        let credential_base_url = if has_saved {
-            Some(effective)
-        } else {
-            None
-        };
+        let credential_base_url = if has_saved { Some(effective) } else { None };
         connections.push(ProviderConnectionConfig {
             id: legacy_id,
             kind,
@@ -340,12 +335,7 @@ mod tests {
             None,
             Some("https://api.openai.com/v1"),
         );
-        let oa4 = con(
-            "openai-4",
-            "openai",
-            None,
-            Some("https://proxy.example/v1"),
-        );
+        let oa4 = con("openai-4", "openai", None, Some("https://proxy.example/v1"));
         let saved = BTreeMap::from([
             ("openai-1".into(), "sk-one".into()),
             ("openai-2".into(), "sk-two".into()),
@@ -372,18 +362,26 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         let err = CredentialSnapshot::load(Some(&path)).unwrap_err();
         assert!(err.contains("凭据文件不可读"));
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = None;
+        let cfg = AgentConfig {
+            provider_connections: None,
+            ..Default::default()
+        };
         assert!(load_and_resolve_provider_connections(dir.path(), &cfg).is_err());
     }
 
     #[test]
     fn env_only_custom_address_is_not_migrated_and_has_notice() {
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = None;
-        cfg.default_provider = "deepseek".into();
-        cfg.provider_base_urls
-            .insert("deepseek".into(), "https://proxy.example/v1".into());
+        let cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "deepseek".into(),
+            provider_base_urls: [(
+                "deepseek".to_string(),
+                "https://proxy.example/v1".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
         let creds = CredentialSnapshot::with_values(
             BTreeMap::new(),
             BTreeMap::from([("DEEPSEEK_API_KEY".into(), "sk-env".into())]),
@@ -399,8 +397,10 @@ mod tests {
 
     #[test]
     fn some_empty_stays_empty_and_some_list_is_untouched() {
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = Some(Vec::new());
+        let cfg = AgentConfig {
+            provider_connections: Some(Vec::new()),
+            ..Default::default()
+        };
         let creds = CredentialSnapshot::with_values(
             BTreeMap::from([("deepseek".into(), "sk".into())]),
             BTreeMap::new(),
@@ -412,14 +412,18 @@ mod tests {
 
     #[test]
     fn migration_keeps_saved_keys_custom_ids_and_normalizes_urls() {
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = None;
-        cfg.default_provider = "deepseek".into();
-        cfg.base_url = Some(" https://API.DEEPSEEK.COM/ ".into());
-        cfg.provider_base_urls.insert(
-            "openrouter".into(),
-            "https://openrouter.ai/api/v1/".into(),
-        );
+        let cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "deepseek".into(),
+            base_url: Some(" https://API.DEEPSEEK.COM/ ".into()),
+            provider_base_urls: [(
+                "openrouter".to_string(),
+                "https://openrouter.ai/api/v1/".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
         let creds = CredentialSnapshot::with_values(
             BTreeMap::from([
                 ("deepseek".into(), "sk-ds".into()),
@@ -452,9 +456,11 @@ mod tests {
 
     #[test]
     fn default_address_env_provider_is_migrated() {
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = None;
-        cfg.default_provider = "auto".into();
+        let cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "auto".into(),
+            ..Default::default()
+        };
         let creds = CredentialSnapshot::with_values(
             BTreeMap::new(),
             BTreeMap::from([("OPENAI_API_KEY".into(), "sk-env".into())]),
@@ -469,8 +475,10 @@ mod tests {
     #[test]
     fn missing_credentials_file_is_empty_and_load_never_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = None;
+        let cfg = AgentConfig {
+            provider_connections: None,
+            ..Default::default()
+        };
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         let out = load_and_resolve_provider_connections(dir.path(), &cfg).unwrap();
         assert!(!out.connections.is_empty());
@@ -483,9 +491,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("credentials.json");
         std::fs::write(&path, "broken").unwrap();
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = None;
-        cfg.default_provider = "deepseek".into();
+        let cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "deepseek".into(),
+            ..Default::default()
+        };
         assert!(load_and_resolve_provider_connections(dir.path(), &cfg).is_err());
         std::fs::write(&path, r#"{"deepseek":"sk-restored"}"#).unwrap();
         let out = load_and_resolve_provider_connections(dir.path(), &cfg).unwrap();

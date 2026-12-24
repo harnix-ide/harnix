@@ -497,7 +497,10 @@ impl AgentManager {
             }
         }
         for (env_key, env_value) in &creds.env {
-            fp_parts.push(format!("env:{env_key}:{}", sha256_hex(env_value.as_bytes())));
+            fp_parts.push(format!(
+                "env:{env_key}:{}",
+                sha256_hex(env_value.as_bytes())
+            ));
         }
         let fingerprint = sha256_hex(fp_parts.join("|").as_bytes());
         if !force_refresh {
@@ -1512,7 +1515,8 @@ impl AgentManager {
             }
         }
 
-        let force_catalog = req.refresh_models || mutated;
+        let connection_changed = did_connection_save || did_connection_delete || did_clear_key;
+        let force_catalog = req.refresh_models || connection_changed;
         let catalog_results = self
             .resolve_provider_catalog(
                 &state.credentials,
@@ -1561,11 +1565,8 @@ impl AgentManager {
                 .collect();
             for (open_ws, rt) in open_rts {
                 let st = self.load_agent_state(&open_ws);
-                let mut refreshed_cfg = connections::map_agent_config(
-                    &st.effective,
-                    &st.connections,
-                    &st.credentials,
-                );
+                let mut refreshed_cfg =
+                    connections::map_agent_config(&st.effective, &st.connections, &st.credentials);
                 refreshed_cfg.user_config_dir = st.user_dir;
                 refreshed_cfg.available_models = flat_models.clone();
                 rt.update_config(refreshed_cfg).await;
@@ -1580,11 +1581,8 @@ impl AgentManager {
         );
         let presets = connections::build_preset_protos();
 
-        let mut rt_cfg = connections::map_agent_config(
-            &state.effective,
-            &state.connections,
-            &state.credentials,
-        );
+        let mut rt_cfg =
+            connections::map_agent_config(&state.effective, &state.connections, &state.credentials);
         rt_cfg.user_config_dir = state.user_dir.clone();
         rt_cfg.available_models = flat_models;
         let roles = harnix_agent::build_role_routing_snapshot(&ws_path, &rt_cfg)
@@ -1629,9 +1627,7 @@ impl AgentManager {
             message,
             roles,
             ignore_same_model_review_warning: state.effective.ignore_same_model_review_warning,
-            require_verification_before_finish: state
-                .effective
-                .require_verification_before_finish,
+            require_verification_before_finish: state.effective.require_verification_before_finish,
             enable_project_hooks: state.effective.enable_project_hooks,
             reasoning_effort: state.effective.reasoning_effort.clone(),
             available_models,
@@ -1871,10 +1867,7 @@ impl AgentManager {
         let rt = self.get_or_open(&req.workspace_root).await?;
 
         let hint = (!req.focus_hint.trim().is_empty()).then_some(req.focus_hint.as_str());
-        match rt
-            .compact_session(&req.session_id, hint, None)
-            .await
-        {
+        match rt.compact_session(&req.session_id, hint, None).await {
             Ok((_sess, state)) => {
                 events.record(
                     "agent_session_compact",
@@ -2233,7 +2226,9 @@ pub async fn run_headless_agent_task(
     };
     let mut creds = harnix_agent::CredentialSnapshot::default();
     if let Some(key) = api_key_override.take().filter(|k| !k.trim().is_empty()) {
-        creds.saved.insert(headless_conn.id.clone(), key.trim().to_string());
+        creds
+            .saved
+            .insert(headless_conn.id.clone(), key.trim().to_string());
         headless_conn.credential_base_url = Some(harnix_agent::effective_base_url(&headless_conn));
     }
     {

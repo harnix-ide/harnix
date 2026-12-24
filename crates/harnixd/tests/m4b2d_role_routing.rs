@@ -244,6 +244,23 @@ async fn wait_for_task_done(
     }
 }
 
+fn write_test_connections(user_dir: &Path, conns: &[(&str, &str, &str, &str)]) {
+    fs::create_dir_all(user_dir).unwrap();
+    let mut toml = String::from("[agent]\nprovider_connections = [\n");
+    for (id, kind, url, binding_url) in conns {
+        let binding = if binding_url.is_empty() {
+            String::new()
+        } else {
+            format!(", credential_base_url = \"{binding_url}\"")
+        };
+        toml.push_str(&format!(
+            "  {{ id = \"{id}\", kind = \"{kind}\", display_name = \"{id}\", base_url = \"{url}\"{binding} }},\n"
+        ));
+    }
+    toml.push_str("]\n");
+    fs::write(user_dir.join("config.toml"), toml).unwrap();
+}
+
 fn sse_reply(text: &str) -> (String, String) {
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string();
     let body = format!(
@@ -320,6 +337,20 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
     ])
     .await;
 
+    harnix_agent::save_provider_credential(&cred_path, "openai-down", "sk-oa-down").unwrap();
+    write_test_connections(
+        &user_dir,
+        &[
+            ("deepseek", "deepseek", &mock_primary_url, &mock_primary_url),
+            ("openai", "openai", &mock_backup_url, &mock_backup_url),
+            (
+                "openai-down",
+                "openai",
+                &mock_failing_url,
+                &mock_failing_url,
+            ),
+        ],
+    );
     let (mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
     let events = subscribe_agent_events(&mux, &ws).await;
     let mut id = 0u64;
@@ -330,18 +361,23 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
         &mut id,
         control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
             workspace_root: ws.display().to_string(),
-            save: true,
-            default_provider: "deepseek".to_string(),
-            default_model: "ds-impl-v1".to_string(),
-            base_url: mock_primary_url.clone(),
+            save: false,
+            default_provider: String::new(),
+            default_model: String::new(),
+            base_url: String::new(),
             egress_mode: "cloud_direct".to_string(),
             api_key: String::new(),
             save_roles: true,
             role_updates: vec![
                 AgentRoleBindingUpdateProto {
+                    role: "implementer".to_string(),
+                    binding: "deepseek::ds-impl-v1".to_string(),
+                    fallbacks: Vec::new(),
+                },
+                AgentRoleBindingUpdateProto {
                     role: "fixer".to_string(),
-                    binding: format!("openai::primary-down@{mock_failing_url}"),
-                    fallbacks: vec![format!("openai::backup-ok@{mock_backup_url}")],
+                    binding: "openai-down::primary-down".to_string(),
+                    fallbacks: vec!["openai::backup-ok".to_string()],
                 },
                 AgentRoleBindingUpdateProto {
                     role: "reviewer".to_string(),
@@ -361,7 +397,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             connection_id: String::new(),
             connection_kind: String::new(),
             connection_display_name: String::new(),
-}),
+        }),
     )
     .await
     {
@@ -488,7 +524,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             connection_id: String::new(),
             connection_kind: String::new(),
             connection_display_name: String::new(),
-}),
+        }),
     )
     .await
     {
@@ -534,10 +570,8 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
         control_envelope::Payload::AgentSessionTurnResp(r) => r,
         other => panic!("unexpected: {other:?}"),
     };
-    assert_eq!(
-        wait_for_task_done(&events, &t_rev2.task_id).await.kind,
-        "task_completed"
-    );
+    let done_rev2 = wait_for_task_done(&events, &t_rev2.task_id).await;
+    assert_eq!(done_rev2.kind, "task_completed", "{}", done_rev2.delta);
     assert!(
         !events
             .lock()
@@ -562,7 +596,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             save_roles: true,
             role_updates: vec![AgentRoleBindingUpdateProto {
                 role: "reviewer".to_string(),
-                binding: format!("openai::oa-review-v2@{mock_backup_url}"),
+                binding: "openai::oa-review-v2".to_string(),
                 fallbacks: Vec::new(),
             }],
             ignore_same_model_review_warning: true,
@@ -577,7 +611,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             connection_id: String::new(),
             connection_kind: String::new(),
             connection_display_name: String::new(),
-}),
+        }),
     )
     .await;
 
@@ -751,6 +785,7 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
     )
     .await;
 
+    write_test_connections(&dir.join("user"), &[]);
     let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&runtime_dir).await;
     let mut id = 10u64;
 
@@ -761,10 +796,10 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
         control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
             workspace_root: ws.display().to_string(),
             save: false,
-            default_provider: "deepseek".to_string(),
+            default_provider: String::new(),
             default_model: String::new(),
             base_url: ds_url,
-            egress_mode: String::new(),
+            egress_mode: "cloud_direct".to_string(),
             api_key: "sk-ds-multi".to_string(),
             save_roles: false,
             role_updates: Vec::new(),
@@ -772,28 +807,28 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
-            save_provider_only: true,
+            save_provider_only: false,
             clear_api_key: false,
             refresh_models: true,
-            connection_save: false,
+            connection_save: true,
             connection_delete: false,
             connection_id: String::new(),
-            connection_kind: String::new(),
-            connection_display_name: String::new(),
-}),
+            connection_kind: "deepseek".to_string(),
+            connection_display_name: "DeepSeek".to_string(),
+        }),
     )
     .await
     {
         control_envelope::Payload::AgentProviderConfigResp(r) => r,
         other => panic!("unexpected: {other:?}"),
     };
-    assert_eq!(r1.default_provider, "auto");
-    assert_eq!(r1.default_model, "auto");
+    assert_eq!(r1.connections.len(), 1);
+    assert_eq!(r1.connections[0].id, "deepseek-1");
     assert_eq!(r1.egress_mode, "cloud_direct");
     assert!(
         r1.available_models
             .iter()
-            .any(|m| m.provider == "deepseek" && m.id == "deepseek-chat" && m.source == "live")
+            .any(|m| m.provider == "deepseek-1" && m.id == "deepseek-chat" && m.source == "live")
     );
 
     // 2. 再独立保存 OpenAI，不应覆盖全局默认 auto，并且聚合两个供应商的全部实时模型
@@ -803,7 +838,7 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
         control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
             workspace_root: ws.display().to_string(),
             save: false,
-            default_provider: "openai".to_string(),
+            default_provider: String::new(),
             default_model: String::new(),
             base_url: oa_url,
             egress_mode: String::new(),
@@ -814,32 +849,45 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
-            save_provider_only: true,
+            save_provider_only: false,
             clear_api_key: false,
             refresh_models: true,
-            connection_save: false,
+            connection_save: true,
             connection_delete: false,
             connection_id: String::new(),
-            connection_kind: String::new(),
-            connection_display_name: String::new(),
-}),
+            connection_kind: "openai".to_string(),
+            connection_display_name: "OpenAI".to_string(),
+        }),
     )
     .await
     {
         control_envelope::Payload::AgentProviderConfigResp(r) => r,
         other => panic!("unexpected: {other:?}"),
     };
-    assert_eq!(r2.default_provider, "auto");
-    assert_eq!(r2.default_model, "auto");
+    assert_eq!(r2.connections.len(), 2);
+    let ds_conn_id = r2
+        .connections
+        .iter()
+        .find(|c| c.kind == "deepseek")
+        .unwrap()
+        .id
+        .clone();
+    let oa_conn_id = r2
+        .connections
+        .iter()
+        .find(|c| c.kind == "openai")
+        .unwrap()
+        .id
+        .clone();
     assert!(
         r2.available_models
             .iter()
-            .any(|m| m.provider == "deepseek" && m.id == "deepseek-reasoner")
+            .any(|m| m.provider == ds_conn_id && m.id == "deepseek-reasoner")
     );
     assert!(
         r2.available_models
             .iter()
-            .any(|m| m.provider == "openai" && m.id == "gpt-4.1")
+            .any(|m| m.provider == oa_conn_id && m.id == "gpt-4.1")
     );
     assert!(!r2.auto_resolved_label.is_empty());
 
@@ -854,7 +902,7 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             prefix_context: String::new(),
             suffix_context: String::new(),
             instruction: "改写".to_string(),
-            provider_override: "openai".to_string(),
+            provider_override: oa_conn_id.clone(),
             model_override: "gpt-4.1".to_string(),
             base_url_override: String::new(),
             api_key_override: String::new(),
@@ -867,7 +915,7 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
         other => panic!("unexpected: {other:?}"),
     };
     assert!(ie.ok, "{}", ie.message);
-    assert_eq!(ie.provider, "openai");
+    assert_eq!(ie.provider, oa_conn_id);
     assert_eq!(ie.model, "gpt-4.1");
     assert_eq!(ie.replacement, "from-openai");
 

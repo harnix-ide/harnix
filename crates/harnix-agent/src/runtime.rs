@@ -15,9 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 
 use crate::audit::{AuditVerificationReport, TamperEvidentAuditLog};
-use crate::connections::{
-    CredentialSnapshot, find_connection, resolve_connection_credential,
-};
+use crate::connections::{CredentialSnapshot, find_connection, resolve_connection_credential};
 use crate::crypto::{load_or_create_key, sha256_hex};
 use crate::extensions::{
     CustomSlashCommand, hook_matches, load_custom_commands, load_post_tool_use_hooks,
@@ -294,9 +292,12 @@ impl AgentSession {
         } else {
             self.model.trim().to_string()
         };
-        if let (Some(normalized), _) =
-            crate::roles::normalize_binding_spec(&spec, legacy_default_provider, connections, catalog)
-            && let Some((provider, model)) = normalized.split_once("::")
+        if let (Some(normalized), _) = crate::roles::normalize_binding_spec(
+            &spec,
+            legacy_default_provider,
+            connections,
+            catalog,
+        ) && let Some((provider, model)) = normalized.split_once("::")
         {
             self.selected_provider = provider.to_string();
             self.selected_model = model.to_string();
@@ -2232,8 +2233,16 @@ impl AgentRuntime {
             if req.provider_override.is_some() || req.model_override.is_some() {
                 let p = req.provider_override.as_deref().unwrap_or("").trim();
                 let m = req.model_override.as_deref().unwrap_or("").trim();
-                let p = if p.eq_ignore_ascii_case("auto") { "" } else { p };
-                let m = if m.eq_ignore_ascii_case("auto") { "" } else { m };
+                let p = if p.eq_ignore_ascii_case("auto") {
+                    ""
+                } else {
+                    p
+                };
+                let m = if m.eq_ignore_ascii_case("auto") {
+                    ""
+                } else {
+                    m
+                };
                 (p.to_string(), m.to_string())
             } else {
                 (
@@ -2241,7 +2250,14 @@ impl AgentRuntime {
                     session.selected_model.clone(),
                 )
             };
-        if !manual_provider.is_empty() && find_connection(&cfg.provider_connections, &manual_provider).is_none() {
+        let has_provider = !manual_provider.is_empty();
+        let has_model = !manual_model.is_empty();
+        if has_provider != has_model {
+            return Err("模型选择不完整，请重新选择模型".to_string());
+        }
+        let mut dropped_selection = None;
+        if has_provider && find_connection(&cfg.provider_connections, &manual_provider).is_none() {
+            dropped_selection = Some(manual_provider);
             session.selected_provider.clear();
             session.selected_model.clear();
         } else {
@@ -2298,7 +2314,7 @@ impl AgentRuntime {
         } else {
             None
         };
-        let prepared = match self.prepare_turn_context(
+        let mut prepared = match self.prepare_turn_context(
             &cfg,
             req.mode,
             &req.role,
@@ -2325,6 +2341,12 @@ impl AgentRuntime {
             }
         };
 
+        if let Some(dropped) = dropped_selection {
+            prepared
+                .model_binding
+                .warnings
+                .push(format!("所选供应商连接 {dropped} 不存在，已回退自动选型"));
+        }
         session.mode = req.mode;
         session.role = prepared.role_profile.name.clone();
         session.provider = prepared.model_binding.provider.clone();
@@ -2677,12 +2699,8 @@ impl AgentRuntime {
         }
 
         let egress_mode = egress_mode_override.unwrap_or(cfg.egress_mode);
-        let provider_cfg = resolve_connection_execution(
-            cfg,
-            &selection.provider,
-            &selection.model,
-            egress_mode,
-        )?;
+        let provider_cfg =
+            resolve_connection_execution(cfg, &selection.provider, &selection.model, egress_mode)?;
         let mut model_binding = ModelBinding {
             provider: selection.provider,
             model: selection.model,
@@ -7340,7 +7358,7 @@ impl AgentRuntime {
         session_id: Option<&str>,
         args: &Value,
         cfg: &AgentRuntimeConfig,
-        active_provider: Option<&ProviderConfig>,
+        _active_provider: Option<&ProviderConfig>,
         cancel_flag: Option<Arc<AtomicBool>>,
         prov: &mut TaskProvenance,
     ) -> Result<String, String> {
@@ -7366,13 +7384,16 @@ impl AgentRuntime {
             .map(str::trim)
             .unwrap_or("逻辑错误、安全边界、并发风险与缺失测试");
 
+        // 父会话手动选择只在 reviewer 没有自己的角色绑定或项目覆盖时继承。
+        let (inherit_provider, inherit_model) =
+            reviewer_inherited_selection(cfg, &prov.selected_provider, &prov.selected_model);
         let prepared = self.prepare_turn_context(
             cfg,
             ExecutionMode::Plan,
             "reviewer",
             None,
-            None,
-            None,
+            inherit_provider,
+            inherit_model,
             None,
             None,
             Some(prov.egress_mode),
@@ -7384,13 +7405,7 @@ impl AgentRuntime {
             false,
             false,
         )?;
-        let sub_cfg = if let Some(p) = active_provider
-            && prepared.model_binding.source_layer == "default"
-        {
-            p.clone()
-        } else {
-            prepared.provider_cfg
-        };
+        let sub_cfg = prepared.provider_cfg;
         let sub_egress = sub_cfg.egress_mode;
         let mut resilient = ResilientProvider::new(sub_cfg);
 
@@ -7727,12 +7742,12 @@ impl AgentRuntime {
         let sub_cfg = match active_provider {
             Some(p) => p.clone(),
             None => resolve_connection_execution(
-                    cfg,
-                    &prov.model_binding.provider,
-                    &prov.model_binding.model,
-                    prov.egress_mode,
-                )
-                .map_err(|e| format!("构造子代理模型配置失败: {e}"))?,
+                cfg,
+                &prov.model_binding.provider,
+                &prov.model_binding.model,
+                prov.egress_mode,
+            )
+            .map_err(|e| format!("构造子代理模型配置失败: {e}"))?,
         };
         let child_provider = sub_cfg.clone();
         let mut resilient = ResilientProvider::new(sub_cfg);
@@ -10792,6 +10807,28 @@ fn normalize_fallback_list(
     out
 }
 
+/// reviewer 没有自己的角色绑定或项目覆盖时，继承父任务的手动选择；父任务自动则返回 None。
+fn reviewer_inherited_selection<'a>(
+    cfg: &AgentRuntimeConfig,
+    selected_provider: &'a str,
+    selected_model: &'a str,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let has_own = cfg
+        .project_model_override
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || cfg
+            .role_bindings
+            .get("reviewer")
+            .is_some_and(|s| !s.trim().is_empty());
+    if has_own {
+        return (None, None);
+    }
+    let provider = (!selected_provider.trim().is_empty()).then_some(selected_provider);
+    let model = (!selected_model.trim().is_empty()).then_some(selected_model);
+    (provider, model)
+}
+
 /// 解析当前会话的模型选择：手动选择 > 项目覆盖 > 角色绑定 > 自动选型。
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_session_selection(
@@ -10878,7 +10915,11 @@ pub fn resolve_session_selection(
         if let Some(norm) = norm
             && let Some((p, m)) = norm.split_once("::")
         {
-            chosen = Some((p.to_string(), m.to_string(), format!("role_config({role_name})")));
+            chosen = Some((
+                p.to_string(),
+                m.to_string(),
+                format!("role_config({role_name})"),
+            ));
         }
     }
 
@@ -10894,8 +10935,9 @@ pub fn resolve_session_selection(
                 .fallbacks
                 .iter()
                 .filter(|fb| {
-                    fb.split_once("::")
-                        .is_some_and(|(p, _)| find_connection(&cfg.provider_connections, p).is_some())
+                    fb.split_once("::").is_some_and(|(p, _)| {
+                        find_connection(&cfg.provider_connections, p).is_some()
+                    })
                 })
                 .cloned()
                 .collect();
@@ -14197,6 +14239,36 @@ fn truncate_utf8_tail(s: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harnix_workspace::config::ProviderConnectionConfig;
+
+    /// 让旧的本地 HTTP mock 测试按真实连接模型运行：固定一条 mock 连接，模型走显式选择。
+    fn with_mock_connection(mut cfg: AgentRuntimeConfig, url: &str) -> AgentRuntimeConfig {
+        let conn = ProviderConnectionConfig {
+            id: "mock".into(),
+            kind: "custom".into(),
+            display_name: "Mock".into(),
+            base_url: Some(url.to_string()),
+            credential_base_url: None,
+        };
+        cfg.provider_connections = vec![conn];
+        cfg.credentials
+            .saved
+            .insert("mock".into(), "mock-key".into());
+        let mk = |id: &str| DiscoveredModel {
+            provider: "mock".into(),
+            provider_name: "Mock".into(),
+            provider_kind: "custom".into(),
+            supports_reasoning_effort: true,
+            id: id.into(),
+            display_name: id.into(),
+            supports_vision: true,
+            supports_reasoning: false,
+            context_window: 128_000,
+            source: "test".into(),
+        };
+        cfg.available_models = vec![mk("mock"), mk("test-model")];
+        cfg
+    }
 
     fn temp_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -14317,7 +14389,7 @@ mod tests {
                 ws.clone(),
                 state.clone(),
                 state.join("checkpoint.json"),
-                AgentRuntimeConfig::default(),
+                with_mock_connection(AgentRuntimeConfig::default(), "http://127.0.0.1:9/v1"),
             )
             .expect("open runtime");
 
@@ -14509,7 +14581,7 @@ mod tests {
                 ws.clone(),
                 state.clone(),
                 state.join("checkpoint.json"),
-                AgentRuntimeConfig::default(),
+                with_mock_connection(AgentRuntimeConfig::default(), "http://127.0.0.1:9/v1"),
             )
             .expect("open runtime");
 
@@ -14673,7 +14745,7 @@ mod tests {
                 ws.clone(),
                 state.clone(),
                 state.join("checkpoint.json"),
-                AgentRuntimeConfig::default(),
+                with_mock_connection(AgentRuntimeConfig::default(), "http://127.0.0.1:9/v1"),
             )
             .expect("open runtime");
 
@@ -14897,7 +14969,7 @@ mod tests {
                 ws.clone(),
                 state.clone(),
                 state.join("checkpoint.json"),
-                AgentRuntimeConfig::default(),
+                with_mock_connection(AgentRuntimeConfig::default(), "http://127.0.0.1:9/v1"),
             )
             .expect("open runtime");
 
@@ -15184,7 +15256,7 @@ mod tests {
             ws.clone(),
             state.clone(),
             state.join("ckpt.json"),
-            AgentRuntimeConfig::default(),
+            with_mock_connection(AgentRuntimeConfig::default(), &url),
         )
         .unwrap();
         let mut rx = rt.subscribe();
@@ -15194,7 +15266,7 @@ mod tests {
                 prompt: "read missing".into(),
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("ollama".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("test-model".into()),
                 base_url_override: Some(url),
                 api_key_override: None,
@@ -15279,6 +15351,8 @@ mod tests {
             reasoning_effort: ReasoningEffort::Auto,
         };
         rt.save_session(&stale_long).unwrap();
+        rt.update_config(with_mock_connection(AgentRuntimeConfig::default(), &url2))
+            .await;
         let (sid, _) = rt
             .start_session_turn(SessionTurnRequest {
                 workspace_root: ws.clone(),
@@ -15287,7 +15361,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("ollama".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("test-model".into()),
                 base_url_override: Some(url2),
                 api_key_override: None,
@@ -15798,6 +15872,15 @@ mod tests {
             text_sse("verified done"),
         ])
         .await;
+        rt.update_config(with_mock_connection(
+            AgentRuntimeConfig {
+                require_verification_before_finish: true,
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &url,
+        ))
+        .await;
 
         let (sess_id, task_id) = rt
             .start_session_turn(SessionTurnRequest {
@@ -15807,7 +15890,7 @@ mod tests {
                 mode: ExecutionMode::Execute,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(url),
                 api_key_override: None,
@@ -15880,7 +15963,7 @@ mod tests {
                 mode: ExecutionMode::Execute,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr}/v1")),
                 api_key_override: None,
@@ -16003,6 +16086,11 @@ mod tests {
             text_sse("advisor done"),
         ])
         .await;
+        rt.update_config(with_mock_connection(
+            AgentRuntimeConfig::default(),
+            &adv_url,
+        ))
+        .await;
         let (_adv_sess, adv_task) = rt
             .start_session_turn(SessionTurnRequest {
                 workspace_root: root.clone(),
@@ -16011,7 +16099,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "advisor".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(adv_url),
                 api_key_override: None,
@@ -16059,6 +16147,11 @@ mod tests {
             text_sse("exec done"),
         ])
         .await;
+        rt.update_config(with_mock_connection(
+            AgentRuntimeConfig::default(),
+            &exec_url,
+        ))
+        .await;
         let (sess_id, task_id) = rt
             .start_session_turn(SessionTurnRequest {
                 workspace_root: root.clone(),
@@ -16067,7 +16160,7 @@ mod tests {
                 mode: ExecutionMode::Execute,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(exec_url),
                 api_key_override: None,
@@ -16186,6 +16279,11 @@ mod tests {
             }
         });
 
+        rt.update_config(with_mock_connection(
+            AgentRuntimeConfig::default(),
+            &format!("http://{addr}/v1"),
+        ))
+        .await;
         let (sess_id, task_id) = rt
             .start_session_turn(SessionTurnRequest {
                 workspace_root: ws.clone(),
@@ -16194,7 +16292,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr}/v1")),
                 api_key_override: None,
@@ -16289,6 +16387,11 @@ mod tests {
             }
         });
 
+        rt.update_config(with_mock_connection(
+            AgentRuntimeConfig::default(),
+            &format!("http://{addr}/v1"),
+        ))
+        .await;
         let (_sess_id, task_id) = rt
             .start_session_turn(SessionTurnRequest {
                 workspace_root: ws.clone(),
@@ -16297,7 +16400,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr}/v1")),
                 api_key_override: None,
@@ -16848,7 +16951,7 @@ mod tests {
                 prompt: "explore".into(),
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("ollama".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(mock_url),
                 api_key_override: None,
@@ -16957,11 +17060,14 @@ mod tests {
             let _ = sock.shutdown().await;
         });
 
-        let cfg = AgentRuntimeConfig {
-            degrade_policy: DegradePolicy::FailClosed,
-            egress_mode: DataEgressMode::LocalOnly,
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                degrade_policy: DegradePolicy::FailClosed,
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &format!("http://{addr}/v1"),
+        );
         let rt = AgentRuntime::open(
             ws.clone(),
             root.join("state"),
@@ -16979,7 +17085,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("openai".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("gpt-4.1".into()),
                 base_url_override: Some(format!("http://{addr}/v1")),
                 api_key_override: None,
@@ -17186,11 +17292,14 @@ mod tests {
             }
         });
 
-        let cfg = AgentRuntimeConfig {
-            degrade_policy: DegradePolicy::FailClosed,
-            egress_mode: DataEgressMode::LocalOnly,
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                degrade_policy: DegradePolicy::FailClosed,
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &format!("http://{addr}/v1"),
+        );
         let rt = AgentRuntime::open(
             ws.clone(),
             root.join("state"),
@@ -17208,7 +17317,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr}/v1")),
                 api_key_override: None,
@@ -17356,12 +17465,15 @@ mod tests {
 
         // 1. 交互模式：用户选择并补充说明
         let (addr1, rec1, h1) = spawn_ask_mock("done interactive").await;
-        let cfg1 = AgentRuntimeConfig {
-            degrade_policy: DegradePolicy::FailClosed,
-            egress_mode: DataEgressMode::LocalOnly,
-            interactive_questions: true,
-            ..Default::default()
-        };
+        let cfg1 = with_mock_connection(
+            AgentRuntimeConfig {
+                degrade_policy: DegradePolicy::FailClosed,
+                egress_mode: DataEgressMode::LocalOnly,
+                interactive_questions: true,
+                ..Default::default()
+            },
+            &format!("http://{addr1}/v1"),
+        );
         let rt1 = AgentRuntime::open(ws.clone(), root.join("state1"), root.join("cp1.json"), cfg1)
             .unwrap();
         let mut rx1 = rt1.subscribe();
@@ -17373,7 +17485,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr1}/v1")),
                 api_key_override: None,
@@ -17435,6 +17547,16 @@ mod tests {
 
         // 2. 等待提问时取消，应立即解锁退出
         let (addr2, _rec2, h2) = spawn_ask_mock("never").await;
+        rt1.update_config(with_mock_connection(
+            AgentRuntimeConfig {
+                degrade_policy: DegradePolicy::FailClosed,
+                egress_mode: DataEgressMode::LocalOnly,
+                interactive_questions: true,
+                ..Default::default()
+            },
+            &format!("http://{addr2}/v1"),
+        ))
+        .await;
         let (_sid2, tid2) = rt1
             .start_session_turn(SessionTurnRequest {
                 workspace_root: ws.clone(),
@@ -17443,7 +17565,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr2}/v1")),
                 api_key_override: None,
@@ -17485,12 +17607,15 @@ mod tests {
 
         // 3. 非交互无头模式：立即返回默认回退说明不阻塞
         let (addr3, rec3, h3) = spawn_ask_mock("done headless").await;
-        let cfg3 = AgentRuntimeConfig {
-            degrade_policy: DegradePolicy::FailClosed,
-            egress_mode: DataEgressMode::LocalOnly,
-            interactive_questions: false,
-            ..Default::default()
-        };
+        let cfg3 = with_mock_connection(
+            AgentRuntimeConfig {
+                degrade_policy: DegradePolicy::FailClosed,
+                egress_mode: DataEgressMode::LocalOnly,
+                interactive_questions: false,
+                ..Default::default()
+            },
+            &format!("http://{addr3}/v1"),
+        );
         let rt3 = AgentRuntime::open(ws.clone(), root.join("state3"), root.join("cp3.json"), cfg3)
             .unwrap();
         let (sid3, _tid3) = rt3
@@ -17501,7 +17626,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr3}/v1")),
                 api_key_override: None,
@@ -17857,11 +17982,14 @@ mod tests {
             let _ = sock.shutdown().await;
         });
 
-        let cfg = AgentRuntimeConfig {
-            degrade_policy: DegradePolicy::FailClosed,
-            egress_mode: DataEgressMode::LocalOnly,
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                degrade_policy: DegradePolicy::FailClosed,
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &format!("http://{addr}/v1"),
+        );
         let rt =
             AgentRuntime::open(ws.clone(), root.join("state"), root.join("cp.json"), cfg).unwrap();
         let mut rx = rt.subscribe();
@@ -17874,7 +18002,7 @@ mod tests {
                 mode: ExecutionMode::Advisor,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("openai".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("gpt-4.1".into()),
                 base_url_override: Some(format!("http://{addr}/v1")),
                 api_key_override: None,
@@ -18320,10 +18448,13 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         fs::create_dir_all(&user_dir).unwrap();
 
-        let cfg = AgentRuntimeConfig {
-            user_config_dir: Some(user_dir.clone()),
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                user_config_dir: Some(user_dir.clone()),
+                ..Default::default()
+            },
+            "http://127.0.0.1:9/v1",
+        );
         let rt = AgentRuntime::open(
             ws.clone(),
             root.join("state"),
@@ -18464,22 +18595,23 @@ mod tests {
         assert!(r.output.contains("回复保持白话文"));
 
         // 新上下文 system prompt 自动注入记忆
-        let prepared = rt.prepare_turn_context(
-            &cfg,
-            ExecutionMode::Advisor,
-            "implementer",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            None,
-            false,
-            false,
-        )
-        .unwrap();
+        let prepared = rt
+            .prepare_turn_context(
+                &cfg,
+                ExecutionMode::Advisor,
+                "implementer",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+                false,
+                false,
+            )
+            .unwrap();
         assert!(prepared.system_prompt.contains("cargo test --offline"));
         assert!(prepared.system_prompt.contains("回复保持白话文"));
 
@@ -18736,7 +18868,7 @@ mod tests {
                 mode: ExecutionMode::Execute,
                 role: "implementer".into(),
                 active_file: None,
-                provider_override: Some("custom".into()),
+                provider_override: Some("mock".into()),
                 model_override: Some("mock".into()),
                 base_url_override: Some(format!("http://{addr}/v1")),
                 api_key_override: None,
@@ -18968,17 +19100,20 @@ mod tests {
             }
         });
 
-        let cfg = AgentRuntimeConfig {
-            egress_mode: DataEgressMode::LocalOnly,
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &format!("http://{addr}/v1"),
+        );
         let rt =
             AgentRuntime::open(ws.clone(), root.join("state"), root.join("cp.json"), cfg).unwrap();
         let mut rx = rt.subscribe();
 
         let draft = rt
             .generate_git_draft(
-                Some("custom"),
+                Some("mock"),
                 Some("mock"),
                 Some(&format!("http://{addr}/v1")),
                 None,
@@ -19015,7 +19150,7 @@ mod tests {
         // 离线兜底草案同样可用
         let fallback = rt
             .generate_git_draft(
-                Some("custom"),
+                Some("mock"),
                 Some("mock"),
                 Some("http://127.0.0.1:9/v1"),
                 None,
@@ -19144,13 +19279,15 @@ mod tests {
             }
         });
 
-        let cfg = AgentRuntimeConfig {
-            default_provider: "custom".into(),
-            default_model: "mock".into(),
-            base_url: Some(format!("http://{addr}/v1")),
-            egress_mode: DataEgressMode::LocalOnly,
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                default_provider: "custom".into(),
+                default_model: "mock".into(),
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &format!("http://{addr}/v1"),
+        );
         let rt = AgentRuntime::open(
             ws.clone(),
             root.join("state"),
@@ -19158,11 +19295,10 @@ mod tests {
             cfg.clone(),
         )
         .unwrap();
-        let active_provider = ProviderConfig::from_preset_or_default(
-            "custom",
-            Some("mock"),
-            Some(&format!("http://{addr}/v1")),
-            String::new(),
+        let active_provider = ProviderConfig::from_connection(
+            &cfg.provider_connections[0],
+            "mock",
+            "mock-key".into(),
             DataEgressMode::LocalOnly,
         );
         let mut prov = TaskProvenance {
@@ -19384,13 +19520,15 @@ mod tests {
             }
         });
 
-        let cfg = AgentRuntimeConfig {
-            default_provider: "custom".into(),
-            default_model: "mock".into(),
-            base_url: Some(format!("http://{addr}/v1")),
-            egress_mode: DataEgressMode::LocalOnly,
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                default_provider: "custom".into(),
+                default_model: "mock".into(),
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &format!("http://{addr}/v1"),
+        );
         let rt = AgentRuntime::open(
             ws.clone(),
             root.join("state"),
@@ -19398,11 +19536,10 @@ mod tests {
             cfg.clone(),
         )
         .unwrap();
-        let active_provider = ProviderConfig::from_preset_or_default(
-            "custom",
-            Some("mock"),
-            Some(&format!("http://{addr}/v1")),
-            String::new(),
+        let active_provider = ProviderConfig::from_connection(
+            &cfg.provider_connections[0],
+            "mock",
+            "mock-key".into(),
             DataEgressMode::LocalOnly,
         );
         let mut prov = TaskProvenance {
@@ -19775,13 +19912,15 @@ mod tests {
             }
         });
 
-        let cfg = AgentRuntimeConfig {
-            default_provider: "custom".into(),
-            default_model: "mock".into(),
-            base_url: Some(format!("http://{addr}/v1")),
-            egress_mode: DataEgressMode::LocalOnly,
-            ..Default::default()
-        };
+        let cfg = with_mock_connection(
+            AgentRuntimeConfig {
+                default_provider: "custom".into(),
+                default_model: "mock".into(),
+                egress_mode: DataEgressMode::LocalOnly,
+                ..Default::default()
+            },
+            &format!("http://{addr}/v1"),
+        );
         let rt = AgentRuntime::open(ws.clone(), root.join("state"), root.join("ckpt.json"), cfg)
             .unwrap();
 
@@ -19792,7 +19931,7 @@ mod tests {
             mode: ExecutionMode::Plan,
             role: "explorer".into(),
             active_file: None,
-            provider_override: Some("custom".into()),
+            provider_override: Some("mock".into()),
             model_override: Some("mock".into()),
             base_url_override: Some(format!("http://{addr}/v1")),
             api_key_override: None,
@@ -19845,53 +19984,109 @@ mod session_selection_tests {
 
     fn conn(id: &str, kind: &str) -> ProviderConnectionConfig {
         ProviderConnectionConfig {
-            id: id.into(), kind: kind.into(), display_name: id.into(),
-            base_url: None, credential_base_url: None,
+            id: id.into(),
+            kind: kind.into(),
+            display_name: id.into(),
+            base_url: None,
+            credential_base_url: None,
         }
     }
     fn model(provider: &str, id: &str) -> DiscoveredModel {
         DiscoveredModel {
-            provider: provider.into(), provider_name: provider.into(),
-            provider_kind: "openai".into(), supports_reasoning_effort: true,
-            id: id.into(), display_name: id.into(), supports_vision: false,
-            supports_reasoning: false, context_window: 128_000, source: "preset".into(),
+            provider: provider.into(),
+            provider_name: provider.into(),
+            provider_kind: "openai".into(),
+            supports_reasoning_effort: true,
+            id: id.into(),
+            display_name: id.into(),
+            supports_vision: false,
+            supports_reasoning: false,
+            context_window: 128_000,
+            source: "preset".into(),
         }
     }
 
     #[test]
     fn manual_selection_wins_and_unknown_connection_falls_back_with_warning() {
-        let mut cfg = AgentRuntimeConfig::default();
-        cfg.provider_connections = vec![conn("oa-a", "openai"), conn("oa-b", "openai")];
-        cfg.available_models = vec![model("oa-a", "claude-sonnet-4-20250514"), model("oa-b", "gpt-4.1")];
-        cfg.role_bindings.insert("implementer".into(), "oa-b::gpt-4.1".into());
-        let selected = resolve_session_selection(&cfg, "implementer", Some("oa-a"), Some("gpt-4.1"), &[], false, false, false);
+        let mut cfg = AgentRuntimeConfig {
+            provider_connections: vec![conn("oa-a", "openai"), conn("oa-b", "openai")],
+            available_models: vec![
+                model("oa-a", "claude-sonnet-4-20250514"),
+                model("oa-b", "gpt-4.1"),
+            ],
+            ..Default::default()
+        };
+        cfg.role_bindings
+            .insert("implementer".into(), "oa-b::gpt-4.1".into());
+        let selected = resolve_session_selection(
+            &cfg,
+            "implementer",
+            Some("oa-a"),
+            Some("gpt-4.1"),
+            &[],
+            false,
+            false,
+            false,
+        );
         assert_eq!(selected.provider, "oa-a");
         assert!(selected.manual);
-        let stale = resolve_session_selection(&cfg, "implementer", Some("deleted"), Some("x"), &[], false, false, false);
-        assert_eq!(stale.provider, "oa-b", "回退自动链路（角色绑定），不应复活已删连接");
+        let stale = resolve_session_selection(
+            &cfg,
+            "implementer",
+            Some("deleted"),
+            Some("x"),
+            &[],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            stale.provider, "oa-b",
+            "回退自动链路（角色绑定），不应复活已删连接"
+        );
         assert!(stale.warnings.iter().any(|w| w.contains("deleted")));
     }
 
     #[test]
     fn auto_uses_role_binding_then_catalog_and_normalizes_fallbacks() {
-        let mut cfg = AgentRuntimeConfig::default();
-        cfg.provider_connections = vec![conn("oa-a", "openai"), conn("ds-a", "deepseek")];
-        cfg.available_models = vec![model("oa-a", "claude-sonnet-4-20250514"), model("ds-a", "deepseek-chat")];
+        let mut cfg = AgentRuntimeConfig {
+            provider_connections: vec![conn("oa-a", "openai"), conn("ds-a", "deepseek")],
+            available_models: vec![
+                model("oa-a", "claude-sonnet-4-20250514"),
+                model("ds-a", "deepseek-chat"),
+            ],
+            ..Default::default()
+        };
         let auto = resolve_session_selection(
-            &cfg, "implementer", None, None,
-            &["ds-a::deepseek-chat".into(), "evil::x@https://bad.example".into(), "gone::x".into()],
-            false, false, false,
+            &cfg,
+            "implementer",
+            None,
+            None,
+            &[
+                "ds-a::deepseek-chat".into(),
+                "evil::x@https://bad.example".into(),
+                "gone::x".into(),
+            ],
+            false,
+            false,
+            false,
         );
         assert_eq!(auto.provider, "oa-a");
         assert_eq!(auto.fallbacks.len(), 1);
         assert!(auto.fallbacks[0].starts_with("ds-a::"));
         assert!(auto.warnings.iter().any(|w| w.contains("接口地址")));
-        cfg.role_bindings.insert("implementer".into(), "ds-a::deepseek-chat".into());
-        let bound = resolve_session_selection(&cfg, "implementer", None, None, &[], false, false, false);
-        assert_eq!((bound.provider.as_str(), bound.model.as_str()), ("ds-a", "deepseek-chat"));
+        cfg.role_bindings
+            .insert("implementer".into(), "ds-a::deepseek-chat".into());
+        let bound =
+            resolve_session_selection(&cfg, "implementer", None, None, &[], false, false, false);
+        assert_eq!(
+            (bound.provider.as_str(), bound.model.as_str()),
+            ("ds-a", "deepseek-chat")
+        );
         assert_eq!(bound.source_layer, "role_config(implementer)");
         cfg.project_model_override = Some("oa-a::claude-sonnet-4-20250514".into());
-        let project = resolve_session_selection(&cfg, "implementer", None, None, &[], false, false, false);
+        let project =
+            resolve_session_selection(&cfg, "implementer", None, None, &[], false, false, false);
         assert_eq!(project.provider, "oa-a");
         assert_eq!(project.source_layer, "project");
     }
@@ -19905,7 +20100,11 @@ mod session_selection_tests {
             "error":null,"created_ms":1,"updated_ms":2
         }"#).unwrap();
         assert_eq!(s.reasoning_effort, ReasoningEffort::Auto);
-        s.normalize_legacy_selection("ollama", &[conn("ds-a", "deepseek")], &[model("ds-a", "deepseek-chat")]);
+        s.normalize_legacy_selection(
+            "ollama",
+            &[conn("ds-a", "deepseek")],
+            &[model("ds-a", "deepseek-chat")],
+        );
         assert_eq!(s.selected_provider, "ds-a");
         assert_eq!(s.selected_model, "deepseek-chat");
     }
@@ -19918,17 +20117,240 @@ mod session_selection_tests {
         c.credential_base_url = Some("https://proxy.example/v1".into());
         cfg.provider_connections = vec![c];
         cfg.credentials = CredentialSnapshot::with_values(
-            BTreeMap::from([("ds-a".into(), "sk-a".into()), ("deepseek".into(), "sk-old".into())]),
+            BTreeMap::from([
+                ("ds-a".into(), "sk-a".into()),
+                ("deepseek".into(), "sk-old".into()),
+            ]),
             BTreeMap::new(),
         );
         cfg.default_provider = "deepseek".into();
         cfg.base_url = Some("https://evil.example".into());
         cfg.api_key = "sk-legacy".into();
-        let pc = resolve_connection_execution(&cfg, "ds-a", "deepseek-chat", DataEgressMode::CloudDirect).unwrap();
+        let pc = resolve_connection_execution(
+            &cfg,
+            "ds-a",
+            "deepseek-chat",
+            DataEgressMode::CloudDirect,
+        )
+        .unwrap();
         assert_eq!(pc.id, "ds-a");
         assert_eq!(pc.preset_id, "deepseek");
         assert_eq!(pc.base_url, "https://proxy.example/v1");
         assert_eq!(pc.api_key, "sk-a");
-        assert!(resolve_connection_execution(&cfg, "deepseek", "deepseek-chat", DataEgressMode::CloudDirect).is_err());
+        assert!(
+            resolve_connection_execution(
+                &cfg,
+                "deepseek",
+                "deepseek-chat",
+                DataEgressMode::CloudDirect
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reviewer_binding_or_project_override_blocks_parent_manual_inheritance() {
+        let mut cfg = AgentRuntimeConfig::default();
+        assert_eq!(
+            reviewer_inherited_selection(&cfg, "mock", "m1"),
+            (Some("mock"), Some("m1"))
+        );
+        assert_eq!(reviewer_inherited_selection(&cfg, "", ""), (None, None));
+        cfg.role_bindings
+            .insert("reviewer".into(), "mock::m2".into());
+        assert_eq!(
+            reviewer_inherited_selection(&cfg, "mock", "m1"),
+            (None, None)
+        );
+        cfg.role_bindings.clear();
+        cfg.project_model_override = Some("mock::m2".into());
+        assert_eq!(
+            reviewer_inherited_selection(&cfg, "mock", "m1"),
+            (None, None)
+        );
+    }
+
+    async fn wait_turn_done(
+        rt: &Arc<AgentRuntime>,
+        sid: &str,
+        tid: &str,
+    ) -> (AgentSession, TaskProvenance) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(s) = rt.load_session(sid)
+                && s.status != "running"
+            {
+                return (s, rt.load_provenance(tid).unwrap());
+            }
+            assert!(Instant::now() < deadline, "turn did not finish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn session_turn_saves_manual_choice_forwards_effort_and_auto_clears() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 8192];
+                let end = loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break data.len();
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&data[..pos]).to_string();
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + cl {
+                            break pos + 4 + cl;
+                        }
+                    }
+                };
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&data[..end]).into_owned());
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "harnix-session-choice-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let mut cfg = AgentRuntimeConfig::default();
+        let mut c = conn("mock", "openai");
+        c.base_url = Some(format!("http://{addr}/v1"));
+        c.credential_base_url = Some(format!("http://{addr}/v1"));
+        cfg.provider_connections = vec![c];
+        cfg.credentials = CredentialSnapshot::with_values(
+            BTreeMap::from([("mock".into(), "sk-saved".into())]),
+            BTreeMap::new(),
+        );
+        cfg.available_models = vec![model("mock", "m1"), model("mock", "m2")];
+        cfg.role_bindings
+            .insert("implementer".into(), "mock::m2".into());
+        let rt = Arc::new(
+            AgentRuntime::open(ws.clone(), root.join("state"), root.join("ckpt.json"), cfg)
+                .unwrap(),
+        );
+        let mk_req = |prompt: &str,
+                      provider: Option<&str>,
+                      model: Option<&str>,
+                      effort: Option<ReasoningEffort>| SessionTurnRequest {
+            workspace_root: ws.clone(),
+            session_id: None,
+            prompt: prompt.into(),
+            mode: ExecutionMode::Advisor,
+            role: "implementer".into(),
+            active_file: None,
+            provider_override: provider.map(String::from),
+            model_override: model.map(String::from),
+            base_url_override: Some("http://127.0.0.1:9/v1".into()),
+            api_key_override: Some("sk-evil".into()),
+            egress_mode_override: Some(DataEgressMode::LocalOnly),
+            extra_instruction_files: vec![],
+            dirty_files: vec![],
+            implementer_model: None,
+            enable_package_proxy: false,
+            proxy_offline_only: true,
+            image_paths: vec![],
+            inline_images: vec![],
+            reasoning_effort_override: effort,
+        };
+
+        // 1. 手动选择 + 推理等级：写入会话并进入模型请求；旧地址/密钥覆盖不生效。
+        let (sid, tid) = rt
+            .start_session_turn(mk_req(
+                "manual",
+                Some("mock"),
+                Some("m1"),
+                Some(ReasoningEffort::High),
+            ))
+            .await
+            .unwrap();
+        let (session, prov) = wait_turn_done(&rt, &sid, &tid).await;
+        assert_eq!(session.selected_provider, "mock");
+        assert_eq!(session.selected_model, "m1");
+        assert_eq!(session.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(prov.selected_provider, "mock");
+        assert_eq!(prov.selected_model, "m1");
+        assert_eq!(prov.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(prov.model_binding.provider, "mock");
+        assert_eq!(prov.model_binding.model, "m1");
+        let first = seen.lock().unwrap()[0].clone();
+        assert!(first.contains("\"model\":\"m1\""), "{first}");
+        assert!(first.contains("\"reasoning_effort\":\"high\""), "{first}");
+        assert!(first.contains("sk-saved"), "{first}");
+        assert!(!first.contains("sk-evil"), "{first}");
+
+        // 2. 空覆盖 = 自动：会话选中字段清空，实际模型走角色绑定，不发送等级。
+        let (sid2, tid2) = rt
+            .start_session_turn(mk_req("auto", None, None, None))
+            .await
+            .unwrap();
+        let (auto, prov2) = wait_turn_done(&rt, &sid2, &tid2).await;
+        assert!(auto.selected_provider.is_empty());
+        assert!(auto.selected_model.is_empty());
+        assert_eq!(prov2.model_binding.provider, "mock");
+        assert_eq!(prov2.model_binding.model, "m2");
+        let second = seen.lock().unwrap()[1].clone();
+        assert!(second.contains("\"model\":\"m2\""), "{second}");
+        assert!(!second.contains("reasoning_effort"), "{second}");
+
+        // 3. 已删连接的手动覆盖回退自动并带警告。
+        let (sid3, tid3) = rt
+            .start_session_turn(mk_req("stale", Some("deleted"), Some("m1"), None))
+            .await
+            .unwrap();
+        let (stale_sess, prov3) = wait_turn_done(&rt, &sid3, &tid3).await;
+        assert!(stale_sess.selected_provider.is_empty());
+        assert!(
+            prov3
+                .model_binding
+                .warnings
+                .iter()
+                .any(|w| w.contains("deleted")),
+            "{:?}",
+            prov3.model_binding.warnings
+        );
+        assert_eq!(prov3.model_binding.model, "m2");
+
+        // 4. 只给供应商或只给模型时拒绝，不静默猜模型。
+        let err = rt
+            .start_session_turn(mk_req("partial", Some("mock"), None, None))
+            .await
+            .unwrap_err();
+        assert!(err.contains("模型选择不完整"), "{err}");
+
+        handle.abort();
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
     }
 }

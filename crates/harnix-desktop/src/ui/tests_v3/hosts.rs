@@ -207,7 +207,17 @@ fn ssh_hosts_edit_search_persist_and_keep_the_old_destination() {
     let mut s = state();
     s.enable_hosts(dir.path());
     s.pty_cmd_input = TextEdit::new("never save me");
-    s.agent_api_key_input = TextEdit::new("my-secret").secure();
+    s.connection_editor = Some(ConnectionEditor {
+        connection_id: None,
+        kind: "openai".into(),
+        kind_locked: false,
+        name: TextEdit::new("草稿"),
+        base_url: TextEdit::new("https://draft.example/v1"),
+        api_key: TextEdit::new("my-secret").secure(),
+        clear_key_confirm: false,
+        delete_confirm: false,
+        error: String::new(),
+    });
     let mut rt = runtime(s, 1280.);
     click(&mut rt, "composer-host-pill");
     click(&mut rt, "ssh-add");

@@ -288,6 +288,10 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
     let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string();
     let json_hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string();
     let (mock_url, captured_reqs) = spawn_mock_llm_capture(vec![
+        (
+            json_hdr.clone(),
+            "{\"data\":[{\"id\":\"deepseek-chat\"}]}".to_string(),
+        ),
         (sse_hdr.clone(), t1.to_string()),
         (sse_hdr.clone(), t2_call.to_string()),
         (sse_hdr.clone(), t2_done.to_string()),
@@ -307,9 +311,9 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
         &mut id,
         control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
             workspace_root: ws.display().to_string(),
-            save: true,
-            default_provider: "deepseek".to_string(),
-            default_model: "deepseek-chat".to_string(),
+            save: false,
+            default_provider: String::new(),
+            default_model: String::new(),
             base_url: mock_url.clone(),
             egress_mode: "cloud_direct".to_string(),
             api_key: "sk-m4b2c-key".to_string(),
@@ -322,12 +326,12 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-            connection_save: false,
+            connection_save: true,
             connection_delete: false,
             connection_id: String::new(),
-            connection_kind: String::new(),
-            connection_display_name: String::new(),
-}),
+            connection_kind: "deepseek".to_string(),
+            connection_display_name: "DeepSeek".to_string(),
+        }),
     )
     .await
     {
@@ -401,9 +405,9 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
     assert_eq!(compact_resp.mode, "llm");
     assert!(compact_resp.summary.contains("COMPACT_SEED_42"));
     let reqs = captured_reqs.lock().await;
-    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs.len(), 7);
     assert!(
-        reqs[5]
+        reqs[6]
             .to_ascii_lowercase()
             .contains("authorization: bearer sk-m4b2c-key"),
         "compaction HTTP request must include resolved API key Bearer header, got:\n{}",

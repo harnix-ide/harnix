@@ -543,15 +543,17 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
         );
     if !compact {
-        let label = s.active_model_badge_label(p.layout.stage > 560.);
-        let full_label = if s.is_auto_model() {
+        let label = s.session_model_button_label();
+        let full_label = if s.agent_connections.is_empty() {
+            "配置模型".to_string()
+        } else if s.is_auto_model() {
             if s.agent_auto_resolved_label.is_empty() {
-                "自动选型 (Auto)".to_string()
+                format!("自动选型 · {}", label)
             } else {
-                format!("自动选型 → {}", s.agent_auto_resolved_label)
+                format!("自动选型 → {} · {}", s.agent_auto_resolved_label, label)
             }
         } else {
-            s.active_role_display_model()
+            format!("{} · {}", s.active_role_display_model(), label)
         };
         bottom = bottom.child(
             row()
@@ -559,7 +561,7 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .label(full_label)
                 .h(26.)
                 .px(8.)
-                .gap(3.)
+                .gap(5.)
                 .center_y()
                 .radius(999.)
                 .hover_fill(p.hover)
@@ -567,6 +569,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.toggle_picker(PickerMenu::Model, tx);
                 })
+                .child(glyph(
+                    if s.is_auto_model() { &i::ZAP } else { &i::CUBE },
+                    if s.is_auto_model() {
+                        p.accent
+                    } else {
+                        p.fg_secondary
+                    },
+                ))
                 .child(
                     text(label)
                         .font(ui_text(11., 400., 18.).mono())
@@ -575,7 +585,7 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                         } else {
                             p.fg_secondary
                         })
-                        .max_w(180.)
+                        .max_w(190.)
                         .shrink()
                         .truncate(),
                 )

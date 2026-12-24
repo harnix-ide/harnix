@@ -1,9 +1,8 @@
 use super::AgentManager;
 use harnix_agent::{
     ChatMessage, ChatRequest, ChatRole, CredentialSnapshot, DataEgressMode, ProviderConfig,
-    ProviderError, check_egress_allowed, find_connection, find_preset,
-    normalize_base_url, provider::adapter_for_kind, resolve_connection_credential,
-    resolve_provider_connections,
+    ProviderError, check_egress_allowed, find_connection, find_preset, normalize_base_url,
+    provider::adapter_for_kind, resolve_connection_credential, resolve_provider_connections,
 };
 use harnix_protocol::{ProviderCheckReq, ProviderCheckResp};
 use std::time::Duration;
@@ -21,10 +20,7 @@ impl AgentManager {
             Ok(Err(message)) => message,
             Err(_) => "等待模型响应超时，请检查网络或稍后重试".to_string(),
         };
-        ProviderCheckResp {
-            ok: false,
-            message,
-        }
+        ProviderCheckResp { ok: false, message }
     }
 
     async fn try_provider(&self, req: ProviderCheckReq) -> Result<(), String> {
@@ -64,16 +60,11 @@ impl AgentManager {
             };
             let model = cached_model.unwrap_or_else(|| preset.default_model.to_string());
             let credential = resolve_connection_credential(conn, &creds);
-            let cfg = ProviderConfig::from_connection(
-                conn,
-                &model,
-                credential.api_key,
-                mode,
-            );
+            let cfg = ProviderConfig::from_connection(conn, &model, credential.api_key, mode);
             (cfg, preset.is_local, preset.id == "custom")
         } else {
-            let preset = find_preset(&draft_kind)
-                .ok_or_else(|| "请选择有效的供应商类型".to_string())?;
+            let preset =
+                find_preset(&draft_kind).ok_or_else(|| "请选择有效的供应商类型".to_string())?;
             let base_raw = req.base_url.trim();
             if base_raw.is_empty() && is_custom_kind(&preset) {
                 return Err("请填写兼容接口地址".to_string());
@@ -84,12 +75,12 @@ impl AgentManager {
                 normalize_base_url(base_raw)
             };
             let mut api_key = req.api_key.trim().to_string();
-            if api_key.is_empty() && effective == normalize_base_url(preset.default_base_url) {
-                if !preset.api_key_env.is_empty()
-                    && let Ok(value) = std::env::var(preset.api_key_env)
-                {
-                    api_key = value.trim().to_string();
-                }
+            if api_key.is_empty()
+                && effective == normalize_base_url(preset.default_base_url)
+                && !preset.api_key_env.is_empty()
+                && let Ok(value) = std::env::var(preset.api_key_env)
+            {
+                api_key = value.trim().to_string();
             }
             let model = if req.model.trim().is_empty() {
                 preset.default_model.to_string()
@@ -97,7 +88,7 @@ impl AgentManager {
                 req.model.trim().to_string()
             };
             let cfg = ProviderConfig::from_preset_or_default(
-                &preset.id,
+                preset.id,
                 Some(&model),
                 Some(&effective),
                 api_key,
@@ -171,4 +162,3 @@ fn check_error(error: ProviderError) -> &'static str {
         ProviderError::ContextTooLong { .. } => "模型拒绝了测试消息，请检查模型设置",
     }
 }
-

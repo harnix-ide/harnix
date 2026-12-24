@@ -2420,7 +2420,15 @@ fn preset_fallback_models_for_identity(
     let models = preset
         .suggested_models
         .iter()
-        .map(|m| build_discovered_model(preset, provider_id, provider_name, (*m).to_string(), "preset"))
+        .map(|m| {
+            build_discovered_model(
+                preset,
+                provider_id,
+                provider_name,
+                (*m).to_string(),
+                "preset",
+            )
+        })
         .collect();
     ProviderModelsResult {
         provider: provider_id.to_string(),
@@ -2582,7 +2590,12 @@ fn connection_in_catalog(
     creds: &crate::connections::CredentialSnapshot,
 ) -> bool {
     let (has_cred, _) = crate::connections::connection_credential_status(conn, creds);
-    has_cred || conn.base_url.as_deref().is_some_and(|s| !s.trim().is_empty()) || preset.is_local
+    has_cred
+        || conn
+            .base_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || preset.is_local
 }
 
 fn preset_for_connection(
@@ -3853,8 +3866,15 @@ mod tests {
             base_url: Some("https://api.openai.com/v1".into()),
             credential_base_url: None,
         }];
-        let blocked = fetch_models_for_connections(&remote, &creds, DataEgressMode::LocalOnly).await;
+        let blocked =
+            fetch_models_for_connections(&remote, &creds, DataEgressMode::LocalOnly).await;
         assert!(!blocked[0].fetched_live);
-        assert!(blocked[0].error.as_deref().unwrap_or("").contains("local_only"));
+        assert!(
+            blocked[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("local_only")
+        );
     }
 }

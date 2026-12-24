@@ -70,8 +70,7 @@ impl AgentManager {
         let cred_path = user_dir.as_ref().map(|d| d.join("credentials.json"));
         match CredentialSnapshot::load(cred_path.as_deref()) {
             Ok(credentials) => {
-                let migration =
-                    resolve_provider_connections(&effective, &credentials);
+                let migration = resolve_provider_connections(&effective, &credentials);
                 notices.extend(migration.notices);
                 LoadedAgentState {
                     effective,
@@ -106,7 +105,9 @@ impl AgentManager {
         Ok((user_dir, cfg))
     }
 
-    fn load_user_with_credentials(&self) -> Result<(PathBuf, AgentConfig, CredentialSnapshot), String> {
+    fn load_user_with_credentials(
+        &self,
+    ) -> Result<(PathBuf, AgentConfig, CredentialSnapshot), String> {
         let (user_dir, cfg) = self.load_user_for_write()?;
         let creds = CredentialSnapshot::load(Some(&user_dir.join("credentials.json")))
             .map_err(|e| format!("凭据配置阻塞操作：{e}"))?;
@@ -231,9 +232,7 @@ impl AgentManager {
                     .get(&old.id)
                     .is_some_and(|v| !v.trim().is_empty());
             if address_changed && had_saved_key && !has_new_key && !req.clear_api_key {
-                return Err(
-                    "地址已变更，请重新输入 API Key，或清除旧密钥后再保存".to_string(),
-                );
+                return Err("地址已变更，请重新输入 API Key，或清除旧密钥后再保存".to_string());
             }
             if has_new_key || address_changed || req.clear_api_key {
                 updated.credential_base_url = None;
@@ -294,7 +293,10 @@ impl AgentManager {
                     .map_err(|e| format!("写回连接密钥绑定失败: {e}"))?;
             }
         }
-        Ok(format!("已保存供应商连接“{}”", req.connection_display_name.trim()))
+        Ok(format!(
+            "已保存供应商连接“{}”",
+            req.connection_display_name.trim()
+        ))
     }
 
     pub(super) async fn apply_connection_clear_key(
@@ -313,8 +315,7 @@ impl AgentManager {
             .ok_or_else(|| format!("供应商连接 {id} 不存在"))?;
         list[idx].credential_base_url = None;
         cfg.provider_connections = Some(list);
-        save_user_agent_config(&user_dir, &cfg)
-            .map_err(|e| format!("清除密钥绑定失败: {e}"))?;
+        save_user_agent_config(&user_dir, &cfg).map_err(|e| format!("清除密钥绑定失败: {e}"))?;
         let cpath = user_dir.join("credentials.json");
         match harnix_agent::delete_provider_credential(&cpath, id) {
             Ok(_) => Ok("已清除该连接的 API Key".to_string()),
@@ -337,8 +338,7 @@ impl AgentManager {
             .ok_or_else(|| format!("供应商连接 {id} 不存在"))?;
         let removed = list.remove(idx);
         cfg.provider_connections = Some(list);
-        save_user_agent_config(&user_dir, &cfg)
-            .map_err(|e| format!("删除供应商连接失败: {e}"))?;
+        save_user_agent_config(&user_dir, &cfg).map_err(|e| format!("删除供应商连接失败: {e}"))?;
         let cpath = user_dir.join("credentials.json");
         let warning = harnix_agent::delete_provider_credential(&cpath, id)
             .err()
@@ -349,7 +349,7 @@ impl AgentManager {
             removed.display_name
         ))
     }
-pub(super) async fn apply_role_save(
+    pub(super) async fn apply_role_save(
         &self,
         req: &AgentProviderConfigReq,
     ) -> Result<String, String> {
@@ -480,7 +480,11 @@ pub(super) fn build_preset_protos() -> Vec<AgentProviderPresetProto> {
             display_name: p.display_name.to_string(),
             default_base_url: default_base_url_of(p.id),
             default_model: p.default_model.to_string(),
-            suggested_models: p.suggested_models.iter().map(|s| (*s).to_string()).collect(),
+            suggested_models: p
+                .suggested_models
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             api_key_env: p.api_key_env.to_string(),
             is_local: p.is_local,
             has_credential: false,
@@ -557,8 +561,10 @@ mod tests {
     fn empty_user_cfg(user_dir: &Path, runtime_dir: &Path) {
         std::fs::create_dir_all(user_dir).unwrap();
         std::fs::create_dir_all(runtime_dir).unwrap();
-        let mut cfg = AgentConfig::default();
-        cfg.provider_connections = Some(Vec::new());
+        let cfg = AgentConfig {
+            provider_connections: Some(Vec::new()),
+            ..Default::default()
+        };
         save_user_agent_config(user_dir, &cfg).unwrap();
     }
 
@@ -584,26 +590,52 @@ mod tests {
         let url1 = "https://one.example/v1";
         let url2 = "https://two.example/v1";
 
-        let msg = mgr.apply_connection_save(&save_req("", "custom", "A", url1, "sk-a")).await.unwrap();
+        let msg = mgr
+            .apply_connection_save(&save_req("", "custom", "A", url1, "sk-a"))
+            .await
+            .unwrap();
         assert!(msg.contains('A'));
-        let msg = mgr.apply_connection_save(&save_req("", "custom", "B", url2, "sk-b")).await.unwrap();
+        let msg = mgr
+            .apply_connection_save(&save_req("", "custom", "B", url2, "sk-b"))
+            .await
+            .unwrap();
         assert!(msg.contains('B'));
-        let saved = harnix_workspace::config::load_user_config(user).effective.agent;
+        let saved = harnix_workspace::config::load_user_config(user)
+            .effective
+            .agent;
         let list = saved.provider_connections.unwrap();
         assert_eq!(list.len(), 2);
         assert_ne!(list[0].id, list[1].id);
         assert_eq!(saved.provider_connection_seq, 2);
         let creds = CredentialSnapshot::load(Some(&user.join("credentials.json"))).unwrap();
-        assert_eq!(creds.saved.get(&list[0].id).map(String::as_str), Some("sk-a"));
-        assert_eq!(creds.saved.get(&list[1].id).map(String::as_str), Some("sk-b"));
+        assert_eq!(
+            creds.saved.get(&list[0].id).map(String::as_str),
+            Some("sk-a")
+        );
+        assert_eq!(
+            creds.saved.get(&list[1].id).map(String::as_str),
+            Some("sk-b")
+        );
 
-        let e = mgr.apply_connection_save(&save_req("", "custom", "a", url2, "sk")).await.unwrap_err();
+        let e = mgr
+            .apply_connection_save(&save_req("", "custom", "a", url2, "sk"))
+            .await
+            .unwrap_err();
         assert!(e.contains("已存在"));
-        let e = mgr.apply_connection_save(&save_req("", "openai", "", "", "")).await.unwrap_err();
+        let e = mgr
+            .apply_connection_save(&save_req("", "openai", "", "", ""))
+            .await
+            .unwrap_err();
         assert!(e.contains("1 到 40"));
-        let e = mgr.apply_connection_save(&save_req("", "custom", "C", "", "")).await.unwrap_err();
+        let e = mgr
+            .apply_connection_save(&save_req("", "custom", "C", "", ""))
+            .await
+            .unwrap_err();
         assert!(e.contains("必须填写"));
-        let e = mgr.apply_connection_save(&save_req(&list[0].id, "openai", "A2", url1, "")).await.unwrap_err();
+        let e = mgr
+            .apply_connection_save(&save_req(&list[0].id, "openai", "A2", url1, ""))
+            .await
+            .unwrap_err();
         assert!(e.contains("不可修改"));
     }
 
@@ -614,16 +646,27 @@ mod tests {
         let runtime = tmp.join("rt");
         empty_user_cfg(user, &runtime);
         let mgr = manager(&tmp);
-        mgr.apply_connection_save(&save_req("", "custom", "A", "https://one.example/v1", "sk-a"))
-            .await
-            .unwrap();
+        mgr.apply_connection_save(&save_req(
+            "",
+            "custom",
+            "A",
+            "https://one.example/v1",
+            "sk-a",
+        ))
+        .await
+        .unwrap();
         let list = harnix_workspace::config::load_user_config(user)
-            .effective.agent.provider_connections.unwrap();
+            .effective
+            .agent
+            .provider_connections
+            .unwrap();
         let id = &list[0].id;
         let mut req = save_req(id, "custom", "A", "https://two.example/v1", "");
         let err = mgr.apply_connection_save(&req).await.unwrap_err();
         assert!(err.contains("地址已变更"));
-        let saved = harnix_workspace::config::load_user_config(user).effective.agent;
+        let saved = harnix_workspace::config::load_user_config(user)
+            .effective
+            .agent;
         assert_eq!(
             saved.provider_connections.unwrap()[0].base_url.as_deref(),
             Some("https://one.example/v1")
@@ -633,22 +676,35 @@ mod tests {
         req.base_url = "https://ONE.example/v1/".into();
         req.api_key = String::new();
         mgr.apply_connection_save(&req).await.unwrap();
-        let saved = harnix_workspace::config::load_user_config(user).effective.agent;
+        let saved = harnix_workspace::config::load_user_config(user)
+            .effective
+            .agent;
         let conn = &saved.provider_connections.unwrap()[0];
         assert_eq!(conn.base_url.as_deref(), Some("https://one.example/v1"));
-        assert_eq!(conn.credential_base_url.as_deref(), Some("https://one.example/v1"));
+        assert_eq!(
+            conn.credential_base_url.as_deref(),
+            Some("https://one.example/v1")
+        );
         let creds = CredentialSnapshot::load(Some(&user.join("credentials.json"))).unwrap();
         assert_eq!(resolve_connection_credential(conn, &creds).api_key, "sk-a");
 
         req.base_url = "https://two.example/v1".into();
         req.api_key = "sk-new".into();
         mgr.apply_connection_save(&req).await.unwrap();
-        let saved = harnix_workspace::config::load_user_config(user).effective.agent;
+        let saved = harnix_workspace::config::load_user_config(user)
+            .effective
+            .agent;
         let conn = &saved.provider_connections.unwrap()[0];
         assert_eq!(conn.base_url.as_deref(), Some("https://two.example/v1"));
-        assert_eq!(conn.credential_base_url.as_deref(), Some("https://two.example/v1"));
+        assert_eq!(
+            conn.credential_base_url.as_deref(),
+            Some("https://two.example/v1")
+        );
         let creds = CredentialSnapshot::load(Some(&user.join("credentials.json"))).unwrap();
-        assert_eq!(resolve_connection_credential(conn, &creds).api_key, "sk-new");
+        assert_eq!(
+            resolve_connection_credential(conn, &creds).api_key,
+            "sk-new"
+        );
     }
 
     #[tokio::test]
@@ -658,19 +714,36 @@ mod tests {
         let runtime = tmp.join("rt");
         empty_user_cfg(user, &runtime);
         let mgr = manager(&tmp);
-        mgr.apply_connection_save(&save_req("", "custom", "A", "https://one.example/v1", "sk-a"))
-            .await
-            .unwrap();
+        mgr.apply_connection_save(&save_req(
+            "",
+            "custom",
+            "A",
+            "https://one.example/v1",
+            "sk-a",
+        ))
+        .await
+        .unwrap();
         let id = harnix_workspace::config::load_user_config(user)
-            .effective.agent.provider_connections.unwrap()[0].id.clone();
+            .effective
+            .agent
+            .provider_connections
+            .unwrap()[0]
+            .id
+            .clone();
         let req = AgentProviderConfigReq {
             connection_id: id.clone(),
             clear_api_key: true,
             ..Default::default()
         };
         mgr.apply_connection_clear_key(&req).await.unwrap();
-        let saved = harnix_workspace::config::load_user_config(user).effective.agent;
-        assert!(saved.provider_connections.unwrap()[0].credential_base_url.is_none());
+        let saved = harnix_workspace::config::load_user_config(user)
+            .effective
+            .agent;
+        assert!(
+            saved.provider_connections.unwrap()[0]
+                .credential_base_url
+                .is_none()
+        );
         let creds = CredentialSnapshot::load(Some(&user.join("credentials.json"))).unwrap();
         assert!(!creds.saved.contains_key(&id));
 
@@ -686,9 +759,10 @@ mod tests {
         };
         del.connection_delete = true;
         mgr.apply_connection_delete(&del).await.unwrap();
-        let saved = harnix_workspace::config::load_user_config(user).effective.agent;
+        let saved = harnix_workspace::config::load_user_config(user)
+            .effective
+            .agent;
         assert!(saved.provider_connections.unwrap().is_empty());
-        
     }
 
     #[tokio::test]
@@ -698,9 +772,16 @@ mod tests {
         let runtime = tmp.join("rt");
         empty_user_cfg(user, &runtime);
         let mgr = manager(&tmp);
-        mgr.apply_connection_save(&save_req("", "openai", "A", "", "sk-a")).await.unwrap();
+        mgr.apply_connection_save(&save_req("", "openai", "A", "", "sk-a"))
+            .await
+            .unwrap();
         let id = harnix_workspace::config::load_user_config(user)
-            .effective.agent.provider_connections.unwrap()[0].id.clone();
+            .effective
+            .agent
+            .provider_connections
+            .unwrap()[0]
+            .id
+            .clone();
         let del = AgentProviderConfigReq {
             connection_delete: true,
             connection_id: id,
@@ -714,5 +795,3 @@ mod tests {
         assert!(state.config_error.is_empty());
     }
 }
-
-

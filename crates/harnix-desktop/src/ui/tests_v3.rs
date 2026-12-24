@@ -3,7 +3,71 @@ use harnix_protocol::{AgentPendingPatch, PtyOpenResp};
 use rune::{Env, Runtime};
 
 fn state() -> DesktopState {
-    DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now())
+    let mut s = DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now());
+    s.agent_presets = vec![test_preset(
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com",
+        "deepseek-chat",
+        &["deepseek-chat"],
+    )];
+    s.agent_connections = vec![test_conn(
+        "deepseek",
+        "deepseek",
+        "DeepSeek 主力",
+        &["deepseek-chat"],
+    )];
+    s.agent_available_models = vec![harnix_protocol::AgentAvailableModelProto {
+        provider: "deepseek".into(),
+        provider_name: "DeepSeek 主力".into(),
+        id: "deepseek-chat".into(),
+        display_name: "deepseek-chat".into(),
+        supports_vision: false,
+        supports_reasoning: false,
+        context_window: 128_000,
+        source: "live".into(),
+        provider_kind: "deepseek".into(),
+        supports_reasoning_effort: false,
+    }];
+    s
+}
+fn test_conn(
+    id: &str,
+    kind: &str,
+    name: &str,
+    models: &[&str],
+) -> harnix_protocol::AgentProviderConnectionProto {
+    harnix_protocol::AgentProviderConnectionProto {
+        id: id.into(),
+        kind: kind.into(),
+        display_name: name.into(),
+        base_url: String::new(),
+        default_base_url: format!("https://{id}.example/v1"),
+        api_key_env: String::new(),
+        is_local: false,
+        has_credential: true,
+        credential_source: "credentials".into(),
+        fetched_models: models.iter().map(|m| m.to_string()).collect(),
+        models_fetched_live: true,
+        fetch_error: String::new(),
+    }
+}
+
+fn test_preset(
+    id: &str,
+    name: &str,
+    base: &str,
+    model: &str,
+    models: &[&str],
+) -> harnix_protocol::AgentProviderPresetProto {
+    harnix_protocol::AgentProviderPresetProto {
+        id: id.into(),
+        display_name: name.into(),
+        default_base_url: base.into(),
+        default_model: model.into(),
+        suggested_models: models.iter().map(|m| m.to_string()).collect(),
+        ..Default::default()
+    }
 }
 fn runtime(s: DesktopState, width: f32) -> Runtime<DesktopState> {
     let mut rt = Runtime::new(s, view_desktop, (width, 800.), Env::new(true, 1.));
@@ -583,12 +647,20 @@ fn provider_check_button_is_available_on_both_settings_pages() {
         let mut s = state();
         s.snapshot.connected = true;
         s.open_settings(section);
+        // 旧“服务商”入口会跳到模型页；没有连接时点添加供应商展开表单再测试连接。
+        s.begin_new_connection();
         let rt = runtime(s, 1280.);
-        assert!(rect(&rt, "provider-check-btn").is_some(), "{section:?}");
-        assert!(rt.state.agent_api_key_input.is_secure());
+        assert!(rect(&rt, "connection-test-btn").is_some(), "{section:?}");
+        assert!(
+            rt.state
+                .connection_editor
+                .as_ref()
+                .unwrap()
+                .api_key
+                .is_secure()
+        );
     }
 }
-
 #[test]
 fn stop_before_ack_and_old_cancel_response_are_scoped_to_their_task() {
     let mut s = state();
@@ -616,20 +688,34 @@ fn stop_before_ack_and_old_cancel_response_are_scoped_to_their_task() {
 }
 
 #[test]
-fn restoring_a_session_never_sends_the_last_providers_credentials_to_another_model() {
+fn restoring_a_session_restores_connection_model_effort_and_falls_back_when_missing() {
     let mut s = state();
-    s.agent_provider = "deepseek".into();
-    s.agent_base_url_input = TextEdit::new("https://private.invalid");
-    s.agent_api_key_input = TextEdit::new("private-key").secure();
+    s.agent_connections = vec![test_conn("openai-1", "openai", "OpenAI 主力", &["gpt-4.1"])];
     s.agent_egress_mode = "local_only".into();
     s.apply_loaded_session_json(
-        r#"{"session_id":"other","provider":"anthropic","model":"claude"}"#,
+        r#"{"session_id":"other","selected_provider":"openai-1","selected_model":"gpt-4.1","reasoning_effort":"low"}"#,
     );
-    assert_eq!(s.agent_provider, "anthropic");
-    assert_eq!(s.agent_model_input.text, "claude");
+    assert_eq!(s.selected_connection_id, "openai-1");
+    assert_eq!(s.selected_model, "gpt-4.1");
+    assert_eq!(s.selected_reasoning_effort, "low");
     assert_eq!(s.agent_egress_mode, "local_only");
-    assert!(s.agent_api_key_input.text.is_empty());
-    assert!(!s.agent_base_url_input.text.contains("private.invalid"));
+    let req = s.build_session_turn_request("hi".into(), String::new(), Vec::new(), Vec::new());
+    assert_eq!(req.provider_override, "openai-1");
+    assert_eq!(req.model_override, "gpt-4.1");
+    assert!(req.base_url_override.is_empty());
+    assert!(req.api_key_override.is_empty());
+    assert_eq!(req.reasoning_effort, "low");
+
+    // 删除连接后重开会话回退自动选型，不再带着已不存在的连接发请求。
+    s.apply_loaded_session_json(
+        r#"{"session_id":"gone","selected_provider":"deleted","selected_model":"m","reasoning_effort":"high"}"#,
+    );
+    assert!(s.is_auto_model());
+    assert_eq!(s.selected_reasoning_effort, "high");
+    assert!(s.status_notice.contains("连接已不存在"));
+    let req = s.build_session_turn_request("hi".into(), String::new(), Vec::new(), Vec::new());
+    assert!(req.provider_override.is_empty());
+    assert!(req.model_override.is_empty());
 }
 mod hosts;
 mod navigation;
@@ -1540,8 +1626,9 @@ fn settings_page_uses_grouped_sidebar_and_inline_controls() {
     let mut models = state();
     models.open_settings(SettingsSection::Models);
     let models_rt = runtime(models, 1280.);
-    let models_card = bounds(&models_rt, "settings-models-card");
+    let models_card = bounds(&models_rt, "settings-role-routing-card");
     let egress = bounds(&models_rt, "settings-egress-cloud_direct");
+    assert!(rect(&models_rt, "settings-model-page").is_some());
     assert!(
         egress[0] > models_card[0] + models_card[2] * 0.5,
         "数据发送策略应作为右侧分段胶囊展示：card={models_card:?} egress={egress:?}"
@@ -2461,7 +2548,7 @@ fn custom_slash_commands_suggest_render_and_project_hooks_toggle_works() {
     assert!(!rt.state.agent_enable_project_hooks);
     click(&mut rt, "settings-enable-project-hooks-toggle");
     assert!(rt.state.agent_enable_project_hooks);
-    click(&mut rt, "settings-save-roles-btn");
+    click(&mut rt, "model-role-save-btn");
     let mut cfg_req = None;
     while let Some(req) = rx.next_provider_config() {
         if req.save_roles {
@@ -2517,13 +2604,33 @@ fn plan_mode_picker_slash_plan_and_approve_execute_button() {
 }
 
 #[test]
-fn reasoning_effort_settings_slash_and_turn_forwarding() {
+fn reasoning_effort_slash_and_model_menu_select_session_level_only() {
     let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
     let mut s = state();
     s.center_mode = CenterMode::Agent;
     s.snapshot.connected = true;
     s.snapshot.sftp_only = false;
     s.client = Some(client);
+    s.agent_presets = vec![test_preset(
+        "openai",
+        "OpenAI",
+        "https://api.openai.com/v1",
+        "gpt-4.1",
+        &["gpt-4.1"],
+    )];
+    s.agent_connections = vec![test_conn("openai-1", "openai", "OpenAI 主力", &["gpt-4.1"])];
+    s.agent_available_models = vec![harnix_protocol::AgentAvailableModelProto {
+        provider: "openai-1".into(),
+        provider_name: "OpenAI 主力".into(),
+        id: "gpt-4.1".into(),
+        display_name: "gpt-4.1".into(),
+        supports_vision: true,
+        supports_reasoning: true,
+        context_window: 128_000,
+        source: "live".into(),
+        provider_kind: "openai".into(),
+        supports_reasoning_effort: true,
+    }];
 
     let mut rt = Runtime::new(s, view_desktop, (1280., 1600.), Env::new(true, 1.));
     rt.on_key = Some(on_key);
@@ -2536,31 +2643,34 @@ fn reasoning_effort_settings_slash_and_turn_forwarding() {
     });
     let turn = rx.next_session_turn().expect("expected turn");
     assert_eq!(turn.reasoning_effort, "high");
-
-    rt.update(|st, _| {
-        st.agent_reasoning_effort = "auto".into();
-        st.open_settings(SettingsSection::Models);
-    });
-    rt.frame(0.016);
-    click(&mut rt, "settings-reasoning-effort-btn");
-    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_some());
-    assert_attached_popup(
-        &rt,
-        "settings-reasoning-effort-btn",
-        "settings-reasoning-effort-picker-panel",
-        320.0,
-        360.0,
+    assert!(
+        turn.provider_override.is_empty(),
+        "自动选型发空 provider 让后端选"
     );
-    assert!(rect(&rt, "settings-reasoning-effort-opt-auto").is_some());
-    assert!(rect(&rt, "settings-reasoning-effort-opt-low").is_some());
-    assert!(rect(&rt, "settings-reasoning-effort-opt-medium").is_some());
-    assert!(rect(&rt, "settings-reasoning-effort-opt-high").is_some());
-    click(&mut rt, "settings-reasoning-effort-opt-low");
-    assert_eq!(rt.state.agent_reasoning_effort, "low");
-    click(&mut rt, "settings-reasoning-effort-btn");
-    click(&mut rt, "settings-reasoning-effort-opt-medium");
-    assert_eq!(rt.state.agent_reasoning_effort, "medium");
-    click(&mut rt, "settings-save-roles-btn");
+    assert!(turn.model_override.is_empty());
+
+    // 推理等级现在只在模型下拉里选择，并且只改会话；再发一轮就带上新等级。
+    rt.update(|st, _| st.close_picker(None));
+    rt.frame(0.016);
+    click(&mut rt, "agent-model-picker-btn");
+    click(&mut rt, "model-effort-toggle-auto");
+    assert!(rect(&rt, "model-effort-opt-auto").is_some());
+    click(&mut rt, "model-effort-medium");
+    assert_eq!(rt.state.selected_reasoning_effort, "medium");
+    assert!(rt.state.is_auto_model(), "自动行选等级仍保持自动选型");
+    rt.update(|st, _| {
+        st.agent_running = false;
+        st.agent_prompt_input = TextEdit::new("再来一轮");
+        st.trigger_agent_run();
+    });
+    let turn = rx.next_session_turn().expect("second turn");
+    assert_eq!(turn.reasoning_effort, "medium");
+
+    // 设置页不再有独立思考深度；保存角色也不会写全局推理等级。
+    rt.update(|st, _| st.open_settings(SettingsSection::Models));
+    rt.frame(0.016);
+    assert!(rect(&rt, "settings-reasoning-effort-btn").is_none());
+    click(&mut rt, "model-role-save-btn");
     let mut saved = None;
     while let Some(req) = rx.next_provider_config() {
         if req.save_roles {
@@ -2568,12 +2678,13 @@ fn reasoning_effort_settings_slash_and_turn_forwarding() {
             break;
         }
     }
-    assert_eq!(
-        saved.expect("expected save_roles").reasoning_effort,
-        "medium"
+    assert!(
+        saved
+            .expect("expected save_roles")
+            .reasoning_effort
+            .is_empty()
     );
 }
-
 #[test]
 fn slash_memory_displays_saved_memory_summary() {
     use harnix_protocol::AgentStatusResp;
@@ -3096,7 +3207,7 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                     context_window: 128_000,
                     provider_kind: String::new(),
                     supports_reasoning_effort: false,
-                source: "live".into(),
+                    source: "live".into(),
                 },
                 harnix_protocol::AgentAvailableModelProto {
                     provider: "deepseek".into(),
@@ -3108,7 +3219,7 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                     context_window: 128_000,
                     provider_kind: String::new(),
                     supports_reasoning_effort: false,
-                source: "live".into(),
+                    source: "live".into(),
                 },
                 harnix_protocol::AgentAvailableModelProto {
                     provider: "openai".into(),
@@ -3120,11 +3231,19 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                     context_window: 128_000,
                     provider_kind: String::new(),
                     supports_reasoning_effort: false,
-                source: "live".into(),
+                    source: "live".into(),
                 },
             ],
             auto_resolved_label: "deepseek/deepseek-chat".into(),
-            connections: Vec::new(),
+            connections: vec![
+                test_conn(
+                    "deepseek",
+                    "deepseek",
+                    "DeepSeek 主力",
+                    &["deepseek-chat", "deepseek-reasoner"],
+                ),
+                test_conn("openai", "openai", "OpenAI 主力", &["gpt-4.1"]),
+            ],
             config_notices: Vec::new(),
             config_error: String::new(),
         },
@@ -3144,36 +3263,57 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
     assert!(rect(&rt, "model-opt-deepseek-deepseek-chat").is_none());
     assert!(rect(&rt, "model-opt-openai-gpt-4.1").is_some());
     click(&mut rt, "model-opt-openai-gpt-4.1");
-    assert_eq!(rt.state.agent_provider, "openai");
-    assert_eq!(rt.state.agent_model, "gpt-4.1");
+    assert_eq!(rt.state.selected_connection_id, "openai");
+    assert_eq!(rt.state.selected_model, "gpt-4.1");
     assert!(rect(&rt, "model-picker-panel").is_none());
     assert_eq!(rt.state.picker_menu, PickerMenu::None);
     assert!(rt.state.model_search_input.text.is_empty());
     assert!(!rt.state.model_search_input.focused);
 
-    // 3. 在设置-模型供应商页编辑另一供应商，不覆盖当前活跃对话模型
+    // 3. 在设置里新增一条连接走新的连接表单，不会覆盖当前活跃对话模型。
     rt.update(|st, _| st.open_settings(SettingsSection::Providers));
     rt.frame(0.016);
-    click(&mut rt, "settings-preset-deepseek");
-    assert_eq!(rt.state.settings_editing_provider, "deepseek");
-    assert_eq!(rt.state.agent_provider, "openai");
-    assert_eq!(rt.state.agent_model, "gpt-4.1");
-    click(&mut rt, "settings-save-provider-btn");
-    let save_req = rx
-        .next_provider_config()
-        .expect("expected save_provider_only req");
-    // 先取出 open_settings 触发的只读拉取请求
-    let save_req = if save_req.save_provider_only {
-        save_req
-    } else {
-        rx.next_provider_config()
-            .expect("expected save_provider_only req")
-    };
-    assert!(save_req.save_provider_only);
-    assert_eq!(save_req.default_provider, "deepseek");
-
+    assert_eq!(
+        rt.state.settings_section,
+        SettingsSection::Models,
+        "旧入口跳到模型页"
+    );
+    click(&mut rt, "model-conn-add");
+    assert!(rt.state.connection_editor.is_some());
+    click(&mut rt, "connection-kind-field");
+    assert!(rect(&rt, "connection-kind-picker-panel").is_some());
+    click(&mut rt, "connection-kind-opt-openai");
+    rt.update(|st, _| {
+        let ed = st.connection_editor.as_mut().unwrap();
+        ed.name = TextEdit::new("备用 OpenAI");
+        ed.base_url = TextEdit::new("https://backup.example/v1");
+        ed.api_key = TextEdit::new("sk-backup").secure();
+    });
+    rt.frame(0.016);
+    click(&mut rt, "connection-save-btn");
+    let mut save_req = None;
+    while let Some(req) = rx.next_provider_config() {
+        if req.connection_save {
+            save_req = Some(req);
+            break;
+        }
+    }
+    let save_req = save_req.expect("expected connection_save req");
+    assert_eq!(save_req.connection_kind, "openai");
+    assert_eq!(save_req.connection_display_name, "备用 OpenAI");
+    assert_eq!(save_req.base_url, "https://backup.example/v1");
+    assert_eq!(save_req.api_key, "sk-backup");
+    assert!(!save_req.save_provider_only && !save_req.save);
+    assert_eq!(rt.state.selected_connection_id, "openai");
+    assert_eq!(rt.state.selected_model, "gpt-4.1");
     // 4. 在设置-模型与隐私页通过角色下拉直接选中跨供应商模型
-    rt.update(|st, _| st.open_settings(SettingsSection::Models));
+    rt.update(|st, _| {
+        st.connection_editor = None;
+        st.open_settings(SettingsSection::Models);
+    });
+    rt.frame(0.016);
+    // 设置页比视口长，先把角色区域滚进可见范围再点击。
+    rt.wheel(640.0, 380.0, -500.0);
     rt.frame(0.016);
     click(&mut rt, "role-pick-btn-reviewer");
     let role_btn = bounds(&rt, "role-pick-btn-reviewer");
@@ -3192,7 +3332,7 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
         (below_gap - 6.0).abs() <= 2.0 || (above_gap - 6.0).abs() <= 2.0,
         "设置角色模型浮层没有紧贴按钮：button={role_btn:?} panel={role_panel:?} below={below_gap} above={above_gap}"
     );
-    let option_rect = bounds(&rt, "role-opt-reviewer-openai-gpt-4.1");
+    let option_rect = bounds(&rt, "role-model-opt-reviewer-openai-gpt-4.1");
     assert!(
         option_rect[2] <= role_panel[2] && option_rect[3] < role_panel[3],
         "设置角色模型选项没有竖排收在浮层里：option={option_rect:?} panel={role_panel:?}"
@@ -3207,7 +3347,7 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
     assert!(rect(&rt, "settings-modal").is_some());
     assert!(rect(&rt, "role-picker-panel-reviewer").is_none());
     click(&mut rt, "role-pick-btn-reviewer");
-    click(&mut rt, "role-opt-reviewer-openai-gpt-4.1");
+    click(&mut rt, "role-model-opt-reviewer-openai-gpt-4.1");
     assert_eq!(rt.state.picker_menu, PickerMenu::None);
     assert!(rect(&rt, "role-picker-panel-reviewer").is_none());
     assert_eq!(
@@ -3282,6 +3422,10 @@ fn picker_popovers_anchor_to_triggers_and_clear_focus_when_dismissed() {
             supports_reasoning_effort: false,
             source: "live".into(),
         },
+    ];
+    s.agent_connections = vec![
+        test_conn("deepseek", "deepseek", "DeepSeek 主力", &["deepseek-chat"]),
+        test_conn("openai", "openai", "OpenAI 主力", &["gpt-4.1"]),
     ];
     s.agent_auto_resolved_label = "deepseek/deepseek-chat".into();
     let mut rt = runtime(s, 1280.);
@@ -3625,23 +3769,37 @@ fn settings_pills_open_anchored_menus_with_full_options() {
     click(&mut rt, "settings-locale-opt-zh");
     assert_eq!(rt.state.locale, Locale::ZhCn);
 
-    // 4. 切到别的设置分区后，上一分区的浮层不会复活。
-    rt.update(|st, _| st.settings_section = SettingsSection::Models);
-    rt.frame(0.016);
-    click(&mut rt, "settings-reasoning-effort-btn");
-    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_some());
-    rt.update(|st, tx| {
-        st.close_picker(Some(tx));
-        st.settings_section = SettingsSection::Preferences;
+    // 4. 模型页的供应商类型菜单同样贴着表单控件展开；换分区后不残留。
+    rt.update(|st, _| {
+        st.settings_section = SettingsSection::Models;
+        st.agent_presets = vec![test_preset(
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            &["gpt-4.1"],
+        )];
+        st.begin_new_connection();
     });
     rt.frame(0.016);
-    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_none());
-    rt.update(|st, _| st.settings_section = SettingsSection::Models);
+    click(&mut rt, "connection-kind-field");
+    assert!(rect(&rt, "connection-kind-picker-panel").is_some());
+    assert_attached_popup(
+        &rt,
+        "connection-kind-field",
+        "connection-kind-picker-panel",
+        320.0,
+        360.0,
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
     rt.frame(0.016);
     assert_eq!(rt.state.picker_menu, PickerMenu::None);
-    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_none());
+    assert!(rect(&rt, "connection-kind-picker-panel").is_none());
+    assert!(rt.state.settings_open);
 }
-
 #[test]
 fn compact_composer_does_not_float_hidden_model_picker_at_origin() {
     let (client, _rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
@@ -3709,10 +3867,11 @@ fn model_picker_fits_short_window_and_scrolls_long_list() {
     s.snapshot.connected = true;
     s.snapshot.sftp_only = false;
     s.client = Some(client);
+    s.agent_connections = vec![test_conn("openai", "openai", "OpenAI 主力", &[])];
     s.agent_available_models = (0..30)
         .map(|i| harnix_protocol::AgentAvailableModelProto {
             provider: "openai".into(),
-            provider_name: "OpenAI".into(),
+            provider_name: "OpenAI 主力".into(),
             id: format!("gpt-model-{i:02}"),
             display_name: format!("gpt-model-{i:02}"),
             supports_vision: false,

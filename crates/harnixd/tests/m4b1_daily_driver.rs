@@ -44,6 +44,35 @@ impl Drop for DirCleanup {
     }
 }
 
+fn write_test_connections(user_dir: &Path, conns: &[(&str, &str, &str, &str)]) {
+    fs::create_dir_all(user_dir).unwrap();
+    let mut toml = String::from("[agent]\nprovider_connections = [\n");
+    for (id, kind, url, key) in conns {
+        let binding = if key.is_empty() {
+            String::new()
+        } else {
+            format!(", credential_base_url = \"{url}\"")
+        };
+        toml.push_str(&format!(
+            "  {{ id = \"{id}\", kind = \"{kind}\", display_name = \"{id}\", base_url = \"{url}\"{binding} }},\n"
+        ));
+    }
+    toml.push_str("]\n");
+    fs::write(user_dir.join("config.toml"), toml).unwrap();
+    let creds: serde_json::Map<String, Value> = conns
+        .iter()
+        .filter(|(_, _, _, key)| !key.is_empty())
+        .map(|(id, _, _, key)| (id.to_string(), json!(key)))
+        .collect();
+    if !creds.is_empty() {
+        fs::write(
+            user_dir.join("credentials.json"),
+            Value::Object(creds).to_string(),
+        )
+        .unwrap();
+    }
+}
+
 async fn spawn_test_daemon(
     runtime_dir: &Path,
 ) -> (
@@ -222,6 +251,14 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
     ])
     .await;
 
+    let hang_url = spawn_hanging_llm().await;
+    write_test_connections(
+        &root,
+        &[
+            ("deepseek", "deepseek", &mock_url, ""),
+            ("hang", "deepseek", &hang_url, ""),
+        ],
+    );
     let (mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
     let events = subscribe_agent_events(&mux, &ws).await;
     let mut id = 0u64;
@@ -240,7 +277,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             active_file: String::new(),
             provider_override: "deepseek".to_string(),
             model_override: "deepseek-chat".to_string(),
-            base_url_override: mock_url.clone(),
+            base_url_override: String::new(),
             api_key_override: "sk-turn-key".to_string(),
             egress_mode_override: "cloud_direct".to_string(),
             dirty_files: Vec::new(),
@@ -277,7 +314,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             active_file: String::new(),
             provider_override: "deepseek".to_string(),
             model_override: "deepseek-chat".to_string(),
-            base_url_override: mock_url,
+            base_url_override: String::new(),
             api_key_override: "sk-turn-key".to_string(),
             egress_mode_override: "cloud_direct".to_string(),
             dirty_files: Vec::new(),
@@ -339,7 +376,6 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
     assert_eq!(sess_val["provider"], "deepseek");
 
     // 4. 异步非阻塞控制通道 + 即时取消挂起中的 LLM 请求
-    let hang_url = spawn_hanging_llm().await;
     let t_submit = Instant::now();
     let hang_resp = match rpc(
         &mut ctrl,
@@ -351,10 +387,10 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             mode: "advisor".to_string(),
             role: "implementer".to_string(),
             active_file: String::new(),
-            provider_override: "deepseek".to_string(),
+            provider_override: "hang".to_string(),
             model_override: "deepseek-chat".to_string(),
-            base_url_override: hang_url,
-            api_key_override: "sk-hang".to_string(),
+            base_url_override: String::new(),
+            api_key_override: String::new(),
             egress_mode_override: "cloud_direct".to_string(),
             dirty_files: Vec::new(),
             enable_package_proxy: false,
@@ -497,6 +533,10 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
 
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream".to_string();
     let (mock_url, captured_reqs, _hits) = spawn_mock_llm_capture(vec![
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string(),
+            "{\"data\":[{\"id\":\"deepseek-chat\"}]}".to_string(),
+        ),
         (hdr.clone(), s1.to_string()),
         (hdr.clone(), s2.to_string()),
         (hdr.clone(), s3.to_string()),
@@ -505,6 +545,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
     ])
     .await;
 
+    write_test_connections(&root, &[]);
     let (mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
     let events = subscribe_agent_events(&mux, &ws).await;
     let mut id = 0u64;
@@ -515,9 +556,9 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
         &mut id,
         control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
             workspace_root: ws.display().to_string(),
-            save: true,
-            default_provider: "deepseek".to_string(),
-            default_model: "deepseek-chat".to_string(),
+            save: false,
+            default_provider: String::new(),
+            default_model: String::new(),
             base_url: mock_url,
             egress_mode: "cloud_direct".to_string(),
             api_key: "sk-saved-secret-xyz".to_string(),
@@ -530,12 +571,12 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-            connection_save: false,
+            connection_save: true,
             connection_delete: false,
             connection_id: String::new(),
-            connection_kind: String::new(),
-            connection_display_name: String::new(),
-}),
+            connection_kind: "deepseek".to_string(),
+            connection_display_name: "DeepSeek".to_string(),
+        }),
     )
     .await
     {
@@ -543,12 +584,19 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
         other => panic!("unexpected: {other:?}"),
     };
     assert!(save_resp.ok, "{}", save_resp.message);
-    assert_eq!(save_resp.default_provider, "deepseek");
     assert_eq!(save_resp.egress_mode, "cloud_direct");
     assert!(!save_resp.presets.is_empty());
-    assert_eq!(save_resp.presets[0].id, "deepseek");
-    assert!(save_resp.presets[0].has_credential);
-    assert_eq!(save_resp.presets[0].credential_source, "credentials");
+    assert_eq!(
+        save_resp.connections.len(),
+        1,
+        "{:?}",
+        save_resp.connections
+    );
+    let saved_conn = &save_resp.connections[0];
+    assert_eq!(saved_conn.id, "deepseek-1");
+    assert_eq!(saved_conn.kind, "deepseek");
+    assert!(saved_conn.has_credential);
+    assert_eq!(saved_conn.credential_source, "credentials");
     let raw_debug = format!("{save_resp:?}");
     assert!(!raw_debug.contains("sk-saved-secret-xyz"));
 

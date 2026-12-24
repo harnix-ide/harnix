@@ -2822,6 +2822,9 @@ mod connect_error_tests {
             describe_connect_error("incompatible protocol version range [1..=1]"),
             "客户端和服务端版本不一致，请更新 harnixd"
         );
-        assert_eq!(describe_connect_error("connection refused"), "connection refused");
+        assert_eq!(
+            describe_connect_error("connection refused"),
+            "connection refused"
+        );
     }
 }

@@ -9,7 +9,7 @@ use rune::{Align, Side};
 const GAP: f32 = 6.0;
 const QUICK_MENU_W: f32 = 248.0;
 const COMPOSER_MENU_W: f32 = 380.0;
-const MODEL_MENU_W: f32 = 400.0;
+const MODEL_MENU_W: f32 = 380.0;
 const INLINE_MODEL_W: f32 = 340.0;
 const SETTINGS_MENU_W: f32 = 340.0;
 const SETTINGS_ROLE_W: f32 = 380.0;
@@ -169,14 +169,6 @@ fn exec_mode_options(
     ]
 }
 
-fn provider_line(provider: &str, provider_name: &str) -> String {
-    if provider_name.is_empty() {
-        provider.to_string()
-    } else {
-        format!("{provider_name} · {provider}")
-    }
-}
-
 fn anchor_click_popup(
     surface: El,
     anchor: &str,
@@ -250,7 +242,7 @@ pub(super) fn layers(s: &DesktopState, p: &Palette) -> Vec<El> {
             | PickerMenu::SettingsExecMode
             | PickerMenu::SettingsDefaultRole
             | PickerMenu::SettingsLocale
-            | PickerMenu::SettingsReasoningEffort
+            | PickerMenu::ConnectionKind
     );
     let sp = settings_palette(p);
     let p = if settings_picker { &sp } else { p };
@@ -320,10 +312,13 @@ pub(super) fn layers(s: &DesktopState, p: &Palette) -> Vec<El> {
                 out.push(popup);
             }
         }
-        PickerMenu::SettingsReasoningEffort => {
+        PickerMenu::ConnectionKind => {
             if s.settings_open
-                && s.settings_section == SettingsSection::Models
-                && let Some(popup) = settings_reasoning_effort_picker(s, p)
+                && matches!(
+                    s.settings_section,
+                    SettingsSection::Models | SettingsSection::Providers
+                )
+                && let Some(popup) = connection_kind_picker(s, p)
             {
                 out.push(popup);
             }
@@ -535,180 +530,332 @@ fn composer_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     ))
 }
 
+fn kind_display_name(s: &DesktopState, kind: &str) -> String {
+    s.agent_presets
+        .iter()
+        .find(|p| p.id == kind)
+        .map(|p| p.display_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| kind.to_string())
+}
+
+fn model_matches_query(
+    s: &DesktopState,
+    conn: &AgentProviderConnectionProto,
+    m: &AgentAvailableModelProto,
+    query: &str,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let kind_label = kind_display_name(s, &conn.kind).to_ascii_lowercase();
+    m.id.to_ascii_lowercase().contains(query)
+        || m.display_name.to_ascii_lowercase().contains(query)
+        || conn.display_name.to_ascii_lowercase().contains(query)
+        || conn.id.to_ascii_lowercase().contains(query)
+        || conn.kind.to_ascii_lowercase().contains(query)
+        || kind_label.contains(query)
+}
+
+fn connection_model_groups(
+    s: &DesktopState,
+    query: &str,
+) -> Vec<(AgentProviderConnectionProto, Vec<AgentAvailableModelProto>)> {
+    let catalog = s.catalog_models();
+    let mut groups = Vec::new();
+    for conn in &s.agent_connections {
+        let mut seen = HashSet::new();
+        let mut models = Vec::new();
+        for m in &catalog {
+            if m.provider != conn.id {
+                continue;
+            }
+            if !seen.insert(m.id.clone()) {
+                continue;
+            }
+            if model_matches_query(s, conn, m, query) {
+                models.push(m.clone());
+            }
+        }
+        if !models.is_empty() {
+            groups.push((conn.clone(), models));
+        }
+    }
+    groups
+}
+
+fn auto_matches_query(query: &str) -> bool {
+    query.is_empty() || "自动".contains(query) || query.contains("自动") || "auto".contains(query)
+}
+
+fn model_group_header(conn: &AgentProviderConnectionProto, count: usize, p: &Palette) -> El {
+    row()
+        .w_full()
+        .px(10.)
+        .pt(8.)
+        .pb(3.)
+        .gap(6.)
+        .center_y()
+        .child(
+            text(conn.display_name.clone())
+                .font(ui_text(11.5, 600., 16.))
+                .color(p.fg_secondary)
+                .truncate(),
+        )
+        .child(
+            text(format!("· {count}"))
+                .font(ui_text(11., 500., 16.))
+                .color(p.fg_muted),
+        )
+}
+
+fn menu_search_box(s: &DesktopState, p: &Palette, placeholder: &str) -> El {
+    el().w_full()
+        .h(32.)
+        .px(9.)
+        .radius(8.)
+        .fill(p.canvas)
+        .border(1., p.border_subtle)
+        .child(single_line_field(
+            &s.model_search_input,
+            ui_text(12., 400., 18.),
+            "model-picker-search",
+            placeholder,
+            p,
+            |s| &mut s.model_search_input,
+        ))
+}
+
+fn model_manage_button(s: &DesktopState, p: &Palette) -> El {
+    let label = if s.agent_connections.is_empty() {
+        s.tr("添加供应商", "Add provider")
+    } else {
+        s.tr("管理供应商", "Manage providers")
+    };
+    el().key("model-manage-btn")
+        .w_full()
+        .h(34.)
+        .center()
+        .radius(9.)
+        .fill(p.canvas)
+        .border(1., p.border_subtle)
+        .hover_border(p.accent)
+        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+            s.blur_text_inputs(Some(tx));
+            s.open_settings(SettingsSection::Models);
+            if !s.has_connections() {
+                s.begin_new_connection();
+            }
+        })
+        .child(small(label, p.fg_primary))
+}
+
+/// 输入框里的模型选择菜单：按连接分组、可搜索、自动行和模型行可展开四个推理等级。
 fn composer_model_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     let query = s.model_search_input.text.trim().to_ascii_lowercase();
     let mut panel = menu_surface("model-picker-panel", MODEL_MENU_W, p)
-        .gap(4.0)
-        .max_h(420.0);
+        .gap(4.)
+        .max_h(460.);
 
     panel = panel.child(menu_header(s.tr("选择模型", "Select model"), p));
+    panel = panel.child(el().w_full().px(2.).child(menu_search_box(
+        s,
+        p,
+        s.tr("搜索模型、连接或类型…", "Search models or connections…"),
+    )));
 
-    let toolbar = row()
-        .w_full()
-        .px(2.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            el().grow(1.)
-                .min_w(0.)
-                .h(30.)
-                .px(9.)
-                .radius(8.)
-                .fill(p.canvas)
-                .border(1., p.border_subtle)
-                .child(single_line_field(
-                    &s.model_search_input,
-                    ui_text(12., 400., 18.),
-                    "model-picker-search",
-                    s.tr("筛选供应商或模型…", "Filter provider or model…"),
-                    p,
-                    |s| &mut s.model_search_input,
-                )),
-        )
-        .child(
-            el().key("model-picker-refresh-btn")
-                .h(30.)
-                .px(10.)
-                .center()
-                .radius(8.)
-                .fill(p.canvas)
-                .border(1., p.border_subtle)
-                .hover_border(p.accent)
-                .on_press(|s: &mut DesktopState| s.trigger_agent_models_refresh())
-                .child(small(s.tr("刷新", "Refresh"), p.fg_primary)),
-        )
-        .child(
-            el().key("agent-open-model-settings-btn")
-                .h(30.)
-                .px(10.)
-                .center()
-                .radius(8.)
-                .fill(p.canvas)
-                .border(1., p.border_subtle)
-                .hover_border(p.accent)
-                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                    s.blur_text_inputs(Some(tx));
-                    s.open_settings(SettingsSection::Providers);
-                })
-                .child(small(s.tr("管理供应商", "Providers"), p.fg_secondary)),
-        );
-    panel = panel.child(toolbar);
-
-    let mut list = col()
-        .w_full()
-        .max_h(280.)
-        .min_h(0.)
-        .shrink()
-        .gap(2.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+    let mut list = col().w_full().max_h(330.).gap(1.).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
 
     let auto_active = s.is_auto_model();
-    let auto_sub = if s.agent_auto_resolved_label.is_empty() {
-        s.tr(
-            "按任务自动从已配置供应商中择优",
-            "Auto-pick the best configured model for each task",
-        )
-        .to_string()
-    } else {
-        format!(
-            "{}: {}",
-            s.tr("当前推荐", "Current pick"),
-            s.agent_auto_resolved_label
-        )
-    };
-    list = list.child(
-        rich_row(
-            "model-opt-auto",
-            &icons::ZAP,
-            s.tr("自动 (Auto)", "Auto"),
-            auto_sub,
-            auto_active,
-            p,
-        )
-        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-            s.select_active_model("auto", "auto");
-            s.close_picker(Some(tx));
-        }),
-    );
-
-    let catalog = s.catalog_models();
-    let mut shown = 0usize;
-    let mut last_provider = String::new();
-    for m in catalog {
-        if !query.is_empty()
-            && !m.id.to_ascii_lowercase().contains(&query)
-            && !m.provider.to_ascii_lowercase().contains(&query)
-            && !m.provider_name.to_ascii_lowercase().contains(&query)
-        {
-            continue;
-        }
-        if m.provider != last_provider {
-            last_provider = m.provider.clone();
-            let header_label = provider_line(&m.provider, &m.provider_name);
-            list = list.child(
-                el().w_full()
-                    .px(10.)
-                    .pt(6.)
-                    .pb(2.)
-                    .child(hint(header_label, p.fg_muted)),
-            );
-        }
-        let selected = !auto_active && s.agent_provider == m.provider && s.agent_model == m.id;
-        let mp = m.provider.clone();
-        let mid = m.id.clone();
-        let mut tags = Vec::new();
-        if m.supports_vision {
-            tags.push(s.tr("图片", "Vision"));
-        }
-        if m.supports_reasoning {
-            tags.push(s.tr("推理", "Reason"));
-        }
-        if m.source == "live" {
-            tags.push(s.tr("实时", "Live"));
-        }
-        let mut detail = provider_line(&m.provider, &m.provider_name);
-        if !tags.is_empty() {
-            detail.push_str(" · ");
-            detail.push_str(&tags.join(" · "));
-        }
-        list = list.child(
-            rich_row(
-                format!("model-opt-{}-{}", m.provider, m.id),
-                &icons::CUBE,
-                m.id.clone(),
-                detail,
-                selected,
-                p,
-            )
-            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                s.select_active_model(&mp, &mid);
+    let auto_expanded = s.model_menu_effort_row.as_deref() == Some("auto");
+    let show_auto = auto_matches_query(&query);
+    if show_auto {
+        let row_id = "auto".to_string();
+        let row_id_toggle = row_id.clone();
+        let expanded = auto_expanded;
+        let effort_text = effort_label(&s.selected_reasoning_effort);
+        let mut main = el()
+            .key("model-opt-auto")
+            .grow(1.)
+            .min_w(0.)
+            .h(38.)
+            .px(8.)
+            .gap(8.)
+            .center_y()
+            .radius(8.)
+            .hover_fill(p.overlay)
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.select_active_model("auto", "auto");
                 s.close_picker(Some(tx));
-            }),
+            })
+            .child(glyph(&icons::ZAP, p.accent))
+            .child(
+                col().grow(1.).min_w(0.).gap(0.).child(
+                    text(s.tr("自动选型", "Auto"))
+                        .font(ui_text(13.5, 600., 19.))
+                        .color(p.fg_primary),
+                ),
+            );
+        if auto_active {
+            main = main.child(glyph(&icons::CHECK, p.fg_primary));
+        }
+        let arrow = el()
+            .key("model-effort-toggle-auto")
+            .h(30.)
+            .px(7.)
+            .gap(4.)
+            .center_y()
+            .radius(8.)
+            .hover_fill(p.overlay)
+            .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                if s.model_menu_effort_row.as_deref() == Some(row_id_toggle.as_str()) {
+                    s.model_menu_effort_row = None;
+                } else {
+                    s.model_menu_effort_row = Some(row_id_toggle.clone());
+                }
+            })
+            .child(small(effort_text, p.fg_secondary))
+            .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted));
+        list = list.child(
+            row()
+                .key("model-row-auto")
+                .w_full()
+                .px(2.)
+                .radius(8.)
+                .fill(if expanded { p.overlay } else { p.panel })
+                .center_y()
+                .child(main)
+                .child(arrow),
         );
-        shown += 1;
+        if expanded {
+            list = list.child(effort_options_row(s, p, true, None, None));
+        }
     }
 
-    if shown == 0 {
-        let empty_msg = if query.is_empty() {
-            s.tr(
-                "尚未配置可用供应商，点击右上角「管理供应商」添加 API 密钥。",
-                "No configured providers yet. Click Providers above to add an API key.",
-            )
-        } else {
-            s.tr("没有匹配的模型", "No matching models")
-        };
+    let groups = connection_model_groups(s, &query);
+    for (conn, models) in &groups {
+        list = list.child(model_group_header(conn, models.len(), p));
+        for m in models {
+            let row_id = format!("{}\0{}", conn.id, m.id);
+            let expanded = s.model_menu_effort_row.as_deref() == Some(row_id.as_str());
+            let selected =
+                !auto_active && s.selected_connection_id == conn.id && s.selected_model == m.id;
+            let conn_id = conn.id.clone();
+            let model_id = m.id.clone();
+            let mut main = el()
+                .key(format!("model-opt-{}-{}", conn.id, m.id))
+                .grow(1.)
+                .min_w(0.)
+                .h(38.)
+                .px(8.)
+                .gap(8.)
+                .center_y()
+                .radius(8.)
+                .hover_fill(p.overlay)
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.select_active_model(&conn_id, &model_id);
+                    s.close_picker(Some(tx));
+                })
+                .child(glyph(&icons::CUBE, p.fg_secondary))
+                .child(
+                    col().grow(1.).min_w(0.).gap(0.).child(
+                        text(m.id.clone())
+                            .font(ui_text(13.5, 600., 19.))
+                            .color(p.fg_primary)
+                            .truncate(),
+                    ),
+                );
+            if selected {
+                main = main.child(glyph(&icons::CHECK, p.fg_primary));
+            }
+            let mut row_builder = row()
+                .key(format!("model-row-{}-{}", conn.id, m.id))
+                .w_full()
+                .px(2.)
+                .radius(8.)
+                .fill(if expanded { p.overlay } else { p.panel })
+                .center_y()
+                .child(main);
+            if m.supports_reasoning_effort {
+                let row_id_toggle = row_id.clone();
+                row_builder = row_builder.child(
+                    el().key(format!("model-effort-toggle-{}-{}", conn.id, m.id))
+                        .h(30.)
+                        .px(7.)
+                        .gap(4.)
+                        .center_y()
+                        .radius(8.)
+                        .hover_fill(p.overlay)
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            if s.model_menu_effort_row.as_deref() == Some(row_id_toggle.as_str()) {
+                                s.model_menu_effort_row = None;
+                            } else {
+                                s.model_menu_effort_row = Some(row_id_toggle.clone());
+                            }
+                        })
+                        .child(small(
+                            effort_label(&s.selected_reasoning_effort),
+                            p.fg_secondary,
+                        ))
+                        .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted)),
+                );
+            } else {
+                row_builder = row_builder.child(
+                    el().h(30.)
+                        .px(8.)
+                        .center_y()
+                        .child(small(s.tr("默认", "Default"), p.fg_muted)),
+                );
+            }
+            list = list.child(row_builder);
+            if expanded {
+                list = list.child(effort_options_row(
+                    s,
+                    p,
+                    false,
+                    Some(conn.id.clone()),
+                    Some(m.id.clone()),
+                ));
+            }
+        }
+    }
+
+    if groups.is_empty() && !show_auto {
         list = list.child(
-            el().w_full()
-                .px(10.)
-                .py(12.)
-                .child(hint(empty_msg, p.fg_muted).wrap_anywhere()),
+            el().w_full().px(10.).py(14.).child(
+                hint(
+                    if query.is_empty() && s.agent_connections.is_empty() {
+                        s.tr("还没有配置模型供应商", "No configured providers yet")
+                    } else {
+                        s.tr("没有匹配的模型", "No matching models")
+                    },
+                    p.fg_muted,
+                )
+                .wrap_anywhere(),
+            ),
+        );
+    } else if s.agent_connections.is_empty() && query.is_empty() {
+        list = list.child(
+            el().w_full().px(10.).py(10.).child(
+                hint(
+                    s.tr(
+                        "添加供应商后就能在这里选择模型",
+                        "Add a provider to pick models here",
+                    ),
+                    p.fg_muted,
+                )
+                .wrap_anywhere(),
+            ),
         );
     }
+
+    panel = panel.child(list);
+    panel = panel.child(el().w_full().px(2.).pt(2.).child(model_manage_button(s, p)));
 
     Some(anchor_click_popup(
-        panel.child(list),
+        panel,
         "agent-model-picker-btn",
         Side::Top,
         Align::Start,
@@ -717,11 +864,71 @@ fn composer_model_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     ))
 }
 
+fn effort_options_row(
+    s: &DesktopState,
+    p: &Palette,
+    is_auto: bool,
+    conn_id: Option<String>,
+    model_id: Option<String>,
+) -> El {
+    let levels = ["auto", "low", "medium", "high"];
+    let mut col_builder = col()
+        .key(if is_auto {
+            "model-effort-opt-auto".to_string()
+        } else {
+            format!(
+                "model-effort-opt-{}-{}",
+                conn_id.as_deref().unwrap_or(""),
+                model_id.as_deref().unwrap_or("")
+            )
+        })
+        .w_full()
+        .px(10.)
+        .pb(6.)
+        .gap(2.);
+    for level in levels {
+        let active = s.selected_reasoning_effort == level
+            || (level == "auto" && s.selected_reasoning_effort.trim().is_empty());
+        let conn_pick = conn_id.clone();
+        let model_pick = model_id.clone();
+        let mut item = row()
+            .key(format!("model-effort-{level}"))
+            .w_full()
+            .h(30.)
+            .px(9.)
+            .radius(7.)
+            .gap(8.)
+            .center_y()
+            .hover_fill(p.overlay)
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                if let (Some(c), Some(m)) = (conn_pick.as_deref(), model_pick.as_deref()) {
+                    s.select_active_model(c, m);
+                } else {
+                    s.select_active_model("auto", "auto");
+                }
+                s.set_reasoning_effort(level);
+                s.close_picker(Some(tx));
+            })
+            .child(
+                text(effort_label(level))
+                    .font(ui_text(12.5, if active { 600. } else { 400. }, 18.))
+                    .color(if active { p.fg_primary } else { p.fg_secondary })
+                    .grow(1.),
+            );
+        if active {
+            item = item.child(glyph(&icons::CHECK, p.fg_primary));
+        }
+        col_builder = col_builder.child(item);
+    }
+    col_builder
+}
+
 fn inline_edit_model_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     let ie = s.inline_edit.as_ref()?;
     let auto_active = ie.provider == "auto" || ie.model == "auto";
     let mut panel = menu_surface("inline-edit-model-picker", INLINE_MODEL_W, p)
-        .max_h(300.0)
+        .max_h(320.0)
+        .gap(1.)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -731,7 +938,7 @@ fn inline_edit_model_picker(s: &DesktopState, p: &Palette) -> Option<El> {
         rich_row(
             "inline-edit-model-opt-auto",
             &icons::ZAP,
-            s.tr("自动 (Auto)", "Auto"),
+            s.tr("自动选型", "Auto"),
             s.tr("优先快速代码模型", "Fast coding model"),
             auto_active,
             p,
@@ -745,28 +952,30 @@ fn inline_edit_model_picker(s: &DesktopState, p: &Palette) -> Option<El> {
         }),
     );
 
-    for m in s.catalog_models() {
-        let active = !auto_active && ie.provider == m.provider && ie.model == m.id;
-        let mp = m.provider.clone();
-        let mid = m.id.clone();
-        let detail = provider_line(&m.provider, &m.provider_name);
-        panel = panel.child(
-            rich_row(
-                format!("inline-edit-model-opt-{}-{}", m.provider, m.id),
-                &icons::CUBE,
-                m.id.clone(),
-                detail,
-                active,
-                p,
-            )
-            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                if let Some(ie) = s.inline_edit.as_mut() {
-                    ie.provider = mp.clone();
-                    ie.model = mid.clone();
-                }
-                s.close_picker(Some(tx));
-            }),
-        );
+    for (conn, models) in connection_model_groups(s, "") {
+        panel = panel.child(model_group_header(&conn, models.len(), p));
+        for m in models {
+            let active = !auto_active && ie.provider == conn.id && ie.model == m.id;
+            let mp = conn.id.clone();
+            let mid = m.id.clone();
+            panel = panel.child(
+                rich_row(
+                    format!("inline-edit-model-opt-{}-{}", conn.id, m.id),
+                    &icons::CUBE,
+                    m.id.clone(),
+                    conn.display_name.clone(),
+                    active,
+                    p,
+                )
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    if let Some(ie) = s.inline_edit.as_mut() {
+                        ie.provider = mp.clone();
+                        ie.model = mid.clone();
+                    }
+                    s.close_picker(Some(tx));
+                }),
+            );
+        }
     }
 
     Some(anchor_click_popup(
@@ -791,76 +1000,108 @@ fn settings_role_model_picker(s: &DesktopState, p: &Palette, role_name: &str) ->
         .get(role_name)
         .map(|te| te.text.trim().to_string())
         .unwrap_or_default();
+    let query = s.model_search_input.text.trim().to_ascii_lowercase();
     let mut panel = menu_surface(format!("role-picker-panel-{role_name}"), SETTINGS_ROLE_W, p)
-        .max_h(360.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
+        .max_h(400.0)
+        .gap(4.)
         .child(menu_header(
             format!("{} / {}", s.tr("角色模型", "Role model"), role_name),
             p,
-        ));
-
-    let rn = role_name.to_string();
-    let default_selected = binding.is_empty();
-    panel = panel.child(
-        rich_row(
-            format!("role-opt-default-{role_name}"),
-            &icons::REFRESH,
-            s.tr("跟随默认", "Follow default"),
-            s.tr("使用当前默认助手模型", "Use the default assistant model"),
-            default_selected,
+        ))
+        .child(el().w_full().px(2.).child(menu_search_box(
+            s,
             p,
-        )
-        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-            s.agent_role_binding_inputs
-                .insert(rn.clone(), TextEdit::new(""));
-            s.close_picker(Some(tx));
-        }),
-    );
+            s.tr("搜索模型或连接…", "Search models or connections…"),
+        )));
 
-    let rn = role_name.to_string();
-    let auto_selected = binding == "auto";
-    panel = panel.child(
-        rich_row(
-            format!("role-opt-auto-{role_name}"),
-            &icons::ZAP,
-            s.tr("自动 (Auto)", "Auto"),
-            s.tr(
-                "按任务自动选择已配置模型",
-                "Auto-pick a configured model per task",
-            ),
-            auto_selected,
-            p,
-        )
-        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-            s.agent_role_binding_inputs
-                .insert(rn.clone(), TextEdit::new("auto"));
-            s.close_picker(Some(tx));
-        }),
-    );
+    let mut list = col().w_full().max_h(300.).gap(1.).scroll(ScrollSpec {
+        stick_bottom: false,
+    });
 
-    for item in s.catalog_models() {
-        let spec = format!("{}::{}", item.provider, item.id);
-        let selected = binding == spec;
-        let rn_pick = role_name.to_string();
-        let detail = provider_line(&item.provider, &item.provider_name);
-        panel = panel.child(
+    let show_follow = query.is_empty()
+        || "跟随".contains(&query)
+        || query.contains("跟随")
+        || "自动".contains(&query)
+        || query.contains("自动")
+        || "follow".contains(&query)
+        || "auto".contains(&query);
+    if show_follow {
+        let rn = role_name.to_string();
+        list = list.child(
             rich_row(
-                format!("role-opt-{}-{}-{}", role_name, item.provider, item.id),
-                &icons::CUBE,
-                item.id.clone(),
-                detail,
-                selected,
+                "role-model-opt-follow",
+                &icons::REFRESH,
+                s.tr("跟随会话（自动选型）", "Follow session (auto)"),
+                s.tr(
+                    "由会话当前选择或任务自动选型决定",
+                    "Use the session selection or task routing",
+                ),
+                binding.is_empty() || binding == "auto",
                 p,
             )
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.agent_role_binding_inputs
-                    .insert(rn_pick.clone(), TextEdit::new(&spec));
+                    .insert(rn.clone(), TextEdit::new(""));
                 s.close_picker(Some(tx));
             }),
         );
     }
+
+    let groups = connection_model_groups(s, &query);
+    for (conn, models) in &groups {
+        list = list.child(model_group_header(conn, models.len(), p));
+        for m in models {
+            let spec = format!("{}::{}", conn.id, m.id);
+            let selected = binding == spec;
+            let rn_pick = role_name.to_string();
+            let spec_pick = spec.clone();
+            list = list.child(
+                rich_row(
+                    format!("role-model-opt-{}-{}-{}", role_name, conn.id, m.id),
+                    &icons::CUBE,
+                    m.id.clone(),
+                    format!(
+                        "{} · {}",
+                        conn.display_name,
+                        kind_display_name(s, &conn.kind)
+                    ),
+                    selected,
+                    p,
+                )
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.agent_role_binding_inputs
+                        .insert(rn_pick.clone(), TextEdit::new(&spec_pick));
+                    s.close_picker(Some(tx));
+                }),
+            );
+        }
+    }
+    if groups.is_empty() && !show_follow {
+        list = list.child(
+            el().key("role-model-empty")
+                .w_full()
+                .px(10.)
+                .py(14.)
+                .child(hint(
+                    s.tr("没有匹配的模型", "No matching models"),
+                    p.fg_muted,
+                )),
+        );
+    } else if s.agent_connections.is_empty() && query.is_empty() {
+        list = list.child(
+            el().key("role-model-empty")
+                .w_full()
+                .px(10.)
+                .py(12.)
+                .child(hint(
+                    s.tr("还没有配置模型供应商", "No configured providers yet"),
+                    p.fg_muted,
+                )),
+        );
+    }
+
+    panel = panel.child(list);
+    panel = panel.child(el().w_full().px(2.).pt(2.).child(model_manage_button(s, p)));
 
     Some(anchor_click_popup(
         panel,
@@ -872,6 +1113,67 @@ fn settings_role_model_picker(s: &DesktopState, p: &Palette, role_name: &str) ->
     ))
 }
 
+fn connection_kind_picker(s: &DesktopState, p: &Palette) -> Option<El> {
+    if !s.settings_open {
+        return None;
+    }
+    let mut panel = menu_surface("connection-kind-picker-panel", SETTINGS_MENU_W, p)
+        .max_h(320.0)
+        .gap(1.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(menu_header(s.tr("选择供应商类型", "Provider type"), p));
+    let current = s
+        .connection_editor
+        .as_ref()
+        .map(|ed| ed.kind.clone())
+        .unwrap_or_default();
+    if s.agent_presets.is_empty() {
+        panel = panel.child(el().w_full().px(10.).py(12.).child(hint(
+            s.tr("尚无供应商类型模板", "No provider types available"),
+            p.fg_muted,
+        )));
+    }
+    for preset in &s.agent_presets {
+        let id = preset.id.clone();
+        panel = panel.child(
+            rich_row(
+                format!("connection-kind-opt-{}", preset.id),
+                &icons::CUBE,
+                if preset.display_name.is_empty() {
+                    preset.id.clone()
+                } else {
+                    preset.display_name.clone()
+                },
+                if preset.default_base_url.is_empty() {
+                    preset.default_model.clone()
+                } else {
+                    format!("{} · {}", preset.default_base_url, preset.default_model)
+                },
+                current == preset.id,
+                p,
+            )
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                if let Some(ed) = s.connection_editor.as_mut() {
+                    ed.kind = id.clone();
+                    ed.kind_locked = false;
+                    ed.error.clear();
+                    s.provider_check.reset();
+                }
+                s.close_picker(Some(tx));
+            }),
+        );
+    }
+    Some(anchor_click_popup(
+        panel,
+        "connection-kind-field",
+        Side::Bottom,
+        Align::Start,
+        "listbox",
+        s.tr("选择供应商类型", "Provider type"),
+    ))
+}
 fn settings_exec_mode_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     let mut panel = menu_surface("settings-exec-mode-picker-panel", SETTINGS_MENU_W, p)
         .max_h(260.0)
@@ -999,70 +1301,6 @@ fn settings_locale_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     ))
 }
 
-fn settings_reasoning_effort_picker(s: &DesktopState, p: &Palette) -> Option<El> {
-    let mut panel = menu_surface("settings-reasoning-effort-picker-panel", SETTINGS_MENU_W, p)
-        .max_h(340.0)
-        .child(menu_header(s.tr("思考深度", "Reasoning effort"), p));
-    for (value, icon, title, description) in [
-        (
-            "auto",
-            &icons::REFRESH,
-            s.tr("默认", "Auto"),
-            s.tr("跟随模型自身设置", "Follow the model's default"),
-        ),
-        (
-            "low",
-            &icons::PLAY,
-            s.tr("轻量", "Low"),
-            s.tr(
-                "更快响应，适合简单任务",
-                "Faster responses for simple tasks",
-            ),
-        ),
-        (
-            "medium",
-            &icons::ZAP,
-            s.tr("均衡", "Medium"),
-            s.tr("在速度和思考深度之间平衡", "Balanced speed and depth"),
-        ),
-        (
-            "high",
-            &icons::SHIELD_CHECK,
-            s.tr("深度", "High"),
-            s.tr(
-                "更深推理，适合复杂排查",
-                "Deeper reasoning for complex debugging",
-            ),
-        ),
-    ] {
-        let selected = s.agent_reasoning_effort == value
-            || (value == "auto" && s.agent_reasoning_effort.is_empty());
-        panel = panel.child(
-            rich_row(
-                format!("settings-reasoning-effort-opt-{value}"),
-                icon,
-                title,
-                description,
-                selected,
-                p,
-            )
-            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                s.set_reasoning_effort(value);
-                s.close_picker(Some(tx));
-            }),
-        );
-    }
-    Some(anchor_click_popup(
-        panel,
-        "settings-reasoning-effort-btn",
-        Side::Bottom,
-        Align::Start,
-        "menu",
-        s.tr("思考深度", "Reasoning effort"),
-    ))
-}
-
-/// 输入框的 `/` 命令和 `@` 文件联想：非模态上拉列表，不挡住输入框，也不改变输入框高度。
 fn autocomplete_popup(s: &DesktopState, p: &Palette) -> Option<El> {
     let custom_cmds = s
         .agent_status
