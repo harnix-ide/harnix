@@ -339,7 +339,6 @@ async fn m4b2b_tools_and_at_mention_e2e() {
             api_key_override: "sk-m4b2b-test".to_string(),
             egress_mode_override: "cloud_direct".to_string(),
             dirty_files: Vec::new(),
-            max_steps: 10,
             enable_package_proxy: false,
             proxy_offline_only: false,
             image_paths: Vec::new(),
@@ -477,7 +476,6 @@ async fn agent_repairs_harnix_core_with_live_diagnostics() {
             egress_mode_override: "cloud_direct".into(),
             enable_package_proxy: true,
             proxy_offline_only: true,
-            max_steps: 12,
             image_paths: Vec::new(),
             ..Default::default()
         }),
@@ -1150,7 +1148,6 @@ async fn batch_patch_decision_and_rebase_rpc_e2e() {
             model_override: "mock".into(),
             base_url_override: mock_url,
             egress_mode_override: "local_only".into(),
-            max_steps: 10,
             ..Default::default()
         }),
     )
@@ -1381,7 +1378,6 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
             model_override: "mock".into(),
             base_url_override: format!("http://{addr}/v1"),
             egress_mode_override: "local_only".into(),
-            max_steps: 5,
             ..Default::default()
         }),
     )
@@ -2210,7 +2206,6 @@ async fn steer_and_ask_user_rpc_e2e() {
             model_override: "mock".into(),
             base_url_override: format!("http://{mock_addr}/v1"),
             egress_mode_override: "local_only".into(),
-            max_steps: 4,
             ..Default::default()
         }),
     )
@@ -2424,7 +2419,6 @@ async fn lsp_rename_and_bg_proc_stop_rpc_e2e() {
             model_override: "mock".into(),
             base_url_override: format!("http://{mock_addr}/v1"),
             egress_mode_override: "local_only".into(),
-            max_steps: 6,
             ..Default::default()
         }),
     )
@@ -2562,7 +2556,6 @@ async fn inline_image_over_mux_rpc_e2e() {
             model_override: "gpt-4.1".into(),
             base_url_override: format!("http://{mock_addr}/v1"),
             egress_mode_override: "local_only".into(),
-            max_steps: 2,
             inline_images: vec![harnix_protocol::AgentInlineImageProto {
                 filename: "clip.png".into(),
                 mime: "image/png".into(),

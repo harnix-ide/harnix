@@ -271,7 +271,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
     // 1. 写入自定义 `.harnix/agents/auditor.md`
     fs::write(
         ws.join(".harnix/agents/auditor.md"),
-        "---\ntitle: 安全审计员 (auditor)\ndescription: 只读审查权限边界\nmodel: openai::audit-primary\nfallbacks: [deepseek::audit-backup]\nmax_steps: 6\n---\n你是安全审计员，请核对边界与错误处理。",
+        "---\ntitle: 安全审计员 (auditor)\ndescription: 只读审查权限边界\nmodel: openai::audit-primary\nfallbacks: [deepseek::audit-backup]\n---\n你是安全审计员，请核对边界与错误处理。",
     )
     .unwrap();
 
@@ -349,8 +349,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
                     fallbacks: Vec::new(),
                 },
             ],
-            task_max_steps: 2,
-            task_token_budget: 250_000,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,
@@ -366,8 +364,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
         other => panic!("unexpected: {other:?}"),
     };
     assert!(cfg_save.ok, "{}", cfg_save.message);
-    assert_eq!(cfg_save.task_max_steps, 2);
-    assert_eq!(cfg_save.task_token_budget, 250_000);
     assert!(!cfg_save.ignore_same_model_review_warning);
     assert!(
         cfg_save.roles.iter().any(|r| r.name == "auditor"),
@@ -403,7 +399,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             api_key_override: String::new(),
             egress_mode_override: String::new(),
             dirty_files: Vec::new(),
-            max_steps: 0,
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
@@ -437,7 +432,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             api_key_override: String::new(),
             egress_mode_override: String::new(),
             dirty_files: Vec::new(),
-            max_steps: 0,
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
@@ -477,8 +471,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             api_key: String::new(),
             save_roles: true,
             role_updates: Vec::new(),
-            task_max_steps: 4,
-            task_token_budget: 250_000,
             ignore_same_model_review_warning: true,
             require_verification_before_finish: false,
             enable_project_hooks: false,
@@ -520,7 +512,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             api_key_override: String::new(),
             egress_mode_override: String::new(),
             dirty_files: Vec::new(),
-            max_steps: 0,
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
@@ -564,8 +555,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
                 binding: format!("openai::oa-review-v2@{mock_backup_url}"),
                 fallbacks: Vec::new(),
             }],
-            task_max_steps: 4,
-            task_token_budget: 250_000,
             ignore_same_model_review_warning: true,
             require_verification_before_finish: false,
             enable_project_hooks: false,
@@ -593,7 +582,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             api_key_override: String::new(),
             egress_mode_override: String::new(),
             dirty_files: Vec::new(),
-            max_steps: 0,
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
@@ -627,7 +615,6 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             api_key_override: String::new(),
             egress_mode_override: String::new(),
             dirty_files: Vec::new(),
-            max_steps: 0,
             enable_package_proxy: false,
             proxy_offline_only: true,
             image_paths: Vec::new(),
@@ -766,8 +753,6 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             api_key: "sk-ds-multi".to_string(),
             save_roles: false,
             role_updates: Vec::new(),
-            task_max_steps: 0,
-            task_token_budget: 0,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,
@@ -805,8 +790,6 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             api_key: "sk-oa-multi".to_string(),
             save_roles: false,
             role_updates: Vec::new(),
-            task_max_steps: 0,
-            task_token_budget: 0,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,

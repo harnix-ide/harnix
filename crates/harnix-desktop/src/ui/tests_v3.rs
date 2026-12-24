@@ -1354,14 +1354,14 @@ fn step_progress_and_context_window_pill_render_and_compact() {
         s.handle_client_event(ClientEvent::AgentStream(AgentStreamEvent {
             task_id: "t-step".into(),
             kind: "step_progress".into(),
-            delta: "步骤 2/24".into(),
-            detail_json: r#"{"step":2,"max_steps":24,"active_context_tokens":72000,"context_window_tokens":100000}"#.into(),
+            delta: "步骤 2".into(),
+            detail_json:
+                r#"{"step":2,"active_context_tokens":72000,"context_window_tokens":100000}"#.into(),
             timestamp_ms: 1,
         }));
     });
     rt.frame(0.016);
     assert_eq!(rt.state.agent_current_step, 2);
-    assert_eq!(rt.state.agent_current_max_steps, 24);
     assert_eq!(rt.state.agent_active_context_tokens, 72000);
     assert_eq!(rt.state.agent_context_window_tokens, 100000);
     assert!(rect(&rt, "ctx-window-pill").is_some());
@@ -2285,7 +2285,6 @@ fn workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task() {
             role: "implementer".into(),
             status: "running".into(),
             current_step: 2,
-            max_steps: 24,
             active_tool: "fs_read".into(),
             started_ms: 100,
         },
@@ -2297,7 +2296,6 @@ fn workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task() {
             role: "reviewer".into(),
             status: "running".into(),
             current_step: 1,
-            max_steps: 12,
             active_tool: "git_diff".into(),
             started_ms: 101,
         },
@@ -2417,8 +2415,6 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                 source_layer: "auto(推理分析)".into(),
                 warnings: Vec::new(),
             }],
-            task_max_steps: 24,
-            task_token_budget: 500_000,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,

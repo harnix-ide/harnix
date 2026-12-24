@@ -363,7 +363,6 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             api_key_override: "sk-mcp-test-key".to_string(),
             egress_mode_override: "cloud_direct".to_string(),
             dirty_files: Vec::new(),
-            max_steps: 4,
             enable_package_proxy: false,
             proxy_offline_only: false,
             image_paths: Vec::new(),

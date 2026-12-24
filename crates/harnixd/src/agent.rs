@@ -984,8 +984,6 @@ impl AgentManager {
                     role: t.role,
                     status: t.status,
                     current_step: t.current_step,
-                    // 协议字段留到阶段 3 一起删，这里先占位。
-                    max_steps: 0,
                     active_tool: t.active_tool,
                     started_ms: t.started_ms,
                 })
@@ -1515,12 +1513,6 @@ impl AgentManager {
                     agent_cfg.role_fallbacks.insert(role_key, fbs);
                 }
             }
-            if req.task_max_steps > 0 {
-                agent_cfg.task_max_steps = req.task_max_steps.clamp(1, 100);
-            }
-            if req.task_token_budget > 0 {
-                agent_cfg.task_token_budget = req.task_token_budget.clamp(1_000, 10_000_000);
-            }
             agent_cfg.ignore_same_model_review_warning = req.ignore_same_model_review_warning;
             agent_cfg.require_verification_before_finish = req.require_verification_before_finish;
             agent_cfg.enable_project_hooks = req.enable_project_hooks;
@@ -1682,7 +1674,7 @@ impl AgentManager {
         } else if req.refresh_models {
             format!("已刷新可用模型列表（共 {} 个）", available_models.len())
         } else if req.save_roles && !req.save {
-            "已保存角色模型路由与预算配置".to_string()
+            "已保存角色模型路由配置".to_string()
         } else if req.save {
             "已保存默认模型与凭据配置".to_string()
         } else {
@@ -1701,8 +1693,6 @@ impl AgentManager {
             presets,
             message,
             roles,
-            task_max_steps: agent_cfg.task_max_steps,
-            task_token_budget: agent_cfg.task_token_budget,
             ignore_same_model_review_warning: agent_cfg.ignore_same_model_review_warning,
             require_verification_before_finish: agent_cfg.require_verification_before_finish,
             enable_project_hooks: agent_cfg.enable_project_hooks,

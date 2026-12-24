@@ -168,8 +168,6 @@ pub struct AgentConfig {
     pub role_fallbacks: BTreeMap<String, Vec<String>>,
     pub extra_instruction_files: Vec<String>,
     pub max_grants_per_task: u32,
-    pub task_max_steps: u32,
-    pub task_token_budget: u64,
     pub ignore_same_model_review_warning: bool,
     pub require_verification_before_finish: bool,
     pub enable_project_hooks: bool,
@@ -191,8 +189,6 @@ impl Default for AgentConfig {
             role_fallbacks: BTreeMap::new(),
             extra_instruction_files: vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()],
             max_grants_per_task: 5,
-            task_max_steps: 24,
-            task_token_budget: 500_000,
             ignore_same_model_review_warning: false,
             require_verification_before_finish: false,
             enable_project_hooks: false,
@@ -311,8 +307,6 @@ impl HarnixConfig {
                         },
                         "extra_instruction_files": { "type": "array", "items": { "type": "string" } },
                         "max_grants_per_task": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
-                        "task_max_steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 24 },
-                        "task_token_budget": { "type": "integer", "minimum": 1000, "maximum": 10000000, "default": 500000 },
                         "ignore_same_model_review_warning": { "type": "boolean", "default": false },
                         "require_verification_before_finish": { "type": "boolean", "default": false },
                         "enable_project_hooks": { "type": "boolean", "default": false },
@@ -428,28 +422,6 @@ impl HarnixConfig {
                 message: format!(
                     "max_grants_per_task={} 超出允许范围 1..=50",
                     self.agent.max_grants_per_task
-                ),
-            });
-        }
-        if !(1..=100).contains(&self.agent.task_max_steps) {
-            diags.push(ConfigDiagnostic {
-                level: "error".to_string(),
-                source: source.to_string(),
-                path: "agent.task_max_steps".to_string(),
-                message: format!(
-                    "task_max_steps={} 超出允许范围 1..=100",
-                    self.agent.task_max_steps
-                ),
-            });
-        }
-        if !(1_000..=10_000_000).contains(&self.agent.task_token_budget) {
-            diags.push(ConfigDiagnostic {
-                level: "error".to_string(),
-                source: source.to_string(),
-                path: "agent.task_token_budget".to_string(),
-                message: format!(
-                    "task_token_budget={} 超出允许范围 1000..=10000000",
-                    self.agent.task_token_budget
                 ),
             });
         }
@@ -569,12 +541,6 @@ fn load_config_layers(user_dir: Option<&Path>, workspace_root: Option<&Path>) ->
         }
         if !(1..=50).contains(&effective.agent.max_grants_per_task) {
             effective.agent.max_grants_per_task = def.agent.max_grants_per_task;
-        }
-        if !(1..=100).contains(&effective.agent.task_max_steps) {
-            effective.agent.task_max_steps = def.agent.task_max_steps;
-        }
-        if !(1_000..=10_000_000).contains(&effective.agent.task_token_budget) {
-            effective.agent.task_token_budget = def.agent.task_token_budget;
         }
         if !(1..=10_000).contains(&effective.agent.checkpoint_interval) {
             effective.agent.checkpoint_interval = def.agent.checkpoint_interval;
@@ -852,7 +818,6 @@ mod tests {
             base_url: Some("https://api.deepseek.com".to_string()),
             role_bindings,
             role_fallbacks,
-            task_token_budget: 250_000,
             ignore_same_model_review_warning: true,
             require_verification_before_finish: true,
             ..AgentConfig::default()
@@ -892,10 +857,36 @@ mod tests {
                 "deepseek::deepseek-chat".to_string()
             ])
         );
-        assert_eq!(reloaded.effective.agent.task_token_budget, 250_000);
         assert!(reloaded.effective.agent.ignore_same_model_review_warning);
         assert!(reloaded.effective.agent.require_verification_before_finish);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_task_budget_keys_are_ignored() {
+        let root = temp_dir("legacy-budget");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(ws_dir.join(".harnix")).expect("harnix dir");
+        fs::write(
+            ws_dir.join(".harnix/config.toml"),
+            "[agent]\ntask_max_steps = 2\ntask_token_budget = 250000\ndefault_provider = \"deepseek\"\n",
+        )
+        .expect("write legacy");
+        let resolved = load_resolved_config(None, &ws_dir);
+        assert!(
+            resolved
+                .diagnostics
+                .iter()
+                .all(|d| !(d.level == "error" && d.path.starts_with("agent."))),
+            "{:?}",
+            resolved.diagnostics
+        );
+        assert_eq!(resolved.effective.agent.default_provider, "deepseek");
+        let schema = HarnixConfig::json_schema();
+        let agent_props = &schema["properties"]["agent"]["properties"];
+        assert!(agent_props.get("task_max_steps").is_none());
+        assert!(agent_props.get("task_token_budget").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

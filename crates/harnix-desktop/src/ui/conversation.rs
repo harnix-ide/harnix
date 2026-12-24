@@ -50,11 +50,6 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
                 .shrink(),
         );
     if l.stage > 400. {
-        let budget = s
-            .agent_task_token_budget_input
-            .text
-            .parse::<u64>()
-            .unwrap_or_default();
         let compact = |v: u64| {
             if v >= 1000 {
                 format!("{}k", v / 1000)
@@ -65,7 +60,7 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
         row = row.child(
             rune::row()
                 .key("budget")
-                .label(s.tr("会话累计用量 / 任务预算", "Session usage / task budget"))
+                .label(s.tr("会话累计用量", "Session usage"))
                 .px(9.)
                 .h(26.)
                 .center_y()
@@ -75,22 +70,11 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
                 .fill(p.panel)
                 .hover_border(p.border_strong)
                 .on_press(|s: &mut DesktopState| s.open_settings(SettingsSection::Models))
-                .child(el().size(12., 12.).radius(6.).border(
-                    2.,
-                    if budget > 0 && s.context_tokens >= budget {
-                        p.advisor
-                    } else {
-                        p.accent
-                    },
-                ))
+                .child(el().size(12., 12.).radius(6.).border(2., p.accent))
                 .child(
-                    text(format!(
-                        "{} / {}",
-                        compact(s.context_tokens),
-                        compact(budget)
-                    ))
-                    .font(ui_text(11., 400., 16.).mono())
-                    .color(p.fg_secondary),
+                    text(compact(s.context_tokens))
+                        .font(ui_text(11., 400., 16.).mono())
+                        .color(p.fg_secondary),
                 ),
         );
         if s.agent_context_window_tokens > 0 && l.stage > 520. {

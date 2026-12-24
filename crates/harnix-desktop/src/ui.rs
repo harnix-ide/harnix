@@ -490,8 +490,6 @@ pub struct DesktopState {
     pub agent_role_binding_inputs: HashMap<String, TextEdit>,
     pub agent_role_fallback_inputs: HashMap<String, TextEdit>,
     pub agent_role_empty_input: TextEdit,
-    pub agent_task_max_steps_input: TextEdit,
-    pub agent_task_token_budget_input: TextEdit,
     pub agent_ignore_same_model_warning: bool,
     pub agent_require_verification_before_finish: bool,
     pub agent_enable_project_hooks: bool,
@@ -526,7 +524,6 @@ pub struct DesktopState {
     pub agent_turn_input_tokens: u64,
     pub agent_turn_output_tokens: u64,
     pub agent_current_step: u32,
-    pub agent_current_max_steps: u32,
     pub agent_active_context_tokens: u64,
     pub agent_context_window_tokens: u64,
     pub agent_status: Option<AgentStatusResp>,
@@ -733,8 +730,6 @@ impl DesktopState {
             agent_role_binding_inputs: HashMap::new(),
             agent_role_fallback_inputs: HashMap::new(),
             agent_role_empty_input: TextEdit::new(""),
-            agent_task_max_steps_input: TextEdit::new("24"),
-            agent_task_token_budget_input: TextEdit::new("500000"),
             agent_ignore_same_model_warning: false,
             agent_require_verification_before_finish: false,
             agent_enable_project_hooks: false,
@@ -768,7 +763,6 @@ impl DesktopState {
             agent_turn_input_tokens: 0,
             agent_turn_output_tokens: 0,
             agent_current_step: 0,
-            agent_current_max_steps: 0,
             agent_active_context_tokens: 0,
             agent_context_window_tokens: 0,
             agent_status: None,
@@ -840,8 +834,6 @@ impl DesktopState {
             || self.mcp_draft_args.focused
             || self.mcp_draft_url.focused
             || self.mcp_draft_capabilities.focused
-            || self.agent_task_max_steps_input.focused
-            || self.agent_task_token_budget_input.focused
             || self.agent_role_binding_inputs.values().any(|t| t.focused)
             || self.agent_role_fallback_inputs.values().any(|t| t.focused)
     }
@@ -877,8 +869,6 @@ impl DesktopState {
         self.mcp_draft_args.focused = false;
         self.mcp_draft_url.focused = false;
         self.mcp_draft_capabilities.focused = false;
-        self.agent_task_max_steps_input.focused = false;
-        self.agent_task_token_budget_input.focused = false;
         for te in self.agent_role_binding_inputs.values_mut() {
             te.focused = false;
         }
@@ -2049,7 +2039,6 @@ impl DesktopState {
         self.agent_turn_input_tokens = 0;
         self.agent_turn_output_tokens = 0;
         self.agent_current_step = 0;
-        self.agent_current_max_steps = 0;
         self.agent_active_context_tokens = 0;
         self.agent_context_window_tokens = 0;
         self.agent_last_warnings.clear();
@@ -2283,8 +2272,6 @@ impl DesktopState {
                 api_key: self.agent_api_key_input.text.trim().to_string(),
                 save_roles: false,
                 role_updates: Vec::new(),
-                task_max_steps: 0,
-                task_token_budget: 0,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
@@ -2316,8 +2303,6 @@ impl DesktopState {
                 api_key: String::new(),
                 save_roles: false,
                 role_updates: Vec::new(),
-                task_max_steps: 0,
-                task_token_budget: 0,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
@@ -2341,8 +2326,6 @@ impl DesktopState {
                 api_key: String::new(),
                 save_roles: false,
                 role_updates: Vec::new(),
-                task_max_steps: 0,
-                task_token_budget: 0,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
@@ -2392,8 +2375,6 @@ impl DesktopState {
                 },
                 save_roles: false,
                 role_updates: Vec::new(),
-                task_max_steps: 0,
-                task_token_budget: 0,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
@@ -2433,20 +2414,6 @@ impl DesktopState {
                 fallbacks,
             });
         }
-        let max_steps = self
-            .agent_task_max_steps_input
-            .text
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(16)
-            .clamp(1, 100);
-        let token_budget = self
-            .agent_task_token_budget_input
-            .text
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(500_000)
-            .clamp(1_000, 10_000_000);
         if let Some(client) = &self.client {
             client.request_agent_provider_config(AgentProviderConfigReq {
                 workspace_root: self.workspace_root_str(),
@@ -2458,8 +2425,6 @@ impl DesktopState {
                 api_key: String::new(),
                 save_roles: true,
                 role_updates: updates,
-                task_max_steps: max_steps,
-                task_token_budget: token_budget,
                 ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
@@ -2735,7 +2700,6 @@ impl DesktopState {
         self.agent_active_session_id = val["session_id"].as_str().unwrap_or_default().to_string();
         self.agent_active_task_id.clear();
         self.agent_current_step = 0;
-        self.agent_current_max_steps = 0;
         self.agent_active_context_tokens = 0;
         self.agent_context_window_tokens = 0;
         self.expanded_steps.clear();
@@ -2953,7 +2917,6 @@ impl DesktopState {
             self.agent_running = true;
             self.agent_active_task_id = active.task_id;
             self.agent_current_step = active.current_step;
-            self.agent_current_max_steps = active.max_steps;
             self.agent_active_tool_label = active.active_tool;
         } else if val["status"].as_str() == Some("interrupted") && !self.agent_running {
             let reason = val["error"].as_str().unwrap_or_default();
@@ -3275,7 +3238,6 @@ impl DesktopState {
                     api_key_override,
                     egress_mode_override: self.agent_egress_mode.clone(),
                     dirty_files: self.dirty_tab_paths(),
-                    max_steps: 0,
                     enable_package_proxy: true,
                     proxy_offline_only: true,
                     image_paths,
@@ -3999,7 +3961,6 @@ impl DesktopState {
                                             .to_string(),
                                         status: "running".to_string(),
                                         current_step: 0,
-                                        max_steps: 0,
                                         active_tool: String::new(),
                                         started_ms: ev.timestamp_ms,
                                     });
@@ -4012,13 +3973,9 @@ impl DesktopState {
                                 .find(|t| t.task_id == ev.task_id)
                                 && let Ok(detail) =
                                     serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                                && let Some(step) = detail["step"].as_u64()
                             {
-                                if let Some(step) = detail["step"].as_u64() {
-                                    t.current_step = step as u32;
-                                }
-                                if let Some(ms) = detail["max_steps"].as_u64() {
-                                    t.max_steps = ms as u32;
-                                }
+                                t.current_step = step as u32;
                             }
                         }
                         "tool_call" => {
@@ -4097,7 +4054,6 @@ impl DesktopState {
                         self.agent_turn_input_tokens = 0;
                         self.agent_turn_output_tokens = 0;
                         self.agent_current_step = 0;
-                        self.agent_current_max_steps = 0;
                         if let Ok(detail) =
                             serde_json::from_str::<serde_json::Value>(&ev.detail_json)
                         {
@@ -4149,9 +4105,6 @@ impl DesktopState {
                         {
                             if let Some(cur) = detail["step"].as_u64() {
                                 self.agent_current_step = cur as u32;
-                            }
-                            if let Some(max) = detail["max_steps"].as_u64() {
-                                self.agent_current_max_steps = max as u32;
                             }
                             if let Some(active) = detail["active_context_tokens"].as_u64() {
                                 self.agent_active_context_tokens = active;
@@ -4342,7 +4295,7 @@ impl DesktopState {
                         });
                         self.status_notice = ev.delta;
                     }
-                    "model_fallback" | "role_warning" | "budget_warning" => {
+                    "model_fallback" | "role_warning" => {
                         if ev.kind == "model_fallback"
                             && let Ok(detail) =
                                 serde_json::from_str::<serde_json::Value>(&ev.detail_json)
@@ -4355,7 +4308,6 @@ impl DesktopState {
                         }
                         let meta_tag = match ev.kind.as_str() {
                             "model_fallback" => "已自动切换至备用模型",
-                            "budget_warning" => "任务用量提醒",
                             _ => "角色与模型提示",
                         };
                         if !self.agent_last_warnings.contains(&ev.delta) {
@@ -4381,7 +4333,6 @@ impl DesktopState {
                         self.agent_running = false;
                         self.agent_pending_question = None;
                         self.agent_current_step = 0;
-                        self.agent_current_max_steps = 0;
                         self.agent_active_tool_label.clear();
                         self.agent_active_tool_output.clear();
                         let mut modified_files: Vec<String> = Vec::new();
@@ -4590,14 +4541,6 @@ impl DesktopState {
                 if !resp.egress_mode.is_empty() {
                     self.agent_egress_mode = resp.egress_mode;
                 }
-                if resp.task_max_steps > 0 {
-                    self.agent_task_max_steps_input =
-                        TextEdit::new(resp.task_max_steps.to_string());
-                }
-                if resp.task_token_budget > 0 {
-                    self.agent_task_token_budget_input =
-                        TextEdit::new(resp.task_token_budget.to_string());
-                }
                 self.agent_ignore_same_model_warning = resp.ignore_same_model_review_warning;
                 self.agent_require_verification_before_finish =
                     resp.require_verification_before_finish;
@@ -4773,7 +4716,6 @@ impl DesktopState {
                     self.agent_active_task_id = active.task_id;
                     self.agent_running = true;
                     self.agent_current_step = active.current_step;
-                    self.agent_current_max_steps = active.max_steps;
                     self.agent_active_tool_label = active.active_tool;
                 }
                 if !self.agent_active_task_id.is_empty() {
@@ -6480,54 +6422,6 @@ fn build_settings_page(
 
             role_card = role_card
                 .child(setting_row(
-                    "mod-role-budget",
-                    "单次任务步数与用量上限",
-                    "达到 80% 时温和提醒，超出上限后自动暂停以控制开销",
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            el().key("settings-max-steps-box")
-                                .w(76.0)
-                                .h(28.0)
-                                .px(8.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_subtle)
-                                .child(single_line_field(
-                                    &s.agent_task_max_steps_input,
-                                    style_xs,
-                                    "settings-max-steps-input",
-                                    "16",
-                                    p,
-                                    |s: &mut DesktopState| &mut s.agent_task_max_steps_input,
-                                )),
-                        )
-                        .child(text("步 /").font(style_xs).color(p.fg_muted))
-                        .child(
-                            el().key("settings-token-budget-box")
-                                .w(110.0)
-                                .h(28.0)
-                                .px(8.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_subtle)
-                                .child(single_line_field(
-                                    &s.agent_task_token_budget_input,
-                                    style_xs,
-                                    "settings-token-budget-input",
-                                    "500000",
-                                    p,
-                                    |s: &mut DesktopState| &mut s.agent_task_token_budget_input,
-                                )),
-                        )
-                        .child(text("tokens").font(style_xs).color(p.fg_muted)),
-                    false,
-                    p,
-                    style_xs,
-                    style_sm_med,
-                ))
-                .child(setting_row(
                     "mod-same-model-warn",
                     "隐藏审查与实现同模型提醒",
                     "开启后不再提示审查角色与实现角色使用了同一模型",
@@ -6605,8 +6499,8 @@ fn build_settings_page(
                 ))
                 .child(setting_row(
                     "mod-save-roles",
-                    "保存角色与预算设置",
-                    "保存各角色的模型分工、备用切换与用量上限配置",
+                    "保存角色设置",
+                    "保存各角色的模型分工与备用切换配置",
                     el().key("settings-save-roles-btn")
                         .px(12.0)
                         .py(6.0)
@@ -8015,13 +7909,8 @@ fn build_center_agent(
         || !s.agent_pending_tool_cards.is_empty()
     {
         let status_label = if s.agent_running {
-            let step_prefix = if s.agent_current_step > 0 && s.agent_current_max_steps > 0 {
-                format!(
-                    "{} {}/{} · ",
-                    s.tr("步骤", "Step"),
-                    s.agent_current_step,
-                    s.agent_current_max_steps
-                )
+            let step_prefix = if s.agent_current_step > 0 {
+                format!("{} {} · ", s.tr("步骤", "Step"), s.agent_current_step)
             } else {
                 String::new()
             };
@@ -8567,8 +8456,8 @@ fn build_center_agent(
                 _ => "顾问",
             };
             let mut detail_parts = vec![mode_zh.to_string()];
-            if task.max_steps > 0 {
-                detail_parts.push(format!("{}/{}", task.current_step, task.max_steps));
+            if task.current_step > 0 {
+                detail_parts.push(format!("第 {} 步", task.current_step));
             }
             if !task.active_tool.is_empty() {
                 detail_parts.push(task.active_tool.clone());
@@ -8605,7 +8494,11 @@ fn build_center_agent(
                         p.accent
                     }))
                     .child(small(title_text, p.fg_primary).max_w(120.).truncate())
-                    .child(hint(detail_parts.join(" · "), p.fg_secondary).truncate())
+                    .child(
+                        hint(detail_parts.join(" · "), p.fg_secondary)
+                            .max_w(80.)
+                            .truncate(),
+                    )
                     .child(
                         el().key(format!("parallel-task-stop-{}", task.task_id))
                             .px(5.0)

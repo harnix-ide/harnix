@@ -1322,8 +1322,6 @@ pub struct AgentActiveTaskProto {
     pub status: String,
     #[prost(uint32, tag = "7")]
     pub current_step: u32,
-    #[prost(uint32, tag = "8")]
-    pub max_steps: u32,
     #[prost(string, tag = "9")]
     pub active_tool: String,
     #[prost(uint64, tag = "10")]
@@ -1739,8 +1737,6 @@ pub struct AgentSessionTurnReq {
     pub egress_mode_override: String,
     #[prost(string, repeated, tag = "12")]
     pub dirty_files: Vec<String>,
-    #[prost(uint32, tag = "13")]
-    pub max_steps: u32,
     #[prost(bool, tag = "14")]
     pub enable_package_proxy: bool,
     #[prost(bool, tag = "15")]
@@ -1912,10 +1908,6 @@ pub struct AgentProviderConfigReq {
     pub save_roles: bool,
     #[prost(message, repeated, tag = "9")]
     pub role_updates: Vec<AgentRoleBindingUpdateProto>,
-    #[prost(uint32, tag = "10")]
-    pub task_max_steps: u32,
-    #[prost(uint64, tag = "11")]
-    pub task_token_budget: u64,
     #[prost(bool, tag = "12")]
     pub ignore_same_model_review_warning: bool,
     #[prost(bool, tag = "13")]
@@ -1950,10 +1942,6 @@ pub struct AgentProviderConfigResp {
     pub message: String,
     #[prost(message, repeated, tag = "8")]
     pub roles: Vec<AgentRoleBindingProto>,
-    #[prost(uint32, tag = "9")]
-    pub task_max_steps: u32,
-    #[prost(uint64, tag = "10")]
-    pub task_token_budget: u64,
     #[prost(bool, tag = "11")]
     pub ignore_same_model_review_warning: bool,
     #[prost(bool, tag = "12")]
