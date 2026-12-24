@@ -469,8 +469,6 @@ pub struct ProviderConfig {
     pub capabilities: ProviderCapabilities,
     pub max_retries: u32,
     pub retry_base_delay_ms: u64,
-    pub task_token_budget: u64,
-    pub task_call_limit: u32,
 }
 
 impl fmt::Debug for ProviderConfig {
@@ -554,8 +552,6 @@ impl ProviderConfig {
             capabilities,
             max_retries: 3,
             retry_base_delay_ms: 250,
-            task_token_budget: 500_000,
-            task_call_limit: 40,
         }
     }
 }
@@ -991,20 +987,14 @@ impl ProviderAdapter for AnthropicNativeAdapter {
     }
 }
 
-/// 韧性调用包装器：三类错误退避重试与单任务调用/Token 熔断。
+/// 韧性调用包装器：三类错误退避重试。
 pub struct ResilientProvider {
     pub config: ProviderConfig,
-    pub calls_used: u32,
-    pub tokens_used: u64,
 }
 
 impl ResilientProvider {
     pub fn new(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            calls_used: 0,
-            tokens_used: 0,
-        }
+        Self { config }
     }
 
     pub async fn complete(
@@ -1012,39 +1002,13 @@ impl ResilientProvider {
         req: &ChatRequest,
         stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
     ) -> Result<ChatResponse, ProviderError> {
-        if self.calls_used >= self.config.task_call_limit {
-            return Err(ProviderError::Fatal {
-                code: "TASK_CALL_LIMIT_EXCEEDED".to_string(),
-                message: format!(
-                    "单任务模型调用已达到上限 {} 次，已触发熔断",
-                    self.config.task_call_limit
-                ),
-            });
-        }
-        if self.tokens_used >= self.config.task_token_budget {
-            return Err(ProviderError::Fatal {
-                code: "TASK_TOKEN_BUDGET_EXCEEDED".to_string(),
-                message: format!(
-                    "单任务累计 Token 消耗 {} 已达到预算上限 {}，已触发熔断",
-                    self.tokens_used, self.config.task_token_budget
-                ),
-            });
-        }
-
         let adapter = adapter_for_kind(self.config.kind);
         let max_attempts = self.config.max_retries.saturating_add(1).max(1);
         let mut last_err = None;
 
         for attempt in 0..max_attempts {
-            self.calls_used += 1;
             match adapter.complete(&self.config, req, stream_tx.clone()).await {
-                Ok(resp) => {
-                    self.tokens_used = self
-                        .tokens_used
-                        .saturating_add(resp.usage.input_tokens)
-                        .saturating_add(resp.usage.output_tokens);
-                    return Ok(resp);
-                }
+                Ok(resp) => return Ok(resp),
                 Err(ProviderError::Retryable {
                     retry_after_ms,
                     message,

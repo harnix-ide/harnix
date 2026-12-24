@@ -10,7 +10,7 @@ use harnixd::{DaemonConfig, ensure_daemon_running, run_daemon, run_health_check}
 
 fn print_usage(bin: &str) {
     eprintln!(
-        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--image <path> ...] [--session-id <id>] [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode plan|advisor|execute] [--max-steps <n>] [--out <file>] [--require-verification] [--runtime-dir <dir>]"
+        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--image <path> ...] [--session-id <id>] [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode plan|advisor|execute] [--out <file>] [--require-verification] [--runtime-dir <dir>]"
     );
 }
 
@@ -32,7 +32,6 @@ async fn main() {
     let mut api_key_env: Option<String> = None;
     let mut egress = "local_only".to_string();
     let mut exec_mode = "execute".to_string();
-    let mut max_steps: Option<u32> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut require_verification = false;
     let mut use_saved_credentials = false;
@@ -101,14 +100,6 @@ async fn main() {
                 exec_mode = take_val("--mode", i);
                 i += 2;
             }
-            "--max-steps" => {
-                let raw = take_val("--max-steps", i);
-                max_steps = Some(raw.parse::<u32>().unwrap_or_else(|_| {
-                    eprintln!("--max-steps 必须是正整数: {raw}");
-                    process::exit(2);
-                }));
-                i += 2;
-            }
             "--out" => {
                 out_path = Some(PathBuf::from(take_val("--out", i)));
                 i += 2;
@@ -172,7 +163,6 @@ async fn main() {
             egress_mode,
             mode,
             role: "implementer".to_string(),
-            max_steps,
             out_path,
             require_verification,
             use_saved_credentials,

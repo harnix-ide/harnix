@@ -1,9 +1,8 @@
 //! M4b-2d 角色化模型路由（D26 / FR-F17~F26）端到端验收测试：
 //! 1. 加载 `.harnix/agents/auditor.md` 自定义角色并与 5 个内置角色一起通过 `AgentProviderConfigResp.roles` 返回；
-//! 2. 通过 `AgentProviderConfigReq(save_roles=true)` 保存角色绑定、备用链、步数/Token 预算与同模型提醒开关，验证按角色路由到不同模型与对应 `credentials.json` 密钥；
+//! 2. 通过 `AgentProviderConfigReq(save_roles=true)` 保存角色绑定、备用链与同模型提醒开关，验证按角色路由到不同模型与对应 `credentials.json` 密钥；
 //! 3. FR-F25 备用模型回退：主模型连续返回 HTTP 503 后自动切换至备用模型端点完成任务，发出 `model_fallback` 事件并写入审计日志；
-//! 4. FR-F26 同模型软提示：同模型 `reviewer` + `implementer` 发出 `role_warning`，开启 `ignore_same_model_review_warning=true` 后抑制；
-//! 5. FR-F24 预算阈值告警：任务执行步数达到 `task_max_steps` 的 80% 时发出 `budget_warning`。
+//! 4. FR-F26 同模型软提示：同模型 `reviewer` + `implementer` 发出 `role_warning`，开启 `ignore_same_model_review_warning=true` 后抑制。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -255,7 +254,7 @@ fn sse_reply(text: &str) -> (String, String) {
 }
 
 #[tokio::test]
-async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
+async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
     let root = unique_test_dir("routing");
     let _cleanup = DirCleanup(root.clone());
     let user_dir = root.join("user");
@@ -281,9 +280,9 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
     harnix_agent::save_provider_credential(&cred_path, "deepseek", "sk-ds-route-key").unwrap();
     harnix_agent::save_provider_credential(&cred_path, "openai", "sk-oa-route-key").unwrap();
 
-    // Mock A（主 DeepSeek / Implementer / 同模型 Reviewer / budget test）：
+    // Mock A（主 DeepSeek / Implementer / 同模型 Reviewer）：
     // req 0: implementer turn (fs_read tool call)
-    // req 1: implementer turn (final text, 步数达到 2/2 -> 触发 budget_warning)
+    // req 1: implementer turn (final text)
     // req 2: reviewer same-model turn (触发 role_warning)
     // req 3: reviewer same-model turn after ignore=true (无 role_warning)
     let impl_step1 = (
@@ -387,7 +386,7 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
         "expected FR-F26 warning on same model"
     );
 
-    // 3. 在同一会话先跑 implementer（2 步触发 FR-F24 budget_warning），再跑同模型 reviewer（触发 FR-F26 role_warning）
+    // 3. 在同一会话先跑 implementer，再跑同模型 reviewer（触发 FR-F26 role_warning）
     let t_impl = match rpc(
         &mut ctrl,
         &mut id,
@@ -421,15 +420,6 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
     let session_id = t_impl.session_id.clone();
     let impl_done = wait_for_task_done(&events, &t_impl.task_id).await;
     assert_eq!(impl_done.kind, "task_completed");
-
-    assert!(
-        events
-            .lock()
-            .await
-            .iter()
-            .any(|e| e.task_id == t_impl.task_id && e.kind == "budget_warning"),
-        "expected FR-F24 budget_warning on step 2/2"
-    );
 
     let t_rev1 = match rpc(
         &mut ctrl,

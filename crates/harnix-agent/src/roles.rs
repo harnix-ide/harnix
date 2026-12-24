@@ -193,8 +193,6 @@ pub struct RoleProfile {
     pub default_model: Option<String>,
     #[serde(default)]
     pub fallbacks: Vec<String>,
-    #[serde(default)]
-    pub max_steps: Option<u32>,
     pub source: String,
 }
 
@@ -208,7 +206,6 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             system_prompt: "你是 Harnix 的架构设计顾问（designer）。先阅读相关源码与规格文档，分析边界与风险，再给出清晰结论和可验证步骤。所有输出必须完全基于实际观测到的文件与命令输出。".to_string(),
             default_model: None,
             fallbacks: Vec::new(),
-            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -218,7 +215,6 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             system_prompt: "你是 Harnix 的实现工程师（implementer）。先读源码和相关测试，找到定义和调用方，做最小改动并验证。不要覆盖未提交的改动。".to_string(),
             default_model: None,
             fallbacks: Vec::new(),
-            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -228,7 +224,6 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             system_prompt: "你是 Harnix 的故障诊断专家（diagnoser）。用只读检查与沙箱复现命令定位真实根因，不要凭猜测下结论，并明确指出受影响文件、行号与复现证据。".to_string(),
             default_model: None,
             fallbacks: Vec::new(),
-            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -238,7 +233,6 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             system_prompt: "你是 Harnix 的缺陷修复工程师（fixer）。做最小化且可逆的补丁提议，同步说明如何在沙箱中验证修复生效，不修改无关逻辑。".to_string(),
             default_model: None,
             fallbacks: Vec::new(),
-            max_steps: None,
             source: "builtin".to_string(),
         },
         RoleProfile {
@@ -248,7 +242,6 @@ pub fn preset_roles() -> Vec<RoleProfile> {
             system_prompt: "你是 Harnix 的独立代码审查员（reviewer）。优先审查越界风险、权限安全、未处理错误与规格偏差，按严重程度列出问题与具体改进建议。".to_string(),
             default_model: None,
             fallbacks: Vec::new(),
-            max_steps: None,
             source: "builtin".to_string(),
         },
     ]
@@ -301,7 +294,6 @@ pub fn load_roles(workspace_root: &Path) -> Vec<RoleProfile> {
                     system_prompt: prompt,
                     default_model: fm.model,
                     fallbacks: fm.fallbacks,
-                    max_steps: fm.max_steps,
                     source: path.display().to_string(),
                 },
             );
@@ -317,7 +309,6 @@ struct ParsedRoleFrontmatter {
     description: Option<String>,
     model: Option<String>,
     fallbacks: Vec<String>,
-    max_steps: Option<u32>,
 }
 
 fn parse_role_markdown(raw: &str) -> (ParsedRoleFrontmatter, &str) {
@@ -351,13 +342,6 @@ fn parse_role_markdown(raw: &str) -> (ParsedRoleFrontmatter, &str) {
                             if !cleaned.is_empty() {
                                 parsed.fallbacks.push(cleaned);
                             }
-                        }
-                    }
-                    "max_steps" => {
-                        if let Ok(steps) = val.parse::<u32>()
-                            && (1..=100).contains(&steps)
-                        {
-                            parsed.max_steps = Some(steps);
                         }
                     }
                     _ => {}
@@ -583,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn frontmatter_fallbacks_max_steps_and_capability_warnings() {
+    fn frontmatter_fallbacks_and_capability_warnings() {
         let raw = "---\ntitle: 审计员 (auditor)\ndescription: 安全审计\nmodel: anthropic::claude-sonnet-4-20250514\nfallbacks: [openai::gpt-4.1, deepseek::deepseek-chat]\nmax_steps: 24\n---\n只读审查安全边界。";
         let (fm, body) = parse_role_markdown(raw);
         assert_eq!(fm.title.as_deref(), Some("审计员 (auditor)"));
@@ -598,8 +582,19 @@ mod tests {
                 "deepseek::deepseek-chat".to_string()
             ]
         );
-        assert_eq!(fm.max_steps, Some(24));
         assert_eq!(body, "只读审查安全边界。");
+
+        // 旧模板里残留的 max_steps 不再解析，也不出现在序列化后的角色定义里
+        let tmp = std::env::temp_dir().join(format!("harnix-role-fm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let agents_dir = tmp.join(".harnix").join("agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(agents_dir.join("auditor.md"), raw).unwrap();
+        let loaded = load_roles(&tmp);
+        let auditor = loaded.iter().find(|r| r.name == "auditor").unwrap();
+        let serialized = serde_json::to_string(auditor).unwrap();
+        assert!(!serialized.contains("max_steps"), "{serialized}");
+        let _ = fs::remove_dir_all(&tmp);
 
         let caps = ProviderCapabilities {
             supports_tools: false,

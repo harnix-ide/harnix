@@ -106,7 +106,6 @@ pub struct SessionTurnRequest {
     pub egress_mode_override: Option<DataEgressMode>,
     pub extra_instruction_files: Vec<String>,
     pub dirty_files: Vec<String>,
-    pub max_steps: Option<u32>,
     pub implementer_model: Option<String>,
     pub enable_package_proxy: bool,
     pub proxy_offline_only: bool,
@@ -284,7 +283,6 @@ pub struct AgentRunRequest {
     pub api_key_override: Option<String>,
     pub egress_mode_override: Option<DataEgressMode>,
     pub extra_instruction_files: Vec<String>,
-    pub max_steps: Option<u32>,
     /// D26 校验与 FR-F17 同模型提醒用（可选传入最近 implementer 所用 provider/model）。
     pub implementer_model: Option<String>,
     pub enable_package_proxy: bool,
@@ -340,8 +338,6 @@ pub struct AgentRuntimeConfig {
     pub project_model_override: Option<String>,
     pub extra_instruction_files: Vec<String>,
     pub max_grants_per_task: u32,
-    pub task_max_steps: u32,
-    pub task_token_budget: u64,
     pub ignore_same_model_review_warning: bool,
     pub checkpoint_interval: u64,
     pub permission_rules: PermissionRules,
@@ -377,8 +373,6 @@ impl Default for AgentRuntimeConfig {
             project_model_override: None,
             extra_instruction_files: vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()],
             max_grants_per_task: 5,
-            task_max_steps: 24,
-            task_token_budget: 500_000,
             ignore_same_model_review_warning: false,
             checkpoint_interval: 1000,
             permission_rules: PermissionRules::default(),
@@ -514,7 +508,6 @@ pub struct ActiveTaskInfo {
     pub role: String,
     pub status: String,
     pub current_step: u32,
-    pub max_steps: u32,
     pub active_tool: String,
     pub started_ms: u64,
 }
@@ -2268,11 +2261,6 @@ impl AgentRuntime {
         let ret_task_id = task_id.clone();
         let rt = Arc::clone(self);
         let dirty_files = req.dirty_files;
-        let max_steps = req
-            .max_steps
-            .or(prepared.role_profile.max_steps)
-            .unwrap_or(cfg.task_max_steps)
-            .max(1);
         let enable_proxy = req.enable_package_proxy;
         let proxy_offline = req.proxy_offline_only;
         let mode = req.mode;
@@ -2290,7 +2278,6 @@ impl AgentRuntime {
                     role: prepared.role_profile.name.clone(),
                     status: "running".to_string(),
                     current_step: 0,
-                    max_steps,
                     active_tool: String::new(),
                     started_ms: now,
                 },
@@ -2344,7 +2331,6 @@ impl AgentRuntime {
                     &referenced_paths,
                     &attached_image_paths,
                     &image_warnings,
-                    max_steps,
                     enable_proxy,
                     proxy_offline,
                     cancel_flag,
@@ -2479,11 +2465,6 @@ impl AgentRuntime {
             last_verification_command: None,
             session_id: None,
         };
-        let max_steps = req
-            .max_steps
-            .or(prepared.role_profile.max_steps)
-            .unwrap_or(cfg.task_max_steps)
-            .max(1);
         let res = self
             .run_turn_core(
                 &task_id,
@@ -2495,7 +2476,6 @@ impl AgentRuntime {
                 &referenced_paths,
                 &attached_image_paths,
                 &image_warnings,
-                max_steps,
                 req.enable_package_proxy,
                 req.proxy_offline_only,
                 cancel_flag,
@@ -2610,7 +2590,6 @@ impl AgentRuntime {
         {
             provider_cfg.kind = ProviderKind::AnthropicNative;
         }
-        provider_cfg.task_token_budget = cfg.task_token_budget.max(1_000);
         model_binding.warnings.extend(check_role_model_capabilities(
             &role_profile.name,
             &provider_cfg.capabilities,
@@ -2680,7 +2659,6 @@ impl AgentRuntime {
         referenced_paths: &[String],
         attached_images: &[String],
         image_warnings: &[String],
-        max_steps: u32,
         enable_package_proxy: bool,
         proxy_offline_only: bool,
         cancel_flag: Arc<AtomicBool>,
@@ -2776,8 +2754,6 @@ impl AgentRuntime {
         }
         let mut active_resilient = ResilientProvider::new(prepared.provider_cfg.clone());
         let mut fallback_idx = 0usize;
-        let mut step_budget_warned = false;
-        let mut token_budget_warned = false;
         let pause_flag = self
             .pause_flags
             .lock()
@@ -2798,7 +2774,7 @@ impl AgentRuntime {
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
         let mut local_compaction = session_opt.as_deref().and_then(|s| s.compaction.clone());
 
-        for step in 0..max_steps {
+        for step in 0u32.. {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Err(self.finish_cancelled(prov, session_id).await);
             }
@@ -2811,29 +2787,6 @@ impl AgentRuntime {
                 }
                 self.finish_paused(prov, session_id).await;
                 return Ok(());
-            }
-
-            if !step_budget_warned
-                && max_steps >= 2
-                && (step as usize + 1) * 100 >= (max_steps as usize) * 80
-            {
-                step_budget_warned = true;
-                let msg = format!(
-                    "预算提示（FR-F24）：当前任务步数已达 {}/{}（>=80%），请注意步数预算上限。",
-                    step + 1,
-                    max_steps
-                );
-                self.emit_event(
-                    task_id,
-                    "budget_warning",
-                    &msg,
-                    &json!({
-                        "session_id": session_id.unwrap_or(""),
-                        "kind": "steps",
-                        "used": step + 1,
-                        "limit": max_steps,
-                    }),
-                );
             }
 
             let touched_snapshot: Vec<String> = session_opt
@@ -2875,11 +2828,10 @@ impl AgentRuntime {
             self.emit_event(
                 task_id,
                 "step_progress",
-                &format!("步骤 {}/{}", step + 1, max_steps),
+                &format!("步骤 {}", step + 1),
                 &json!({
                     "session_id": session_id.unwrap_or(""),
                     "step": step + 1,
-                    "max_steps": max_steps,
                     "active_context_tokens": active_context_tokens,
                     "context_window_tokens": context_window_tokens,
                 }),
@@ -3020,12 +2972,7 @@ impl AgentRuntime {
                         let eligible_for_fallback = match &provider_err {
                             ProviderError::ContextTooLong { .. } => false,
                             ProviderError::Fatal { code, .. }
-                                if matches!(
-                                    code.as_str(),
-                                    "TASK_TOKEN_BUDGET_EXCEEDED"
-                                        | "TASK_CALL_LIMIT_EXCEEDED"
-                                        | "EGRESS_BLOCKED_LOCAL_ONLY"
-                                ) =>
+                                if matches!(code.as_str(), "EGRESS_BLOCKED_LOCAL_ONLY") =>
                             {
                                 false
                             }
@@ -3057,7 +3004,6 @@ impl AgentRuntime {
                             {
                                 fb_cfg.kind = ProviderKind::AnthropicNative;
                             }
-                            fb_cfg.task_token_budget = cfg.task_token_budget.max(1_000);
 
                             let from_label = current_label;
                             let to_label = format!("{fb_provider}/{fb_model}");
@@ -3096,10 +3042,7 @@ impl AgentRuntime {
                                 }),
                             );
 
-                            let mut next_resilient = ResilientProvider::new(fb_cfg);
-                            next_resilient.calls_used = active_resilient.calls_used;
-                            next_resilient.tokens_used = active_resilient.tokens_used;
-                            active_resilient = next_resilient;
+                            active_resilient = ResilientProvider::new(fb_cfg);
                             continue;
                         }
 
@@ -3137,39 +3080,15 @@ impl AgentRuntime {
                 }
             };
 
-            if !token_budget_warned
-                && active_resilient.config.task_token_budget > 0
-                && active_resilient.tokens_used.saturating_mul(100)
-                    >= active_resilient.config.task_token_budget.saturating_mul(80)
-            {
-                token_budget_warned = true;
-                let msg = format!(
-                    "预算提示（FR-F24）：本任务累计 Token 已达 {}/{}（>=80%），请注意 Token 预算上限。",
-                    active_resilient.tokens_used, active_resilient.config.task_token_budget
-                );
-                self.emit_event(
-                    task_id,
-                    "budget_warning",
-                    &msg,
-                    &json!({
-                        "session_id": session_id.unwrap_or(""),
-                        "kind": "tokens",
-                        "used": active_resilient.tokens_used,
-                        "limit": active_resilient.config.task_token_budget,
-                    }),
-                );
-            }
-
             if resp.usage.input_tokens > 0 {
                 last_prompt_tokens = resp.usage.input_tokens;
                 self.emit_event(
                     task_id,
                     "step_progress",
-                    &format!("步骤 {}/{}", step + 1, max_steps),
+                    &format!("步骤 {}", step + 1),
                     &json!({
                         "session_id": session_id.unwrap_or(""),
                         "step": step + 1,
-                        "max_steps": max_steps,
                         "active_context_tokens": last_prompt_tokens,
                         "context_window_tokens": context_window_tokens,
                     }),
@@ -3226,30 +3145,28 @@ impl AgentRuntime {
                 if cancel_flag.load(Ordering::SeqCst) {
                     return Err(self.finish_cancelled(prov, session_id).await);
                 }
-                if step + 1 < max_steps {
-                    let steers = self.drain_steer_messages(task_id).await;
-                    if !steers.is_empty() {
-                        let injected = format!("[用户运行中补充指令]\n{}", steers.join("\n\n"));
-                        prov.messages
-                            .push(ChatMessage::text(ChatRole::User, injected.clone()));
-                        if let Some(sess) = session_opt.as_deref_mut() {
-                            sess.messages = prov.messages.clone();
-                            sess.updated_ms = now_unix_ms();
-                            let _ = self.save_session(sess);
-                        }
-                        readonly_repeat_counts.clear();
-                        consecutive_same_failure.clear();
-                        self.emit_event(
-                            task_id,
-                            "steer_applied",
-                            "已将运行中插话注入上下文，继续处理",
-                            &json!({
-                                "session_id": session_id.unwrap_or(""),
-                                "count": steers.len(),
-                            }),
-                        );
-                        continue;
+                let steers = self.drain_steer_messages(task_id).await;
+                if !steers.is_empty() {
+                    let injected = format!("[用户运行中补充指令]\n{}", steers.join("\n\n"));
+                    prov.messages
+                        .push(ChatMessage::text(ChatRole::User, injected.clone()));
+                    if let Some(sess) = session_opt.as_deref_mut() {
+                        sess.messages = prov.messages.clone();
+                        sess.updated_ms = now_unix_ms();
+                        let _ = self.save_session(sess);
                     }
+                    readonly_repeat_counts.clear();
+                    consecutive_same_failure.clear();
+                    self.emit_event(
+                        task_id,
+                        "steer_applied",
+                        "已将运行中插话注入上下文，继续处理",
+                        &json!({
+                            "session_id": session_id.unwrap_or(""),
+                            "count": steers.len(),
+                        }),
+                    );
+                    continue;
                 }
                 let verify_status = compute_verification_status(
                     &prov.modified_files,
@@ -3262,7 +3179,6 @@ impl AgentRuntime {
                     && cfg.require_verification_before_finish
                     && matches!(verify_status, "unverified" | "failed")
                     && !verification_nudged
-                    && step + 1 < max_steps
                 {
                     verification_nudged = true;
                     let files_list = prov.modified_files.join(", ");
@@ -3302,7 +3218,6 @@ impl AgentRuntime {
                     && cfg.enable_project_hooks
                     && !prov.modified_files.is_empty()
                     && !stop_hook_nudged
-                    && step + 1 < max_steps
                     && let Some(feedback) = self
                         .run_stop_hooks(task_id, session_id, &prov.modified_files, cfg, proxy_port)
                         .await
@@ -3753,34 +3668,7 @@ impl AgentRuntime {
             }
         }
 
-        self.cancel_flags.lock().await.remove(task_id);
-        self.pause_flags.lock().await.remove(task_id);
-        if cancel_flag.load(Ordering::SeqCst) {
-            return Err(self.finish_cancelled(prov, session_id).await);
-        }
-        prov.verification_status = compute_verification_status(
-            &prov.modified_files,
-            last_write_step,
-            last_verify_step,
-            last_verify_ok,
-        )
-        .to_string();
-        prov.status = "max_steps_reached".to_string();
-        prov.assistant_summary = "已达到单任务最大步数上限，任务已停留在当前状态。".to_string();
-        prov.finished_ms = Some(now_unix_ms());
-        let _ = self.save_provenance(prov);
-        let _ = self.audit.lock().await.flush_checkpoint();
-        self.emit_event(
-            task_id,
-            "task_completed",
-            &prov.assistant_summary,
-            &json!({
-                "session_id": session_id.unwrap_or(""),
-                "modified_files": prov.modified_files,
-                "verification_status": prov.verification_status,
-                "last_verification_command": prov.last_verification_command,
-            }),
-        );
+        // 循环没有步数上限，只能通过 return 离开；保留 Ok(()) 满足函数返回类型。
         Ok(())
     }
 
@@ -7380,11 +7268,6 @@ impl AgentRuntime {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("逻辑错误、安全边界、并发风险与缺失测试");
-        let max_steps = args
-            .get("max_steps")
-            .and_then(Value::as_u64)
-            .unwrap_or(5)
-            .clamp(2, 8) as u32;
 
         let prepared = self.prepare_turn_context(
             cfg,
@@ -7404,15 +7287,13 @@ impl AgentRuntime {
             false,
             false,
         );
-        let mut sub_cfg = if let Some(p) = active_provider
+        let sub_cfg = if let Some(p) = active_provider
             && prepared.model_binding.source_layer == "default"
         {
             p.clone()
         } else {
             prepared.provider_cfg
         };
-        sub_cfg.task_call_limit = max_steps.saturating_add(2);
-        sub_cfg.task_token_budget = (cfg.task_token_budget / 2).clamp(16_000, 120_000);
         let sub_egress = sub_cfg.egress_mode;
         let mut resilient = ResilientProvider::new(sub_cfg);
 
@@ -7426,7 +7307,6 @@ impl AgentRuntime {
                 "kind": "review",
                 "scope": scope,
                 "focus": focus,
-                "max_steps": max_steps,
             }),
         );
         self.emit_event(
@@ -7438,7 +7318,6 @@ impl AgentRuntime {
                 "subagent_id": sub_id,
                 "kind": "review",
                 "scope": scope,
-                "max_steps": max_steps,
             }),
         );
 
@@ -7486,7 +7365,7 @@ impl AgentRuntime {
         let mut final_text = String::new();
         let mut sub_err: Option<String> = None;
 
-        for step in 0..max_steps {
+        for step in 0u32.. {
             if cancel_flag
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::Relaxed))
@@ -7565,9 +7444,6 @@ impl AgentRuntime {
                 role: ChatRole::Tool,
                 content: tool_blocks,
             });
-            if step + 1 == max_steps {
-                final_text = resp.text_concat();
-            }
         }
 
         prov.total_input_tokens = prov.total_input_tokens.saturating_add(sub_in);
@@ -7649,11 +7525,6 @@ impl AgentRuntime {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or(".");
-        let max_steps = args
-            .get("max_steps")
-            .and_then(Value::as_u64)
-            .unwrap_or(6)
-            .clamp(2, 10) as u32;
 
         self.run_readonly_git(&["rev-parse", "--verify", "HEAD"])
             .await
@@ -7724,7 +7595,6 @@ impl AgentRuntime {
                 "subagent_id": sub_id,
                 "kind": "worktree",
                 "scope": scope,
-                "max_steps": max_steps,
             }),
         );
         self.emit_event(
@@ -7736,7 +7606,6 @@ impl AgentRuntime {
                 "subagent_id": sub_id,
                 "kind": "worktree",
                 "scope": scope,
-                "max_steps": max_steps,
             }),
         );
 
@@ -7758,7 +7627,7 @@ impl AgentRuntime {
             child_rt
         };
 
-        let mut sub_cfg = match active_provider {
+        let sub_cfg = match active_provider {
             Some(p) => p.clone(),
             None => {
                 let api_key = resolve_provider_api_key(cfg, &prov.model_binding.provider, None);
@@ -7771,8 +7640,6 @@ impl AgentRuntime {
                 )
             }
         };
-        sub_cfg.task_call_limit = max_steps.saturating_add(4);
-        sub_cfg.task_token_budget = (cfg.task_token_budget / 2).clamp(16_000, 120_000);
         let child_provider = sub_cfg.clone();
         let mut resilient = ResilientProvider::new(sub_cfg);
 
@@ -7838,7 +7705,7 @@ impl AgentRuntime {
         let mut final_text = String::new();
         let mut sub_err: Option<String> = None;
 
-        for step in 0..max_steps {
+        for step in 0u32.. {
             if cancel_flag
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::Relaxed))
@@ -7925,9 +7792,6 @@ impl AgentRuntime {
                 role: ChatRole::Tool,
                 content: tool_blocks,
             });
-            if step + 1 == max_steps {
-                final_text = resp.text_concat();
-            }
         }
         child_rt.shutdown().await;
 
@@ -8082,13 +7946,8 @@ impl AgentRuntime {
         if ensure_inside_workspace(&self.workspace_canon, Path::new(scope)).is_none() {
             return Err(format!("权限拒绝：探索范围 `{scope}` 越出工作区或不存在"));
         }
-        let max_steps = args
-            .get("max_steps")
-            .and_then(Value::as_u64)
-            .unwrap_or(6)
-            .clamp(2, 8) as u32;
 
-        let mut sub_cfg = match active_provider {
+        let sub_cfg = match active_provider {
             Some(p) => p.clone(),
             None => {
                 let api_key = resolve_provider_api_key(cfg, &prov.model_binding.provider, None);
@@ -8107,8 +7966,6 @@ impl AgentRuntime {
                 pc
             }
         };
-        sub_cfg.task_call_limit = max_steps.saturating_add(2);
-        sub_cfg.task_token_budget = (cfg.task_token_budget / 2).clamp(16_000, 120_000);
         let sub_egress = sub_cfg.egress_mode;
 
         let sub_id = format!("sub-explore-{}", now_unix_ms());
@@ -8120,7 +7977,6 @@ impl AgentRuntime {
                 "session_id": session_id.unwrap_or(""),
                 "subagent_id": sub_id,
                 "scope": scope,
-                "max_steps": max_steps,
                 "model": format!("{}/{}", sub_cfg.id, sub_cfg.model),
             }),
         );
@@ -8131,7 +7987,6 @@ impl AgentRuntime {
                 "session_id": session_id.unwrap_or(""),
                 "subagent_id": sub_id,
                 "scope": scope,
-                "max_steps": max_steps,
                 "query": query,
             }),
         );
@@ -8155,7 +8010,7 @@ impl AgentRuntime {
         let mut final_text = String::new();
         let mut sub_err: Option<String> = None;
 
-        for step in 0..max_steps {
+        for step in 0u32.. {
             if cancel_flag
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::SeqCst))
@@ -8233,9 +8088,6 @@ impl AgentRuntime {
                 role: ChatRole::Tool,
                 content: tool_blocks,
             });
-            if step + 1 == max_steps {
-                final_text = resp.text_concat();
-            }
         }
 
         prov.total_input_tokens = prov.total_input_tokens.saturating_add(sub_in);
@@ -8296,6 +8148,7 @@ impl AgentRuntime {
 
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn tool_proc_exec(
         &self,
         task_id: &str,
@@ -10736,9 +10589,6 @@ impl AgentRuntime {
                         if let Some(step) = detail.get("step").and_then(Value::as_u64) {
                             info.current_step = step as u32;
                         }
-                        if let Some(ms) = detail.get("max_steps").and_then(Value::as_u64) {
-                            info.max_steps = ms as u32;
-                        }
                     }
                     "tool_call" => {
                         if let Some(tn) = detail.get("tool_name").and_then(Value::as_str) {
@@ -11575,8 +11425,7 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "需要子代理调研清楚的具体问题" },
-                    "scope": { "type": "string", "description": "优先探索的工作区相对子目录，默认 ." },
-                    "max_steps": { "type": "integer", "description": "子代理最大步数（2..8），默认 6" }
+                    "scope": { "type": "string", "description": "优先探索的工作区相对子目录，默认 ." }
                 },
                 "required": ["query"]
             }),
@@ -11588,8 +11437,7 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "scope": { "type": "string", "description": "可选审查目录或文件，默认 ." },
-                    "focus": { "type": "string", "description": "审查重点说明，可选" },
-                    "max_steps": { "type": "integer", "description": "子代理最大步数（2..8），默认 5" }
+                    "focus": { "type": "string", "description": "审查重点说明，可选" }
                 }
             }),
         },
@@ -11600,8 +11448,7 @@ fn agent_tool_specs(mode: ExecutionMode) -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "要交给隔离工作树完成的子任务描述" },
-                    "scope": { "type": "string", "description": "范围提示，可选" },
-                    "max_steps": { "type": "integer", "description": "子代理最大步数（2..10），默认 6" }
+                    "scope": { "type": "string", "description": "范围提示，可选" }
                 },
                 "required": ["task"]
             }),
@@ -15154,7 +15001,6 @@ mod tests {
                 api_key_override: None,
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
-                max_steps: Some(6),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -15246,7 +15092,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(2),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -15764,7 +15609,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(12),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -15838,7 +15682,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(6),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -15970,7 +15813,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(6),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -16027,7 +15869,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(6),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -16043,7 +15884,7 @@ mod tests {
             match tokio::time::timeout(Duration::from_millis(200), events_rx.recv()).await {
                 Ok(Ok(ev)) if ev.task_id == task_id && ev.kind == "step_progress" => {
                     let v: Value = serde_json::from_str(&ev.detail_json).unwrap();
-                    assert_eq!(v["max_steps"], 6);
+                    assert!(v.get("max_steps").is_none());
                     assert!(v["step"].as_u64().unwrap_or(0) >= 1);
                     assert!(v["active_context_tokens"].as_u64().unwrap_or(0) > 0);
                     assert!(v["context_window_tokens"].as_u64().unwrap_or(0) > 0);
@@ -16080,6 +15921,215 @@ mod tests {
         let git_msg = rt.tool_git_status().await.expect("non-git status ok");
         assert!(git_msg.contains("不是 Git 仓库"), "{git_msg}");
 
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn token_usage_over_old_budget_does_not_fuse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = temp_test_dir("token-over-budget");
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "hello\n").unwrap();
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            state.clone(),
+            state.join("ckpt.json"),
+            AgentRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        // 第一步就报 60 万输入 Token（超过旧 50 万预算），第二步正常给终稿
+        let tool_body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "t1",
+                    "type": "function",
+                    "function": {"name": "fs_list", "arguments": "{\"path\":\".\"}"}
+                }]}}],
+                "usage": {"prompt_tokens": 600000, "completion_tokens": 5}
+            })
+        );
+        let done_body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 3}
+            })
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in [tool_body, done_body] {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let (sess_id, task_id) = rt
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: ws.clone(),
+                session_id: None,
+                prompt: "超过旧 Token 预算后仍应继续".into(),
+                mode: ExecutionMode::Advisor,
+                role: "implementer".into(),
+                active_file: None,
+                provider_override: Some("custom".into()),
+                model_override: Some("mock".into()),
+                base_url_override: Some(format!("http://{addr}/v1")),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+                image_paths: Vec::new(),
+                inline_images: Vec::new(),
+                reasoning_effort_override: None,
+            })
+            .await
+            .unwrap();
+        let prov = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(p) = rt.load_provenance(&task_id)
+                    && p.status != "running"
+                {
+                    break p;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("task should finish");
+        assert_eq!(prov.status, "completed", "{:?}", prov.error);
+        assert!(prov.total_input_tokens >= 600_000);
+        assert!(
+            rt.load_session(&sess_id)
+                .is_ok_and(|s| s.status == "completed")
+        );
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn more_than_40_model_calls_do_not_fuse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = temp_test_dir("calls-over-40");
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(&ws).unwrap();
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            state.clone(),
+            state.join("ckpt.json"),
+            AgentRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        // 前 41 次模型回复都只发一个 task_plan 调用（标题各不相同），第 42 次给终稿
+        let mut bodies = Vec::new();
+        for i in 1..=41 {
+            let args = json!({
+                "steps": [{"id": "1", "title": format!("step {i}"), "status": "in_progress"}]
+            });
+            bodies.push(format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "choices": [{"delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": format!("p{i}"),
+                        "type": "function",
+                        "function": {"name": "task_plan", "arguments": args.to_string()}
+                    }]}}]
+                })
+            ));
+        }
+        bodies.push(format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "finally done"}, "finish_reason": "stop"}]})
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in bodies {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let (_sess_id, task_id) = rt
+            .start_session_turn(SessionTurnRequest {
+                workspace_root: ws.clone(),
+                session_id: None,
+                prompt: "连续调用 41 次模型后再收尾".into(),
+                mode: ExecutionMode::Advisor,
+                role: "implementer".into(),
+                active_file: None,
+                provider_override: Some("custom".into()),
+                model_override: Some("mock".into()),
+                base_url_override: Some(format!("http://{addr}/v1")),
+                api_key_override: None,
+                egress_mode_override: Some(DataEgressMode::LocalOnly),
+                extra_instruction_files: vec![],
+                dirty_files: vec![],
+                implementer_model: None,
+                enable_package_proxy: false,
+                proxy_offline_only: true,
+                image_paths: Vec::new(),
+                inline_images: Vec::new(),
+                reasoning_effort_override: None,
+            })
+            .await
+            .unwrap();
+        let prov = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(p) = rt.load_provenance(&task_id)
+                    && p.status != "running"
+                {
+                    break p;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("task should finish");
+        assert_eq!(prov.status, "completed", "{:?}", prov.error);
+        let assistant_steps = prov
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::Assistant)
+            .count();
+        assert!(
+            assistant_steps >= 42,
+            "应至少完成 42 次模型回复，实际={assistant_steps}"
+        );
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
@@ -16544,7 +16594,7 @@ mod tests {
                     "message": {
                         "role": "assistant",
                         "tool_calls": [
-                            {"id": "se1", "type": "function", "function": {"name": "subagent_explore", "arguments": "{\"query\":\"find NEEDLE_SUB\",\"scope\":\"sub\",\"max_steps\":3}"}}
+                            {"id": "se1", "type": "function", "function": {"name": "subagent_explore", "arguments": "{\"query\":\"find NEEDLE_SUB\",\"scope\":\"sub\"}"}}
                         ]
                     }
                 }],
@@ -16593,7 +16643,6 @@ mod tests {
                 api_key_override: None,
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
-                max_steps: Some(5),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -16726,7 +16775,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(2),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -16956,7 +17004,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(4),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -17122,7 +17169,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(4),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -17193,7 +17239,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(4),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -17252,7 +17297,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(4),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -17623,7 +17667,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(2),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -18473,7 +18516,6 @@ mod tests {
                 egress_mode_override: Some(DataEgressMode::LocalOnly),
                 extra_instruction_files: vec![],
                 dirty_files: vec![],
-                max_steps: Some(5),
                 implementer_model: None,
                 enable_package_proxy: false,
                 proxy_offline_only: true,
@@ -18904,7 +18946,7 @@ mod tests {
                 ExecutionMode::Plan,
                 "r1",
                 "subagent_review",
-                &json!({"scope": ".", "focus": "tests", "max_steps": 3}),
+                &json!({"scope": ".", "focus": "tests"}),
                 &cfg,
                 &[],
                 None,
@@ -18924,7 +18966,7 @@ mod tests {
                 ExecutionMode::Execute,
                 "w1",
                 "subagent_worktree",
-                &json!({"task": "change return to 42", "max_steps": 3}),
+                &json!({"task": "change return to 42"}),
                 &cfg,
                 &[],
                 None,
@@ -18953,6 +18995,172 @@ mod tests {
         );
 
         srv.abort();
+        rt.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_tool_schemas_have_no_max_steps() {
+        let specs = agent_tool_specs(ExecutionMode::Execute);
+        let sub_specs: Vec<_> = specs
+            .iter()
+            .filter(|t| t.name.starts_with("subagent_"))
+            .collect();
+        assert_eq!(sub_specs.len(), 3);
+        for spec in &sub_specs {
+            assert!(
+                spec.input_schema["properties"].get("max_steps").is_none(),
+                "{} 不应再暴露 max_steps",
+                spec.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_explore_past_old_step_cap_completes() {
+        let root = temp_test_dir("subexplore-unbounded");
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        for i in 1..=8 {
+            fs::write(
+                ws.join(format!("f{i}.rs")),
+                format!("pub const V{i}: u32 = {i};\n"),
+            )
+            .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for step in 0..9 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let payload = if step < 8 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": format!("e{}", step + 1),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_read",
+                                        "arguments": format!("{{\"path\":\"f{}.rs\"}}", step + 1)
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": { "content": "SUMMARY_SUBAGENT_OK" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+                    })
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let cfg = AgentRuntimeConfig {
+            default_provider: "custom".into(),
+            default_model: "mock".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            egress_mode: DataEgressMode::LocalOnly,
+            ..Default::default()
+        };
+        let rt = AgentRuntime::open(
+            ws.clone(),
+            root.join("state"),
+            root.join("cp.json"),
+            cfg.clone(),
+        )
+        .unwrap();
+        let active_provider = ProviderConfig::from_preset_or_default(
+            "custom",
+            Some("mock"),
+            Some(&format!("http://{addr}/v1")),
+            String::new(),
+            DataEgressMode::LocalOnly,
+        );
+        let mut prov = TaskProvenance {
+            task_id: "t-subexplore".into(),
+            workspace_root: ws.display().to_string(),
+            role: "implementer".into(),
+            prompt: "test".into(),
+            model_binding: ModelBinding {
+                provider: "custom".into(),
+                model: "mock".into(),
+                source_layer: "default".into(),
+                fallbacks: vec![],
+                warnings: vec![],
+            },
+            egress_mode: DataEgressMode::LocalOnly,
+            loaded_instructions: vec![],
+            degradations: vec![],
+            messages: vec![],
+            tool_records: vec![],
+            patch_ids: vec![],
+            snapshot_ids: vec![],
+            assistant_summary: String::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            status: "running".into(),
+            error: None,
+            created_ms: now_unix_ms(),
+            finished_ms: None,
+            task_plan: vec![],
+            modified_files: vec![],
+            verification_status: "none".into(),
+            last_verification_command: None,
+            session_id: None,
+        };
+        let mut rx = rt.subscribe();
+        let rec = rt
+            .execute_agent_tool_with_provider(
+                "t-subexplore",
+                None,
+                ExecutionMode::Plan,
+                "s1",
+                "subagent_explore",
+                &json!({"query": "读取全部 8 个文件", "scope": "."}),
+                &cfg,
+                &[],
+                None,
+                None,
+                Some(&active_provider),
+                &mut prov,
+            )
+            .await;
+        assert!(!rec.is_error, "{}", rec.output);
+        assert!(rec.output.contains("SUMMARY_SUBAGENT_OK"), "{}", rec.output);
+        assert!(rec.output.contains("9 步"), "{}", rec.output);
+
+        let mut completed_steps = None;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.kind == "subagent_completed" {
+                let v: Value = serde_json::from_str(&ev.detail_json).unwrap();
+                completed_steps = v["steps"].as_u64();
+            }
+        }
+        assert_eq!(completed_steps, Some(9));
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
@@ -19259,7 +19467,6 @@ mod tests {
             egress_mode_override: Some(DataEgressMode::LocalOnly),
             extra_instruction_files: vec![],
             dirty_files: vec![],
-            max_steps: Some(2),
             enable_package_proxy: false,
             proxy_offline_only: true,
             implementer_model: None,
