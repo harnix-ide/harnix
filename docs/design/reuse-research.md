@@ -32,7 +32,7 @@ OpenCode 的 agent 定义为 description + mode + model + prompt + permission + 
 | 每个 agent 独立绑定 model | 采纳 | 对应 FR-F18 角色-模型绑定 |
 | 全局 / 项目 / 会话三级覆盖 | 采纳并扩展 | 增加"角色级"与"任务级"，见 FR-F19 |
 | 未指定模型时继承调用方 | 部分采纳 | V1 角色未绑定时回退全局默认（FR-F19）；继承调用方模型仅 V2 派生实例适用（v0.23 修） |
-| steps 限制迭代次数 | 采纳 | 对应 FR-F24 角色级步数上限 |
+| steps 限制迭代次数 | 不采纳（原采纳，D70 于 2026-12-24 取消） | 原对应 FR-F24 角色级步数约束；V1 主任务与子代理不设步数或 Token 限制（D70） |
 | permission 按 agent 声明、glob 匹配 | **部分采纳** | Harnix 权限由独立能力系统统一裁决（D25），角色不携带权限差异 |
 | plan agent 的 edit / bash 为 deny | **不采纳** | 该设定使方案角色无法执行验证命令，正是 D16 推翻的"顾问无法自证"问题 |
 | review agent 的 edit 为 deny | **不采纳** | 评审应基于同一权限体系，否则结论不可信 |

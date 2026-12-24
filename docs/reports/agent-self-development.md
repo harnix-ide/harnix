@@ -1,5 +1,7 @@
 # 用 Harnix 的 Agent 开发 Harnix
 
+> 历史记录：以下内容描述当时版本；文中提到的任务步数/Token 上限、预算告警与 `harnix-resume` 入口已按 D70（2026-12-24）取消。
+
 2026-12-21 在 macOS x86_64 上实测，使用 Rust 和 rust-analyzer 1.100.1。对应[发布计划](../requirements/desktop-release.md)第二阶段第 9 项和第 12 项。当前已验证工具能配合完成一次 Rust 修复，真实模型独立完成率和其他 Agent 的同题成绩还没有数据。
 
 ## 从源码启动

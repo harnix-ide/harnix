@@ -68,8 +68,6 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
                 .radius(6.)
                 .border(1., p.border_subtle)
                 .fill(p.panel)
-                .hover_border(p.border_strong)
-                .on_press(|s: &mut DesktopState| s.open_settings(SettingsSection::Models))
                 .child(el().size(12., 12.).radius(6.).border(2., p.accent))
                 .child(
                     text(compact(s.context_tokens))

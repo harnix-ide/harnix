@@ -8468,12 +8468,11 @@ fn build_center_agent(
                 task.title.clone()
             };
             bar = bar.child(
-                row()
+                col()
                     .key(format!("parallel-task-{}", task.task_id))
                     .px(8.0)
                     .py(4.0)
-                    .gap(6.0)
-                    .center_y()
+                    .gap(2.0)
                     .radius(6.0)
                     .fill(if is_current { p.accent_soft } else { p.canvas })
                     .border(
@@ -8488,27 +8487,32 @@ fn build_center_agent(
                     .on_press(move |s: &mut DesktopState| {
                         s.select_session(switch_sid.clone());
                     })
-                    .child(dot(if task.status == "pausing" {
-                        p.advisor
-                    } else {
-                        p.accent
-                    }))
-                    .child(small(title_text, p.fg_primary).max_w(120.).truncate())
                     .child(
-                        hint(detail_parts.join(" · "), p.fg_secondary)
-                            .max_w(80.)
-                            .truncate(),
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(dot(if task.status == "pausing" {
+                                p.advisor
+                            } else {
+                                p.accent
+                            }))
+                            .child(small(title_text, p.fg_primary).max_w(120.).truncate())
+                            .child(
+                                el().key(format!("parallel-task-stop-{}", task.task_id))
+                                    .px(5.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .fill(p.danger.alpha(0.12))
+                                    .on_press(move |s: &mut DesktopState| {
+                                        s.trigger_cancel_specific_task(stop_tid.clone());
+                                    })
+                                    .child(hint("停", p.danger)),
+                            ),
                     )
                     .child(
-                        el().key(format!("parallel-task-stop-{}", task.task_id))
-                            .px(5.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .fill(p.danger.alpha(0.12))
-                            .on_press(move |s: &mut DesktopState| {
-                                s.trigger_cancel_specific_task(stop_tid.clone());
-                            })
-                            .child(hint("停", p.danger)),
+                        hint(detail_parts.join(" · "), p.fg_secondary)
+                            .key(format!("parallel-task-detail-{}", task.task_id))
+                            .truncate(),
                     ),
             );
         }

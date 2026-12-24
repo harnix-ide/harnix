@@ -1365,6 +1365,17 @@ fn step_progress_and_context_window_pill_render_and_compact() {
     assert_eq!(rt.state.agent_active_context_tokens, 72000);
     assert_eq!(rt.state.agent_context_window_tokens, 100000);
     assert!(rect(&rt, "ctx-window-pill").is_some());
+    let rendered: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        rendered.iter().any(|t| t.contains("步骤 2")),
+        "运行状态应显示步骤 2：{rendered:?}"
+    );
+    assert!(
+        !rendered
+            .iter()
+            .any(|t| t.contains("步骤 2/") || t.contains("/24")),
+        "运行状态不应显示 /总数：{rendered:?}"
+    );
 
     // 运行中点击仅提示等待，不误发压缩请求
     click(&mut rt, "ctx-window-pill");
@@ -2305,6 +2316,30 @@ fn workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task() {
     assert!(rect(&rt, "agent-parallel-tasks-bar").is_some());
     assert!(rect(&rt, "parallel-task-t-1").is_some());
     assert!(rect(&rt, "parallel-task-t-2").is_some());
+    let stage = bounds(&rt, "agent-stage");
+    let detail = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("parallel-task-detail-t-1"))
+        .expect("应渲染并行任务详情");
+    assert!(
+        detail
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("执行 · 第 2 步 · fs_read")),
+        "{:?}",
+        detail.text
+    );
+    assert!(
+        detail.rect[2] > 80.0,
+        "详情不应被固定宽度截断：{:?}",
+        detail.rect
+    );
+    let new_btn = bounds(&rt, "new-parallel-task-btn");
+    assert!(
+        new_btn[0] + new_btn[2] <= stage[0] + stage[2],
+        "新建并行任务按钮应在可见舞台内：{new_btn:?} / {stage:?}"
+    );
 
     // 点击 "+ 并行任务" 打开空白可发送会话，不清空后台运行任务列表
     click(&mut rt, "new-parallel-task-btn");

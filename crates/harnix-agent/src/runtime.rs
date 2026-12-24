@@ -18834,26 +18834,60 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            for step in 0..3 {
+            for step in 0..16 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let mut buf = [0u8; 8192];
                 let _ = sock.read(&mut buf).await;
                 let payload = match step {
-                    0 => json!({
+                    0..=6 => json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": format!("rv{}", step + 1),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_read",
+                                        "arguments": "{\"path\":\"a.rs\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                    }),
+                    7 => json!({
                         "choices": [{
                             "message": { "content": "建议 a.rs:1 补充单元测试" },
                             "finish_reason": "stop"
                         }],
                         "usage": { "prompt_tokens": 30, "completion_tokens": 12 }
                     }),
-                    1 => json!({
+                    8..=13 => json!({
                         "choices": [{
                             "message": {
                                 "content": "",
                                 "tool_calls": [{
-                                    "id": "wt1",
+                                    "id": format!("wt{}", step - 7),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fs_read",
+                                        "arguments": "{\"path\":\"a.rs\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                    }),
+                    14 => json!({
+                        "choices": [{
+                            "message": {
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "wt7",
                                     "type": "function",
                                     "function": {
                                         "name": "fs_write",
@@ -18957,7 +18991,9 @@ mod tests {
             .await;
         assert!(!rev.is_error, "{}", rev.output);
         assert!(rev.output.contains("a.rs:1"));
-        assert_eq!(prov.total_input_tokens, 30);
+        assert!(rev.output.contains("8 步 / 7 工具"), "{}", rev.output);
+        assert_eq!(prov.total_input_tokens, 100);
+        assert_eq!(prov.total_output_tokens, 47);
 
         let wt = rt
             .execute_agent_tool_with_provider(
@@ -18977,12 +19013,14 @@ mod tests {
             .await;
         assert!(!wt.is_error, "{}", wt.output);
         assert!(wt.output.contains("待审补丁"));
+        assert!(wt.output.contains("8 步 / 7 工具"), "{}", wt.output);
         assert!(fs::read_to_string(ws.join("a.rs")).unwrap().contains("1"));
         let patches = rt.pending_patches.lock().await.clone();
         assert_eq!(patches.len(), 1);
         assert!(!patches[0].approval_token.is_empty());
         assert!(!wt.output.contains(&patches[0].approval_token));
-        assert_eq!(prov.total_input_tokens, 95);
+        assert_eq!(prov.total_input_tokens, 225);
+        assert_eq!(prov.total_output_tokens, 105);
         let scratch_entries: Vec<_> = fs::read_dir(&rt.scratch_dir)
             .into_iter()
             .flatten()
@@ -18993,6 +19031,45 @@ mod tests {
             scratch_entries.is_empty(),
             "leftover wt: {scratch_entries:?}"
         );
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let rev_cancel = rt
+            .execute_agent_tool_with_provider(
+                "t-subrw",
+                None,
+                ExecutionMode::Plan,
+                "r-cancel",
+                "subagent_review",
+                &json!({"scope": ".", "focus": "tests"}),
+                &cfg,
+                &[],
+                None,
+                Some(cancelled.clone()),
+                Some(&active_provider),
+                &mut prov,
+            )
+            .await;
+        assert!(rev_cancel.is_error, "{}", rev_cancel.output);
+        assert!(rev_cancel.output.contains("取消"), "{}", rev_cancel.output);
+        let wt_cancel = rt
+            .execute_agent_tool_with_provider(
+                "t-subrw",
+                None,
+                ExecutionMode::Execute,
+                "w-cancel",
+                "subagent_worktree",
+                &json!({"task": "cancelled task"}),
+                &cfg,
+                &[],
+                None,
+                Some(cancelled),
+                Some(&active_provider),
+                &mut prov,
+            )
+            .await;
+        assert!(wt_cancel.is_error, "{}", wt_cancel.output);
+        assert!(wt_cancel.output.contains("取消"), "{}", wt_cancel.output);
+        assert_eq!(prov.total_input_tokens, 225);
 
         srv.abort();
         rt.shutdown().await;
@@ -19161,6 +19238,25 @@ mod tests {
             }
         }
         assert_eq!(completed_steps, Some(9));
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let rec = rt
+            .execute_agent_tool_with_provider(
+                "t-subexplore",
+                None,
+                ExecutionMode::Plan,
+                "s-cancel",
+                "subagent_explore",
+                &json!({"query": "取消探索", "scope": "."}),
+                &cfg,
+                &[],
+                None,
+                Some(cancelled),
+                Some(&active_provider),
+                &mut prov,
+            )
+            .await;
+        assert!(rec.is_error, "{}", rec.output);
+        assert!(rec.output.contains("取消"), "{}", rec.output);
         rt.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }

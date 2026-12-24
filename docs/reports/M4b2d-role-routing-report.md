@@ -1,5 +1,7 @@
 # M4b-2d 角色化模型路由与备用回退验收报告
 
+> 历史记录：以下内容描述当时版本；文中提到的任务步数/Token 上限、预算告警与 `harnix-resume` 入口已按 D70（2026-12-24）取消。
+
 ## 完成内容
 
 1. **配置体系扩展（`crates/harnix-workspace/src/config.rs`）**

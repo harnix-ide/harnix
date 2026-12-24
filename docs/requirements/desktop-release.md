@@ -48,7 +48,7 @@
 
 第 9 项已在本机 Rust、Go（含 SSH 远端 Go）、TypeScript 和 Python 项目中验证真实语言服务。Rust 与 Go 已验证定义、引用、悬停、补全、参数提示、格式化、跨文件重命名与原生快速修复；Go（`go 1.27.5` / `gopls v0.25.0`）、TypeScript（`typescript 6.0.3` / `typescript-language-server 6.1.0`）和 Python（`pyright 1.1.414`）均已通过真实导航、诊断及 macOS Seatbelt 沙箱内 `go test ./...` / `node --test` / `python3 -m unittest` 修复闭环（TS 含原生快速修复 `Remove unused declaration`）。桌面端原生快速修复已支持跨文件未打开的本地工作区文件（两阶段边界校验、不自动写盘、逐文件单步撤销；远端模式仍提示先打开或交给 Agent）。第 12 项已完成长命令超时与中断、实时输出、优雅暂停与一键继续草稿、任务计划卡片、重复失败与重复只读熔断、`ContextTooLong` 紧急压缩重试、可选自动验证护栏（含桌面设置开关）与验证摘要、实时步数进度与 `ctx-window-pill` 上下文水位一键压缩、干净标签自动重载、专用 `fs_write` 工具、多语言 `project_context`（Rust/Go/TS/JS/Python）、同文件补丁叠放与按 hunk 勾选、跨文件原子批量补丁（单次快照与整批回滚）、三方合并冲突刷新与审阅冲突总览/全选/折叠、一键撤销最近改动、Token 用量校准与旧 `fs_read` 无损折叠、`harnixd --agent-run` 无头评测入口、`multifile` 多文件对照题、实时 Token 与回退模型显示，以及中断会话恢复提示。操作方式和测试范围见 [v0.4.0 验证记录](../reports/desktop-v0.4.0.md) 和 [Agent 专项路线图](../reports/agent-capability-roadmap.md)。
 
-优先用 Harnix 开发 Harnix（按当前安排，本地模型支持向后放）。2026-12-22 已完成四题真实模型验收与同题对照（Harnix + `deepseek-chat` 3/4、Harnix + `deepseek-reasoner` **4/4**、Codex CLI `0.178.0` 4/4），以及三类进阶真实压测（跨文件需求 `feature`、跨进程长会话中断恢复 `harnix-resume`、真实 SSH 单隧道远端修复均通过），详见 [Agent 自用记录](../reports/agent-self-development.md)。第 9 项下一步覆盖 TypeScript、JavaScript 和 Python 代码智能实测。
+优先用 Harnix 开发 Harnix（按当前安排，本地模型支持向后放）。2026-12-22 已完成四题真实模型验收与同题对照（Harnix + `deepseek-chat` 3/4、Harnix + `deepseek-reasoner` **4/4**、Codex CLI `0.178.0` 4/4），以及三类进阶真实压测（跨文件需求 `feature`、跨进程长会话中断恢复 `harnix-resume`、真实 SSH 单隧道远端修复均通过；其中 `harnix-resume` 入口已随 D70 于 2026-12-24 移除，此处为当时记录），详见 [Agent 自用记录](../reports/agent-self-development.md)。第 9 项下一步覆盖 TypeScript、JavaScript 和 Python 代码智能实测。
 
 | 顺序 | 功能 | 验收场景 |
 | --- | --- | --- |
