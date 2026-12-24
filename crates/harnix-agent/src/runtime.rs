@@ -10715,6 +10715,10 @@ fn build_fallback_catalog(cfg: &AgentRuntimeConfig) -> Vec<DiscoveredModel> {
                 out.push(DiscoveredModel {
                     provider: preset.id.to_string(),
                     provider_name: preset.display_name.to_string(),
+                    provider_kind: preset.id.to_string(),
+                    supports_reasoning_effort: crate::provider::model_supports_reasoning_effort(
+                        preset.id, m,
+                    ),
                     id: (*m).to_string(),
                     display_name: (*m).to_string(),
                     supports_vision: preset.default_caps.supports_vision
@@ -10740,6 +10744,8 @@ fn build_fallback_catalog(cfg: &AgentRuntimeConfig) -> Vec<DiscoveredModel> {
         out.push(DiscoveredModel {
             provider: pid.to_string(),
             provider_name: pid.to_string(),
+            provider_kind: "custom".to_string(),
+            supports_reasoning_effort: true,
             id: model.to_string(),
             display_name: model.to_string(),
             supports_vision: model_supports_vision(model),

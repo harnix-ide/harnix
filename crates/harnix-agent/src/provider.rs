@@ -433,6 +433,8 @@ pub struct DiscoveredModel {
     pub provider_name: String,
     pub id: String,
     pub display_name: String,
+    pub provider_kind: String,
+    pub supports_reasoning_effort: bool,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
     pub context_window: u32,
@@ -461,6 +463,8 @@ pub fn find_preset(id: &str) -> Option<ProviderPreset> {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
+    /// 供应商类型（预设 id），与连接编号 `id` 分开。
+    pub preset_id: String,
     pub kind: ProviderKind,
     pub base_url: String,
     pub model: String,
@@ -540,6 +544,7 @@ impl ProviderConfig {
             capabilities.supports_vision || model_supports_vision(&resolved_model);
         Self {
             id: provider_id.trim().to_string(),
+            preset_id: preset.id.to_string(),
             kind: preset.kind,
             base_url: base_url_override
                 .filter(|s| !s.trim().is_empty())
@@ -552,6 +557,63 @@ impl ProviderConfig {
             capabilities,
             max_retries: 3,
             retry_base_delay_ms: 250,
+        }
+    }
+
+    /// 按连接构造运行时配置：地址、类型和能力只取连接配置。
+    pub fn from_connection(
+        conn: &harnix_workspace::config::ProviderConnectionConfig,
+        model: &str,
+        api_key: String,
+        egress_mode: DataEgressMode,
+    ) -> Self {
+        let preset = find_preset(&conn.kind).unwrap_or_else(|| ProviderPreset {
+            id: "custom",
+            display_name: "自定义 OpenAI 兼容接口",
+            kind: ProviderKind::OpenAiCompat,
+            default_base_url: "https://api.openai.com/v1",
+            default_model: "gpt-4.1",
+            suggested_models: &["gpt-4.1"],
+            api_key_env: "OPENAI_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities::default(),
+        });
+        let resolved_model = if model.trim().is_empty() {
+            preset.default_model.to_string()
+        } else {
+            model.trim().to_string()
+        };
+        let mut capabilities = preset.default_caps;
+        capabilities.supports_vision =
+            capabilities.supports_vision || model_supports_vision(&resolved_model);
+        Self {
+            id: conn.id.clone(),
+            preset_id: preset.id.to_string(),
+            kind: preset.kind,
+            base_url: crate::connections::effective_base_url(conn),
+            model: resolved_model,
+            api_key,
+            egress_mode,
+            capabilities,
+            max_retries: 3,
+            retry_base_delay_ms: 250,
+        }
+    }
+}
+
+/// 推理等级支持按实际发送逻辑判断：Anthropic 映射 thinking budget，OpenAI/自定义支持，DeepSeek/Ollama 不发。
+pub fn model_supports_reasoning_effort(kind: &str, model: &str) -> bool {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => true,
+        "deepseek" | "ollama" => false,
+        "openai" | "custom" => true,
+        _ => {
+            let m = model.to_ascii_lowercase();
+            m.starts_with("o1")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+                || m.starts_with("gpt-5")
+                || m.contains("codex")
         }
     }
 }
@@ -1244,7 +1306,7 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
         Value::Number(req.max_tokens.into()),
     );
     payload.insert("stream".to_string(), Value::Bool(req.stream));
-    if req.stream && cfg.id != "ollama" {
+    if req.stream && cfg.preset_id != "ollama" {
         payload.insert(
             "stream_options".to_string(),
             json!({ "include_usage": true }),
@@ -1280,18 +1342,7 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
 }
 
 fn supports_openai_reasoning_effort(cfg: &ProviderConfig) -> bool {
-    if matches!(cfg.id.as_str(), "deepseek" | "ollama") {
-        return false;
-    }
-    if matches!(cfg.id.as_str(), "openai" | "custom") {
-        return true;
-    }
-    let m = cfg.model.to_ascii_lowercase();
-    m.starts_with("o1")
-        || m.starts_with("o3")
-        || m.starts_with("o4")
-        || m.starts_with("gpt-5")
-        || m.contains("codex")
+    model_supports_reasoning_effort(&cfg.preset_id, &cfg.model)
 }
 
 fn parse_openai_non_stream(
@@ -2325,6 +2376,7 @@ fn parse_model_ids_from_json(raw: &str) -> Vec<String> {
 fn build_discovered_model(
     preset: &ProviderPreset,
     provider_id: &str,
+    provider_name: &str,
     model_id: String,
     source: &str,
 ) -> DiscoveredModel {
@@ -2332,7 +2384,9 @@ fn build_discovered_model(
     let supports_reasoning = model_supports_reasoning(&model_id);
     DiscoveredModel {
         provider: provider_id.to_string(),
-        provider_name: preset.display_name.to_string(),
+        provider_name: provider_name.to_string(),
+        provider_kind: preset.id.to_string(),
+        supports_reasoning_effort: model_supports_reasoning_effort(preset.id, &model_id),
         display_name: model_id.clone(),
         id: model_id,
         supports_vision,
@@ -2342,12 +2396,8 @@ fn build_discovered_model(
     }
 }
 
-fn preset_fallback_models(
-    provider_id: &str,
-    base_url: &str,
-    error: Option<String>,
-) -> ProviderModelsResult {
-    let preset = find_preset(provider_id).unwrap_or_else(|| ProviderPreset {
+fn custom_fallback_preset() -> ProviderPreset {
+    ProviderPreset {
         id: "custom",
         display_name: "自定义 OpenAI 兼容接口",
         kind: ProviderKind::OpenAiCompat,
@@ -2357,15 +2407,24 @@ fn preset_fallback_models(
         api_key_env: "OPENAI_API_KEY",
         is_local: false,
         default_caps: ProviderCapabilities::default(),
-    });
+    }
+}
+
+fn preset_fallback_models_for_identity(
+    preset: &ProviderPreset,
+    provider_id: &str,
+    provider_name: &str,
+    base_url: &str,
+    error: Option<String>,
+) -> ProviderModelsResult {
     let models = preset
         .suggested_models
         .iter()
-        .map(|m| build_discovered_model(&preset, provider_id, (*m).to_string(), "preset"))
+        .map(|m| build_discovered_model(preset, provider_id, provider_name, (*m).to_string(), "preset"))
         .collect();
     ProviderModelsResult {
         provider: provider_id.to_string(),
-        provider_name: preset.display_name.to_string(),
+        provider_name: provider_name.to_string(),
         base_url: base_url.to_string(),
         models,
         fetched_live: false,
@@ -2373,37 +2432,50 @@ fn preset_fallback_models(
     }
 }
 
-/// 实时拉取单个已配置供应商的可用模型列表；遵守 D60 出境检查，失败时平滑回退到预设列表。
-pub async fn fetch_provider_models(
+fn preset_fallback_models(
     provider_id: &str,
+    base_url: &str,
+    error: Option<String>,
+) -> ProviderModelsResult {
+    let preset = find_preset(provider_id).unwrap_or_else(custom_fallback_preset);
+    let name = preset.display_name.to_string();
+    preset_fallback_models_for_identity(&preset, provider_id, &name, base_url, error)
+}
+
+async fn fetch_models_with_identity(
+    preset: &ProviderPreset,
+    provider_id: &str,
+    provider_name: &str,
     base_url: &str,
     api_key: &str,
     egress_mode: DataEgressMode,
 ) -> ProviderModelsResult {
-    let pid = provider_id.trim().to_ascii_lowercase();
-    let preset = find_preset(&pid).unwrap_or_else(|| ProviderPreset {
-        id: "custom",
-        display_name: "自定义 OpenAI 兼容接口",
-        kind: ProviderKind::OpenAiCompat,
-        default_base_url: "https://api.openai.com/v1",
-        default_model: "gpt-4.1",
-        suggested_models: &["gpt-4.1"],
-        api_key_env: "OPENAI_API_KEY",
-        is_local: false,
-        default_caps: ProviderCapabilities::default(),
-    });
     let eff_base = if base_url.trim().is_empty() {
         preset.default_base_url.to_string()
     } else {
         base_url.trim().trim_end_matches('/').to_string()
     };
     if let Err(err) = check_egress_allowed(&eff_base, egress_mode) {
-        return preset_fallback_models(&pid, &eff_base, Some(err.to_string()));
+        return preset_fallback_models_for_identity(
+            preset,
+            provider_id,
+            provider_name,
+            &eff_base,
+            Some(err.to_string()),
+        );
     }
     let endpoint = build_models_endpoint_url(preset.kind, &eff_base);
     let client = match shared_http_client() {
         Ok(c) => c,
-        Err(err) => return preset_fallback_models(&pid, &eff_base, Some(err.to_string())),
+        Err(err) => {
+            return preset_fallback_models_for_identity(
+                preset,
+                provider_id,
+                provider_name,
+                &eff_base,
+                Some(err.to_string()),
+            );
+        }
     };
     let timeout_secs = if preset.is_local { 2 } else { 8 };
     let mut rb = client
@@ -2426,8 +2498,10 @@ pub async fn fetch_provider_models(
     let resp = match rb.send().await {
         Ok(r) => r,
         Err(err) => {
-            return preset_fallback_models(
-                &pid,
+            return preset_fallback_models_for_identity(
+                preset,
+                provider_id,
+                provider_name,
                 &eff_base,
                 Some(format!("拉取模型列表失败: {err}")),
             );
@@ -2435,8 +2509,10 @@ pub async fn fetch_provider_models(
     };
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return preset_fallback_models(
-            &pid,
+        return preset_fallback_models_for_identity(
+            preset,
+            provider_id,
+            provider_name,
             &eff_base,
             Some(format!("拉取模型列表返回 HTTP {status}")),
         );
@@ -2444,8 +2520,10 @@ pub async fn fetch_provider_models(
     let body = match resp.text().await {
         Ok(t) => t,
         Err(err) => {
-            return preset_fallback_models(
-                &pid,
+            return preset_fallback_models_for_identity(
+                preset,
+                provider_id,
+                provider_name,
                 &eff_base,
                 Some(format!("读取模型列表响应失败: {err}")),
             );
@@ -2453,13 +2531,14 @@ pub async fn fetch_provider_models(
     };
     let mut ids = parse_model_ids_from_json(&body);
     if ids.is_empty() {
-        return preset_fallback_models(
-            &pid,
+        return preset_fallback_models_for_identity(
+            preset,
+            provider_id,
+            provider_name,
             &eff_base,
             Some("接口返回为空，已回退到推荐模型列表".to_string()),
         );
     }
-    // 预设推荐模型排在前面，其余按字母序稳定排列。
     ids.sort_by(|a, b| {
         let pos_a = preset.suggested_models.iter().position(|s| s == a);
         let pos_b = preset.suggested_models.iter().position(|s| s == b);
@@ -2472,16 +2551,96 @@ pub async fn fetch_provider_models(
     });
     let models = ids
         .into_iter()
-        .map(|id| build_discovered_model(&preset, &pid, id, "live"))
+        .map(|id| build_discovered_model(preset, provider_id, provider_name, id, "live"))
         .collect();
     ProviderModelsResult {
-        provider: pid,
-        provider_name: preset.display_name.to_string(),
+        provider: provider_id.to_string(),
+        provider_name: provider_name.to_string(),
         base_url: eff_base,
         models,
         fetched_live: true,
         error: None,
     }
+}
+
+/// 实时拉取单个已配置供应商的可用模型列表；遵守 D60 出境检查，失败时平滑回退到预设列表。
+pub async fn fetch_provider_models(
+    provider_id: &str,
+    base_url: &str,
+    api_key: &str,
+    egress_mode: DataEgressMode,
+) -> ProviderModelsResult {
+    let pid = provider_id.trim().to_ascii_lowercase();
+    let preset = find_preset(&pid).unwrap_or_else(custom_fallback_preset);
+    let name = preset.display_name.to_string();
+    fetch_models_with_identity(&preset, &pid, &name, base_url, api_key, egress_mode).await
+}
+
+fn connection_in_catalog(
+    conn: &harnix_workspace::config::ProviderConnectionConfig,
+    preset: &ProviderPreset,
+    creds: &crate::connections::CredentialSnapshot,
+) -> bool {
+    let (has_cred, _) = crate::connections::connection_credential_status(conn, creds);
+    has_cred || conn.base_url.as_deref().is_some_and(|s| !s.trim().is_empty()) || preset.is_local
+}
+
+fn preset_for_connection(
+    conn: &harnix_workspace::config::ProviderConnectionConfig,
+) -> ProviderPreset {
+    find_preset(&conn.kind).unwrap_or_else(custom_fallback_preset)
+}
+
+/// 按所有连接生成模型目录的回退版本，供无实时目录和自动选型使用。
+pub fn fallback_models_for_connections(
+    connections: &[harnix_workspace::config::ProviderConnectionConfig],
+    creds: &crate::connections::CredentialSnapshot,
+) -> Vec<ProviderModelsResult> {
+    connections
+        .iter()
+        .filter_map(|conn| {
+            let preset = preset_for_connection(conn);
+            if !connection_in_catalog(conn, &preset, creds) {
+                return None;
+            }
+            let url = crate::connections::effective_base_url(conn);
+            Some(preset_fallback_models_for_identity(
+                &preset,
+                &conn.id,
+                &conn.display_name,
+                &url,
+                None,
+            ))
+        })
+        .collect()
+}
+
+/// 按连接并发拉取全部可用连接的模型目录；每条连接只使用自己解析出的密钥。
+pub async fn fetch_models_for_connections(
+    connections: &[harnix_workspace::config::ProviderConnectionConfig],
+    creds: &crate::connections::CredentialSnapshot,
+    egress_mode: DataEgressMode,
+) -> Vec<ProviderModelsResult> {
+    let futs = connections.iter().filter_map(|conn| {
+        let preset = preset_for_connection(conn);
+        if !connection_in_catalog(conn, &preset, creds) {
+            return None;
+        }
+        let cred = crate::connections::resolve_connection_credential(conn, creds);
+        let url = crate::connections::effective_base_url(conn);
+        Some(async move {
+            fetch_models_with_identity(
+                &preset,
+                &conn.id,
+                &conn.display_name,
+                &url,
+                &cred.api_key,
+                egress_mode,
+            )
+            .await
+        })
+    });
+    futures::future::join_all(futs).await
 }
 
 /// 收集全部已配置供应商（有密钥的云端/自定义供应商，或显式配置地址/作为默认的本机供应商）的目标列表。
@@ -3582,5 +3741,120 @@ mod tests {
         assert!(delete_provider_credential(&cred_path, "deepseek").unwrap());
         assert!(!credential_status("deepseek", Some(&cred_path)).0);
         assert!(credential_status("openai", Some(&cred_path)).0);
+    }
+
+    #[test]
+    fn catalog_uses_connection_identity_and_effort_metadata() {
+        use harnix_workspace::config::ProviderConnectionConfig;
+        let conns = vec![
+            ProviderConnectionConfig {
+                id: "deepseek".into(),
+                kind: "deepseek".into(),
+                display_name: "DeepSeek".into(),
+                base_url: None,
+                credential_base_url: Some("https://api.deepseek.com".into()),
+            },
+            ProviderConnectionConfig {
+                id: "openai-2".into(),
+                kind: "openai".into(),
+                display_name: "第二个 OpenAI".into(),
+                base_url: None,
+                credential_base_url: Some("https://api.openai.com/v1".into()),
+            },
+            ProviderConnectionConfig {
+                id: "anthropic-1".into(),
+                kind: "anthropic".into(),
+                display_name: "Claude".into(),
+                base_url: None,
+                credential_base_url: Some("https://api.anthropic.com".into()),
+            },
+        ];
+        let creds = crate::connections::CredentialSnapshot::with_values(
+            BTreeMap::from([
+                ("deepseek".into(), "sk-ds".into()),
+                ("openai-2".into(), "sk-oa".into()),
+                ("anthropic-1".into(), "sk-an".into()),
+            ]),
+            BTreeMap::new(),
+        );
+        let out = fallback_models_for_connections(&conns, &creds);
+        assert_eq!(out[0].provider, "deepseek");
+        assert_eq!(out[1].provider, "openai-2");
+        assert_eq!(out[1].provider_name, "第二个 OpenAI");
+        assert_eq!(out[1].models[0].provider_kind, "openai");
+        assert!(!out[0].models[0].supports_reasoning_effort);
+        assert!(out[1].models[0].supports_reasoning_effort);
+        assert!(out[2].models[0].supports_reasoning_effort);
+    }
+
+    #[tokio::test]
+    async fn fetch_for_connections_never_uses_another_connections_key() {
+        use harnix_workspace::config::ProviderConnectionConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut headers = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(line) = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                {
+                    headers.push(line.trim().to_string());
+                }
+                let body = r#"{"data":[{"id":"gpt-4.1"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            headers
+        });
+        let url = format!("http://{addr}/v1");
+        let conns = vec![
+            ProviderConnectionConfig {
+                id: "openai-a".into(),
+                kind: "openai".into(),
+                display_name: "A".into(),
+                base_url: Some(url.clone()),
+                credential_base_url: Some(format!("http://{addr}/v1")),
+            },
+            ProviderConnectionConfig {
+                id: "openai-b".into(),
+                kind: "openai".into(),
+                display_name: "B".into(),
+                base_url: Some(url),
+                credential_base_url: Some(format!("http://{addr}/v1")),
+            },
+        ];
+        let creds = crate::connections::CredentialSnapshot::with_values(
+            BTreeMap::from([
+                ("openai-a".into(), "sk-a".into()),
+                ("openai-b".into(), "sk-b".into()),
+            ]),
+            BTreeMap::new(),
+        );
+        let out = fetch_models_for_connections(&conns, &creds, DataEgressMode::CloudDirect).await;
+        let headers = server.await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(headers.iter().any(|h| h.contains("sk-a")));
+        assert!(headers.iter().any(|h| h.contains("sk-b")));
+
+        let remote = vec![ProviderConnectionConfig {
+            id: "openai-r".into(),
+            kind: "openai".into(),
+            display_name: "R".into(),
+            base_url: Some("https://api.openai.com/v1".into()),
+            credential_base_url: None,
+        }];
+        let blocked = fetch_models_for_connections(&remote, &creds, DataEgressMode::LocalOnly).await;
+        assert!(!blocked[0].fetched_live);
+        assert!(blocked[0].error.as_deref().unwrap_or("").contains("local_only"));
     }
 }

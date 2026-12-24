@@ -614,6 +614,8 @@ mod tests {
             DiscoveredModel {
                 provider: "deepseek".to_string(),
                 provider_name: "DeepSeek".to_string(),
+                provider_kind: "deepseek".to_string(),
+                supports_reasoning_effort: false,
                 id: "deepseek-chat".to_string(),
                 display_name: "deepseek-chat".to_string(),
                 supports_vision: false,
@@ -624,6 +626,8 @@ mod tests {
             DiscoveredModel {
                 provider: "deepseek".to_string(),
                 provider_name: "DeepSeek".to_string(),
+                provider_kind: "deepseek".to_string(),
+                supports_reasoning_effort: false,
                 id: "deepseek-reasoner".to_string(),
                 display_name: "deepseek-reasoner".to_string(),
                 supports_vision: false,
@@ -634,6 +638,8 @@ mod tests {
             DiscoveredModel {
                 provider: "openai".to_string(),
                 provider_name: "OpenAI".to_string(),
+                provider_kind: "openai".to_string(),
+                supports_reasoning_effort: true,
                 id: "gpt-4.1".to_string(),
                 display_name: "gpt-4.1".to_string(),
                 supports_vision: true,
