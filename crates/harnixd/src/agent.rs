@@ -452,6 +452,36 @@ struct CachedModelCatalog {
     results: Vec<harnix_agent::ProviderModelsResult>,
 }
 
+fn provider_catalog_fingerprint(
+    agent_cfg: &AgentConfig,
+    connections: &[harnix_workspace::config::ProviderConnectionConfig],
+    creds: &harnix_agent::CredentialSnapshot,
+) -> String {
+    let mut fp_parts = vec![agent_cfg.egress_mode.clone()];
+    for conn in connections {
+        fp_parts.push(format!(
+            "conn:{}:{}:{}:{}:{}",
+            conn.id,
+            conn.kind,
+            conn.display_name,
+            conn.base_url.as_deref().unwrap_or(""),
+            conn.credential_base_url.as_deref().unwrap_or("")
+        ));
+        let (has, src) = harnix_agent::connection_credential_status(conn, creds);
+        fp_parts.push(format!("cred:{}:{has}:{src}", conn.id));
+        if let Some(saved) = creds.saved.get(&conn.id) {
+            fp_parts.push(sha256_hex(saved.as_bytes()));
+        }
+    }
+    for (env_key, env_value) in &creds.env {
+        fp_parts.push(format!(
+            "env:{env_key}:{}",
+            sha256_hex(env_value.as_bytes())
+        ));
+    }
+    sha256_hex(fp_parts.join("|").as_bytes())
+}
+
 pub struct AgentManager {
     runtime_dir: PathBuf,
     lsp_bridge: Arc<DaemonLspBridge>,
@@ -480,34 +510,13 @@ impl AgentManager {
         force_refresh: bool,
         allow_live_fetch: bool,
     ) -> Vec<harnix_agent::ProviderModelsResult> {
-        let mut fp_parts = vec![agent_cfg.egress_mode.clone()];
-        for conn in connections {
-            fp_parts.push(format!(
-                "conn:{}:{}:{}:{}:{}",
-                conn.id,
-                conn.kind,
-                conn.display_name,
-                conn.base_url.as_deref().unwrap_or(""),
-                conn.credential_base_url.as_deref().unwrap_or("")
-            ));
-            let (has, src) = harnix_agent::connection_credential_status(conn, creds);
-            fp_parts.push(format!("cred:{}:{has}:{src}", conn.id));
-            if let Some(saved) = creds.saved.get(&conn.id) {
-                fp_parts.push(sha256_hex(saved.as_bytes()));
-            }
-        }
-        for (env_key, env_value) in &creds.env {
-            fp_parts.push(format!(
-                "env:{env_key}:{}",
-                sha256_hex(env_value.as_bytes())
-            ));
-        }
-        let fingerprint = sha256_hex(fp_parts.join("|").as_bytes());
+        let fingerprint = provider_catalog_fingerprint(agent_cfg, connections, creds);
         if !force_refresh {
             let cache = self.model_catalog_cache.lock().await;
             if let Some(entry) = cache.as_ref()
                 && entry.fingerprint == fingerprint
-                && entry.fetched_at.elapsed() < std::time::Duration::from_secs(300)
+                && (!allow_live_fetch
+                    || entry.fetched_at.elapsed() < std::time::Duration::from_secs(300))
             {
                 return entry.results.clone();
             }
@@ -534,9 +543,24 @@ impl AgentManager {
         let canon = root.canonicalize().unwrap_or(root);
 
         let state = self.load_agent_state(&canon);
+        let catalog_results = self
+            .resolve_provider_catalog(
+                &state.credentials,
+                &state.effective,
+                &state.connections,
+                false,
+                false,
+            )
+            .await;
+        let available_models: Vec<harnix_agent::DiscoveredModel> = catalog_results
+            .iter()
+            .flat_map(|r| r.models.iter().cloned())
+            .collect();
         let mut runtime_cfg =
             connections::map_agent_config(&state.effective, &state.connections, &state.credentials);
         runtime_cfg.user_config_dir = state.user_dir;
+        runtime_cfg.available_models = available_models;
+        runtime_cfg.credential_error = state.config_error.clone();
 
         let mut guard = self.workspaces.lock().await;
         if let Some(rt) = guard.get(&canon) {
@@ -1496,7 +1520,9 @@ impl AgentManager {
         }
 
         if mutated {
-            *self.model_catalog_cache.lock().await = None;
+            if did_connection_save || did_connection_delete || did_clear_key {
+                *self.model_catalog_cache.lock().await = None;
+            }
             state = self.load_agent_state(&ws_path);
             if !state.config_error.is_empty() {
                 let catalog_results = self
@@ -1569,6 +1595,7 @@ impl AgentManager {
                     connections::map_agent_config(&st.effective, &st.connections, &st.credentials);
                 refreshed_cfg.user_config_dir = st.user_dir;
                 refreshed_cfg.available_models = flat_models.clone();
+                refreshed_cfg.credential_error = st.config_error;
                 rt.update_config(refreshed_cfg).await;
             }
         }
@@ -1585,6 +1612,7 @@ impl AgentManager {
             connections::map_agent_config(&state.effective, &state.connections, &state.credentials);
         rt_cfg.user_config_dir = state.user_dir.clone();
         rt_cfg.available_models = flat_models;
+        rt_cfg.credential_error = state.config_error.clone();
         let roles = harnix_agent::build_role_routing_snapshot(&ws_path, &rt_cfg)
             .into_iter()
             .map(|entry| harnix_protocol::AgentRoleBindingProto {
@@ -1615,8 +1643,6 @@ impl AgentManager {
                 available_models.len()
             )
         };
-        let _ = (did_connection_save, did_connection_delete, did_clear_key);
-
         Ok(harnix_protocol::AgentProviderConfigResp {
             ok: operation_error.is_empty(),
             default_provider: state.effective.default_provider.clone(),

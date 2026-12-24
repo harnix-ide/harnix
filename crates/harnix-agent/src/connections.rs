@@ -157,6 +157,80 @@ pub struct MigrationResult {
     pub notices: Vec<String>,
 }
 
+/// 迁移写回后继续提示尚未处理的“仅环境变量 + 非默认地址”旧供应商，直到用户重新添加同地址连接。
+fn pending_legacy_env_only_notices(
+    agent_cfg: &AgentConfig,
+    creds: &CredentialSnapshot,
+    connections: &[ProviderConnectionConfig],
+) -> Vec<String> {
+    let mut legacy_ids: BTreeSet<String> = agent_cfg.provider_base_urls.keys().cloned().collect();
+    let default_provider = agent_cfg.default_provider.trim();
+    if !default_provider.is_empty() && !default_provider.eq_ignore_ascii_case("auto") {
+        legacy_ids.insert(default_provider.to_string());
+    }
+    let custom_preset = find_preset("custom").expect("custom preset exists");
+    let mut notices = Vec::new();
+    for legacy_id in legacy_ids {
+        let preset_for_id = find_preset(&legacy_id);
+        let kind_preset = preset_for_id.as_ref().unwrap_or(&custom_preset);
+        let default_url = normalize_base_url(kind_preset.default_base_url);
+        let raw_url = agent_cfg
+            .provider_base_urls
+            .get(&legacy_id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if legacy_id == default_provider {
+                    agent_cfg
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| default_url.clone());
+        let effective = normalize_base_url(&raw_url);
+        if effective == default_url || kind_preset.api_key_env.is_empty() {
+            continue;
+        }
+        // 旧编号已有对应连接、已有同类型连接，或已重新添加同地址/同名自定义连接，
+        // 说明用户已处理过该供应商；旧字段仍保留但不再参与解析，不能据此反复报警。
+        let already_handled = connections.iter().any(|conn| {
+            if conn.id == legacy_id {
+                return true;
+            }
+            if let Some(preset) = &preset_for_id {
+                conn.kind == preset.id
+            } else {
+                conn.kind == "custom"
+                    && (conn.display_name.trim().eq_ignore_ascii_case(&legacy_id)
+                        || normalize_base_url(&effective_base_url(conn)) == effective)
+            }
+        });
+        if already_handled {
+            continue;
+        }
+        let has_saved = creds
+            .saved
+            .get(&legacy_id)
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_env = creds
+            .env
+            .get(kind_preset.api_key_env)
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_saved || !has_env {
+            continue;
+        }
+        notices.push(format!(
+            "供应商 {legacy_id} 使用非默认地址 {effective}，只有环境变量密钥；请重新添加供应商连接并填写 API Key，或改回默认地址"
+        ));
+    }
+    notices
+}
+
 /// 纯函数迁移：只读配置和凭据快照，不写任何文件。
 pub fn resolve_provider_connections(
     agent_cfg: &AgentConfig,
@@ -165,7 +239,7 @@ pub fn resolve_provider_connections(
     if let Some(connections) = &agent_cfg.provider_connections {
         return MigrationResult {
             connections: connections.clone(),
-            notices: Vec::new(),
+            notices: pending_legacy_env_only_notices(agent_cfg, creds, connections),
         };
     }
 
@@ -392,6 +466,147 @@ mod tests {
             out.notices
                 .iter()
                 .any(|n| n.contains("deepseek") && n.contains("proxy.example"))
+        );
+    }
+
+    #[test]
+    fn pending_env_only_notice_survives_migration_write_and_clears_when_readded() {
+        let mut cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "deepseek".into(),
+            provider_base_urls: [(
+                "deepseek".to_string(),
+                "https://proxy.example/v1".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let creds = CredentialSnapshot::with_values(
+            BTreeMap::new(),
+            BTreeMap::from([("DEEPSEEK_API_KEY".into(), "sk-env".into())]),
+        );
+        let migrated = resolve_provider_connections(&cfg, &creds);
+        assert!(!migrated.notices.is_empty());
+        cfg.provider_connections = Some(migrated.connections);
+        let after_save = resolve_provider_connections(&cfg, &creds);
+        assert!(
+            after_save
+                .notices
+                .iter()
+                .any(|n| n.contains("deepseek") && n.contains("proxy.example")),
+            "保存其他配置后迁移提示不应丢失"
+        );
+        cfg.provider_connections = Some(vec![ProviderConnectionConfig {
+            id: "deepseek-1".into(),
+            kind: "deepseek".into(),
+            display_name: "DeepSeek".into(),
+            base_url: Some("https://proxy.example/v1".into()),
+            credential_base_url: Some("https://proxy.example/v1".into()),
+        }]);
+        assert!(
+            resolve_provider_connections(&cfg, &creds)
+                .notices
+                .is_empty(),
+            "重新添加同地址连接后提示应消失"
+        );
+    }
+
+    #[test]
+    fn pending_notice_is_not_recreated_after_migrated_connection_is_fixed() {
+        let mut cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "deepseek".into(),
+            provider_base_urls: [(
+                "deepseek".to_string(),
+                "https://proxy.example/v1".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let saved_creds = CredentialSnapshot::with_values(
+            BTreeMap::from([("deepseek".into(), "sk-saved".into())]),
+            BTreeMap::new(),
+        );
+        let migrated = resolve_provider_connections(&cfg, &saved_creds);
+        assert!(migrated.notices.is_empty());
+        cfg.provider_connections = Some(migrated.connections);
+        // 用户把迁移连接改回默认地址并清除旧保存密钥，此时环境变量生效，但旧地址表仍在。
+        let conns = cfg.provider_connections.as_mut().unwrap();
+        conns[0].base_url = None;
+        conns[0].credential_base_url = None;
+        let env_creds = CredentialSnapshot::with_values(
+            BTreeMap::new(),
+            BTreeMap::from([("DEEPSEEK_API_KEY".into(), "sk-env".into())]),
+        );
+        assert!(
+            resolve_provider_connections(&cfg, &env_creds)
+                .notices
+                .is_empty(),
+            "迁移连接已改回默认地址后不应凭残留旧字段重新报警"
+        );
+        // 用户重新添加同类型连接后再改地址，也不应重新弹出旧迁移提示。
+        cfg.provider_connections = Some(vec![ProviderConnectionConfig {
+            id: "deepseek-1".into(),
+            kind: "deepseek".into(),
+            display_name: "DeepSeek".into(),
+            base_url: Some("https://other.example/v1".into()),
+            credential_base_url: Some("https://other.example/v1".into()),
+        }]);
+        assert!(
+            resolve_provider_connections(&cfg, &env_creds)
+                .notices
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_notice_survives_for_non_preset_legacy_vendor() {
+        let mut cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "openrouter".into(),
+            provider_base_urls: [(
+                "openrouter".to_string(),
+                "https://openrouter.ai/api/v1".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let creds = CredentialSnapshot::with_values(
+            BTreeMap::new(),
+            BTreeMap::from([("OPENAI_API_KEY".into(), "sk-env".into())]),
+        );
+        let migrated = resolve_provider_connections(&cfg, &creds);
+        assert!(!migrated.connections.iter().any(|c| c.id == "openrouter"));
+        assert!(
+            migrated
+                .notices
+                .iter()
+                .any(|n| n.contains("openrouter") && n.contains("openrouter.ai"))
+        );
+        cfg.provider_connections = Some(migrated.connections);
+        let after_save = resolve_provider_connections(&cfg, &creds);
+        assert!(
+            after_save
+                .notices
+                .iter()
+                .any(|n| n.contains("openrouter") && n.contains("openrouter.ai")),
+            "非预设旧供应商的迁移提示也应在写回后保留"
+        );
+        cfg.provider_connections = Some(vec![ProviderConnectionConfig {
+            id: "custom-1".into(),
+            kind: "custom".into(),
+            display_name: "OpenRouter".into(),
+            base_url: Some("https://other.example/v1".into()),
+            credential_base_url: Some("https://other.example/v1".into()),
+        }]);
+        assert!(
+            resolve_provider_connections(&cfg, &creds)
+                .notices
+                .is_empty(),
+            "用户重新添加同名自定义连接后提示应消失"
         );
     }
 

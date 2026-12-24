@@ -272,8 +272,28 @@ fn kind_icon(kind: &str) -> &'static rune::Icon {
     }
 }
 
-fn normalized_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+/// 与后端 `normalize_base_url` 保持一致：协议和域名小写，路径大小写保留，去掉末尾 `/`。
+pub(super) fn normalized_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lowered = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            format!(
+                "{}://{}{}",
+                scheme.to_ascii_lowercase(),
+                authority.to_ascii_lowercase(),
+                path
+            )
+        }
+        None => trimmed.to_string(),
+    };
+    lowered.trim_end_matches('/').to_string()
 }
 
 fn editor_panel(
@@ -641,7 +661,6 @@ fn roles_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm_med:
             let r_pick = r_name.clone();
             let r_toggle = r_name.clone();
             let r_fb = r_name.clone();
-            let r_bind = r_name.clone();
             let bind_te = s
                 .agent_role_binding_inputs
                 .get(&r_name)
@@ -756,28 +775,6 @@ fn roles_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm_med:
                                             )
                                             .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted)),
                                     ),
-                            )
-                            .child(
-                                el().key(format!("role-bind-box-{r_name}"))
-                                    .grow(1.)
-                                    .min_w(0.)
-                                    .h(30.)
-                                    .px(9.)
-                                    .radius(8.)
-                                    .fill(p.canvas)
-                                    .border(1., p.border_subtle)
-                                    .child(single_line_field(
-                                        bind_te,
-                                        style_xs,
-                                        format!("role-bind-input-{r_name}"),
-                                        "跟随会话（自动选型）",
-                                        p,
-                                        move |s: &mut DesktopState| {
-                                            s.agent_role_binding_inputs
-                                                .entry(r_bind.clone())
-                                                .or_insert_with(|| TextEdit::new(""))
-                                        },
-                                    )),
                             )
                             .child(
                                 el().key(format!("role-fallback-toggle-{r_name}"))

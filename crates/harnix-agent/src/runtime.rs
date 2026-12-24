@@ -382,6 +382,9 @@ pub struct AgentRuntimeConfig {
     pub provider_connections: Vec<harnix_workspace::config::ProviderConnectionConfig>,
     #[serde(skip)]
     pub credentials: CredentialSnapshot,
+    /// 凭据文件读取/解析失败时的错误；非空时所有模型调用必须失败而不是当作无密钥继续。
+    #[serde(default)]
+    pub credential_error: String,
     pub base_url: Option<String>,
     #[serde(default)]
     pub provider_base_urls: BTreeMap<String, String>,
@@ -421,6 +424,7 @@ impl Default for AgentRuntimeConfig {
             default_role: "implementer".to_string(),
             provider_connections: Vec::new(),
             credentials: CredentialSnapshot::default(),
+            credential_error: String::new(),
             base_url: None,
             provider_base_urls: BTreeMap::new(),
             available_models: Vec::new(),
@@ -2233,33 +2237,26 @@ impl AgentRuntime {
             if req.provider_override.is_some() || req.model_override.is_some() {
                 let p = req.provider_override.as_deref().unwrap_or("").trim();
                 let m = req.model_override.as_deref().unwrap_or("").trim();
-                let p = if p.eq_ignore_ascii_case("auto") {
-                    ""
-                } else {
-                    p
-                };
-                let m = if m.eq_ignore_ascii_case("auto") {
-                    ""
-                } else {
-                    m
-                };
-                (p.to_string(), m.to_string())
+                match (is_auto_selection_value(p), is_auto_selection_value(m)) {
+                    (true, true) => ("auto".to_string(), "auto".to_string()),
+                    (false, false) => (p.to_string(), m.to_string()),
+                    _ => return Err("模型选择不完整，请重新选择模型".to_string()),
+                }
             } else {
-                (
-                    session.selected_provider.clone(),
-                    session.selected_model.clone(),
-                )
+                let p = session.selected_provider.as_str();
+                let m = session.selected_model.as_str();
+                match (is_auto_selection_value(p), is_auto_selection_value(m)) {
+                    (true, true) => ("auto".to_string(), "auto".to_string()),
+                    (false, false) => (p.to_string(), m.to_string()),
+                    _ => return Err("模型选择不完整，请重新选择模型".to_string()),
+                }
             };
-        let has_provider = !manual_provider.is_empty();
-        let has_model = !manual_model.is_empty();
-        if has_provider != has_model {
-            return Err("模型选择不完整，请重新选择模型".to_string());
-        }
+        let has_provider = !is_auto_selection_value(&manual_provider);
         let mut dropped_selection = None;
         if has_provider && find_connection(&cfg.provider_connections, &manual_provider).is_none() {
             dropped_selection = Some(manual_provider);
-            session.selected_provider.clear();
-            session.selected_model.clear();
+            session.selected_provider = "auto".to_string();
+            session.selected_model = "auto".to_string();
         } else {
             session.selected_provider = manual_provider;
             session.selected_model = manual_model;
@@ -2319,8 +2316,10 @@ impl AgentRuntime {
             req.mode,
             &req.role,
             req.active_file.as_deref(),
-            (!session.selected_provider.is_empty()).then_some(session.selected_provider.as_str()),
-            (!session.selected_model.is_empty()).then_some(session.selected_model.as_str()),
+            (!is_auto_selection_value(&session.selected_provider))
+                .then_some(session.selected_provider.as_str()),
+            (!is_auto_selection_value(&session.selected_model))
+                .then_some(session.selected_model.as_str()),
             None,
             None,
             req.egress_mode_override,
@@ -2654,6 +2653,9 @@ impl AgentRuntime {
         has_images: bool,
         is_inline_edit: bool,
     ) -> Result<PreparedTurnContext, String> {
+        if let Some(err) = credential_error_message(cfg) {
+            return Err(err);
+        }
         if cfg.provider_connections.is_empty() {
             return Err("尚未配置模型供应商连接，请先在设置中添加连接".to_string());
         }
@@ -7492,7 +7494,7 @@ impl AgentRuntime {
                 max_tokens: 4096,
                 temperature: Some(0.1),
                 stream: false,
-                reasoning_effort: ReasoningEffort::Auto,
+                reasoning_effort: prov.reasoning_effort,
             };
             let resp = match resilient.complete(&req, None).await {
                 Ok(r) => r,
@@ -7832,7 +7834,7 @@ impl AgentRuntime {
                 max_tokens: 4096,
                 temperature: Some(0.1),
                 stream: false,
-                reasoning_effort: ReasoningEffort::Auto,
+                reasoning_effort: prov.reasoning_effort,
             };
             let resp = match resilient.complete(&req, None).await {
                 Ok(r) => r,
@@ -8128,7 +8130,7 @@ impl AgentRuntime {
                 max_tokens: 4096,
                 temperature: Some(0.1),
                 stream: false,
-                reasoning_effort: ReasoningEffort::Auto,
+                reasoning_effort: prov.reasoning_effort,
             };
             let resp = match resilient.complete(&req, None).await {
                 Ok(r) => r,
@@ -10734,6 +10736,18 @@ struct PreparedTurnContext {
     system_prompt: String,
 }
 
+fn credential_error_message(cfg: &AgentRuntimeConfig) -> Option<String> {
+    let err = cfg.credential_error.trim();
+    if err.is_empty() {
+        return None;
+    }
+    Some(if err.contains("凭据文件不可读") {
+        err.to_string()
+    } else {
+        format!("凭据文件不可读: {err}")
+    })
+}
+
 /// 按连接编号构造本轮供应商配置；地址、类型和能力只取连接，忽略旧覆盖字段。
 pub fn resolve_connection_execution(
     cfg: &AgentRuntimeConfig,
@@ -10741,6 +10755,9 @@ pub fn resolve_connection_execution(
     model: &str,
     egress_mode: DataEgressMode,
 ) -> Result<ProviderConfig, String> {
+    if let Some(err) = credential_error_message(cfg) {
+        return Err(err);
+    }
     let (conn, _) = find_connection(&cfg.provider_connections, connection_id).ok_or_else(|| {
         format!("供应商连接 {connection_id} 不存在，请重新选择模型或配置供应商连接")
     })?;
@@ -10807,26 +10824,54 @@ fn normalize_fallback_list(
     out
 }
 
+fn is_auto_selection_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto")
+}
+
+/// 只有归一化后能得到有效 `conn::model` 的绑定，才算角色/项目的自身绑定。
+fn has_effective_binding_spec(
+    cfg: &AgentRuntimeConfig,
+    spec: Option<&str>,
+    catalog: &[DiscoveredModel],
+) -> bool {
+    let Some(spec) = spec.map(str::trim).filter(|s| !is_auto_selection_value(s)) else {
+        return false;
+    };
+    crate::roles::normalize_binding_spec(
+        spec,
+        &cfg.default_provider,
+        &cfg.provider_connections,
+        catalog,
+    )
+    .0
+    .is_some()
+}
+
 /// reviewer 没有自己的角色绑定或项目覆盖时，继承父任务的手动选择；父任务自动则返回 None。
 fn reviewer_inherited_selection<'a>(
     cfg: &AgentRuntimeConfig,
     selected_provider: &'a str,
     selected_model: &'a str,
 ) -> (Option<&'a str>, Option<&'a str>) {
-    let has_own = cfg
-        .project_model_override
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || cfg
-            .role_bindings
-            .get("reviewer")
-            .is_some_and(|s| !s.trim().is_empty());
-    if has_own {
+    let catalog = if cfg.available_models.is_empty() {
+        build_fallback_catalog(cfg)
+    } else {
+        cfg.available_models.clone()
+    };
+    let has_own = has_effective_binding_spec(cfg, cfg.project_model_override.as_deref(), &catalog)
+        || has_effective_binding_spec(
+            cfg,
+            cfg.role_bindings.get("reviewer").map(String::as_str),
+            &catalog,
+        );
+    if has_own
+        || is_auto_selection_value(selected_provider)
+        || is_auto_selection_value(selected_model)
+    {
         return (None, None);
     }
-    let provider = (!selected_provider.trim().is_empty()).then_some(selected_provider);
-    let model = (!selected_model.trim().is_empty()).then_some(selected_model);
-    (provider, model)
+    (Some(selected_provider), Some(selected_model))
 }
 
 /// 解析当前会话的模型选择：手动选择 > 项目覆盖 > 角色绑定 > 自动选型。
@@ -10848,114 +10893,144 @@ pub fn resolve_session_selection(
     };
     let mut warnings = Vec::new();
     let mut fallbacks = normalize_fallback_list(raw_fallbacks, cfg, &catalog, &mut warnings, None);
+    let has_configured_fallbacks = !fallbacks.is_empty();
+    let force_auto = selected_provider.is_some_and(|p| p.trim().eq_ignore_ascii_case("auto"))
+        || selected_model.is_some_and(|m| m.trim().eq_ignore_ascii_case("auto"));
 
-    if let Some(provider) = selected_provider.map(str::trim).filter(|p| !p.is_empty()) {
-        let model = selected_model.unwrap_or("").trim();
-        if let Some((conn, _)) = find_connection(&cfg.provider_connections, provider)
-            && !model.is_empty()
+    if !force_auto {
+        if let Some(provider) = selected_provider.map(str::trim).filter(|p| !p.is_empty()) {
+            let model = selected_model.unwrap_or("").trim();
+            if let Some((conn, _)) = find_connection(&cfg.provider_connections, provider)
+                && !model.is_empty()
+            {
+                fallbacks = normalize_fallback_list(
+                    raw_fallbacks,
+                    cfg,
+                    &catalog,
+                    &mut warnings,
+                    Some((&conn.id, model)),
+                );
+                return SessionSelection {
+                    provider: conn.id.clone(),
+                    model: model.to_string(),
+                    source_layer: "session".to_string(),
+                    manual: true,
+                    fallbacks,
+                    warnings,
+                };
+            }
+            warnings.push(format!(
+                "所选供应商连接 {provider} 不存在或模型为空，已回退自动选型"
+            ));
+        }
+
+        let mut chosen: Option<(String, String, String)> = None;
+        if let Some(spec) = cfg
+            .project_model_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
         {
+            let (norm, warn) = crate::roles::normalize_binding_spec(
+                spec,
+                &cfg.default_provider,
+                &cfg.provider_connections,
+                &catalog,
+            );
+            if let Some(w) = warn {
+                warnings.push(w);
+            }
+            if let Some(norm) = norm
+                && let Some((p, m)) = norm.split_once("::")
+            {
+                chosen = Some((p.to_string(), m.to_string(), "project".to_string()));
+            }
+        }
+        if chosen.is_none()
+            && let Some(spec) = cfg
+                .role_bindings
+                .get(role_name)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+        {
+            let (norm, warn) = crate::roles::normalize_binding_spec(
+                spec,
+                &cfg.default_provider,
+                &cfg.provider_connections,
+                &catalog,
+            );
+            if let Some(w) = warn {
+                warnings.push(w);
+            }
+            if let Some(norm) = norm
+                && let Some((p, m)) = norm.split_once("::")
+            {
+                chosen = Some((
+                    p.to_string(),
+                    m.to_string(),
+                    format!("role_config({role_name})"),
+                ));
+            }
+        }
+        if let Some((provider, model, source_layer)) = chosen {
+            if has_configured_fallbacks {
+                fallbacks = normalize_fallback_list(
+                    raw_fallbacks,
+                    cfg,
+                    &catalog,
+                    &mut warnings,
+                    Some((&provider, &model)),
+                );
+            }
+            return SessionSelection {
+                provider,
+                model,
+                source_layer,
+                manual: false,
+                fallbacks,
+                warnings,
+            };
+        }
+    }
+
+    let mut chosen: Option<(String, String, String)> = None;
+    let ctx = AutoSelectionContext {
+        role: role_name,
+        is_plan_mode,
+        has_images,
+        is_inline_edit,
+    };
+    if let Some(decision) = select_auto_model(&catalog, &ctx) {
+        let auto_fallbacks: Vec<String> = decision
+            .fallbacks
+            .iter()
+            .filter(|fb| {
+                fb.split_once("::")
+                    .is_some_and(|(p, _)| find_connection(&cfg.provider_connections, p).is_some())
+            })
+            .cloned()
+            .collect();
+        if fallbacks.is_empty() {
+            fallbacks = normalize_fallback_list(
+                &auto_fallbacks,
+                cfg,
+                &catalog,
+                &mut warnings,
+                Some((&decision.provider, &decision.model)),
+            );
+        } else if has_configured_fallbacks {
             fallbacks = normalize_fallback_list(
                 raw_fallbacks,
                 cfg,
                 &catalog,
                 &mut warnings,
-                Some((&conn.id, model)),
+                Some((&decision.provider, &decision.model)),
             );
-            return SessionSelection {
-                provider: conn.id.clone(),
-                model: model.to_string(),
-                source_layer: "session".to_string(),
-                manual: true,
-                fallbacks,
-                warnings,
-            };
         }
-        warnings.push(format!(
-            "所选供应商连接 {provider} 不存在或模型为空，已回退自动选型"
+        chosen = Some((
+            decision.provider,
+            decision.model,
+            format!("auto({})", decision.reason),
         ));
-    }
-
-    let mut chosen: Option<(String, String, String)> = None;
-    if let Some(spec) = cfg
-        .project_model_override
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let (norm, warn) = crate::roles::normalize_binding_spec(
-            spec,
-            &cfg.default_provider,
-            &cfg.provider_connections,
-            &catalog,
-        );
-        if let Some(w) = warn {
-            warnings.push(w);
-        }
-        if let Some(norm) = norm
-            && let Some((p, m)) = norm.split_once("::")
-        {
-            chosen = Some((p.to_string(), m.to_string(), "project".to_string()));
-        }
-    }
-    if chosen.is_none()
-        && let Some(spec) = cfg
-            .role_bindings
-            .get(role_name)
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-    {
-        let (norm, warn) = crate::roles::normalize_binding_spec(
-            spec,
-            &cfg.default_provider,
-            &cfg.provider_connections,
-            &catalog,
-        );
-        if let Some(w) = warn {
-            warnings.push(w);
-        }
-        if let Some(norm) = norm
-            && let Some((p, m)) = norm.split_once("::")
-        {
-            chosen = Some((
-                p.to_string(),
-                m.to_string(),
-                format!("role_config({role_name})"),
-            ));
-        }
-    }
-
-    if chosen.is_none() {
-        let ctx = AutoSelectionContext {
-            role: role_name,
-            is_plan_mode,
-            has_images,
-            is_inline_edit,
-        };
-        if let Some(decision) = select_auto_model(&catalog, &ctx) {
-            let auto_fallbacks: Vec<String> = decision
-                .fallbacks
-                .iter()
-                .filter(|fb| {
-                    fb.split_once("::").is_some_and(|(p, _)| {
-                        find_connection(&cfg.provider_connections, p).is_some()
-                    })
-                })
-                .cloned()
-                .collect();
-            if fallbacks.is_empty() {
-                fallbacks = normalize_fallback_list(
-                    &auto_fallbacks,
-                    cfg,
-                    &catalog,
-                    &mut warnings,
-                    Some((&decision.provider, &decision.model)),
-                );
-            }
-            chosen = Some((
-                decision.provider,
-                decision.model,
-                format!("auto({})", decision.reason),
-            ));
-        }
     }
 
     match chosen {
@@ -20092,6 +20167,124 @@ mod session_selection_tests {
     }
 
     #[test]
+    fn explicit_auto_skips_project_and_role_bindings() {
+        let mut cfg = AgentRuntimeConfig {
+            provider_connections: vec![conn("oa-a", "openai"), conn("ds-a", "deepseek")],
+            available_models: vec![
+                model("oa-a", "claude-sonnet-4-20250514"),
+                model("ds-a", "deepseek-chat"),
+            ],
+            ..Default::default()
+        };
+        cfg.role_bindings
+            .insert("implementer".into(), "ds-a::deepseek-chat".into());
+        cfg.project_model_override = Some("ds-a::deepseek-chat".into());
+        let sel = resolve_session_selection(
+            &cfg,
+            "implementer",
+            Some("auto"),
+            Some("auto"),
+            &[],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(sel.provider, "oa-a");
+        assert!(sel.source_layer.starts_with("auto("));
+        assert!(
+            !sel.warnings.iter().any(|w| w.contains("连接 auto 不存在")),
+            "{:?}",
+            sel.warnings
+        );
+    }
+
+    #[test]
+    fn reviewer_inherits_parent_manual_when_own_binding_is_auto_or_invalid() {
+        let mut cfg = AgentRuntimeConfig {
+            provider_connections: vec![conn("oa-a", "openai"), conn("ds-a", "deepseek")],
+            available_models: vec![
+                model("oa-a", "claude-sonnet-4-20250514"),
+                model("ds-a", "deepseek-chat"),
+            ],
+            ..Default::default()
+        };
+        cfg.project_model_override = Some("auto".into());
+        cfg.role_bindings.insert("reviewer".into(), "auto".into());
+        assert_eq!(
+            reviewer_inherited_selection(&cfg, "ds-a", "deepseek-chat"),
+            (Some("ds-a"), Some("deepseek-chat"))
+        );
+        cfg.project_model_override = None;
+        cfg.role_bindings
+            .insert("reviewer".into(), "gone::model".into());
+        assert_eq!(
+            reviewer_inherited_selection(&cfg, "ds-a", "deepseek-chat"),
+            (Some("ds-a"), Some("deepseek-chat"))
+        );
+        cfg.role_bindings
+            .insert("reviewer".into(), "oa-a::claude-sonnet-4-20250514".into());
+        assert_eq!(
+            reviewer_inherited_selection(&cfg, "ds-a", "deepseek-chat"),
+            (None, None)
+        );
+        assert_eq!(
+            reviewer_inherited_selection(&cfg, "auto", "auto"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn project_and_role_primary_is_removed_from_fallbacks() {
+        let mut cfg = AgentRuntimeConfig {
+            provider_connections: vec![conn("oa-a", "openai"), conn("ds-a", "deepseek")],
+            available_models: vec![
+                model("oa-a", "claude-sonnet-4-20250514"),
+                model("ds-a", "deepseek-chat"),
+            ],
+            ..Default::default()
+        };
+        cfg.role_bindings
+            .insert("implementer".into(), "ds-a::deepseek-chat".into());
+        let raw = vec![
+            "ds-a::deepseek-chat".to_string(),
+            "oa-a::claude-sonnet-4-20250514".to_string(),
+        ];
+        let sel =
+            resolve_session_selection(&cfg, "implementer", None, None, &raw, false, false, false);
+        assert_eq!(sel.provider, "ds-a");
+        assert!(!sel.fallbacks.contains(&"ds-a::deepseek-chat".to_string()));
+        assert!(
+            sel.fallbacks
+                .contains(&"oa-a::claude-sonnet-4-20250514".to_string())
+        );
+        cfg.project_model_override = Some("oa-a::claude-sonnet-4-20250514".into());
+        let raw = vec![
+            "oa-a::claude-sonnet-4-20250514".to_string(),
+            "ds-a::deepseek-chat".to_string(),
+        ];
+        let sel =
+            resolve_session_selection(&cfg, "implementer", None, None, &raw, false, false, false);
+        assert_eq!(sel.provider, "oa-a");
+        assert!(
+            !sel.fallbacks
+                .contains(&"oa-a::claude-sonnet-4-20250514".to_string())
+        );
+        assert!(sel.fallbacks.contains(&"ds-a::deepseek-chat".to_string()));
+    }
+
+    #[test]
+    fn credential_file_error_blocks_connection_execution() {
+        let mut cfg = AgentRuntimeConfig {
+            provider_connections: vec![conn("oa-a", "openai")],
+            ..Default::default()
+        };
+        cfg.credential_error = "凭据文件不可读: broken".into();
+        let err = resolve_connection_execution(&cfg, "oa-a", "gpt-4.1", DataEgressMode::LocalOnly)
+            .unwrap_err();
+        assert!(err.contains("凭据文件不可读"), "{err}");
+    }
+
+    #[test]
     fn legacy_session_keeps_original_model_as_manual_selection() {
         let mut s = serde_json::from_str::<AgentSession>(r#"{
             "session_id":"s","title":"t","workspace_root":"/w","mode":"execute","role":"implementer",
@@ -20150,7 +20343,11 @@ mod session_selection_tests {
 
     #[test]
     fn reviewer_binding_or_project_override_blocks_parent_manual_inheritance() {
-        let mut cfg = AgentRuntimeConfig::default();
+        let mut cfg = AgentRuntimeConfig {
+            provider_connections: vec![conn("mock", "openai")],
+            available_models: vec![model("mock", "m2")],
+            ..Default::default()
+        };
         assert_eq!(
             reviewer_inherited_selection(&cfg, "mock", "m1"),
             (Some("mock"), Some("m1"))
@@ -20316,8 +20513,8 @@ mod session_selection_tests {
             .await
             .unwrap();
         let (auto, prov2) = wait_turn_done(&rt, &sid2, &tid2).await;
-        assert!(auto.selected_provider.is_empty());
-        assert!(auto.selected_model.is_empty());
+        assert_eq!(auto.selected_provider, "auto");
+        assert_eq!(auto.selected_model, "auto");
         assert_eq!(prov2.model_binding.provider, "mock");
         assert_eq!(prov2.model_binding.model, "m2");
         let second = seen.lock().unwrap()[1].clone();
@@ -20330,7 +20527,8 @@ mod session_selection_tests {
             .await
             .unwrap();
         let (stale_sess, prov3) = wait_turn_done(&rt, &sid3, &tid3).await;
-        assert!(stale_sess.selected_provider.is_empty());
+        assert_eq!(stale_sess.selected_provider, "auto");
+        assert_eq!(stale_sess.selected_model, "auto");
         assert!(
             prov3
                 .model_binding

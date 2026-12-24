@@ -32,7 +32,7 @@ impl DesktopState {
             .and_then(|id| self.connection_by_id(id));
         let preset = self.agent_presets.iter().find(|p| p.id == editor.kind);
         let default_url = preset.map(|p| p.default_base_url.as_str()).unwrap_or("");
-        let normalize = |url: &str| url.trim().trim_end_matches('/').to_ascii_lowercase();
+        let normalize = super::model_settings::normalized_url;
         let new_effective = if editor.base_url.text.trim().is_empty() {
             default_url
         } else {

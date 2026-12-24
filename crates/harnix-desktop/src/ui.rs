@@ -2443,7 +2443,15 @@ impl DesktopState {
         }
         let mut out = Vec::new();
         for conn in &self.agent_connections {
-            let include = conn.has_credential || !conn.base_url.trim().is_empty() || conn.is_local;
+            let effective = if conn.base_url.trim().is_empty() {
+                conn.default_base_url.as_str()
+            } else {
+                conn.base_url.as_str()
+            };
+            let effective_norm = model_settings::normalized_url(effective);
+            let differs_from_default = !effective_norm.is_empty()
+                && effective_norm != model_settings::normalized_url(&conn.default_base_url);
+            let include = conn.has_credential || conn.is_local || differs_from_default;
             if !include {
                 continue;
             }
@@ -4823,6 +4831,17 @@ impl DesktopState {
                 }
                 self.agent_roles = resp.roles;
 
+                if matches!(action, Some(ConfigAction::SaveRoles)) && ok {
+                    for role in &self.agent_roles {
+                        self.agent_role_binding_inputs
+                            .insert(role.name.clone(), TextEdit::new(&role.configured_binding));
+                        self.agent_role_fallback_inputs.insert(
+                            role.name.clone(),
+                            TextEdit::new(role.configured_fallbacks.join(", ")),
+                        );
+                    }
+                }
+
                 match action {
                     Some(ConfigAction::SaveConnection) if ok => {
                         self.connection_editor = None;
@@ -4856,13 +4875,22 @@ impl DesktopState {
                 let selected_exists = self
                     .connection_by_id(&self.selected_connection_id)
                     .is_some();
+                let mut selection_fallback_notice: Option<String> = None;
                 if had_manual && !selected_exists {
                     self.selected_connection_id = "auto".to_string();
                     self.selected_model = "auto".to_string();
-                    self.status_notice = "当前选择的连接已被删除，已回退自动选型".to_string();
+                    selection_fallback_notice =
+                        Some("当前选择的连接已被删除，已回退自动选型".to_string());
                 }
                 if !message.is_empty() {
-                    self.status_notice = message;
+                    self.status_notice = match selection_fallback_notice {
+                        Some(notice) if !message.contains(&notice) => {
+                            format!("{message}；{notice}")
+                        }
+                        _ => message,
+                    };
+                } else if let Some(notice) = selection_fallback_notice {
+                    self.status_notice = notice;
                 }
             }
             ClientEvent::AgentSessionDeleted(resp) => {

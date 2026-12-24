@@ -657,7 +657,30 @@ fn composer_model_picker(s: &DesktopState, p: &Palette) -> Option<El> {
         .gap(4.)
         .max_h(460.);
 
-    panel = panel.child(menu_header(s.tr("选择模型", "Select model"), p));
+    let header = row()
+        .w_full()
+        .gap(4.)
+        .center_y()
+        .child(
+            el().grow(1.).min_w(0.).child(
+                text(s.tr("选择模型", "Select model"))
+                    .font(ui_text(11.5, 500.0, 16.0))
+                    .color(p.fg_muted)
+                    .truncate(),
+            ),
+        )
+        .child(
+            el().key("model-picker-refresh")
+                .size(24., 24.)
+                .center()
+                .radius(6.)
+                .hover_fill(p.hover)
+                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                    s.request_models_refresh();
+                })
+                .child(glyph(&icons::REFRESH, p.fg_muted)),
+        );
+    panel = panel.child(header);
     panel = panel.child(el().w_full().px(2.).child(menu_search_box(
         s,
         p,

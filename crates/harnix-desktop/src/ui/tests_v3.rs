@@ -706,6 +706,17 @@ fn restoring_a_session_restores_connection_model_effort_and_falls_back_when_miss
     assert!(req.api_key_override.is_empty());
     assert_eq!(req.reasoning_effort, "low");
 
+    // 自动选型会话必须保持自动，即使历史 JSON 里记录了上次解析出的实际模型。
+    // （修复前后端把 selected_* 写成空串，这里会被误判成旧会话并锁死到 gpt-4.1。）
+    s.apply_loaded_session_json(
+        r#"{"session_id":"auto","selected_provider":"auto","selected_model":"auto","provider":"openai-1","model":"gpt-4.1","reasoning_effort":"medium"}"#,
+    );
+    assert!(s.is_auto_model());
+    assert_eq!(s.selected_reasoning_effort, "medium");
+    let req = s.build_session_turn_request("hi".into(), String::new(), Vec::new(), Vec::new());
+    assert!(req.provider_override.is_empty());
+    assert!(req.model_override.is_empty());
+
     // 删除连接后重开会话回退自动选型，不再带着已不存在的连接发请求。
     s.apply_loaded_session_json(
         r#"{"session_id":"gone","selected_provider":"deleted","selected_model":"m","reasoning_effort":"high"}"#,
@@ -3253,6 +3264,7 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
     // 1. 打开对话底栏模型选择器，确认自动模式和跨供应商模型均可见
     click(&mut rt, "agent-model-picker-btn");
     assert!(rect(&rt, "model-picker-panel").is_some());
+    assert!(rect(&rt, "model-picker-refresh").is_some());
     assert!(rect(&rt, "model-opt-auto").is_some());
     assert!(rect(&rt, "model-opt-deepseek-deepseek-chat").is_some());
     assert!(rect(&rt, "model-opt-openai-gpt-4.1").is_some());
@@ -3315,6 +3327,7 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
     // 设置页比视口长，先把角色区域滚进可见范围再点击。
     rt.wheel(640.0, 380.0, -500.0);
     rt.frame(0.016);
+    assert!(rect(&rt, "role-bind-box-reviewer").is_none());
     click(&mut rt, "role-pick-btn-reviewer");
     let role_btn = bounds(&rt, "role-pick-btn-reviewer");
     let role_panel = bounds(&rt, "role-picker-panel-reviewer");
@@ -3895,4 +3908,43 @@ fn model_picker_fits_short_window_and_scrolls_long_list() {
     assert!(panel[3] < 340.0, "浮层没有按可用高度收缩：{panel:?}");
     assert!(rect(&rt, "model-picker-search").is_some());
     assert!(rect(&rt, "model-opt-openai-gpt-model-00").is_some());
+}
+
+#[test]
+fn fallback_catalog_skips_unconfigured_default_address_connection() {
+    let mut s = state();
+    s.agent_available_models.clear();
+    s.agent_presets = vec![test_preset(
+        "openai",
+        "OpenAI",
+        "https://api.openai.com/v1",
+        "gpt-4.1",
+        &["gpt-4.1"],
+    )];
+    let mut conn = test_conn("openai", "openai", "OpenAI", &[]);
+    conn.has_credential = false;
+    conn.credential_source = "none".into();
+    conn.models_fetched_live = false;
+    conn.base_url = "https://api.openai.com/v1".into();
+    conn.default_base_url = "https://api.openai.com/v1".into();
+    s.agent_connections = vec![conn];
+    assert!(
+        s.catalog_models().is_empty(),
+        "未配密钥且使用默认地址的非本机连接不应进入回退目录"
+    );
+    s.agent_connections[0].base_url = "https://proxy.example/v1".into();
+    assert_eq!(s.catalog_models().len(), 1);
+}
+
+#[test]
+fn normalized_url_matches_backend_path_case_rules() {
+    let normalize = super::model_settings::normalized_url;
+    assert_eq!(
+        normalize("HTTPS://API.Example/v1/"),
+        normalize("https://api.example/v1")
+    );
+    assert_ne!(
+        normalize("https://api.example/v1"),
+        normalize("https://api.example/V1")
+    );
 }

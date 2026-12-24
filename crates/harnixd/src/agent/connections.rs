@@ -330,7 +330,16 @@ impl AgentManager {
         req: &AgentProviderConfigReq,
     ) -> Result<String, String> {
         let (user_dir, mut cfg) = self.load_user_for_write()?;
-        let mut list = cfg.provider_connections.clone().unwrap_or_default();
+        let mut list = match &cfg.provider_connections {
+            Some(list) => list.clone(),
+            None => {
+                let creds = CredentialSnapshot::load(Some(&user_dir.join("credentials.json")))
+                    .map_err(|err| {
+                        format!("凭据文件不可读，无法确认迁移后的供应商连接列表：{err}")
+                    })?;
+                resolve_provider_connections(&cfg, &creds).connections
+            }
+        };
         let id = req.connection_id.trim();
         let idx = list
             .iter()
@@ -358,11 +367,13 @@ impl AgentManager {
             Some(list) => list.clone(),
             None => resolve_provider_connections(&cfg, &creds).connections,
         };
-        let catalog: Vec<harnix_agent::DiscoveredModel> =
-            harnix_agent::provider::fallback_models_for_connections(&connections, &creds)
-                .into_iter()
-                .flat_map(|r| r.models)
-                .collect();
+        let catalog: Vec<harnix_agent::DiscoveredModel> = self
+            .resolve_provider_catalog(&creds, &cfg, &connections, false, false)
+            .await
+            .into_iter()
+            .flat_map(|r| r.models)
+            .collect();
+        let mut binding_notes = Vec::new();
         for upd in &req.role_updates {
             let role_key = upd.role.trim().to_ascii_lowercase();
             if role_key.is_empty() {
@@ -383,7 +394,9 @@ impl AgentManager {
                         cfg.role_bindings.insert(role_key.clone(), norm);
                     }
                     (None, Some(warn)) => {
-                        return Err(format!("角色 {role_key} 的绑定无法保存：{warn}"));
+                        cfg.role_bindings.remove(&role_key);
+                        binding_notes
+                            .push(format!("角色 {role_key} 的旧绑定已按未绑定清除：{warn}"));
                     }
                     (None, None) => {
                         cfg.role_bindings.remove(&role_key);
@@ -422,7 +435,14 @@ impl AgentManager {
         cfg.provider_connections = Some(connections);
         save_user_agent_config(&user_dir, &cfg)
             .map_err(|e| format!("保存角色模型路由配置失败: {e}"))?;
-        Ok("已保存角色模型路由配置".to_string())
+        if binding_notes.is_empty() {
+            Ok("已保存角色模型路由配置".to_string())
+        } else {
+            Ok(format!(
+                "已保存角色模型路由配置；{}",
+                binding_notes.join("；")
+            ))
+        }
     }
 }
 
@@ -763,6 +783,195 @@ mod tests {
             .effective
             .agent;
         assert!(saved.provider_connections.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_migrated_legacy_connection_works_before_any_save() {
+        let tmp = tempdir();
+        let user = tmp.as_path();
+        let runtime = tmp.join("rt");
+        std::fs::create_dir_all(user).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let cfg = AgentConfig {
+            provider_connections: None,
+            default_provider: "openai".into(),
+            ..Default::default()
+        };
+        save_user_agent_config(user, &cfg).unwrap();
+        std::fs::write(user.join("credentials.json"), r#"{"openai":"sk-old"}"#).unwrap();
+        let mgr = manager(&tmp);
+        let state = mgr.load_agent_state(&tmp);
+        assert!(
+            state.connections.iter().any(|c| c.id == "openai"),
+            "旧配置应展示迁移后的连接"
+        );
+        let req = AgentProviderConfigReq {
+            connection_delete: true,
+            connection_id: "openai".into(),
+            ..Default::default()
+        };
+        mgr.apply_connection_delete(&req).await.unwrap();
+        let saved = load_user_config(user).effective.agent;
+        assert!(saved.provider_connections.unwrap().is_empty());
+        let creds = CredentialSnapshot::load(Some(&user.join("credentials.json"))).unwrap();
+        assert!(!creds.saved.contains_key("openai"));
+    }
+
+    #[tokio::test]
+    async fn saving_roles_clears_stale_binding_and_keeps_other_settings() {
+        let tmp = tempdir();
+        let user = tmp.as_path();
+        let runtime = tmp.join("rt");
+        empty_user_cfg(user, &runtime);
+        let mut cfg = load_user_config(user).effective.agent;
+        cfg.role_bindings
+            .insert("reviewer".into(), "gone::model".into());
+        save_user_agent_config(user, &cfg).unwrap();
+        let mgr = manager(&tmp);
+        let req = AgentProviderConfigReq {
+            save: true,
+            role_updates: vec![harnix_protocol::AgentRoleBindingUpdateProto {
+                role: "reviewer".into(),
+                binding: "gone::model".into(),
+                fallbacks: Vec::new(),
+            }],
+            ignore_same_model_review_warning: true,
+            ..Default::default()
+        };
+        let msg = mgr.apply_role_save(&req).await.unwrap();
+        assert!(msg.contains("按未绑定清除"), "{msg}");
+        let saved = load_user_config(user).effective.agent;
+        assert!(!saved.role_bindings.contains_key("reviewer"));
+        assert!(saved.ignore_same_model_review_warning);
+    }
+
+    fn discovered_model(provider: &str, id: &str) -> harnix_agent::DiscoveredModel {
+        harnix_agent::DiscoveredModel {
+            provider: provider.into(),
+            provider_name: "OpenAI".into(),
+            id: id.into(),
+            display_name: id.into(),
+            provider_kind: "openai".into(),
+            supports_reasoning_effort: false,
+            supports_vision: false,
+            supports_reasoning: false,
+            context_window: 128_000,
+            source: "live".into(),
+        }
+    }
+
+    async fn seed_live_catalog(
+        mgr: &AgentManager,
+        cfg: &AgentConfig,
+        creds: &CredentialSnapshot,
+        fetched_at: std::time::Instant,
+    ) {
+        let connections = cfg.provider_connections.clone().unwrap_or_default();
+        let conn_id = connections
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        let fingerprint = super::super::provider_catalog_fingerprint(cfg, &connections, creds);
+        *mgr.model_catalog_cache.lock().await = Some(super::super::CachedModelCatalog {
+            fingerprint,
+            fetched_at,
+            results: vec![harnix_agent::ProviderModelsResult {
+                provider: conn_id.clone(),
+                provider_name: "OpenAI".into(),
+                base_url: "https://proxy.example/v1".into(),
+                models: vec![discovered_model(&conn_id, "my-live-model")],
+                fetched_live: true,
+                error: None,
+            }],
+        });
+    }
+
+    #[tokio::test]
+    async fn role_save_normalizes_legacy_bare_binding_with_cached_live_models() {
+        let tmp = tempdir();
+        let user = tmp.as_path();
+        let runtime = tmp.join("rt");
+        empty_user_cfg(user, &runtime);
+        let mgr = manager(&tmp);
+        mgr.apply_connection_save(&save_req(
+            "",
+            "openai",
+            "OpenAI",
+            "https://proxy.example/v1",
+            "sk",
+        ))
+        .await
+        .unwrap();
+        let mut cfg = load_user_config(user).effective.agent;
+        cfg.role_bindings
+            .insert("reviewer".into(), "my-live-model".into());
+        save_user_agent_config(user, &cfg).unwrap();
+        let creds = CredentialSnapshot::load(Some(&user.join("credentials.json"))).unwrap();
+        seed_live_catalog(&mgr, &cfg, &creds, std::time::Instant::now()).await;
+        let req = AgentProviderConfigReq {
+            save_roles: true,
+            role_updates: vec![harnix_protocol::AgentRoleBindingUpdateProto {
+                role: "reviewer".into(),
+                binding: "my-live-model".into(),
+                fallbacks: vec!["my-live-model".into()],
+            }],
+            ..Default::default()
+        };
+        mgr.apply_role_save(&req).await.unwrap();
+        let saved = load_user_config(user).effective.agent;
+        assert_eq!(
+            saved.role_bindings.get("reviewer").map(String::as_str),
+            Some("openai-1::my-live-model")
+        );
+        assert_eq!(
+            saved.role_fallbacks.get("reviewer").map(Vec::as_slice),
+            Some(["openai-1::my-live-model".to_string()].as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_config_save_roles_keeps_stale_live_catalog() {
+        let tmp = tempdir();
+        let user = tmp.as_path();
+        let runtime = tmp.join("rt");
+        empty_user_cfg(user, &runtime);
+        let mgr = manager(&tmp);
+        mgr.apply_connection_save(&save_req(
+            "",
+            "openai",
+            "OpenAI",
+            "https://proxy.example/v1",
+            "sk",
+        ))
+        .await
+        .unwrap();
+        let cfg = load_user_config(user).effective.agent;
+        let creds = CredentialSnapshot::load(Some(&user.join("credentials.json"))).unwrap();
+        let stale = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(3600))
+            .unwrap();
+        seed_live_catalog(&mgr, &cfg, &creds, stale).await;
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let req = AgentProviderConfigReq {
+            workspace_root: ws.to_string_lossy().into(),
+            save_roles: true,
+            egress_mode: cfg.egress_mode.clone(),
+            ..Default::default()
+        };
+        let resp = mgr.handle_provider_config(&req).await.unwrap();
+        assert!(resp.ok, "{}", resp.message);
+        assert!(
+            resp.available_models
+                .iter()
+                .any(|m| m.provider == "openai-1" && m.id == "my-live-model"),
+            "保存角色不应把已缓存的实时模型目录降级为兜底目录: {:?}",
+            resp.available_models
+                .iter()
+                .map(|m| format!("{}/{}", m.provider, m.id))
+                .collect::<Vec<_>>()
+        );
+        assert!(mgr.model_catalog_cache.lock().await.is_some());
     }
 
     #[tokio::test]
