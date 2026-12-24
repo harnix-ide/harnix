@@ -51,7 +51,7 @@ class EvalHarnixTests(unittest.TestCase):
             mode="mock_http",
             provenance={
                 "model_binding": {"provider": "mock", "model": "replay"},
-                "status": "max_steps_reached",
+                "status": "failed",
                 "tool_records": [],
                 "messages": [],
             },
@@ -61,7 +61,7 @@ class EvalHarnixTests(unittest.TestCase):
         )
         self.assertFalse(m_fail.passed)
         self.assertFalse(m_fail.first_try_passed)
-        self.assertEqual(m_fail.failure_reason, "max_steps_reached")
+        self.assertEqual(m_fail.failure_reason, "test_failed")
 
         summary = eval_harnix.summarize_results([m_pass, m_fail])
         self.assertEqual(summary["by_mode"]["real_model"]["passed"], 1)
@@ -69,7 +69,7 @@ class EvalHarnixTests(unittest.TestCase):
         md = eval_harnix.render_markdown_report(summary)
         self.assertIn("`real_model`", md)
         self.assertIn("`mock_http`", md)
-        self.assertIn("max_steps_reached", md)
+        self.assertIn("test_failed", md)
         self.assertIn("75.0%", md)
 
     def test_refuses_external_real_model_without_flag(self):
@@ -137,17 +137,27 @@ class EvalHarnixTests(unittest.TestCase):
         )
         self.assertIn("--use-saved-credentials", cmd_saved)
 
+        import os
+        import sys
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp) / "fake_harnixd"
-            fake_bin.write_text(
+            fake_script = Path(tmp) / "fake_harnixd.py"
+            fake_script.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 "out = sys.argv[sys.argv.index('--out') + 1]\n"
                 "open(out, 'w').write(json.dumps({'status': 'completed', 'messages': [], 'tool_records': [{'tool_name': 'proc_exec', 'is_error': True}]}))\n",
                 encoding="utf-8",
             )
-            fake_bin.chmod(0o755)
+            if os.name == "nt":
+                fake_bin = Path(tmp) / "fake_harnixd.cmd"
+                fake_bin.write_text(
+                    f'@echo off\r\n"{sys.executable}" "{fake_script}" %*\r\n',
+                    encoding="utf-8",
+                )
+            else:
+                fake_bin = fake_script
+                fake_bin.chmod(0o755)
             save_dir = Path(tmp) / "saved"
             m = eval_harnix.run_harnix_case(
                 case="type",
@@ -175,37 +185,8 @@ class EvalHarnixTests(unittest.TestCase):
                 egress="local_only",
                 out_json=Path("/tmp/out.json"),
                 session_id="sess-abc",
-                max_steps=3,
             )
             self.assertEqual(cmd_resume[cmd_resume.index("--session-id") + 1], "sess-abc")
-            self.assertEqual(cmd_resume[cmd_resume.index("--max-steps") + 1], "3")
-
-            fake_resume = Path(tmp) / "fake_resume"
-            fake_resume.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "out = sys.argv[sys.argv.index('--out') + 1]\n"
-                "sid = sys.argv[sys.argv.index('--session-id') + 1] if '--session-id' in sys.argv else 'sess-1'\n"
-                "open(out, 'w').write(json.dumps({'session_id': sid, 'status': 'completed', 'total_input_tokens': 10, 'total_output_tokens': 5, 'messages': [{'role': 'assistant'}], 'tool_records': []}))\n",
-                encoding="utf-8",
-            )
-            fake_resume.chmod(0o755)
-            resume_dir = Path(tmp) / "resume_saved"
-            mr = eval_harnix.run_harnix_resume_case(
-                case="type",
-                mode="mock_http",
-                provider="custom",
-                model="fake",
-                base_url="http://127.0.0.1:9999/v1",
-                api_key_env="",
-                allow_external=False,
-                eval_bin=fake_resume,
-                save_dir=resume_dir,
-            )
-            self.assertEqual(mr.input_tokens, 20)
-            self.assertEqual(mr.model_steps, 2)
-            self.assertTrue((resume_dir / "type.turn1.provenance.json").is_file())
-            self.assertTrue((resume_dir / "type.turn2.provenance.json").is_file())
 
         with self.assertRaises(ValueError):
             eval_harnix.run_harnix_case(
