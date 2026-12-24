@@ -5574,10 +5574,8 @@ cargo test --workspace --all-features</pre>
           </div>`).join('')}
       </div>
       <div class="setting-card">
-        <div class="setting-card-head"><strong>${esc(t('审查与预算', 'Review & budget'))}</strong></div>
+        <div class="setting-card-head"><strong>${esc(t('审查', 'Review'))}</strong></div>
         ${sameModel ? `<div class="setting-row"><span>${esc(t('reviewer 与 implementer 当前同为', 'reviewer and implementer share'))} <span class="mono">${esc(state.roleModels.reviewer)}</span></span><button class="btn btn-outline btn-xs" type="button" onclick="toggleSameModelWarning()">${state.ignoreSameModelWarning ? esc(t('已忽略 · 点击恢复提示', 'Ignored · restore')) : esc(t('忽略软提示', 'Ignore soft hint'))}</button></div>` : `<div class="setting-row"><span>${esc(t('review 与 implement 不同模型', 'Reviewer and implementer use different models'))}</span><span class="badge safe">${esc(t('无软提示', 'No hint'))}</span></div>`}
-        <div class="setting-row"><span>${esc(t('任务级 Token 预算', 'Task token budget'))}</span><span class="mono">500,000</span></div>
-        <div class="setting-row"><span>${esc(t('单任务步数上限 · 80% 预算告警', 'Max steps · 80% budget warning'))}</span><span class="mono">24 ${esc(t('步', 'steps'))}</span></div>
       </div>`;
   }
   function settingsMcpHtml() {
