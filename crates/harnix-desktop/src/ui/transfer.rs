@@ -125,12 +125,12 @@ fn files(s: &DesktopState, p: &Palette, local: bool) -> El {
         .child(
             row()
                 .h(24.)
-                .w(92.)
-                .px(6.)
+                .w(100.)
+                .px(10.)
                 .center_y()
                 .gap(4.)
                 .fill(p.canvas)
-                .radius(5.)
+                .radius(999.)
                 .border(1., p.border_subtle)
                 .child(glyph(&i::SEARCH, p.fg_muted))
                 .child(
@@ -180,7 +180,7 @@ fn files(s: &DesktopState, p: &Palette, local: bool) -> El {
                 el().size(24., 24.)
                     .center()
                     .border(1., p.border_subtle)
-                    .radius(5.)
+                    .radius(999.)
                     .child(glyph(
                         if local { &i::UPLOAD } else { &i::DOWNLOAD },
                         p.fg_secondary,
@@ -325,8 +325,8 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
         top = top.child(
             el().key(format!("transfer-mode-{sftp}"))
                 .h(24.)
-                .px(7.)
-                .radius(5.)
+                .px(9.)
+                .radius(999.)
                 .center()
                 .fill(if active { p.elevated } else { p.canvas })
                 .disabled(if sftp {
@@ -413,9 +413,9 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
         paths = paths.child(
             el().grow(1.)
                 .min_w(0.)
-                .px(6.)
-                .h(26.)
-                .radius(5.)
+                .px(10.)
+                .h(28.)
+                .radius(8.)
                 .border(1., p.border_subtle)
                 .fill(p.canvas)
                 .child(single_line_field(
@@ -471,7 +471,7 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                 .center_y()
                 .fill(p.elevated)
                 .hover_fill(p.hover)
-                .radius(4.)
+                .radius(999.)
                 .on_press(move |s: &mut DesktopState| s.transfer_file(upload))
                 .child(glyph(
                     if upload { &i::UPLOAD } else { &i::DOWNLOAD },
@@ -496,10 +496,10 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                 .key(format!("xfer-{}", job.name))
                 .w_full()
                 .h(34.)
-                .px(8.)
+                .px(10.)
                 .gap(6.)
                 .center_y()
-                .radius(5.)
+                .radius(10.)
                 .fill(p.canvas)
                 .child(glyph(
                     if job.upload { &i::UPLOAD } else { &i::DOWNLOAD },
@@ -553,7 +553,7 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                 .px(7.)
                 .py(5.)
                 .fill(p.canvas)
-                .radius(6.),
+                .radius(10.),
         );
     }
     col()

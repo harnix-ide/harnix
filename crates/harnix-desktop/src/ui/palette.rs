@@ -217,16 +217,12 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                 .key(format!("palette-item-{idx}"))
                 .label(item.title.clone())
                 .w_full()
-                .h(36.)
+                .h(38.)
                 .px(10.)
                 .gap(9.)
                 .center_y()
-                .radius(5.)
-                .fill(if current == idx {
-                    p.accent_soft
-                } else {
-                    p.overlay
-                })
+                .radius(10.)
+                .fill(if current == idx { p.overlay } else { p.panel })
                 .hover_fill(p.hover)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| item.target.run(s, tx))
                 .child(glyph(icon, p.fg_secondary))
@@ -263,16 +259,22 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
             s.command_palette_open = false;
             s.blur_text_inputs(Some(tx));
         }));
+    const RADIUS: f32 = 18.;
+    const BORDER: f32 = 1.;
+    let modal_w = (p.layout.width - 96.).clamp(320., 760.);
     let modal = col()
         .key("command-palette-modal")
-        .w_full()
-        .grow(1.)
+        .w(modal_w)
+        .h_full()
+        .max_h(560.)
         .min_h(0.)
-        .max_h(480.)
-        .radius(10.)
-        .fill(p.overlay)
-        .border(1., p.border_strong)
-        .shadow(18., 48., Color::BLACK.alpha(0.4))
+        .radius(RADIUS)
+        .border(BORDER, p.border_strong)
+        .fill(p.canvas)
+        .shadow(28., 72., Color::BLACK.alpha(0.55))
+        // 卡片自己吞掉空白处点击，避免穿透到后面的遮罩把弹窗关掉。
+        .on_press(|_: &mut DesktopState, _: &mut Tx| {})
+        .clip_rounded(RADIUS - BORDER)
         .child(input)
         .child(line(p))
         .child(list);
@@ -281,14 +283,15 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
         .w_full()
         .h_full()
         .absolute(0., 0.)
-        .px(((p.layout.width - 620.) / 2.).max(12.))
-        .py(48.)
+        .center()
+        .px(((p.layout.width - modal_w) / 2.).max(12.))
+        .py(24.)
         .child(with_backdrop_blur(
             el().absolute(0., 0.)
                 .w_full()
                 .h_full()
                 .fill(Color::BLACK.alpha(if s.theme_kind == ThemeKind::Dark {
-                    0.56
+                    0.64
                 } else {
                     0.28
                 }))
@@ -297,7 +300,11 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                     s.blur_text_inputs(Some(tx));
                 }),
             p,
-            5.,
+            8.,
         ))
         .child(modal)
+        .modal_tx(false, |s: &mut DesktopState, tx: &mut Tx| {
+            s.command_palette_open = false;
+            s.blur_text_inputs(Some(tx));
+        })
 }

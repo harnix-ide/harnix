@@ -498,9 +498,9 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                 .key("rename-field")
                 .w_full()
                 .h(36.)
-                .px(8.)
-                .radius(5.)
-                .border(1., p.border_strong)
+                .px(10.)
+                .radius(10.)
+                .border(1., p.border_subtle)
                 .fill(p.canvas)
                 .child(
                     single_line_field(

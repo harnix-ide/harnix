@@ -90,15 +90,84 @@ impl DesktopState {
             self.tr("本机", "Local").into()
         }
     }
+    pub(super) fn open_launcher(&mut self) {
+        if self.mode == AppMode::LiteSingleFile {
+            return;
+        }
+        if self.settings_open {
+            self.leave_settings();
+        }
+        self.close_picker(None);
+        self.blur_text_inputs(None);
+        self.command_palette_open = false;
+        self.global_search_open = false;
+        self.launcher_open = true;
+        self.overlay_open = false;
+    }
+    pub(super) fn close_launcher(&mut self) {
+        self.launcher_open = false;
+        self.blur_text_inputs(None);
+        self.close_picker(None);
+    }
+    pub(super) fn open_global_search(&mut self) {
+        if self.mode == AppMode::LiteSingleFile {
+            return;
+        }
+        if self.settings_open {
+            self.leave_settings();
+        }
+        self.close_picker(None);
+        self.blur_text_inputs(None);
+        self.command_palette_open = false;
+        self.launcher_open = false;
+        self.global_search_open = true;
+        self.overlay_open = false;
+    }
+    pub(super) fn close_global_search(&mut self) {
+        self.global_search_open = false;
+        self.blur_text_inputs(None);
+        self.close_picker(None);
+    }
+    /// 所有“打开全文搜索”的入口都走这里：开弹窗、把焦点放进搜索框，
+    /// 已有搜索词时重新发一次搜索，避免各入口行为不一致。
+    pub(super) fn open_global_search_with_focus(
+        &mut self,
+        mut tx: Option<&mut Tx>,
+        select_all: bool,
+    ) {
+        self.open_global_search();
+        self.blur_text_inputs(tx.as_deref_mut());
+        if let Some(tx) = tx {
+            tx.focus("search-input", select_all);
+        }
+        if !self.search_input.text.is_empty() {
+            self.trigger_search();
+        }
+    }
     pub(super) fn show_tab(&mut self, tab: DrawerTab) {
         if self.mode == AppMode::LiteSingleFile {
             return;
         }
-        if tab == DrawerTab::Settings {
-            self.open_settings(self.settings_section);
-            return;
+        match tab {
+            DrawerTab::Launcher => {
+                self.open_launcher();
+                return;
+            }
+            DrawerTab::Search => {
+                self.open_global_search();
+                return;
+            }
+            DrawerTab::Settings => {
+                self.open_settings(self.settings_section);
+                return;
+            }
+            _ => {}
         }
+        self.close_picker(None);
+        self.launcher_open = false;
+        self.global_search_open = false;
         self.settings_open = false;
+        self.drawer_tabs.retain(|t| *t != DrawerTab::Settings);
         self.drawer_open = true;
         self.drawer_tab = tab;
         self.mobile_panel = true;
@@ -109,20 +178,32 @@ impl DesktopState {
         }
     }
     pub(super) fn leave_settings(&mut self) {
+        self.close_picker(None);
         self.settings_open = false;
         self.drawer_tabs.retain(|t| *t != DrawerTab::Settings);
         if self.drawer_tab == DrawerTab::Settings {
-            self.drawer_tab = DrawerTab::Launcher
+            self.drawer_tab = DrawerTab::Files
         }
     }
     pub(super) fn activate_tab(&mut self, tab: DrawerTab) {
-        if tab == DrawerTab::Settings {
-            self.open_settings(self.settings_section);
-            return;
+        match tab {
+            DrawerTab::Launcher => {
+                self.open_launcher();
+                self.trigger_config_inspect(None);
+                return;
+            }
+            DrawerTab::Search => {
+                self.open_global_search();
+                return;
+            }
+            DrawerTab::Settings => {
+                self.open_settings(self.settings_section);
+                return;
+            }
+            _ => {}
         }
         self.show_tab(tab);
         match tab {
-            DrawerTab::Launcher => self.trigger_config_inspect(None),
             DrawerTab::Review => self.trigger_agent_refresh(),
             DrawerTab::Git => self.trigger_git_status(),
             DrawerTab::Lsp => self.trigger_lsp_query("diagnostics", String::new()),
@@ -137,11 +218,10 @@ impl DesktopState {
                 }
             }
             DrawerTab::Transfer => self.list_transfer_files(),
-            DrawerTab::Settings => {}
             DrawerTab::Files if self.snapshot.is_remote && !self.remote_sftp_mode => {
                 self.trigger_remote_fs_list(self.remote_cur_dir.clone())
             }
-            DrawerTab::Files | DrawerTab::Search => {}
+            DrawerTab::Launcher | DrawerTab::Files | DrawerTab::Search | DrawerTab::Settings => {}
         }
     }
     fn close_panel(&mut self) {
@@ -187,14 +267,14 @@ pub(super) fn tool(p: &Palette, key: &str, label: &str, icon: &'static Icon) -> 
         .label(label.to_string())
         .size(26., 26.)
         .center()
-        .radius(5.)
+        .radius(8.)
         .hover_fill(p.hover)
         .child(glyph(icon, p.fg_secondary))
 }
 pub(super) fn primary(p: &Palette, label: impl Into<String>) -> El {
     el().h(30.)
-        .px(9.)
-        .radius(5.)
+        .px(12.)
+        .radius(8.)
         .center()
         .fill(p.blue)
         .hover_fill(c(p.tokens.colors.action.primary_hover))
@@ -202,11 +282,11 @@ pub(super) fn primary(p: &Palette, label: impl Into<String>) -> El {
 }
 pub(super) fn badge(p: &Palette, label: impl Into<String>, color: Color) -> El {
     el().h(20.)
-        .px(6.)
-        .radius(4.)
+        .px(8.)
+        .radius(999.)
         .center()
-        .fill(color.alpha(0.10))
-        .border(1., color.alpha(0.38))
+        .fill(color.alpha(0.12))
+        .border(1., color.alpha(0.34))
         .hover_border(p.border_strong)
         .child(hint(label, color))
 }
@@ -218,12 +298,12 @@ pub(super) fn kbd(p: &Palette, key: &str) -> El {
             .replace('⇧', "Shift+")
             .replace('⌥', "Alt+")
     };
-    el().px(5.)
-        .h(18.)
+    el().px(6.)
+        .h(20.)
+        .radius(6.)
         .center()
-        .radius(4.)
         .border(1., p.border_subtle)
-        .fill(p.canvas)
+        .fill(p.elevated)
         .child(hint(key, p.fg_secondary))
 }
 pub(super) fn dot(color: Color) -> El {
@@ -343,12 +423,12 @@ fn panel_panic_fallback(
         .child(
             col()
                 .max_w(420.)
-                .px(16.)
-                .py(14.)
+                .px(20.)
+                .py(18.)
                 .gap(8.)
-                .radius(10.)
-                .border(1., p.border_strong)
-                .fill(p.overlay)
+                .radius(18.)
+                .border(1., p.border_subtle)
+                .fill(p.panel)
                 .child(
                     text(title)
                         .font(ui_text(13., 600., 20.))
@@ -421,17 +501,17 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                 "boundary-right-drawer",
                 (s.drawer_tab, s.active_tab),
                 || match s.drawer_tab {
-                    DrawerTab::Launcher | DrawerTab::Settings => launcher(s, p),
                     DrawerTab::Files => build_drawer_files(s, p, xs, sm, med, body, code),
                     DrawerTab::Review => build_drawer_review(s, p, xs, med, code),
-                    DrawerTab::Search => build_drawer_search(s, p, xs, med),
                     DrawerTab::Remote | DrawerTab::Terminal => ssh_panel(s, p, xs, med),
                     DrawerTab::Transfer => transfer::view(s, p),
                     other => col().w_full().grow(1.).min_h(0.).px(12.).py(12.).child(
                         if other == DrawerTab::Git {
                             build_drawer_git(s, p, xs, med)
-                        } else {
+                        } else if other == DrawerTab::Lsp {
                             build_drawer_lsp(s, p, xs, med)
+                        } else {
+                            el()
                         },
                     ),
                 },
@@ -462,7 +542,7 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                     el().absolute(0., 0.)
                         .w_full()
                         .h_full()
-                        .fill(Color::BLACK.alpha(0.56))
+                        .fill(Color::BLACK.alpha(0.64))
                         .on_press(|s: &mut DesktopState| s.overlay_open = false),
                 )
                 .child(rail(s, p).absolute(0., 0.));
@@ -542,6 +622,42 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                 )
             },
         ));
+    } else if s.launcher_open {
+        root = root.child(rune::panic_boundary(
+            "boundary-launcher-modal",
+            s.workspace_root.clone(),
+            || build_launcher_modal(s, p),
+            |report| {
+                panel_panic_fallback(
+                    p,
+                    s.locale,
+                    "boundary-launcher-modal",
+                    s.tr("工作台窗口暂时无法显示", "Workbench window unavailable"),
+                    report,
+                )
+            },
+        ));
+    } else if s.global_search_open {
+        root = root.child(rune::panic_boundary(
+            "boundary-global-search-modal",
+            s.search_input.text.clone(),
+            || build_global_search_modal(s, p, xs, med),
+            |report| {
+                panel_panic_fallback(
+                    p,
+                    s.locale,
+                    "boundary-global-search-modal",
+                    s.tr(
+                        "全局搜索窗口暂时无法显示",
+                        "Global search window unavailable",
+                    ),
+                    report,
+                )
+            },
+        ));
+    }
+    for layer in popover::layers(s, p) {
+        root = root.child(layer);
     }
     root
 }
@@ -589,13 +705,17 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
             .label(label.to_string())
             .w_full()
             .h(34.)
-            .px(9.)
+            .px(10.)
             .center_y()
-            .gap(8.)
-            .radius(6.)
+            .gap(10.)
+            .radius(8.)
             .hover_fill(p.hover)
             .child(glyph(ic, p.fg_secondary))
-            .child(small(label, p.fg_secondary))
+            .child(
+                text(label)
+                    .font(ui_text(13., 500., 18.))
+                    .color(p.fg_secondary),
+            )
     };
     let actions = col()
         .w_full()
@@ -604,15 +724,14 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
         .child(el().h(1.))
         .child(
             nav(&i::HOME, s.tr("工作台", "Workbench"), "rail-home")
-                .fill(if s.drawer_open && s.drawer_tab == DrawerTab::Launcher {
-                    p.elevated
+                .fill(if s.launcher_open {
+                    p.overlay
                 } else {
-                    p.panel
+                    settings_sidebar_bg(p)
                 })
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
-                    s.show_tab(DrawerTab::Launcher);
-                    s.mobile_panel = false;
+                    s.open_launcher();
                 }),
         )
         .child(
@@ -633,33 +752,36 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
                 .key("new-session-btn")
                 .w_full()
                 .h(34.)
-                .px(9.)
-                .gap(8.)
+                .px(10.)
+                .gap(10.)
                 .center_y()
-                .radius(6.)
-                .fill(p.accent_soft)
-                .hover_border(p.accent)
+                .radius(8.)
+                .fill(p.panel)
+                .border(1., p.border_subtle)
+                .hover_fill(p.overlay)
+                .hover_border(p.border_strong)
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
                     s.start_new_session();
                     tx.focus("agent-prompt-input", false);
                 })
                 .child(glyph(&i::PLUS, p.accent))
-                .child(small(
-                    s.tr("新建会话", "New session"),
-                    c(p.tokens.colors.text.accent),
-                )),
+                .child(
+                    text(s.tr("新建会话", "New session"))
+                        .font(ui_text(13., 500., 18.))
+                        .color(p.fg_primary),
+                ),
         );
     let search = el().w_full().px(10.).child(
         row()
             .key("left-session-search-box")
             .w_full()
-            .h(30.)
-            .px(8.)
-            .gap(5.)
+            .h(34.)
+            .px(10.)
+            .gap(8.)
             .center_y()
-            .radius(6.)
-            .fill(p.canvas)
+            .radius(10.)
+            .fill(p.elevated)
             .border(
                 1.,
                 if s.session_search_input.focused {
@@ -732,15 +854,19 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
                 .on_press(move |s: &mut DesktopState| s.delete_session(target.clone())),
             );
         }
-        let mut card = col()
+        let card = col()
             .key(format!("session-{id}"))
             .w_full()
             .h(56.)
             .px(10.)
             .py(8.)
             .gap(3.)
-            .radius(6.)
-            .fill(if active { p.accent_soft } else { p.panel })
+            .radius(10.)
+            .fill(if active {
+                p.overlay
+            } else {
+                settings_sidebar_bg(p)
+            })
             .hover_fill(p.hover)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
@@ -756,9 +882,6 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
                     .child(hint(s.host(), p.fg_secondary).grow(1.).shrink().truncate())
                     .child(hint(age, p.fg_muted)),
             );
-        if active {
-            card = card.child(el().absolute(1., 8.).w(2.).h(40.).fill(p.accent));
-        }
         sessions = sessions.child(card);
     }
     let list = scroll_column("sessions")
@@ -783,7 +906,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
             s.left_rail_width
         })
         .h_full()
-        .fill(p.panel)
+        .fill(settings_sidebar_bg(p))
         .clip_x()
         .child(header)
         .child(actions)
@@ -872,18 +995,28 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
         .scroll_x()
         .clip_x();
     let mut tabs = s.drawer_tabs.clone();
-    tabs.retain(|t| *t != DrawerTab::Settings);
-    if s.drawer_tab != DrawerTab::Settings && !tabs.contains(&s.drawer_tab) {
+    tabs.retain(|t| {
+        !matches!(
+            t,
+            DrawerTab::Settings | DrawerTab::Launcher | DrawerTab::Search
+        )
+    });
+    let active_is_drawer = !matches!(
+        s.drawer_tab,
+        DrawerTab::Settings | DrawerTab::Launcher | DrawerTab::Search
+    );
+    if active_is_drawer && !tabs.contains(&s.drawer_tab) {
         tabs.push(s.drawer_tab);
     }
     // 窄抽屉里优先露出当前标签。
-    if (tabs
-        .iter()
-        .position(|t| *t == s.drawer_tab)
-        .unwrap_or_default()
-        + 1) as f32
-        * 90.
-        > p.layout.drawer - 90.
+    if active_is_drawer
+        && (tabs
+            .iter()
+            .position(|t| *t == s.drawer_tab)
+            .unwrap_or_default()
+            + 1) as f32
+            * 90.
+            > p.layout.drawer - 90.
     {
         tabs.retain(|t| *t != s.drawer_tab);
         tabs.insert(0, s.drawer_tab);
@@ -895,17 +1028,15 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
         let mut title = row()
             .key(format!("drawer-tab-{tab:?}"))
             .label(label)
-            .h_full()
-            .px(10.)
+            .h(33.)
+            .px(8.)
             .gap(5.)
             .center_y()
+            .radius(8.)
             .hover_fill(p.hover)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
                 s.activate_tab(tab);
-                if tab == DrawerTab::Search {
-                    tx.focus("search-input", false);
-                }
             })
             .child(glyph(ic, color))
             .child(small(name, color));
@@ -931,28 +1062,27 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
                     s.show_tab(next);
                 } else {
                     s.close_panel();
-                    s.drawer_tab = DrawerTab::Launcher;
+                    s.drawer_tab = DrawerTab::Files;
                 }
             }
         });
         strip = strip
             .child(
-                col()
+                row()
                     .key(format!("drawer-head-{tab:?}"))
                     .h_full()
-                    .fill(if active { p.canvas } else { p.panel })
+                    .px(3.)
+                    .py(6.)
+                    .center_y()
                     .child(
                         row()
-                            .h(43.)
+                            .h(33.)
                             .center_y()
+                            .radius(9.)
+                            .fill(if active { p.elevated } else { p.panel })
                             .child(title)
                             .child(close)
-                            .child(el().w(5.)),
-                    )
-                    .child(
-                        el().h(2.)
-                            .w_full()
-                            .fill(if active { p.accent } else { p.panel }),
+                            .child(el().w(4.)),
                     ),
             )
             .child(divider(p).key(format!("tab-line-{tab:?}")));
@@ -970,7 +1100,7 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
         tool(p, "drawer-add", s.tr("快捷入口", "Quick actions"), &i::PLUS).on_press(
             |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
-                s.show_tab(DrawerTab::Launcher)
+                s.open_launcher();
             },
         ),
     );
@@ -1007,7 +1137,169 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
         .child(line(p))
 }
 
-fn launcher(s: &DesktopState, p: &Palette) -> El {
+fn build_launcher_modal(s: &DesktopState, p: &Palette) -> El {
+    const RADIUS: f32 = 18.;
+    const BORDER: f32 = 1.;
+    let modal_w = (p.layout.width - 96.).clamp(320., 760.);
+    col()
+        .key("launcher-modal-backdrop")
+        .modal(false, |s: &mut DesktopState| s.close_launcher())
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .center()
+        .px(((p.layout.width - modal_w) / 2.).max(12.))
+        .py(24.)
+        .child(with_backdrop_blur(
+            el().absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(0.64))
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.close_launcher();
+                }),
+            p,
+            8.,
+        ))
+        .child(
+            col()
+                .key("launcher-modal")
+                .w(modal_w)
+                .h_full()
+                .max_h(660.)
+                .min_h(0.)
+                .radius(RADIUS)
+                .border(BORDER, p.border_strong)
+                .border_layout()
+                .fill(p.canvas)
+                .shadow(28., 72., Color::BLACK.alpha(0.55))
+                // 卡片自己吞掉空白处点击，避免穿透到后面的遮罩把弹窗关掉。
+                .on_press(|_: &mut DesktopState, _: &mut Tx| {})
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.)
+                        .min_h(0.)
+                        .clip_rounded(RADIUS - BORDER)
+                        .child(
+                            row()
+                                .key("launcher-modal-header")
+                                .w_full()
+                                .h(46.)
+                                .px(16.)
+                                .center_y()
+                                .gap(8.)
+                                .child(
+                                    text(s.tr("工作台", "Workbench").to_string())
+                                        .font(ui_text(13.5, 600., 19.))
+                                        .color(p.fg_primary),
+                                )
+                                .child(el().grow(1.))
+                                .child(
+                                    tool(
+                                        p,
+                                        "launcher-close-btn",
+                                        s.tr("关闭工作台", "Close workbench"),
+                                        &i::CLOSE,
+                                    )
+                                    .on_press(
+                                        |s: &mut DesktopState, tx: &mut Tx| {
+                                            s.blur_text_inputs(Some(tx));
+                                            s.close_launcher();
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(line(p))
+                        .child(launcher_body(s, p)),
+                ),
+        )
+}
+
+fn build_global_search_modal(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle) -> El {
+    const RADIUS: f32 = 18.;
+    const BORDER: f32 = 1.;
+    let modal_w = (p.layout.width - 96.).clamp(320., 820.);
+    col()
+        .key("global-search-modal-backdrop")
+        .modal(false, |s: &mut DesktopState| {
+            s.close_global_search();
+        })
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .center()
+        .px(((p.layout.width - modal_w) / 2.).max(12.))
+        .py(24.)
+        .child(with_backdrop_blur(
+            el().absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .fill(Color::BLACK.alpha(0.64))
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.close_global_search();
+                }),
+            p,
+            8.,
+        ))
+        .child(
+            col()
+                .key("global-search-modal")
+                .w(modal_w)
+                .h_full()
+                .max_h(680.)
+                .min_h(0.)
+                .radius(RADIUS)
+                .border(BORDER, p.border_strong)
+                .border_layout()
+                .fill(p.canvas)
+                .shadow(28., 72., Color::BLACK.alpha(0.55))
+                // 卡片自己吞掉空白处点击，避免穿透到后面的遮罩把弹窗关掉。
+                .on_press(|_: &mut DesktopState, _: &mut Tx| {})
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.)
+                        .min_h(0.)
+                        .clip_rounded(RADIUS - BORDER)
+                        .child(
+                            row()
+                                .key("global-search-modal-header")
+                                .w_full()
+                                .h(46.)
+                                .px(16.)
+                                .center_y()
+                                .gap(8.)
+                                .child(
+                                    text(s.tr("全局搜索", "Global search").to_string())
+                                        .font(ui_text(13.5, 600., 19.))
+                                        .color(p.fg_primary),
+                                )
+                                .child(el().grow(1.))
+                                .child(
+                                    tool(
+                                        p,
+                                        "global-search-close-btn",
+                                        s.tr("关闭全局搜索", "Close global search"),
+                                        &i::CLOSE,
+                                    )
+                                    .on_press(
+                                        |s: &mut DesktopState, tx: &mut Tx| {
+                                            s.blur_text_inputs(Some(tx));
+                                            s.close_global_search();
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(line(p))
+                        .child(build_drawer_search(s, p, xs, med)),
+                ),
+        )
+}
+
+fn launcher_body(s: &DesktopState, p: &Palette) -> El {
     let branch = s
         .git_status
         .as_ref()
@@ -1026,8 +1318,9 @@ fn launcher(s: &DesktopState, p: &Palette) -> El {
                 .key("file-menu")
                 .label(s.tr("文件与项目", "Files and projects"))
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| files::command(s, "file.menu", tx))
-                .radius(10.)
+                .radius(12.)
                 .fill(p.accent_soft)
+                .border(1., p.accent.alpha(0.30))
                 .center()
                 .child(rune::icon(&i::FOLDER_OPEN, 22.).color(p.accent)),
         )
@@ -1058,9 +1351,9 @@ fn launcher(s: &DesktopState, p: &Palette) -> El {
                         ),
                 ),
         );
-    let mut view = scroll_column("drawer-launcher")
-        .px(if p.layout.width <= 1280. { 14. } else { 20. })
-        .py(18.)
+    let mut view = scroll_column("launcher-content")
+        .px(18.)
+        .py(16.)
         .child(heading)
         .child(el().h(19.))
         .child(
@@ -1072,9 +1365,9 @@ fn launcher(s: &DesktopState, p: &Palette) -> El {
                 .gap(10.)
                 .center_y()
                 .fill(p.panel)
-                .border(1., p.border_strong)
+                .border(1., p.border_subtle)
                 .hover_border(p.accent)
-                .radius(6.)
+                .radius(12.)
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.execute_command("workbench.command_palette", Some(tx))
                 })
@@ -1114,13 +1407,14 @@ fn launcher(s: &DesktopState, p: &Palette) -> El {
             .px(12.)
             .gap(12.)
             .center_y()
-            .radius(6.)
+            .radius(10.)
             .hover_fill(p.hover)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                s.blur_text_inputs(Some(tx));
-                s.activate_tab(tab);
                 if tab == DrawerTab::Search {
-                    tx.focus("search-input", false);
+                    s.open_global_search_with_focus(Some(tx), false);
+                } else {
+                    s.blur_text_inputs(Some(tx));
+                    s.activate_tab(tab);
                 }
             })
             .child(glyph(ic, p.fg_secondary))
@@ -1166,7 +1460,7 @@ fn launcher(s: &DesktopState, p: &Palette) -> El {
             .gap(10.)
             .px(12.)
             .center_y()
-            .radius(6.)
+            .radius(10.)
             .hover_fill(p.hover)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));

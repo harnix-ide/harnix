@@ -425,6 +425,15 @@ pub(crate) struct TestClientCommands(tokio_mpsc::UnboundedReceiver<ClientCommand
 
 #[cfg(test)]
 impl TestClientCommands {
+    pub(crate) fn next_search(&mut self) -> Option<SearchReq> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::Search(req) = cmd {
+                return Some(req);
+            }
+        }
+        None
+    }
+
     pub(crate) fn next_session_turn(&mut self) -> Option<AgentSessionTurnReq> {
         while let Ok(cmd) = self.0.try_recv() {
             if let ClientCommand::AgentSessionTurn(_, req) = cmd {

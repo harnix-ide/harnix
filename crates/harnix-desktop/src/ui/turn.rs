@@ -153,12 +153,21 @@ impl DesktopState {
 
 pub(super) fn notice(s: &DesktopState, p: &Palette) -> Option<El> {
     let reason = s.turn.interrupted.as_ref()?;
-    let mut panel = col().key("turn-interrupted").w_full().gap(6.).child(
-        text(reason.clone())
-            .font(ui_text(12., 400., 18.))
-            .wrap_anywhere()
-            .color(p.advisor),
-    );
+    let mut panel = col()
+        .key("turn-interrupted")
+        .w_full()
+        .px(12.)
+        .py(10.)
+        .gap(8.)
+        .radius(12.)
+        .fill(p.advisor.alpha(0.10))
+        .border(1., p.advisor.alpha(0.32))
+        .child(
+            text(reason.clone())
+                .font(ui_text(12., 400., 18.))
+                .wrap_anywhere()
+                .color(p.advisor),
+        );
     if s.turn.prompt.is_some() {
         let occupied = !s.agent_prompt_input.text.is_empty();
         let label = if occupied {
@@ -169,9 +178,9 @@ pub(super) fn notice(s: &DesktopState, p: &Palette) -> Option<El> {
         panel = panel.child(
             row().child(
                 el().key("turn-edit-retry")
-                    .px(9.)
+                    .px(10.)
                     .py(5.)
-                    .radius(5.)
+                    .radius(999.)
                     .fill(p.accent_soft)
                     .disabled(occupied)
                     .on_press(DesktopState::edit_failed_prompt)
@@ -188,9 +197,9 @@ pub(super) fn notice(s: &DesktopState, p: &Palette) -> Option<El> {
         panel = panel.child(
             row().child(
                 el().key("turn-resume-btn")
-                    .px(9.)
+                    .px(10.)
                     .py(5.)
-                    .radius(5.)
+                    .radius(999.)
                     .fill(p.accent_soft)
                     .disabled(occupied)
                     .on_press(DesktopState::draft_resume_task)

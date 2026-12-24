@@ -4,9 +4,9 @@ fn button(p: &Palette, key: impl Into<String>, label: &str) -> El {
     el().key(key.into())
         .label(label.to_owned())
         .h(30.)
-        .px(8.)
+        .px(10.)
         .center()
-        .radius(5.)
+        .radius(8.)
         .hover_fill(p.hover)
         .child(small(label, p.fg_primary))
 }
@@ -19,9 +19,9 @@ fn field(
     edit: impl Fn(&mut DesktopState) -> &mut TextEdit + 'static,
 ) -> El {
     el().w_full()
-        .h(30.)
-        .px(8.)
-        .radius(5.)
+        .h(34.)
+        .px(10.)
+        .radius(10.)
         .fill(p.canvas)
         .border(1., p.border_subtle)
         .child(single_line_field(
@@ -269,13 +269,13 @@ pub(in crate::ui) fn view(s: &DesktopState, p: &Palette) -> El {
         .w_full()
         .min_h(0.)
         .shrink()
-        .px(16.)
-        .py(14.)
-        .gap(12.)
-        .fill(p.overlay)
-        .radius(12.)
-        .border(1., p.border_strong)
-        .shadow(18., 48., Color::BLACK.alpha(0.4))
+        .px(20.)
+        .py(18.)
+        .gap(14.)
+        .fill(p.panel)
+        .radius(18.)
+        .border(1., p.border_subtle)
+        .shadow(24., 64., Color::BLACK.alpha(0.5))
         .child(
             row()
                 .center_y()
@@ -312,7 +312,7 @@ pub(in crate::ui) fn view(s: &DesktopState, p: &Palette) -> El {
             .center()
             .px(((p.layout.width - 520.) / 2.).max(12.))
             .py(20.)
-            .fill(Color::BLACK.alpha(0.5)),
+            .fill(Color::BLACK.alpha(0.64)),
         p,
         5.,
     )

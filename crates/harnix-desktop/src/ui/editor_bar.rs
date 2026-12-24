@@ -107,39 +107,52 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
         .scroll_x();
     for (idx, tab) in s.tabs.iter().enumerate() {
         let active = idx == s.active_tab;
-        let mut item = row().key(format!("tab-{idx}")).center_y().gap(5.).child(
-            text(tab.title.clone())
-                .label(tab.path.display().to_string())
-                .key(format!("tab-sel-{idx}"))
-                .font(if lite {
-                    ui_text(12.5, 600., 18.)
-                } else {
-                    ui_text(11., 400., 18.).mono()
-                })
-                .color(if active { p.fg_primary } else { p.fg_muted })
-                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.blur_text_inputs(Some(tx));
-                    s.files.directory = None;
-                    s.active_tab = idx;
-                    s.split_preview = false;
-                    s.sync_active_tab_to_lsp("open");
-                }),
-        );
-        if tab.doc.is_dirty() {
-            item = item.child(dot(p.advisor));
-        }
-        {
-            item = item.child(
-                tool(
-                    p,
-                    &format!("tab-close-{idx}"),
-                    s.tr("关闭标签", "Close tab"),
-                    &i::CLOSE,
-                )
-                .size(18., 18.)
-                .on_press(move |s: &mut DesktopState| s.close_tab(idx)),
+        let mut item = row()
+            .key(format!("tab-{idx}"))
+            .center_y()
+            .h(27.)
+            .px(4.)
+            .radius(8.)
+            .fill(if active { p.overlay } else { p.panel })
+            .hover_fill(p.hover);
+        let mut main = row()
+            .key(format!("tab-sel-{idx}"))
+            .center_y()
+            .h_full()
+            .grow(1.)
+            .pl(5.)
+            .pr(2.)
+            .gap(5.)
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                s.files.directory = None;
+                s.active_tab = idx;
+                s.split_preview = false;
+                s.sync_active_tab_to_lsp("open");
+            })
+            .child(
+                text(tab.title.clone())
+                    .label(tab.path.display().to_string())
+                    .font(if lite {
+                        ui_text(12.5, 600., 18.)
+                    } else {
+                        ui_text(11., if active { 500. } else { 400. }, 18.).mono()
+                    })
+                    .color(if active { p.fg_primary } else { p.fg_secondary }),
             );
+        if tab.doc.is_dirty() {
+            main = main.child(dot(p.advisor));
         }
+        item = item.child(main).child(
+            tool(
+                p,
+                &format!("tab-close-{idx}"),
+                s.tr("关闭标签", "Close tab"),
+                &i::CLOSE,
+            )
+            .size(18., 18.)
+            .on_press(move |s: &mut DesktopState| s.close_tab(idx)),
+        );
         tabs = tabs.child(item);
     }
     if let Some(tab) = s.active_tab_ref() {
@@ -198,7 +211,7 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
             let mut options = row()
                 .h(26.)
                 .center_y()
-                .radius(5.)
+                .radius(999.)
                 .fill(p.canvas)
                 .border(1., p.border_subtle)
                 .px(2.);
@@ -217,7 +230,7 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
                     el().key(format!("markdown-{index}"))
                         .h(21.)
                         .px(9.)
-                        .radius(4.)
+                        .radius(999.)
                         .center()
                         .fill(if current == index {
                             p.elevated
@@ -263,10 +276,10 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
                 .key("enter-workspace")
                 .label(label)
                 .h(26.)
-                .px(9.)
+                .px(10.)
                 .gap(5.)
                 .center_y()
-                .radius(5.)
+                .radius(999.)
                 .border(1., p.accent.alpha(0.4))
                 .fill(p.accent_soft)
                 .hover_border(p.accent)
@@ -319,12 +332,12 @@ pub(super) fn remote_tree(mut list: El, s: &DesktopState, p: &Palette, filter: &
             row()
                 .key(format!("tree-remote-{rel}"))
                 .w_full()
-                .h(23.)
-                .px(8.)
-                .radius(4.)
+                .h(24.)
+                .px(9.)
+                .radius(8.)
                 .center_y()
                 .gap(5.)
-                .fill(if active { p.accent_soft } else { p.panel })
+                .fill(if active { p.overlay } else { p.panel })
                 .hover_fill(p.hover)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
@@ -467,11 +480,11 @@ pub(super) fn conflict(s: &DesktopState, p: &Palette, prompt: &ConflictPrompt) -
         el().key(key.to_owned())
             .label(label.to_owned())
             .h(25.)
-            .px(7.)
-            .radius(5.)
+            .px(9.)
+            .radius(8.)
             .center()
             .fill(p.canvas)
-            .border(1., p.border_strong)
+            .border(1., p.border_subtle)
             .hover_fill(p.hover)
             .child(hint(label, p.fg_primary))
     };

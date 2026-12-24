@@ -20,6 +20,14 @@ fn rect(rt: &Runtime<DesktopState>, key: &str) -> Option<[f32; 4]> {
 fn bounds(rt: &Runtime<DesktopState>, key: &str) -> [f32; 4] {
     rect(rt, key).unwrap_or_else(|| panic!("找不到 {key}"))
 }
+fn click_at(rt: &mut Runtime<DesktopState>, x: f32, y: f32) {
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+}
 fn click(rt: &mut Runtime<DesktopState>, key: &str) {
     let [x, y, w, h] = bounds(rt, key);
     let (x, y) = (x + w / 2., y + h / 2.);
@@ -29,6 +37,32 @@ fn click(rt: &mut Runtime<DesktopState>, key: &str) {
     for _ in 0..64 {
         rt.frame(1.0 / 60.0);
     }
+}
+fn assert_attached_popup(
+    rt: &Runtime<DesktopState>,
+    trigger_key: &str,
+    panel_key: &str,
+    min_w: f32,
+    max_w: f32,
+) {
+    let trig = bounds(rt, trigger_key);
+    let panel = bounds(rt, panel_key);
+    assert!(
+        (min_w - 1.0..=max_w + 1.0).contains(&panel[2]),
+        "{panel_key} 宽度 {:.1} 不在 {min_w:.0}..={max_w:.0} 内：{panel:?}",
+        panel[2]
+    );
+    let horizontal_overlap = panel[0] < trig[0] + trig[2] && panel[0] + panel[2] > trig[0];
+    assert!(
+        horizontal_overlap,
+        "{panel_key} 没有贴着 {trigger_key}：button={trig:?} panel={panel:?}"
+    );
+    let below_gap = panel[1] - (trig[1] + trig[3]);
+    let above_gap = trig[1] - (panel[1] + panel[3]);
+    assert!(
+        (below_gap - 6.0).abs() <= 2.0 || (above_gap - 6.0).abs() <= 2.0,
+        "{panel_key} 没有紧贴 {trigger_key} 弹出：button={trig:?} panel={panel:?} below={below_gap} above={above_gap}"
+    );
 }
 
 #[test]
@@ -113,13 +147,30 @@ fn lsp_empty_results_distinguish_indexing_from_no_match() {
 fn prototype_layout_at_desktop_overlay_and_mobile_widths() {
     let mut rt = runtime(state(), 1280.);
     assert_eq!(bounds(&rt, "left-rail"), [0., 0., 220., 776.]);
-    assert_eq!(bounds(&rt, "agent-stage"), [221., 0., 546., 776.]);
-    assert_eq!(bounds(&rt, "right-drawer"), [768., 0., 512., 776.]);
+    assert_eq!(bounds(&rt, "agent-stage"), [221., 0., 1059., 776.]);
+    assert!(rect(&rt, "right-drawer").is_none());
     assert_eq!(bounds(&rt, "statusbar"), [0., 776., 1280., 24.]);
-    assert_eq!(bounds(&rt, "composer-card"), [233., 629., 522., 135.]);
+    let composer = bounds(&rt, "composer-card");
+    assert!(
+        composer[2] > 700. && composer[2] <= 720.5,
+        "无抽屉时输入框应占满居中栏宽：{composer:?}"
+    );
     assert!(rect(&rt, "agent-welcome").is_some());
+
+    // 点左侧“工作台”弹出居中窗口，不再把入口塞进右侧抽屉
+    click(&mut rt, "rail-home");
+    assert!(rt.state.launcher_open);
+    assert!(rect(&rt, "launcher-modal").is_some());
+    assert!(rect(&rt, "right-drawer").is_none());
+    let modal = bounds(&rt, "launcher-modal");
+    assert!(modal[0] > 0. && (modal[0] * 2. + modal[2] - 1280.).abs() <= 2.);
+    assert!(modal[2] <= 760.5);
+
     click(&mut rt, "launcher-Files");
+    assert!(!rt.state.launcher_open);
+    assert!(rect(&rt, "launcher-modal").is_none());
     assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert_eq!(bounds(&rt, "right-drawer"), [768., 0., 512., 776.]);
     assert_eq!(bounds(&rt, "embedded-tree")[2..], [512., 199.]);
     click(&mut rt, "drawer-wide");
     assert!(rt.state.drawer_wide);
@@ -132,12 +183,16 @@ fn prototype_layout_at_desktop_overlay_and_mobile_widths() {
     assert_eq!(bounds(&rt, "embedded-tree")[2].round(), 210.);
     click(&mut rt, "stage-show-left-btn");
     assert!(rect(&rt, "left-rail").is_some());
-    let mut rt = runtime(state(), 950.);
+
+    let mut s = state();
+    s.show_tab(DrawerTab::Files);
+    let mut rt = runtime(s, 950.);
     assert!(rect(&rt, "left-rail").is_none());
     assert_eq!(bounds(&rt, "right-drawer")[2], 380.);
     click(&mut rt, "drawer-close");
     assert!(rect(&rt, "right-drawer").is_none());
     assert_eq!(bounds(&rt, "composer-card")[2].round(), 720.);
+
     let mut rt = runtime(state(), 390.);
     assert!(rect(&rt, "right-drawer").is_none());
     assert!(rect(&rt, "left-rail").is_none());
@@ -331,7 +386,7 @@ fn mcp_form_opens_on_request_and_keeps_the_draft() {
 fn overlay_shortcut_and_hidden_editor_follow_window_layout() {
     let mut s = state();
     s.push_tab("main.rs".into(), EditorDocument::from_text("fn main() {}"));
-    s.show_tab(DrawerTab::Launcher);
+    s.show_tab(DrawerTab::Review);
     let mut rt = runtime(s, 950.);
     rt.key(KeyEvent {
         key: Key::Text("abc".into()),
@@ -1431,11 +1486,66 @@ fn settings_modal_clips_its_contents_to_all_four_corners() {
         let inner = [x + 1., y + 1., x + w - 1., y + h - 1.];
         assert!(
             rt.instances().iter().any(|item| {
-                item.clip == inner && rune::render::unpack_clip_radii(item.fade[3]) == [11.; 4]
+                item.clip == inner && rune::render::unpack_clip_radii(item.fade[3]) == [17.; 4]
             }),
             "窗口宽度 {width} 时设置弹窗缺少圆角裁切"
         );
     }
+}
+
+#[test]
+fn settings_page_uses_grouped_sidebar_and_inline_controls() {
+    let mut s = state();
+    s.open_settings(SettingsSection::Preferences);
+    let rt = runtime(s, 1280.);
+    let sidebar = bounds(&rt, "settings-sidebar");
+    assert!(
+        (sidebar[2] - 232.0).abs() <= 1.0,
+        "设置侧栏宽度应贴近参考稿：{sidebar:?}"
+    );
+    let search = bounds(&rt, "settings-search-box");
+    let pref_nav = bounds(&rt, "settings-nav-偏好设置");
+    assert!(
+        search[1] + search[3] <= pref_nav[1] + 1.0,
+        "搜索框应该位于导航分组上方：search={search:?} nav={pref_nav:?}"
+    );
+    let footer = bounds(&rt, "settings-workspace-footer");
+    assert!(
+        footer[1] > pref_nav[1] + pref_nav[3],
+        "工作区信息应位于侧栏底部：footer={footer:?}"
+    );
+    let header = bounds(&rt, "settings-modal-header");
+    let close = bounds(&rt, "settings-close-btn");
+    assert!(
+        header[0] >= sidebar[0] + sidebar[2],
+        "主内容标题行不应再占用侧栏：header={header:?} sidebar={sidebar:?}"
+    );
+    assert!(
+        close[0] + close[2] <= header[0] + header[2] + 0.5,
+        "关闭按钮应在标题行右上角：header={header:?} close={close:?}"
+    );
+
+    let card = bounds(&rt, "settings-pref-card");
+    let picker = bounds(&rt, "settings-exec-mode-pill");
+    assert!(
+        picker[0] > card[0] + card[2] * 0.5,
+        "下拉胶囊应靠设置项右侧排布：card={card:?} picker={picker:?}"
+    );
+    let toggle = bounds(&rt, "settings-signoff-toggle");
+    assert!(
+        (toggle[2] - 42.0).abs() <= 1.0 && (toggle[3] - 24.0).abs() <= 1.0,
+        "开关尺寸应跟参考稿的胶囊比例一致：{toggle:?}"
+    );
+
+    let mut models = state();
+    models.open_settings(SettingsSection::Models);
+    let models_rt = runtime(models, 1280.);
+    let models_card = bounds(&models_rt, "settings-models-card");
+    let egress = bounds(&models_rt, "settings-egress-cloud_direct");
+    assert!(
+        egress[0] > models_card[0] + models_card[2] * 0.5,
+        "数据发送策略应作为右侧分段胶囊展示：card={models_card:?} egress={egress:?}"
+    );
 }
 
 #[test]
@@ -1480,6 +1590,484 @@ fn settings_opens_as_independent_modal_without_creating_drawer_tab() {
     let rt_narrow = runtime(narrow, 390.);
     assert!(rect(&rt_narrow, "settings-modal").is_some());
     assert!(rect(&rt_narrow, "settings-page-root").is_some());
+}
+
+#[test]
+fn workbench_opens_as_centered_modal_without_owning_drawer_tab() {
+    let mut rt = runtime(state(), 1280.);
+    assert!(rect(&rt, "right-drawer").is_none());
+    assert!(!rt.state.drawer_tabs.contains(&DrawerTab::Launcher));
+
+    click(&mut rt, "rail-home");
+    assert!(rt.state.launcher_open);
+    assert!(!rt.state.drawer_open);
+    assert!(rect(&rt, "launcher-modal").is_some());
+    assert!(rect(&rt, "launcher-modal-header").is_some());
+    assert!(rect(&rt, "launcher-close-btn").is_some());
+    assert!(rect(&rt, "launcher-workspace").is_some());
+    assert!(rect(&rt, "launcher-search").is_some());
+    let modal = bounds(&rt, "launcher-modal");
+    assert!(modal[0] > 0. && (modal[0] * 2. + modal[2] - 1280.).abs() <= 2.);
+    assert!((modal[1] * 2. + modal[3] - 800.).abs() <= 2.);
+    assert!(modal[2] <= 760.5);
+
+    // 入口里的搜索行直接切到命令面板弹窗，不留两层模态
+    click(&mut rt, "launcher-search");
+    assert!(!rt.state.launcher_open);
+    assert!(rt.state.command_palette_open);
+    assert!(rect(&rt, "command-palette-modal").is_some());
+    assert!(rect(&rt, "launcher-modal").is_none());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.command_palette_open);
+
+    // 关闭按钮与点外部都能退出弹窗
+    click(&mut rt, "rail-home");
+    click(&mut rt, "launcher-close-btn");
+    assert!(!rt.state.launcher_open);
+    assert!(rect(&rt, "launcher-modal").is_none());
+    click(&mut rt, "rail-home");
+    click_at(&mut rt, 12., 12.);
+    assert!(!rt.state.launcher_open);
+    assert!(rect(&rt, "launcher-modal").is_none());
+
+    // 右侧抽屉的 + 也弹窗，关闭后抽屉仍停在原标签
+    rt.update(|s, _| s.show_tab(DrawerTab::Files));
+    rt.frame(0.016);
+    click(&mut rt, "drawer-add");
+    assert!(rt.state.launcher_open);
+    assert!(rect(&rt, "launcher-modal").is_some());
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert!(rt.state.drawer_open);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.launcher_open);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert!(rt.state.drawer_open);
+
+    let mut narrow = state();
+    narrow.open_launcher();
+    let rt_narrow = runtime(narrow, 390.);
+    assert!(rect(&rt_narrow, "launcher-modal").is_some());
+    assert!(rect(&rt_narrow, "launcher-close-btn").is_some());
+}
+
+#[test]
+fn global_search_opens_as_centered_modal_without_owning_drawer_tab() {
+    let mut rt = runtime(state(), 1280.);
+    rt.update(|s, tx| s.execute_command("search.global", Some(tx)));
+    rt.frame(0.016);
+    assert!(rt.state.global_search_open);
+    assert!(!rt.state.drawer_open);
+    assert!(rt.state.drawer_tabs.iter().all(|t| *t != DrawerTab::Search));
+    assert!(rect(&rt, "global-search-modal").is_some());
+    assert!(rect(&rt, "global-search-modal-header").is_some());
+    assert!(rect(&rt, "global-search-close-btn").is_some());
+    assert!(rect(&rt, "search-input").is_some());
+    assert!(rect(&rt, "global-search-body").is_some());
+    assert!(rect(&rt, "right-drawer").is_none());
+    let modal = bounds(&rt, "global-search-modal");
+    assert!(modal[0] > 0. && (modal[0] * 2. + modal[2] - 1280.).abs() <= 2.);
+    assert!((modal[1] * 2. + modal[3] - 800.).abs() <= 2.);
+
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.global_search_open);
+    assert!(rect(&rt, "global-search-modal").is_none());
+
+    // 从工作台弹窗点“搜索”，应切换成全局搜索弹窗而不是打开右侧抽屉
+    click(&mut rt, "rail-home");
+    click(&mut rt, "launcher-Search");
+    assert!(!rt.state.launcher_open);
+    assert!(rt.state.global_search_open);
+    assert!(rect(&rt, "global-search-modal").is_some());
+    assert!(rect(&rt, "right-drawer").is_none());
+    click(&mut rt, "global-search-close-btn");
+    assert!(!rt.state.global_search_open);
+    assert!(rect(&rt, "global-search-modal").is_none());
+
+    let mut narrow = state();
+    narrow.open_global_search();
+    let rt_narrow = runtime(narrow, 390.);
+    assert!(rect(&rt_narrow, "global-search-modal").is_some());
+    assert!(rect(&rt_narrow, "global-search-close-btn").is_some());
+}
+
+#[test]
+fn global_search_entry_points_share_focus_and_retrigger_behavior() {
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.client = Some(client);
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.show_tab(DrawerTab::Files);
+    let mut rt = runtime(s, 1280.);
+
+    click(&mut rt, "rail-home");
+    click(&mut rt, "launcher-Search");
+    assert!(rt.state.global_search_open);
+    assert!(rt.state.search_input.focused);
+    assert!(rx.next_search().is_none(), "空关键词不应发搜索请求");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+
+    rt.update(|s, _| s.search_input = TextEdit::new("needle"));
+    rt.frame(0.016);
+
+    click(&mut rt, "rail-home");
+    click(&mut rt, "launcher-Search");
+    assert!(rt.state.search_input.focused);
+    assert_eq!(
+        rx.next_search().expect("工作台入口应重发已有搜索").query,
+        "needle"
+    );
+    assert!(rx.next_search().is_none());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+
+    rt.update(|s, tx| s.execute_command("search.global", Some(tx)));
+    rt.frame(0.016);
+    assert!(rt.state.search_input.focused);
+    assert_eq!(
+        rx.next_search().expect("命令入口应重发已有搜索").query,
+        "needle"
+    );
+    assert!(rx.next_search().is_none());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+
+    click(&mut rt, "composer-quick-plus");
+    click(&mut rt, "quick-action-search");
+    assert!(rt.state.global_search_open);
+    assert!(rt.state.search_input.focused);
+    assert_eq!(
+        rx.next_search().expect("快捷菜单入口应重发已有搜索").query,
+        "needle"
+    );
+    assert!(rx.next_search().is_none());
+}
+
+#[test]
+fn settings_and_global_search_inputs_center_text_vertically() {
+    // 空输入框的光标和占位文字也要在内容框里垂直居中。
+    let mut s = state();
+    s.open_settings(SettingsSection::Preferences);
+    let rt = runtime(s, 1280.);
+    let field = bounds(&rt, "settings-search-input");
+    let caret = rt
+        .reveal_caret("settings-search-input")
+        .expect("空设置搜索框也应能取到光标位置");
+    let top_gap = caret[1] - field[1];
+    let bottom_gap = field[1] + field[3] - (caret[1] + caret[3]);
+    assert!(
+        (top_gap - bottom_gap).abs() <= 2.0,
+        "空设置搜索框文字应垂直居中：field={field:?} caret={caret:?} top={top_gap:.2} bottom={bottom_gap:.2}"
+    );
+
+    let mut s = state();
+    s.settings_search_input = TextEdit::new("隐私");
+    s.open_settings(SettingsSection::Preferences);
+    let rt = runtime(s, 1280.);
+    let field = bounds(&rt, "settings-search-input");
+    let caret = rt
+        .reveal_caret("settings-search-input")
+        .expect("设置搜索框应能取到文字光标位置");
+    let top_gap = caret[1] - field[1];
+    let bottom_gap = field[1] + field[3] - (caret[1] + caret[3]);
+    assert!(
+        (top_gap - bottom_gap).abs() <= 2.0,
+        "设置搜索框文字应垂直居中：field={field:?} caret={caret:?} top={top_gap:.2} bottom={bottom_gap:.2}"
+    );
+
+    let mut s = state();
+    s.search_input = TextEdit::new("workspace");
+    s.open_global_search();
+    let rt = runtime(s, 1280.);
+    let field = bounds(&rt, "search-input");
+    let caret = rt
+        .reveal_caret("search-input")
+        .expect("全局搜索框应能取到文字光标位置");
+    let top_gap = caret[1] - field[1];
+    let bottom_gap = field[1] + field[3] - (caret[1] + caret[3]);
+    assert!(
+        (top_gap - bottom_gap).abs() <= 2.0,
+        "全局搜索框文字应垂直居中：field={field:?} caret={caret:?} top={top_gap:.2} bottom={bottom_gap:.2}"
+    );
+}
+
+#[test]
+fn global_search_input_accepts_keyboard_and_ime_editing() {
+    let mut s = state();
+    s.show_tab(DrawerTab::Files);
+    let mut rt = runtime(s, 1280.);
+    assert!(rt.state.drawer_open);
+    click(&mut rt, "rail-home");
+    click(&mut rt, "launcher-Search");
+    assert!(rt.state.global_search_open);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert!(rt.state.drawer_open);
+    click(&mut rt, "search-input");
+    rt.ime(Ime::Preedit(String::new(), Some((0, 0)), Vec::new()));
+    rt.frame(0.016);
+    rt.ime(Ime::Preedit("ni".into(), Some((2, 2)), Vec::new()));
+    rt.frame(0.016);
+    rt.ime(Ime::Commit("你".into()));
+    rt.frame(0.016);
+    assert_eq!(rt.state.search_input.text, "你");
+    for ch in ['s', 'e', 'a', 'r', 'c', 'h'] {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+    }
+    assert_eq!(rt.state.search_input.text, "你search");
+    let field = bounds(&rt, "search-input");
+    let caret = rt.reveal_caret("search-input").expect("编辑后应有光标");
+    let top_gap = caret[1] - field[1];
+    let bottom_gap = field[1] + field[3] - (caret[1] + caret[3]);
+    assert!((top_gap - bottom_gap).abs() <= 2.0);
+
+    rt.ime(Ime::Preedit("sou".into(), Some((3, 3)), Vec::new()));
+    rt.frame(0.016);
+    assert!(rt.state.global_search_open);
+    rt.ime(Ime::Commit("搜索".into()));
+    rt.frame(0.016);
+    assert_eq!(rt.state.search_input.text, "你search搜索");
+}
+
+#[test]
+fn global_search_modal_renders_unicode_result_highlights() {
+    let mut s = state();
+    s.search_input = TextEdit::new("测试");
+    s.search_results = vec![SearchMatch {
+        file: "src/中文.rs".into(),
+        line: 4,
+        col_utf16: 3,
+        text: "这是测试文本".into(),
+    }];
+    s.open_global_search();
+    let rt = runtime(s, 1280.);
+    assert!(rect(&rt, "global-search-modal").is_some());
+    assert!(rect(&rt, "hit-src/中文.rs-4-3").is_some());
+    assert!(rect(&rt, "global-search-body").is_some());
+}
+
+#[test]
+fn global_search_modal_renders_at_all_breakpoints() {
+    for (width, height) in [
+        (360., 640.),
+        (390., 800.),
+        (640., 720.),
+        (950., 800.),
+        (1060., 800.),
+        (1280., 800.),
+        (1600., 1000.),
+    ] {
+        let mut s = state();
+        s.show_tab(DrawerTab::Files);
+        s.open_global_search();
+        let mut rt = Runtime::new(s, view_desktop, (width, height), Env::new(true, 1.));
+        rt.on_key = Some(on_key);
+        rt.frame(0.);
+        assert!(
+            rect(&rt, "global-search-modal").is_some(),
+            "open global search at {width}x{height}"
+        );
+        assert!(rect(&rt, "search-input").is_some());
+    }
+}
+
+#[test]
+fn command_palette_runs_global_search_as_a_single_modal() {
+    let mut rt = runtime(state(), 1280.);
+    rt.update(|s, tx| s.execute_command("workbench.command_palette", Some(tx)));
+    rt.frame(0.016);
+    rt.update(|s, _| s.palette_input = TextEdit::new("全文"));
+    rt.frame(0.016);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.command_palette_open);
+    assert!(rt.state.global_search_open);
+    assert!(rect(&rt, "global-search-modal").is_some());
+    assert!(rect(&rt, "command-palette-modal").is_none());
+}
+
+#[test]
+fn command_palette_traps_focus_and_only_closes_by_its_own_dismiss_paths() {
+    let mut rt = runtime(state(), 1280.);
+    rt.update(|s, tx| s.execute_command("workbench.command_palette", Some(tx)));
+    rt.frame(0.016);
+    assert!(rt.state.command_palette_open);
+    assert!(rect(&rt, "command-palette-modal").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("palette-input"));
+
+    for _ in 0..6 {
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        let focused = rt.presented_focus_key();
+        assert!(
+            focused.is_some_and(|key| key == "palette-input" || key.starts_with("palette-item-")),
+            "Tab 把焦点移出了命令面板：{focused:?}"
+        );
+        assert!(rt.state.command_palette_open);
+    }
+
+    click_at(&mut rt, 8., 8.);
+    assert!(!rt.state.command_palette_open);
+    assert!(rect(&rt, "command-palette-modal").is_none());
+}
+
+#[test]
+fn modal_cards_absorb_blank_clicks_while_backdrops_close() {
+    let mut rt = runtime(state(), 1280.);
+
+    click(&mut rt, "rail-home");
+    let card = bounds(&rt, "launcher-modal");
+    click_at(&mut rt, card[0] + card[2] / 2., card[1] + 24.);
+    assert!(rt.state.launcher_open, "点工作台卡片空白处不应关闭弹窗");
+    click_at(&mut rt, 12., 12.);
+    assert!(!rt.state.launcher_open);
+
+    rt.update(|s, tx| s.execute_command("search.global", Some(tx)));
+    rt.frame(0.016);
+    let card = bounds(&rt, "global-search-modal");
+    click_at(&mut rt, card[0] + card[2] / 2., card[1] + 24.);
+    assert!(
+        rt.state.global_search_open,
+        "点全文搜索卡片空白处不应关闭弹窗"
+    );
+    click_at(&mut rt, 12., 12.);
+    assert!(!rt.state.global_search_open);
+
+    rt.update(|s, _| s.open_settings(SettingsSection::Preferences));
+    rt.frame(0.016);
+    let card = bounds(&rt, "settings-modal");
+    click_at(&mut rt, card[0] + card[2] / 2., card[1] + 24.);
+    assert!(rt.state.settings_open, "点设置卡片空白处不应关闭弹窗");
+    click_at(&mut rt, 12., 12.);
+    assert!(!rt.state.settings_open);
+}
+
+#[test]
+fn global_search_ime_escape_cancels_composition_before_closing() {
+    let mut rt = runtime(state(), 1280.);
+    rt.update(|s, tx| s.execute_command("search.global", Some(tx)));
+    rt.frame(0.016);
+    click(&mut rt, "search-input");
+    rt.ime(Ime::Preedit("ni".into(), Some((2, 2)), Vec::new()));
+    rt.frame(0.016);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(
+        rt.state.global_search_open,
+        "输入法还在组合时，第一次 Esc 只取消组合，不应关闭弹窗"
+    );
+}
+
+#[test]
+fn settings_and_palette_inputs_accept_real_editing_and_stay_centered() {
+    let mut rt = runtime(state(), 1280.);
+    rt.update(|s, _| s.open_settings(SettingsSection::Preferences));
+    rt.frame(0.016);
+    click(&mut rt, "settings-search-input");
+    for ch in ['p', 'r', 'i', 'v'] {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+    }
+    assert_eq!(rt.state.settings_search_input.text, "priv");
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_search_input.text, "pri");
+    let field = bounds(&rt, "settings-search-input");
+    let caret = rt
+        .reveal_caret("settings-search-input")
+        .expect("设置搜索框编辑后应有光标");
+    let top_gap = caret[1] - field[1];
+    let bottom_gap = field[1] + field[3] - (caret[1] + caret[3]);
+    assert!(
+        (top_gap - bottom_gap).abs() <= 2.0,
+        "设置搜索框编辑后文字应垂直居中：field={field:?} caret={caret:?}"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.key(KeyEvent {
+        key: Key::Text("x".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_search_input.text, "x");
+    rt.ime(Ime::Preedit("ni".into(), Some((2, 2)), Vec::new()));
+    rt.frame(0.016);
+    rt.ime(Ime::Commit("你".into()));
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_search_input.text, "x你");
+
+    rt.update(|s, tx| s.execute_command("workbench.command_palette", Some(tx)));
+    rt.frame(0.016);
+    for ch in ['a', 'b'] {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+    }
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.palette_input.text, "a");
+    let field = bounds(&rt, "palette-input");
+    let caret = rt
+        .reveal_caret("palette-input")
+        .expect("命令面板输入框编辑后应有光标");
+    let top_gap = caret[1] - field[1];
+    let bottom_gap = field[1] + field[3] - (caret[1] + caret[3]);
+    assert!(
+        (top_gap - bottom_gap).abs() <= 2.0,
+        "命令面板输入框编辑后文字应垂直居中：field={field:?} caret={caret:?}"
+    );
 }
 
 #[test]
@@ -1893,7 +2481,7 @@ fn plan_mode_picker_slash_plan_and_approve_execute_button() {
     s.snapshot.connected = true;
     s.snapshot.sftp_only = false;
     s.client = Some(client);
-    s.mode_menu = true;
+    s.open_picker(PickerMenu::Mode, None);
 
     let mut rt = runtime(s, 1280.);
     assert!(rect(&rt, "mode-opt-plan").is_some());
@@ -1955,8 +2543,22 @@ fn reasoning_effort_settings_slash_and_turn_forwarding() {
     });
     rt.frame(0.016);
     click(&mut rt, "settings-reasoning-effort-btn");
+    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_some());
+    assert_attached_popup(
+        &rt,
+        "settings-reasoning-effort-btn",
+        "settings-reasoning-effort-picker-panel",
+        320.0,
+        360.0,
+    );
+    assert!(rect(&rt, "settings-reasoning-effort-opt-auto").is_some());
+    assert!(rect(&rt, "settings-reasoning-effort-opt-low").is_some());
+    assert!(rect(&rt, "settings-reasoning-effort-opt-medium").is_some());
+    assert!(rect(&rt, "settings-reasoning-effort-opt-high").is_some());
+    click(&mut rt, "settings-reasoning-effort-opt-low");
     assert_eq!(rt.state.agent_reasoning_effort, "low");
     click(&mut rt, "settings-reasoning-effort-btn");
+    click(&mut rt, "settings-reasoning-effort-opt-medium");
     assert_eq!(rt.state.agent_reasoning_effort, "medium");
     click(&mut rt, "settings-save-roles-btn");
     let mut saved = None;
@@ -2182,6 +2784,18 @@ fn composer_suggests_and_inserts_mcp_resources_and_prompts() {
     let mut rt = runtime(s, 1280.);
     assert!(rect(&rt, "agent-at-suggestions").is_some());
     assert!(rect(&rt, "at-opt-mcp:docs:doc://guide").is_some());
+    assert_attached_popup(
+        &rt,
+        "agent-prompt-box",
+        "agent-at-suggestions",
+        340.0,
+        400.0,
+    );
+    let at_opt = bounds(&rt, "at-opt-mcp:docs:doc://guide");
+    assert!(at_opt[2] <= bounds(&rt, "agent-at-suggestions")[2]);
+    // 联想条是非模态的：点别处不会像菜单一样被遮罩接管。
+    click_at(&mut rt, 640.0, 120.0);
+    assert!(rect(&rt, "agent-at-suggestions").is_some());
     click(&mut rt, "at-opt-mcp:docs:doc://guide");
     assert!(
         rt.state
@@ -2196,8 +2810,24 @@ fn composer_suggests_and_inserts_mcp_resources_and_prompts() {
     rt.frame(0.016);
     assert!(rect(&rt, "agent-slash-suggestions").is_some());
     assert!(rect(&rt, "slash-opt-/mcp:docs:review").is_some());
+    assert_attached_popup(
+        &rt,
+        "agent-prompt-box",
+        "agent-slash-suggestions",
+        340.0,
+        400.0,
+    );
+    let slash_opt = bounds(&rt, "slash-opt-/mcp:docs:review");
+    assert!(slash_opt[2] <= bounds(&rt, "agent-slash-suggestions")[2]);
+    let prompt_with_sugg = bounds(&rt, "agent-prompt-box");
     click(&mut rt, "slash-opt-/mcp:docs:review");
     assert_eq!(rt.state.agent_prompt_input.text, "/mcp:docs:review ");
+    rt.update(|st, _| {
+        st.agent_prompt_input = TextEdit::new("");
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "agent-slash-suggestions").is_none());
+    assert_eq!(bounds(&rt, "agent-prompt-box"), prompt_with_sugg);
 }
 
 #[test]
@@ -2357,6 +2987,7 @@ fn workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task() {
 fn rune_ui_enhancements_render_selectable_markdown_quote_and_boundaries() {
     let mut s = state();
     s.center_mode = CenterMode::Agent;
+    s.show_tab(DrawerTab::Files);
     s.apply_loaded_session_json(
         r##"{
         "session_id":"s-rune-ui",
@@ -2507,6 +3138,9 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
     assert_eq!(rt.state.agent_provider, "openai");
     assert_eq!(rt.state.agent_model, "gpt-4.1");
     assert!(rect(&rt, "model-picker-panel").is_none());
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rt.state.model_search_input.text.is_empty());
+    assert!(!rt.state.model_search_input.focused);
 
     // 3. 在设置-模型供应商页编辑另一供应商，不覆盖当前活跃对话模型
     rt.update(|st, _| st.open_settings(SettingsSection::Providers));
@@ -2533,8 +3167,40 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
     rt.update(|st, _| st.open_settings(SettingsSection::Models));
     rt.frame(0.016);
     click(&mut rt, "role-pick-btn-reviewer");
-    assert!(rect(&rt, "role-picker-panel-reviewer").is_some());
+    let role_btn = bounds(&rt, "role-pick-btn-reviewer");
+    let role_panel = bounds(&rt, "role-picker-panel-reviewer");
+    assert!(
+        (360.0..=400.0).contains(&role_panel[2]),
+        "设置角色模型浮层宽度异常：{role_panel:?}"
+    );
+    assert!(
+        (role_panel[0] - role_btn[0]).abs() <= 2.0,
+        "设置角色模型浮层没有贴着按钮：button={role_btn:?} panel={role_panel:?}"
+    );
+    let below_gap = role_panel[1] - (role_btn[1] + role_btn[3]);
+    let above_gap = role_btn[1] - (role_panel[1] + role_panel[3]);
+    assert!(
+        (below_gap - 6.0).abs() <= 2.0 || (above_gap - 6.0).abs() <= 2.0,
+        "设置角色模型浮层没有紧贴按钮：button={role_btn:?} panel={role_panel:?} below={below_gap} above={above_gap}"
+    );
+    let option_rect = bounds(&rt, "role-opt-reviewer-openai-gpt-4.1");
+    assert!(
+        option_rect[2] <= role_panel[2] && option_rect[3] < role_panel[3],
+        "设置角色模型选项没有竖排收在浮层里：option={option_rect:?} panel={role_panel:?}"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rt.state.settings_open);
+    assert!(rect(&rt, "settings-modal").is_some());
+    assert!(rect(&rt, "role-picker-panel-reviewer").is_none());
+    click(&mut rt, "role-pick-btn-reviewer");
     click(&mut rt, "role-opt-reviewer-openai-gpt-4.1");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "role-picker-panel-reviewer").is_none());
     assert_eq!(
         rt.state
             .agent_role_binding_inputs
@@ -2553,9 +3219,506 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
     rt.frame(0.016);
     click(&mut rt, "inline-edit-model-btn");
     assert!(rect(&rt, "inline-edit-model-picker").is_some());
+    let inline_btn = bounds(&rt, "inline-edit-model-btn");
+    let inline_panel = bounds(&rt, "inline-edit-model-picker");
+    assert!(
+        (320.0..=360.0).contains(&inline_panel[2]),
+        "内联模型浮层宽度异常：{inline_panel:?}"
+    );
+    assert!(
+        inline_panel[1] >= inline_btn[1] + inline_btn[3] - 1.0,
+        "内联模型浮层没有在按钮下方：button={inline_btn:?} panel={inline_panel:?}"
+    );
+    let inline_opt = bounds(&rt, "inline-edit-model-opt-deepseek-deepseek-reasoner");
+    assert!(inline_opt[2] <= inline_panel[2]);
     click(&mut rt, "inline-edit-model-opt-deepseek-deepseek-reasoner");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "inline-edit-model-picker").is_none());
     click(&mut rt, "inline-edit-run-btn");
     let ie_req = rx.next_inline_edit().expect("expected inline edit req");
     assert_eq!(ie_req.provider_override, "deepseek");
     assert_eq!(ie_req.model_override, "deepseek-reasoner");
+}
+
+#[test]
+fn picker_popovers_anchor_to_triggers_and_clear_focus_when_dismissed() {
+    let (client, _rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.agent_available_models = vec![
+        harnix_protocol::AgentAvailableModelProto {
+            provider: "deepseek".into(),
+            provider_name: "DeepSeek".into(),
+            id: "deepseek-chat".into(),
+            display_name: "deepseek-chat".into(),
+            supports_vision: false,
+            supports_reasoning: false,
+            context_window: 128_000,
+            source: "live".into(),
+        },
+        harnix_protocol::AgentAvailableModelProto {
+            provider: "openai".into(),
+            provider_name: "OpenAI".into(),
+            id: "gpt-4.1".into(),
+            display_name: "gpt-4.1".into(),
+            supports_vision: true,
+            supports_reasoning: false,
+            context_window: 128_000,
+            source: "live".into(),
+        },
+    ];
+    s.agent_auto_resolved_label = "deepseek/deepseek-chat".into();
+    let mut rt = runtime(s, 1280.);
+
+    // 1. 角色菜单贴着触发按钮向上弹出，选项竖排且比窗口窄。
+    click(&mut rt, "agent-role-cycle-btn");
+    let trig = bounds(&rt, "agent-role-cycle-btn");
+    let panel = bounds(&rt, "composer-picker-panel");
+    assert!(
+        (360.0..=400.0).contains(&panel[2]),
+        "角色浮层宽度异常：{panel:?}"
+    );
+    assert!(
+        (panel[0] - trig[0]).abs() <= 2.0,
+        "角色浮层没有左对齐触发按钮：button={trig:?} panel={panel:?}"
+    );
+    let gap = trig[1] - (panel[1] + panel[3]);
+    assert!(
+        (gap - 6.0).abs() <= 2.0,
+        "角色浮层没有紧贴按钮上方：button={trig:?} panel={panel:?} gap={gap}"
+    );
+    let first = bounds(&rt, "role-opt-designer");
+    let second = bounds(&rt, "role-opt-implementer");
+    assert!(
+        second[1] >= first[1] + first[3] - 1.0,
+        "角色选项没有竖排：first={first:?} second={second:?}"
+    );
+    assert!(first[2] <= panel[2]);
+    assert!(
+        first[3] >= 44.0,
+        "角色选项应保留图标、标题和说明的富菜单高度：{first:?}"
+    );
+
+    // 2. 点外部关闭，状态清干净。
+    click_at(&mut rt, 640.0, 180.0);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "composer-picker-panel").is_none());
+
+    // 3. 协作模式也贴着按钮向上弹出，选中后直接写入并关闭。
+    click(&mut rt, "agent-mode-toggle-btn");
+    let mode_trig = bounds(&rt, "agent-mode-toggle-btn");
+    let mode_panel = bounds(&rt, "composer-picker-panel");
+    assert!((mode_panel[0] - mode_trig[0]).abs() <= 2.0);
+    assert!((mode_trig[1] - (mode_panel[1] + mode_panel[3]) - 6.0).abs() <= 2.0);
+    assert!(rect(&rt, "mode-opt-plan").is_some());
+    assert!(rect(&rt, "mode-opt-advisor").is_some());
+    assert!(rect(&rt, "mode-opt-execute").is_some());
+    click(&mut rt, "mode-opt-plan");
+    assert_eq!(rt.state.agent_exec_mode, "plan");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+
+    // 4. 模型浮层贴着按钮向上弹出，打开后直接键入就能过滤。
+    click(&mut rt, "agent-model-picker-btn");
+    let model_trig = bounds(&rt, "agent-model-picker-btn");
+    let model_panel = bounds(&rt, "model-picker-panel");
+    assert!(
+        (380.0..=420.0).contains(&model_panel[2]),
+        "模型浮层宽度异常：{model_panel:?}"
+    );
+    assert!(
+        (model_panel[0] - model_trig[0]).abs() <= 2.0,
+        "模型浮层没有左对齐触发按钮：button={model_trig:?} panel={model_panel:?}"
+    );
+    assert!(
+        model_panel[1] + model_panel[3] <= model_trig[1],
+        "模型浮层没有在按钮上方：button={model_trig:?} panel={model_panel:?}"
+    );
+    rt.key(KeyEvent {
+        key: Key::Text("gpt".into()),
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.model_search_input.text, "gpt");
+    assert!(rect(&rt, "model-opt-openai-gpt-4.1").is_some());
+    assert!(rect(&rt, "model-opt-deepseek-deepseek-chat").is_none());
+
+    // 5. Esc 关闭并清掉搜索框焦点和内容，再打开点外部同样清干净。
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "model-picker-panel").is_none());
+    assert!(rt.state.model_search_input.text.is_empty());
+    assert!(!rt.state.model_search_input.focused);
+
+    click(&mut rt, "agent-model-picker-btn");
+    assert!(rt.state.model_search_input.focused);
+    click_at(&mut rt, 640.0, 180.0);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "model-picker-panel").is_none());
+    assert!(rt.state.model_search_input.text.is_empty());
+    assert!(!rt.state.model_search_input.focused);
+}
+
+#[test]
+fn composer_plus_opens_anchored_context_menu_instead_of_launcher_tab() {
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.drawer_tab = DrawerTab::Files;
+    let mut rt = runtime(s, 1280.);
+
+    click(&mut rt, "composer-quick-plus");
+    assert_eq!(rt.state.picker_menu, PickerMenu::QuickActions);
+    assert_eq!(
+        rt.state.drawer_tab,
+        DrawerTab::Files,
+        "点击 + 不应直接切到右侧快捷入口 tab"
+    );
+    assert_attached_popup(
+        &rt,
+        "composer-quick-plus",
+        "composer-quick-actions-panel",
+        230.0,
+        270.0,
+    );
+    let trig = bounds(&rt, "composer-quick-plus");
+    let panel = bounds(&rt, "composer-quick-actions-panel");
+    assert!(
+        panel[1] + panel[3] <= trig[1] + 1.0,
+        "添加上下文菜单应在 + 按钮上方：button={trig:?} panel={panel:?}"
+    );
+    let first = bounds(&rt, "quick-action-mentions");
+    let second = bounds(&rt, "quick-action-slash");
+    assert!(
+        second[1] >= first[1] + first[3] - 1.0,
+        "菜单项应竖排：first={first:?} second={second:?}"
+    );
+    for key in [
+        "quick-action-mentions",
+        "quick-action-slash",
+        "quick-action-files",
+        "quick-action-review",
+        "quick-action-search",
+        "quick-action-more",
+    ] {
+        assert!(rect(&rt, key).is_some(), "添加上下文菜单缺少 {key}");
+    }
+
+    click_at(&mut rt, 20.0, 20.0);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+    assert!(rect(&rt, "composer-quick-actions-panel").is_none());
+
+    click(&mut rt, "composer-quick-plus");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+
+    click(&mut rt, "composer-quick-plus");
+    click(&mut rt, "quick-action-mentions");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert_eq!(rt.state.agent_prompt_input.text, "@");
+    assert!(rt.state.agent_prompt_input.focused);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
+
+    // 已有草稿时点快捷命令：不继续往草稿里塞 `/`，只聚焦输入框并提示。
+    click(&mut rt, "composer-quick-plus");
+    click(&mut rt, "quick-action-slash");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert_eq!(rt.state.agent_prompt_input.text, "@");
+    assert!(rt.state.agent_prompt_input.focused);
+    assert!(
+        rt.state.status_notice.contains("清空"),
+        "非空草稿应提示先清空：{}",
+        rt.state.status_notice
+    );
+    assert!(rect(&rt, "agent-slash-suggestions").is_none());
+
+    // 空草稿时点快捷命令：插入 `/` 并弹出命令列表。
+    rt.update(|s, _| s.agent_prompt_input = TextEdit::new(""));
+    rt.frame(0.016);
+    click(&mut rt, "composer-quick-plus");
+    click(&mut rt, "quick-action-slash");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert_eq!(rt.state.agent_prompt_input.text, "/");
+    assert!(rt.state.agent_prompt_input.focused);
+    assert!(rect(&rt, "agent-slash-suggestions").is_some());
+    rt.update(|s, _| s.agent_prompt_input = TextEdit::new(""));
+    rt.frame(0.016);
+
+    click(&mut rt, "composer-quick-plus");
+    click(&mut rt, "quick-action-review");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
+
+    click(&mut rt, "composer-quick-plus");
+    click(&mut rt, "quick-action-search");
+    assert!(rt.state.global_search_open);
+    assert!(
+        rt.state.search_input.focused,
+        "快捷菜单打开全文搜索后焦点应直接落在搜索框"
+    );
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
+    assert!(rect(&rt, "global-search-modal").is_some());
+    assert!(rect(&rt, "composer-quick-actions-panel").is_none());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.global_search_open);
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Review);
+
+    click(&mut rt, "composer-quick-plus");
+    click(&mut rt, "quick-action-more");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rt.state.launcher_open);
+    assert!(rect(&rt, "launcher-modal").is_some());
+    assert_eq!(
+        rt.state.drawer_tab,
+        DrawerTab::Review,
+        "从快捷菜单打开工作台弹窗不应改动背后的抽屉标签"
+    );
+}
+
+#[test]
+fn command_palette_shortcut_closes_open_picker_menu() {
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    let mut rt = runtime(s, 1280.);
+
+    click(&mut rt, "composer-quick-plus");
+    assert_eq!(rt.state.picker_menu, PickerMenu::QuickActions);
+    assert!(rect(&rt, "composer-quick-actions-panel").is_some());
+
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.016);
+    assert!(rt.state.command_palette_open);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "composer-quick-actions-panel").is_none());
+
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.command_palette_open);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(
+        rect(&rt, "composer-quick-actions-panel").is_none(),
+        "关闭命令面板后旧 picker 浮层不应重新出现"
+    );
+}
+
+#[test]
+fn settings_pills_open_anchored_menus_with_full_options() {
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    let mut rt = Runtime::new(s, view_desktop, (1280., 1600.), Env::new(true, 1.));
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+    rt.update(|st, _| st.open_settings(SettingsSection::Preferences));
+    rt.frame(0.016);
+
+    // 0. 设置里的下拉浮层点外面只关自己不关设置弹窗。
+    click(&mut rt, "settings-exec-mode-pill");
+    assert!(rect(&rt, "settings-exec-mode-picker-panel").is_some());
+    click_at(&mut rt, 20.0, 20.0);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rt.state.settings_open);
+    assert!(rect(&rt, "settings-modal").is_some());
+    assert!(rect(&rt, "settings-exec-mode-picker-panel").is_none());
+
+    // 1. 默认协作模式：三档都在，选中后写回并收起。
+    click(&mut rt, "settings-exec-mode-pill");
+    assert_attached_popup(
+        &rt,
+        "settings-exec-mode-pill",
+        "settings-exec-mode-picker-panel",
+        320.0,
+        360.0,
+    );
+    assert!(rect(&rt, "settings-exec-mode-opt-plan").is_some());
+    assert!(rect(&rt, "settings-exec-mode-opt-advisor").is_some());
+    assert!(rect(&rt, "settings-exec-mode-opt-execute").is_some());
+    click(&mut rt, "settings-exec-mode-opt-plan");
+    assert_eq!(rt.state.agent_exec_mode, "plan");
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "settings-exec-mode-picker-panel").is_none());
+
+    // 2. 默认助手角色：与输入框角色菜单共用同一份顺序和选项。
+    let expected_roles = rt.state.agent_role_names();
+    click(&mut rt, "settings-role-pill");
+    assert_attached_popup(
+        &rt,
+        "settings-role-pill",
+        "settings-role-picker-panel",
+        360.0,
+        400.0,
+    );
+    for role in &expected_roles {
+        assert!(
+            rect(&rt, &format!("settings-role-opt-{role}")).is_some(),
+            "设置角色菜单缺少 {role}"
+        );
+    }
+    let target = if rt.state.agent_role == "designer" {
+        "implementer"
+    } else {
+        "designer"
+    };
+    click(&mut rt, &format!("settings-role-opt-{target}"));
+    assert_eq!(rt.state.agent_role, target);
+    assert!(rect(&rt, "settings-role-picker-panel").is_none());
+
+    // 3. 界面语言：选择 English 后立即生效，再切回中文。
+    rt.update(|st, _| st.settings_section = SettingsSection::Appearance);
+    rt.frame(0.016);
+    click(&mut rt, "settings-locale-pill");
+    assert_attached_popup(
+        &rt,
+        "settings-locale-pill",
+        "settings-locale-picker-panel",
+        320.0,
+        360.0,
+    );
+    assert!(rect(&rt, "settings-locale-opt-zh").is_some());
+    assert!(rect(&rt, "settings-locale-opt-en").is_some());
+    click(&mut rt, "settings-locale-opt-en");
+    assert_eq!(rt.state.locale, Locale::EnUs);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    click(&mut rt, "settings-locale-pill");
+    click(&mut rt, "settings-locale-opt-zh");
+    assert_eq!(rt.state.locale, Locale::ZhCn);
+
+    // 4. 切到别的设置分区后，上一分区的浮层不会复活。
+    rt.update(|st, _| st.settings_section = SettingsSection::Models);
+    rt.frame(0.016);
+    click(&mut rt, "settings-reasoning-effort-btn");
+    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_some());
+    rt.update(|st, tx| {
+        st.close_picker(Some(tx));
+        st.settings_section = SettingsSection::Preferences;
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_none());
+    rt.update(|st, _| st.settings_section = SettingsSection::Models);
+    rt.frame(0.016);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "settings-reasoning-effort-picker-panel").is_none());
+}
+
+#[test]
+fn compact_composer_does_not_float_hidden_model_picker_at_origin() {
+    let (client, _rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.open_picker(PickerMenu::Model, None);
+    let rt = runtime(s, 420.);
+    assert!(rect(&rt, "agent-model-picker-btn").is_none());
+    assert!(rect(&rt, "model-picker-panel").is_none());
+}
+
+#[test]
+fn inline_model_popup_closes_with_card_or_hidden_editor() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().canonicalize().unwrap();
+    let file = ws.join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let (client, _rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.workspace_root = ws;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.open_file(&file);
+    let mut rt = runtime(s, 1280.);
+    rt.update(|st, tx| st.execute_command("agent.inline_edit", Some(tx)));
+    rt.frame(0.016);
+    click(&mut rt, "inline-edit-model-btn");
+    assert!(rect(&rt, "inline-edit-model-picker").is_some());
+    rt.update(|st, _| st.cancel_inline_edit(None));
+    rt.frame(0.016);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "inline-edit-model-picker").is_none());
+
+    rt.update(|st, tx| st.execute_command("agent.inline_edit", Some(tx)));
+    rt.frame(0.016);
+    click(&mut rt, "inline-edit-model-btn");
+    assert!(rect(&rt, "inline-edit-model-picker").is_some());
+    rt.update(|st, _| st.show_tab(DrawerTab::Review));
+    rt.frame(0.016);
+    assert_eq!(rt.state.picker_menu, PickerMenu::None);
+    assert!(rect(&rt, "inline-edit-model-picker").is_none());
+    rt.update(|st, _| st.show_tab(DrawerTab::Files));
+    rt.frame(0.016);
+    assert!(rect(&rt, "inline-edit-model-picker").is_none());
+
+    click(&mut rt, "inline-edit-model-btn");
+    assert!(rect(&rt, "inline-edit-model-picker").is_some());
+    rt.update(|st, _| st.drawer_tab = DrawerTab::Review);
+    rt.frame(0.016);
+    assert!(
+        rect(&rt, "inline-edit-model-picker").is_none(),
+        "按钮不在树上时浮层不能挂到左上角"
+    );
+}
+
+#[test]
+fn model_picker_fits_short_window_and_scrolls_long_list() {
+    let (client, _rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.center_mode = CenterMode::Agent;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.agent_available_models = (0..30)
+        .map(|i| harnix_protocol::AgentAvailableModelProto {
+            provider: "openai".into(),
+            provider_name: "OpenAI".into(),
+            id: format!("gpt-model-{i:02}"),
+            display_name: format!("gpt-model-{i:02}"),
+            supports_vision: false,
+            supports_reasoning: false,
+            context_window: 128_000,
+            source: "live".into(),
+        })
+        .collect();
+    let mut rt = Runtime::new(s, view_desktop, (1280., 420.), Env::new(true, 1.));
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+    click(&mut rt, "agent-model-picker-btn");
+    let trig = bounds(&rt, "agent-model-picker-btn");
+    let panel = bounds(&rt, "model-picker-panel");
+    assert!(
+        panel[1] >= 8.0 && panel[1] + panel[3] <= trig[1],
+        "矮窗口下模型浮层越界：button={trig:?} panel={panel:?}"
+    );
+    assert!(panel[3] < 340.0, "浮层没有按可用高度收缩：{panel:?}");
+    assert!(rect(&rt, "model-picker-search").is_some());
+    assert!(rect(&rt, "model-opt-openai-gpt-model-00").is_some());
 }

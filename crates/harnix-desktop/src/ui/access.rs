@@ -312,9 +312,9 @@ pub(super) fn controls(s: &DesktopState, p: &Palette, prefix: &'static str) -> E
         .key(format!("{prefix}-lease-pill"))
         .center_y()
         .h(24.)
-        .px(8.)
+        .px(9.)
         .gap(5.)
-        .radius(5.)
+        .radius(999.)
         .fill(if writer {
             p.accent_soft
         } else {
@@ -334,8 +334,8 @@ pub(super) fn controls(s: &DesktopState, p: &Palette, prefix: &'static str) -> E
         el().key(format!("{prefix}-lease-{action}"))
             .label(label)
             .h(24.)
-            .px(7.)
-            .radius(5.)
+            .px(10.)
+            .radius(999.)
             .center()
             .fill(p.blue)
             .hover_fill(c(p.tokens.colors.action.primary_hover))

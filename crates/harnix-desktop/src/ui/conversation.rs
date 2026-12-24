@@ -61,11 +61,11 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
             rune::row()
                 .key("budget")
                 .label(s.tr("会话累计用量", "Session usage"))
-                .px(9.)
+                .px(10.)
                 .h(26.)
                 .center_y()
                 .gap(6.)
-                .radius(6.)
+                .radius(999.)
                 .border(1., p.border_subtle)
                 .fill(p.panel)
                 .child(el().size(12., 12.).radius(6.).border(2., p.accent))
@@ -93,11 +93,11 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
                         "当前上下文窗口占用，点击压缩历史",
                         "Active context window usage, click to compact",
                     ))
-                    .px(8.)
+                    .px(10.)
                     .h(26.)
                     .center_y()
                     .gap(5.)
-                    .radius(6.)
+                    .radius(999.)
                     .border(
                         1.,
                         if pct >= 65 {
@@ -147,11 +147,12 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
         .key("drawer-toggle-btn")
         .label(label)
         .h(24.)
-        .px(7.)
+        .px(8.)
         .gap(5.)
         .center_y()
-        .border(1., p.border_strong)
-        .radius(5.)
+        .border(1., p.border_subtle)
+        .radius(8.)
+        .fill(p.panel)
         .hover_fill(p.hover)
         .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             s.blur_text_inputs(Some(tx));
@@ -181,8 +182,9 @@ pub(super) fn welcome(s: &DesktopState, p: &Palette) -> El {
             .gap(7.)
             .center_y()
             .fill(p.panel)
-            .radius(8.)
+            .radius(12.)
             .border(1., p.border_subtle)
+            .hover_fill(p.overlay)
             .hover_border(p.border_strong)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
@@ -220,7 +222,7 @@ pub(super) fn welcome(s: &DesktopState, p: &Palette) -> El {
         .child(
             el().size(34., 34.)
                 .center()
-                .radius(8.)
+                .radius(10.)
                 .fill(p.accent_soft)
                 .border(1., p.accent.alpha(0.4))
                 .child(glyph(&i::MESSAGE, p.accent)),
@@ -355,7 +357,7 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .h(26.)
                 .gap(6.)
                 .center_y()
-                .radius(5.)
+                .radius(999.)
                 .hover_fill(p.hover)
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| s.open_hosts(Some(tx)))
                 .child(dot(host_color))
@@ -477,10 +479,12 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
             tool(
                 p,
                 "composer-quick-plus",
-                s.tr("快捷入口", "Quick actions"),
+                s.tr("添加上下文", "Add context"),
                 &i::PLUS,
             )
-            .on_press(|s: &mut DesktopState| s.show_tab(DrawerTab::Launcher)),
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.toggle_picker(PickerMenu::QuickActions, tx);
+            }),
         )
         .child(
             tool(
@@ -509,12 +513,10 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .h(26.)
                 .gap(2.)
                 .center_y()
-                .radius(5.)
+                .radius(999.)
                 .hover_fill(p.hover)
-                .on_press(|s: &mut DesktopState| {
-                    s.mode_menu = !s.mode_menu;
-                    s.role_menu = false;
-                    s.model_menu = false;
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.toggle_picker(PickerMenu::Mode, tx);
                 })
                 .child(small(mode, p.fg_secondary))
                 .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
@@ -526,13 +528,11 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .h(26.)
                 .center_y()
                 .gap(2.)
-                .radius(5.)
+                .radius(999.)
                 .hover_fill(p.hover)
                 .shrink()
-                .on_press(|s: &mut DesktopState| {
-                    s.role_menu = !s.role_menu;
-                    s.mode_menu = false;
-                    s.model_menu = false;
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.toggle_picker(PickerMenu::Role, tx);
                 })
                 .child(
                     small(s.agent_role.clone(), p.fg_secondary)
@@ -558,27 +558,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .key("agent-model-picker-btn")
                 .label(full_label)
                 .h(26.)
-                .px(7.)
+                .px(8.)
                 .gap(3.)
                 .center_y()
-                .radius(5.)
+                .radius(999.)
                 .hover_fill(p.hover)
                 .shrink()
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                    s.model_menu = !s.model_menu;
-                    s.mode_menu = false;
-                    s.role_menu = false;
-                    if s.model_menu {
-                        s.model_search_input = TextEdit::new("");
-                        s.model_search_input.focused = true;
-                        tx.focus("model-picker-search", true);
-                        if !s.agent_available_models.iter().any(|m| m.source == "live") {
-                            s.trigger_agent_models_refresh();
-                        }
-                    } else {
-                        s.model_search_input.focused = false;
-                        tx.blur();
-                    }
+                    s.toggle_picker(PickerMenu::Model, tx);
                 })
                 .child(
                     text(label)
@@ -636,11 +623,11 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                     el().key("agent-steer-btn")
                         .label(s.tr("插话", "Steer"))
                         .h(30.)
-                        .px(8.)
+                        .px(10.)
                         .center()
-                        .radius(7.)
-                        .border(1., p.accent)
-                        .fill(p.canvas)
+                        .radius(999.)
+                        .border(1., p.border_subtle)
+                        .fill(p.panel)
                         .hover_fill(p.hover)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 })
@@ -654,11 +641,11 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                     el().key("agent-queue-btn")
                         .label(s.tr("排队", "Queue"))
                         .h(30.)
-                        .px(8.)
+                        .px(10.)
                         .center()
-                        .radius(7.)
-                        .border(1., p.border_strong)
-                        .fill(p.canvas)
+                        .radius(999.)
+                        .border(1., p.border_subtle)
+                        .fill(p.panel)
                         .hover_fill(p.hover)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 })
@@ -672,11 +659,11 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                     el().key("agent-pause-btn")
                         .label(s.tr("暂停", "Pause"))
                         .h(30.)
-                        .px(8.)
+                        .px(10.)
                         .center()
-                        .radius(7.)
-                        .border(1., p.border_strong)
-                        .fill(p.canvas)
+                        .radius(999.)
+                        .border(1., p.border_subtle)
+                        .fill(p.panel)
                         .hover_fill(p.hover)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 })
@@ -686,7 +673,7 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .child(
                     send.size(30., 30.)
                         .center()
-                        .radius(7.)
+                        .radius(999.)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 }),
                 ),
@@ -695,7 +682,7 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
         bottom = bottom.child(el().grow(1.)).child(sandbox).child(
             send.size(32., 32.)
                 .center()
-                .radius(8.)
+                .radius(999.)
                 .disabled(!can_send)
                 .opacity(if can_send { 1. } else { 0.45 }),
         );
@@ -703,20 +690,20 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
     let mut card = col()
         .key("composer-card")
         .w_full()
-        .radius(12.)
+        .radius(16.)
         .fill(p.panel)
         .border(
             1.,
             if s.agent_prompt_input.focused {
                 p.accent
             } else {
-                p.border_strong
+                p.border_subtle
             },
         );
     card = if p.tokens.kind == ThemeKind::Dark {
-        card.shadow(8., 28., Color::BLACK.alpha(0.28))
+        card.shadow(10., 32., Color::BLACK.alpha(0.38))
     } else {
-        card.shadow(6., 24., p.fg_primary.alpha(0.06))
+        card.shadow(6., 24., p.fg_primary.alpha(0.07))
     };
     let mut card_final = card.child(top).child(line(p));
     if !s.agent_attached_images.is_empty() {
@@ -736,16 +723,16 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .px(8.)
                 .gap(5.)
                 .center_y()
-                .radius(6.)
-                .fill(p.canvas)
-                .border(1., p.border_strong)
+                .radius(999.)
+                .fill(p.elevated)
+                .border(1., p.border_subtle)
                 .child(glyph(&i::IMAGE, p.fg_secondary))
                 .child(small(name, p.fg_primary).max_w(140.).truncate())
                 .child(
                     el().key(format!("composer-image-remove-{idx}"))
                         .size(16., 16.)
                         .center()
-                        .radius(4.)
+                        .radius(999.)
                         .hover_fill(p.hover)
                         .label(s.tr("移除图片", "Remove image"))
                         .on_press(move |s: &mut DesktopState| s.remove_attached_image(idx))
@@ -756,275 +743,6 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
         card_final = card_final.child(bar);
     }
     card_final.child(input).child(bottom)
-}
-
-pub(super) fn model_picker(s: &DesktopState, p: &Palette) -> El {
-    let query = s.model_search_input.text.trim().to_ascii_lowercase();
-    let mut panel = col()
-        .key("model-picker-panel")
-        .w_full()
-        .max_h(320.)
-        .px(8.)
-        .py(8.)
-        .gap(6.)
-        .fill(p.overlay)
-        .border(1., p.border_strong)
-        .radius(10.)
-        .shadow(12., 32., Color::BLACK.alpha(0.32));
-
-    let toolbar = row()
-        .w_full()
-        .gap(6.)
-        .center_y()
-        .child(
-            el().grow(1.)
-                .min_w(0.)
-                .h(28.)
-                .px(8.)
-                .radius(6.)
-                .fill(p.canvas)
-                .border(1., p.border_subtle)
-                .child(single_line_field(
-                    &s.model_search_input,
-                    ui_text(12., 400., 18.),
-                    "model-picker-search",
-                    s.tr("筛选供应商或模型…", "Filter provider or model…"),
-                    p,
-                    |s| &mut s.model_search_input,
-                )),
-        )
-        .child(
-            el().key("model-picker-refresh-btn")
-                .h(28.)
-                .px(9.)
-                .center()
-                .radius(6.)
-                .fill(p.canvas)
-                .border(1., p.border_subtle)
-                .hover_border(p.accent)
-                .on_press(|s: &mut DesktopState| s.trigger_agent_models_refresh())
-                .child(small(s.tr("刷新", "Refresh"), p.fg_primary)),
-        )
-        .child(
-            el().key("agent-open-model-settings-btn")
-                .h(28.)
-                .px(9.)
-                .center()
-                .radius(6.)
-                .fill(p.canvas)
-                .border(1., p.border_subtle)
-                .hover_border(p.accent)
-                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                    s.blur_text_inputs(Some(tx));
-                    s.open_settings(SettingsSection::Providers);
-                })
-                .child(small(s.tr("管理供应商", "Providers"), p.fg_secondary)),
-        );
-    panel = panel.child(toolbar);
-
-    let mut list = col()
-        .w_full()
-        .max_h(256.)
-        .min_h(0.)
-        .gap(3.)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-
-    let auto_active = s.is_auto_model();
-    let auto_sub = if s.agent_auto_resolved_label.is_empty() {
-        s.tr(
-            "按任务自动从已配置供应商中择优",
-            "Auto-pick the best configured model for each task",
-        )
-        .to_string()
-    } else {
-        format!("当前推荐：{}", s.agent_auto_resolved_label)
-    };
-    list = list.child(
-        row()
-            .key("model-opt-auto")
-            .w_full()
-            .px(9.)
-            .py(6.)
-            .gap(8.)
-            .center_y()
-            .radius(6.)
-            .fill(if auto_active {
-                p.accent.alpha(0.14)
-            } else {
-                p.canvas
-            })
-            .border(
-                1.,
-                if auto_active {
-                    p.accent.alpha(0.5)
-                } else {
-                    p.border_subtle
-                },
-            )
-            .hover_fill(p.hover)
-            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                s.select_active_model("auto", "auto");
-                tx.blur();
-            })
-            .child(
-                col()
-                    .grow(1.)
-                    .gap(1.)
-                    .child(small(
-                        s.tr("自动 (Auto)", "Auto"),
-                        if auto_active { p.accent } else { p.fg_primary },
-                    ))
-                    .child(hint(auto_sub, p.fg_muted)),
-            )
-            .child(small(if auto_active { "✓" } else { "" }, p.accent)),
-    );
-
-    let catalog = s.catalog_models();
-    let mut shown = 0usize;
-    let mut last_provider = String::new();
-    for m in catalog {
-        if !query.is_empty()
-            && !m.id.to_ascii_lowercase().contains(&query)
-            && !m.provider.to_ascii_lowercase().contains(&query)
-            && !m.provider_name.to_ascii_lowercase().contains(&query)
-        {
-            continue;
-        }
-        if m.provider != last_provider {
-            last_provider = m.provider.clone();
-            let header_label = if m.provider_name.is_empty() {
-                m.provider.clone()
-            } else {
-                format!("{} ({})", m.provider_name, m.provider)
-            };
-            list = list.child(
-                el().w_full()
-                    .px(6.)
-                    .pt(5.)
-                    .pb(1.)
-                    .child(hint(header_label, p.fg_muted)),
-            );
-        }
-        let selected = !auto_active && s.agent_provider == m.provider && s.agent_model == m.id;
-        let mp = m.provider.clone();
-        let mid = m.id.clone();
-        let mut tags = Vec::new();
-        if m.supports_vision {
-            tags.push(s.tr("图片", "Vision"));
-        }
-        if m.supports_reasoning {
-            tags.push(s.tr("推理", "Reason"));
-        }
-        if m.source == "live" {
-            tags.push(s.tr("实时", "Live"));
-        }
-        let mut opt_row = row()
-            .key(format!("model-opt-{}-{}", m.provider, m.id))
-            .w_full()
-            .px(9.)
-            .py(5.)
-            .gap(6.)
-            .center_y()
-            .radius(6.)
-            .fill(if selected {
-                p.accent.alpha(0.14)
-            } else {
-                p.overlay
-            })
-            .hover_fill(p.hover)
-            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                s.select_active_model(&mp, &mid);
-                tx.blur();
-            })
-            .child(
-                text(m.id.clone())
-                    .font(ui_text(12., 400., 18.).mono())
-                    .color(if selected { p.accent } else { p.fg_primary })
-                    .grow(1.)
-                    .truncate(),
-            );
-        if !tags.is_empty() {
-            opt_row = opt_row.child(hint(tags.join(" · "), p.fg_muted));
-        }
-        if selected {
-            opt_row = opt_row.child(small("✓", p.accent));
-        }
-        list = list.child(opt_row);
-        shown += 1;
-    }
-
-    if shown == 0 {
-        let empty_msg = if query.is_empty() {
-            s.tr(
-                "尚未配置可用供应商，点击右上角「管理供应商」添加 API 密钥。",
-                "No configured providers yet. Click Providers above to add an API key.",
-            )
-        } else {
-            s.tr("没有匹配的模型", "No matching models")
-        };
-        list = list.child(
-            el().w_full()
-                .px(9.)
-                .py(10.)
-                .child(hint(empty_msg, p.fg_muted).wrap_anywhere()),
-        );
-    }
-
-    panel.child(list)
-}
-
-pub(super) fn picker(s: &DesktopState, p: &Palette) -> El {
-    let mut options = row()
-        .w_full()
-        .h(38.)
-        .gap(6.)
-        .px(6.)
-        .center_y()
-        .fill(p.overlay)
-        .radius(6.)
-        .scroll_x();
-    if s.mode_menu {
-        for (value, label) in [
-            ("plan", s.tr("规划", "Plan")),
-            ("advisor", s.tr("顾问", "Advisor")),
-            ("execute", s.tr("执行", "Execute")),
-        ] {
-            options = options.child(
-                small(label, p.fg_primary)
-                    .key(format!("mode-opt-{value}"))
-                    .px(10.)
-                    .py(5.)
-                    .hover_fill(p.hover)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.set_exec_mode(value);
-                        s.mode_menu = false;
-                    }),
-            );
-        }
-    } else {
-        let roles: Vec<String> = if s.agent_roles.is_empty() {
-            ["designer", "implementer", "diagnoser", "fixer", "reviewer"]
-                .map(str::to_string)
-                .to_vec()
-        } else {
-            s.agent_roles.iter().map(|r| r.name.clone()).collect()
-        };
-        for role in roles {
-            options = options.child(
-                small(role.clone(), p.fg_primary)
-                    .px(8.)
-                    .py(5.)
-                    .hover_fill(p.hover)
-                    .on_press(move |s: &mut DesktopState| {
-                        s.agent_role = role.clone();
-                        s.role_menu = false;
-                    }),
-            );
-        }
-    }
-    options
 }
 
 // 只把已经配对的标记替换成文字样式，流式回复中未闭合的标记保留原样。
@@ -1084,7 +802,7 @@ pub(super) fn shortcuts(s: &DesktopState, p: &Palette) -> El {
     let mut card = col()
         .key("settings-shortcuts-card")
         .w_full()
-        .radius(8.)
+        .radius(12.)
         .fill(p.panel)
         .border(1., p.border_subtle);
     for (key, label) in [
@@ -1210,7 +928,7 @@ impl Dialog {
                         .w_full()
                         .px(12.)
                         .py(10.)
-                        .radius(7.)
+                        .radius(12.)
                         .fill(p.panel)
                         .border(1., p.border_subtle)
                         .child(small(display, p.fg_primary).wrap_anywhere()),
@@ -1229,7 +947,7 @@ impl Dialog {
                             .gap(6.)
                             .px(12.)
                             .py(10.)
-                            .radius(7.)
+                            .radius(12.)
                             .fill(p.advisor.alpha(0.14))
                             .border(1., p.advisor)
                             .child(
@@ -1302,11 +1020,12 @@ impl Dialog {
                             .key(format!("rewind-{action}"))
                             .w_full()
                             .gap(4.)
-                            .px(12.)
-                            .py(10.)
+                            .px(14.)
+                            .py(11.)
                             .fill(p.panel)
-                            .radius(7.)
+                            .radius(12.)
                             .border(1., p.border_subtle)
+                            .hover_fill(p.overlay)
                             .hover_border(p.accent)
                             .disabled(!available || blocked)
                             .on_press(move |s: &mut DesktopState| {
@@ -1389,7 +1108,7 @@ impl Dialog {
                 el().absolute(0., 0.)
                     .w_full()
                     .h_full()
-                    .fill(Color::BLACK.alpha(0.5))
+                    .fill(Color::BLACK.alpha(0.64))
                     .on_press(|s: &mut DesktopState| s.dialog = None),
                 p,
                 5.,
@@ -1400,13 +1119,13 @@ impl Dialog {
                     .w_full()
                     .min_h(0.)
                     .shrink()
-                    .px(16.)
-                    .py(12.)
-                    .gap(8.)
-                    .radius(12.)
-                    .border(1., p.border_strong)
-                    .fill(p.overlay)
-                    .shadow(18., 48., Color::BLACK.alpha(0.4))
+                    .px(20.)
+                    .py(18.)
+                    .gap(10.)
+                    .radius(18.)
+                    .border(1., p.border_subtle)
+                    .fill(p.panel)
+                    .shadow(24., 64., Color::BLACK.alpha(0.5))
                     .child(header)
                     .child(body),
             )

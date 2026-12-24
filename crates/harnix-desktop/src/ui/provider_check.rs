@@ -85,12 +85,14 @@ pub(super) fn view(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle)
     ));
     if let Some(resp) = &check.result {
         panel = panel.child(
-            text(resp.message.clone())
-                .key("provider-check-result")
-                .w_full()
-                .wrap_anywhere()
-                .font(med)
-                .color(if resp.ok { p.safe } else { p.danger }),
+            el().w_full().px(16.).pb(12.).child(
+                text(resp.message.clone())
+                    .key("provider-check-result")
+                    .w_full()
+                    .wrap_anywhere()
+                    .font(med)
+                    .color(if resp.ok { p.safe } else { p.danger }),
+            ),
         );
     }
     panel

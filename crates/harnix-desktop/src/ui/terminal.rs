@@ -41,6 +41,8 @@ impl DesktopState {
             && self.files.pending.is_none()
             && self.dialog.is_none()
             && !self.command_palette_open
+            && !self.launcher_open
+            && !self.global_search_open
     }
 
     pub(super) fn send_terminal(&mut self, second: bool, bytes: Vec<u8>) {
@@ -340,10 +342,15 @@ pub(super) fn view(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle)
         let active = Some(id) == s.pty_session_id;
         let selected = active || Some(id) == s.terminal.split;
         tabs = tabs.child(
-            col()
+            row()
                 .key(format!("pty-tab-{id}"))
-                .h_full()
-                .fill(if selected { p.canvas } else { p.panel })
+                .h(29.)
+                .px(10.)
+                .gap(6.)
+                .center_y()
+                .radius(8.)
+                .fill(if selected { p.overlay } else { p.panel })
+                .hover_fill(p.hover)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
                     if Some(id) == s.terminal.split {
@@ -355,27 +362,15 @@ pub(super) fn view(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle)
                         s.trigger_pty_open_or_reattach(id);
                     }
                 })
-                .child(
-                    el().w_full()
-                        .h(2.)
-                        .fill(if selected { p.remote } else { p.panel }),
-                )
-                .child(
-                    row()
-                        .h(35.)
-                        .center_y()
-                        .px(12.)
-                        .gap(6.)
-                        .child(glyph(&i::TERMINAL, p.fg_secondary))
-                        .child(small(
-                            format!("{} {id}", s.tr("终端", "Terminal")),
-                            if selected {
-                                p.fg_primary
-                            } else {
-                                p.fg_secondary
-                            },
-                        )),
-                ),
+                .child(glyph(&i::TERMINAL, p.fg_secondary))
+                .child(small(
+                    format!("{} {id}", s.tr("终端", "Terminal")),
+                    if selected {
+                        p.fg_primary
+                    } else {
+                        p.fg_secondary
+                    },
+                )),
         );
     }
     tabs = tabs.child(
@@ -544,9 +539,9 @@ pub(super) fn view(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle)
             el().key(format!("terminal-page-{page}"))
                 .px(10.)
                 .h(26.)
-                .radius(5.)
+                .radius(999.)
                 .center()
-                .fill(if selected { p.elevated } else { p.panel })
+                .fill(if selected { p.overlay } else { p.panel })
                 .hover_fill(p.hover)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));

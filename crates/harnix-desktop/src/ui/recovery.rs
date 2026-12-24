@@ -267,15 +267,36 @@ impl DesktopState {
         self.left_rail_open = state.rail;
         self.left_rail_width = state.rail_width;
         self.drawer_tabs = state.panels;
-        self.drawer_tabs.retain(|t| *t != DrawerTab::Settings);
-        let panel = if state.panel == DrawerTab::Settings {
-            DrawerTab::Launcher
+        self.drawer_tabs.retain(|t| {
+            !matches!(
+                t,
+                DrawerTab::Settings | DrawerTab::Launcher | DrawerTab::Search
+            )
+        });
+        let modal_panel = matches!(
+            state.panel,
+            DrawerTab::Settings | DrawerTab::Launcher | DrawerTab::Search
+        );
+        // 旧快照可能把弹窗当成抽屉标签存过；有有效抽屉标签就恢复并保持抽屉打开，
+        // 只有确实没有可用标签时才回退到 Files 并收起抽屉。
+        let has_valid_panel = !self.drawer_tabs.is_empty();
+        let panel = if modal_panel {
+            if self.drawer_tabs.contains(&DrawerTab::Files) {
+                DrawerTab::Files
+            } else {
+                self.drawer_tabs
+                    .first()
+                    .copied()
+                    .unwrap_or(DrawerTab::Files)
+            }
         } else {
             state.panel
         };
         self.show_tab(panel);
         self.settings_open = false;
-        self.drawer_open = state.drawer;
+        self.launcher_open = false;
+        self.global_search_open = false;
+        self.drawer_open = state.drawer && (!modal_panel || has_valid_panel);
         self.drawer_wide = state.wide;
         self.drawer_manual = state.manual;
         self.drawer_width = state.drawer_width;
@@ -430,4 +451,79 @@ pub(super) fn poll(s: &mut DesktopState, tx: &mut Tx) -> bool {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(drawer: bool, panel: DrawerTab, panels: Vec<DrawerTab>) -> Snapshot {
+        Snapshot {
+            tabs: Vec::new(),
+            active: 0,
+            rail: true,
+            rail_width: 220.,
+            drawer,
+            panel,
+            panels,
+            wide: false,
+            manual: false,
+            drawer_width: 512.,
+            tree: true,
+            tree_width: 210.,
+            outline: false,
+            split: false,
+            light: false,
+            english: false,
+            session: String::new(),
+        }
+    }
+
+    #[test]
+    fn legacy_modal_panel_restores_drawer_when_valid_tabs_exist() {
+        let mut state =
+            DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now());
+        state.restore(snapshot(
+            true,
+            DrawerTab::Search,
+            vec![DrawerTab::Files, DrawerTab::Review],
+        ));
+        assert!(state.drawer_open);
+        assert_eq!(state.drawer_tab, DrawerTab::Files);
+        assert!(state.drawer_tabs.contains(&DrawerTab::Review));
+        assert!(!state.global_search_open);
+    }
+
+    #[test]
+    fn legacy_modal_panel_falls_back_to_valid_tab() {
+        let mut state =
+            DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now());
+        state.restore(snapshot(true, DrawerTab::Launcher, vec![DrawerTab::Review]));
+        assert!(state.drawer_open);
+        assert_eq!(state.drawer_tab, DrawerTab::Review);
+        assert!(!state.launcher_open);
+    }
+
+    #[test]
+    fn legacy_modal_panel_without_valid_tabs_closes_drawer() {
+        let mut state =
+            DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now());
+        state.restore(snapshot(
+            true,
+            DrawerTab::Settings,
+            vec![DrawerTab::Settings, DrawerTab::Search],
+        ));
+        assert!(!state.drawer_open);
+        assert_eq!(state.drawer_tab, DrawerTab::Files);
+        assert!(!state.settings_open);
+    }
+
+    #[test]
+    fn collapsed_drawer_snapshot_stays_collapsed() {
+        let mut state =
+            DesktopState::new(AppMode::FullWorkspace, None, None, false, Instant::now());
+        state.restore(snapshot(false, DrawerTab::Review, vec![DrawerTab::Review]));
+        assert!(!state.drawer_open);
+        assert_eq!(state.drawer_tab, DrawerTab::Review);
+    }
 }

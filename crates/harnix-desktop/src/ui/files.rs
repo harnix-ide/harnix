@@ -206,18 +206,19 @@ pub(super) fn modal(
             .h_full()
             .center()
             .px(((p.layout.width - 500.) / 2.).max(10.))
-            .fill(Color::BLACK.alpha(0.46)),
+            .fill(Color::BLACK.alpha(0.64)),
         p,
         5.,
     )
     .child(
         col()
             .w_full()
-            .px(16.)
-            .py(16.)
-            .radius(10.)
-            .border(1., p.border_strong)
-            .fill(p.overlay)
+            .px(20.)
+            .py(20.)
+            .radius(18.)
+            .border(1., p.border_subtle)
+            .fill(p.panel)
+            .shadow(24., 64., Color::BLACK.alpha(0.5))
             .child(body),
     )
 }
@@ -225,8 +226,8 @@ pub(super) fn button(p: &Palette, key: &str, name: &str) -> El {
     el().key(key.to_string())
         .label(name.to_string())
         .h(30.)
-        .px(9.)
-        .radius(5.)
+        .px(12.)
+        .radius(8.)
         .center()
         .hover_fill(p.hover)
         .child(small(name, p.fg_primary))
@@ -786,9 +787,9 @@ fn edit_dialog(s: &DesktopState, p: &Palette, op: &Op, input: &TextEdit) -> El {
             row()
                 .h(36.)
                 .w_full()
-                .px(8.)
-                .radius(5.)
-                .border(1., p.border_strong)
+                .px(10.)
+                .radius(10.)
+                .border(1., p.border_subtle)
                 .fill(p.canvas)
                 .child(
                     single_line_field(

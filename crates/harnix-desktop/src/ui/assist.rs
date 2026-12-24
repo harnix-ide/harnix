@@ -693,9 +693,10 @@ pub(super) fn view(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         .absolute(8., top)
         .w((editor_width - 16.).max(0.))
         .max_h(214.)
-        .fill(p.overlay)
-        .border(1., p.border_strong)
-        .radius(8.)
+        .fill(p.panel)
+        .border(1., p.border_subtle)
+        .radius(12.)
+        .shadow(14., 36., Color::BLACK.alpha(0.36))
         .px(4.)
         .py(4.);
     if let Some(sig) = &a.signature {
@@ -744,17 +745,17 @@ pub(super) fn view(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
             let mut entry = row()
                 .key(format!("quickfix-{idx}"))
                 .w_full()
-                .px(7.)
-                .py(5.)
+                .px(8.)
+                .py(6.)
                 .gap(8.)
                 .center_y()
-                .radius(6.)
+                .radius(8.)
                 .fill(if idx == a.selected {
-                    p.accent_soft
-                } else {
                     p.overlay
+                } else {
+                    p.panel
                 })
-                .hover_fill(p.accent_soft)
+                .hover_fill(p.overlay)
                 .label(action.title.clone())
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.accept_code_action(ticket, idx, tx)
@@ -793,17 +794,17 @@ pub(super) fn view(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         let mut entry = row()
             .key(format!("completion-{idx}"))
             .w_full()
-            .px(7.)
-            .py(5.)
+            .px(8.)
+            .py(6.)
             .gap(8.)
             .center_y()
-            .radius(6.)
+            .radius(8.)
             .fill(if idx == a.selected {
-                p.accent_soft
-            } else {
                 p.overlay
+            } else {
+                p.panel
             })
-            .hover_fill(p.accent_soft)
+            .hover_fill(p.overlay)
             .label(item.label.clone())
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| s.accept_completion(ticket, idx, tx))
             .child(label);

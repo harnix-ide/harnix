@@ -31,9 +31,9 @@ use harnix_workspace::{
 };
 use rune::text::advance;
 use rune::{
-    App, AppSpec, Color, Cx, Drag, El, GrowthSpec, Ime, Key, KeyEvent, Phase, PresentedOutcome,
-    ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, memo, rich, row, text,
-    text_input,
+    Align, App, AppSpec, Color, Cx, Drag, El, GrowthSpec, Ime, Key, KeyEvent, Phase,
+    PresentedOutcome, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, memo,
+    rich, row, text, text_input,
 };
 
 use crate::client::{ClientEvent, ConnectionSnapshot, DaemonClientHandle};
@@ -53,6 +53,7 @@ mod lsp;
 mod rename;
 use lsp::build_drawer_lsp;
 mod palette;
+mod popover;
 mod provider_check;
 mod recovery;
 mod review;
@@ -296,12 +297,14 @@ pub struct AgentTimelineEntry {
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
 pub enum DrawerTab {
-    #[default]
+    /// 旧版右侧抽屉标签，仅用于读取旧恢复快照；现在由 `open_launcher` 打开独立弹窗。
     Launcher,
+    #[default]
     Files,
     Review,
     Remote,
     Transfer,
+    /// 旧版右侧抽屉标签，仅用于读取旧恢复快照；现在由 `open_global_search` 打开独立弹窗。
     Search,
     Git,
     Terminal,
@@ -352,6 +355,29 @@ pub struct InlineEditState {
     pub model: String,
 }
 
+/// 角色菜单展示用的名称、标题和说明。
+pub(super) struct AgentRoleOption {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// 当前打开的点击类浮层。同一时刻最多一个。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PickerMenu {
+    None,
+    QuickActions,
+    Mode,
+    Role,
+    Model,
+    InlineEditModel,
+    SettingsRoleModel(String),
+    SettingsExecMode,
+    SettingsDefaultRole,
+    SettingsLocale,
+    SettingsReasoningEffort,
+}
+
 pub struct DesktopState {
     access: access::Access,
     assist: assist::Assist,
@@ -395,12 +421,8 @@ pub struct DesktopState {
     diff_split: bool,
     expanded_steps: HashSet<usize>,
     context_tokens: u64,
-    role_menu: bool,
-    mode_menu: bool,
-    model_menu: bool,
+    picker_menu: PickerMenu,
     pub model_search_input: TextEdit,
-    inline_edit_model_menu: bool,
-    role_picker_open: Option<String>,
     pub workspace_tree: Option<WorkspaceTree>,
     pub tabs: Vec<TabDoc>,
     pub active_tab: usize,
@@ -474,6 +496,8 @@ pub struct DesktopState {
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub settings_search_input: TextEdit,
+    pub launcher_open: bool,
+    pub global_search_open: bool,
     pub agent_role: String,
     pub agent_provider: String,
     pub agent_model: String,
@@ -563,7 +587,7 @@ impl DesktopState {
         module_host.register_all(&mut commands);
 
         let left_rail_open = mode == AppMode::FullWorkspace;
-        let drawer_open = mode == AppMode::FullWorkspace;
+        let drawer_open = false;
         let workspace_root = workspace_tree
             .as_ref()
             .map(|t| t.root().to_path_buf())
@@ -592,22 +616,13 @@ impl DesktopState {
             left_rail_open,
             drawer_open,
             drawer_wide: false,
-            drawer_tab: if mode == AppMode::FullWorkspace {
-                DrawerTab::Launcher
-            } else {
-                DrawerTab::Files
-            },
+            drawer_tab: DrawerTab::Files,
             embedded_tree_open: true,
             tree_filter_input: TextEdit::new(""),
             left_rail_width: theme.layout.left_rail_default,
             drawer_width: theme.layout.drawer_default,
             drawer_manual: false,
-            drawer_tabs: vec![
-                DrawerTab::Launcher,
-                DrawerTab::Files,
-                DrawerTab::Review,
-                DrawerTab::Remote,
-            ],
+            drawer_tabs: vec![DrawerTab::Files, DrawerTab::Review, DrawerTab::Remote],
             overlay_open: false,
             mobile_panel: false,
             tree_width: 210.,
@@ -624,12 +639,8 @@ impl DesktopState {
             diff_split: true,
             expanded_steps: HashSet::new(),
             context_tokens: 0,
-            role_menu: false,
-            mode_menu: false,
-            model_menu: false,
+            picker_menu: PickerMenu::None,
             model_search_input: TextEdit::new(""),
-            inline_edit_model_menu: false,
-            role_picker_open: None,
             workspace_tree,
             tabs: Vec::new(),
             active_tab: 0,
@@ -714,6 +725,8 @@ impl DesktopState {
             settings_open: false,
             settings_section: SettingsSection::Extensions,
             settings_search_input: TextEdit::new(""),
+            launcher_open: false,
+            global_search_open: false,
             agent_role: "implementer".to_string(),
             agent_provider: "deepseek".to_string(),
             agent_model: "deepseek-chat".to_string(),
@@ -799,10 +812,134 @@ impl DesktopState {
 
     fn editor_visible(&self) -> bool {
         !self.settings_open
+            && !self.launcher_open
+            && !self.global_search_open
             && (self.mode == AppMode::LiteSingleFile
                 || (self.drawer_open
                     && self.drawer_tab == DrawerTab::Files
                     && (!self.last_layout.get().mobile || self.mobile_panel)))
+    }
+
+    pub(super) fn picker_is(&self, menu: &PickerMenu) -> bool {
+        &self.picker_menu == menu
+    }
+
+    pub(super) fn close_picker(&mut self, tx: Option<&mut Tx>) {
+        let had_model = self.picker_menu == PickerMenu::Model;
+        self.picker_menu = PickerMenu::None;
+        self.model_search_input = TextEdit::new("");
+        self.model_search_input.focused = false;
+        if had_model && let Some(tx) = tx {
+            tx.blur();
+        }
+    }
+
+    pub(super) fn open_picker(&mut self, menu: PickerMenu, mut tx: Option<&mut Tx>) {
+        if self.picker_menu == menu {
+            return;
+        }
+        if self.picker_menu == PickerMenu::Model {
+            self.close_picker(tx.as_deref_mut());
+        }
+        self.picker_menu = menu;
+        self.model_search_input = TextEdit::new("");
+        self.model_search_input.focused = false;
+        if self.picker_menu == PickerMenu::Model {
+            self.model_search_input.focused = true;
+            if let Some(tx) = tx {
+                tx.focus("model-picker-search", true);
+            }
+            if !self
+                .agent_available_models
+                .iter()
+                .any(|m| m.source == "live")
+            {
+                self.trigger_agent_models_refresh();
+            }
+        }
+    }
+
+    pub(super) fn toggle_picker(&mut self, menu: PickerMenu, tx: &mut Tx) {
+        if self.picker_menu == menu {
+            self.close_picker(Some(tx));
+        } else {
+            self.open_picker(menu, Some(tx));
+        }
+    }
+
+    pub(super) fn agent_role_options(&self) -> Vec<AgentRoleOption> {
+        if !self.agent_roles.is_empty() {
+            return self
+                .agent_roles
+                .iter()
+                .map(|r| AgentRoleOption {
+                    name: r.name.clone(),
+                    title: if r.title.is_empty() {
+                        r.name.clone()
+                    } else {
+                        r.title.clone()
+                    },
+                    description: r.description.clone(),
+                })
+                .collect();
+        }
+        [
+            (
+                "designer",
+                self.tr("架构设计 (designer)", "Architecture (designer)"),
+                self.tr(
+                    "分析需求与技术方案，给出清晰接口边界与实施计划。",
+                    "Analyze requirements and propose interfaces and an implementation plan.",
+                ),
+            ),
+            (
+                "implementer",
+                self.tr("代码实现 (implementer)", "Implementation (implementer)"),
+                self.tr(
+                    "在工作区中检索上下文、构造验证命令并生成待审代码补丁。",
+                    "Search context, run checks, and produce reviewable code patches.",
+                ),
+            ),
+            (
+                "diagnoser",
+                self.tr("故障诊断 (diagnoser)", "Diagnosis (diagnoser)"),
+                self.tr(
+                    "根据错误日志与现象定位根因，列出可复现的验证证据。",
+                    "Trace failures to root causes with reproducible evidence.",
+                ),
+            ),
+            (
+                "fixer",
+                self.tr("缺陷修复 (fixer)", "Bug Fix (fixer)"),
+                self.tr(
+                    "围绕已定位的缺陷做最小范围修复与回归验证补丁。",
+                    "Apply minimal fixes and regression checks for confirmed bugs.",
+                ),
+            ),
+            (
+                "reviewer",
+                self.tr("代码审查 (reviewer)", "Code Review (reviewer)"),
+                self.tr(
+                    "独立审校变更、安全性、边界条件与文档一致性。",
+                    "Review changes for safety, edge cases, and documentation consistency.",
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, title, description)| AgentRoleOption {
+            name: name.to_string(),
+            title: title.to_string(),
+            description: description.to_string(),
+        })
+        .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn agent_role_names(&self) -> Vec<String> {
+        self.agent_role_options()
+            .into_iter()
+            .map(|r| r.name)
+            .collect()
     }
 
     fn text_inputs_focused(&self) -> bool {
@@ -1175,9 +1312,15 @@ impl DesktopState {
             }
             "file.close_tab" => self.close_active_tab(),
             "workbench.command_palette" => {
-                self.command_palette_open = !self.command_palette_open;
-                self.blur_text_inputs(tx.as_deref_mut());
+                self.close_picker(None);
                 if self.command_palette_open {
+                    self.command_palette_open = false;
+                    self.blur_text_inputs(tx.as_deref_mut());
+                } else {
+                    self.launcher_open = false;
+                    self.global_search_open = false;
+                    self.command_palette_open = true;
+                    self.blur_text_inputs(tx.as_deref_mut());
                     self.palette_input = TextEdit::new("");
                     self.palette_index = 0;
                     if let Some(tx) = tx {
@@ -1255,14 +1398,7 @@ impl DesktopState {
                 }
             }
             "search.global" => {
-                self.blur_text_inputs(tx.as_deref_mut());
-                self.show_tab(DrawerTab::Search);
-                if let Some(tx) = tx {
-                    tx.focus("search-input", true);
-                }
-                if !self.search_input.text.is_empty() {
-                    self.trigger_search();
-                }
+                self.open_global_search_with_focus(tx, true);
             }
             "search.workspace_symbol" => {
                 self.show_tab(DrawerTab::Lsp);
@@ -1274,13 +1410,13 @@ impl DesktopState {
             "agent.switch_model" => {
                 self.center_mode = CenterMode::Agent;
                 self.mobile_panel = false;
-                self.model_menu = true;
-                self.role_menu = false;
-                self.mode_menu = false;
-                self.model_search_input = TextEdit::new("");
-                self.model_search_input.focused = true;
-                if let Some(tx) = tx {
-                    tx.focus("model-picker-search", true);
+                self.open_picker(PickerMenu::Model, tx.as_deref_mut());
+                if self.picker_menu == PickerMenu::Model {
+                    self.model_search_input = TextEdit::new("");
+                    self.model_search_input.focused = true;
+                    if let Some(tx) = tx {
+                        tx.focus("model-picker-search", true);
+                    }
                 }
             }
             "agent.refresh_models" => self.trigger_agent_models_refresh(),
@@ -1720,7 +1856,7 @@ impl DesktopState {
             provider: self.agent_provider.clone(),
             model: self.agent_model.clone(),
         };
-        self.inline_edit_model_menu = false;
+        self.close_picker(None);
         self.assist.close();
         self.blur_text_inputs(None);
         self.show_tab(DrawerTab::Files);
@@ -1835,6 +1971,7 @@ impl DesktopState {
                 "Applied inline edit (unsaved; single Undo reverts)",
             )
             .into();
+        self.close_picker(None);
         self.inline_edit = None;
         self.inline_edit_input.focused = false;
         if let Some(tx) = tx {
@@ -1843,8 +1980,8 @@ impl DesktopState {
     }
 
     pub fn cancel_inline_edit(&mut self, tx: Option<&mut Tx>) {
+        self.close_picker(None);
         self.inline_edit = None;
-        self.inline_edit_model_menu = false;
         self.inline_edit_input.focused = false;
         if let Some(tx) = tx {
             tx.blur();
@@ -2198,9 +2335,6 @@ impl DesktopState {
             self.agent_model_input = TextEdit::new(model);
             self.status_notice = format!("已切换模型为 {provider}/{model}");
         }
-        self.model_menu = false;
-        self.model_search_input = TextEdit::new("");
-        self.model_search_input.focused = false;
     }
 
     fn active_model_badge_label(&self, wide: bool) -> String {
@@ -2439,12 +2573,11 @@ impl DesktopState {
     fn open_settings(&mut self, section: SettingsSection) {
         self.settings_section = section;
         self.settings_open = true;
+        self.launcher_open = false;
+        self.global_search_open = false;
         self.overlay_open = false;
         self.command_palette_open = false;
-        self.role_menu = false;
-        self.mode_menu = false;
-        self.model_menu = false;
-        self.role_picker_open = None;
+        self.close_picker(None);
         if self.settings_editing_provider.trim().is_empty()
             || self.settings_editing_provider == "auto"
         {
@@ -3610,22 +3743,14 @@ impl DesktopState {
         }
     }
 
-    fn cycle_agent_role(&mut self) {
-        if !self.agent_roles.is_empty() {
-            let idx = self
-                .agent_roles
-                .iter()
-                .position(|r| r.name == self.agent_role)
-                .map_or(0, |i| (i + 1) % self.agent_roles.len());
-            self.agent_role = self.agent_roles[idx].name.clone();
-            return;
-        }
-        const ROLES: &[&str] = &["implementer", "designer", "diagnoser", "fixer", "reviewer"];
-        let idx = ROLES
+    #[cfg(test)]
+    pub(super) fn cycle_agent_role(&mut self) {
+        let roles = self.agent_role_names();
+        let idx = roles
             .iter()
-            .position(|&r| r == self.agent_role)
-            .map_or(0, |i| (i + 1) % ROLES.len());
-        self.agent_role = ROLES[idx].to_string();
+            .position(|r| r == &self.agent_role)
+            .map_or(0, |i| (i + 1) % roles.len());
+        self.agent_role = roles[idx].clone();
     }
 
     fn active_role_display_model(&self) -> String {
@@ -4844,6 +4969,57 @@ impl Palette {
     }
 }
 
+/// 设置弹窗专用配色：中性近黑底、炭灰卡片、柔和灰选中态和亮蓝主色。
+fn settings_palette(p: &Palette) -> Palette {
+    let mut out = Palette::from_tokens(p.tokens, p.layout);
+    if p.tokens.kind == ThemeKind::Dark {
+        out.canvas = Color::srgb_u8(0x16, 0x16, 0x16);
+        out.panel = Color::srgb_u8(0x1c, 0x1c, 0x1c);
+        out.elevated = Color::srgb_u8(0x2a, 0x2a, 0x2a);
+        out.overlay = Color::srgb_u8(0x30, 0x30, 0x30);
+        out.hover = Color::WHITE.alpha(0.06);
+        out.border_subtle = Color::srgb_u8(0x2e, 0x2e, 0x2e);
+        out.border_strong = Color::srgb_u8(0x40, 0x40, 0x40);
+        out.fg_primary = Color::srgb_u8(0xf3, 0xf3, 0xf2);
+        out.fg_secondary = Color::srgb_u8(0xb8, 0xb8, 0xb6);
+        out.fg_muted = c(p.tokens.colors.text.muted);
+        out.accent = Color::srgb_u8(0x3d, 0x8b, 0xf6);
+        out.blue = c(p.tokens.colors.action.primary);
+        out.accent_soft = out.accent.alpha(0.15);
+        out.safe = Color::srgb_u8(0x4a, 0xde, 0x80);
+        out.advisor = Color::srgb_u8(0xf0, 0xb4, 0x5b);
+        out.danger = Color::srgb_u8(0xf2, 0x6d, 0x6d);
+        out.remote = Color::srgb_u8(0x9a, 0x9a, 0x98);
+    } else {
+        out.canvas = Color::srgb_u8(0xf6, 0xf6, 0xf4);
+        out.panel = Color::srgb_u8(0xff, 0xff, 0xff);
+        out.elevated = Color::srgb_u8(0xf0, 0xf0, 0xee);
+        out.overlay = Color::srgb_u8(0xe7, 0xe7, 0xe4);
+        out.hover = Color::BLACK.alpha(0.05);
+        out.border_subtle = Color::srgb_u8(0xe4, 0xe4, 0xe0);
+        out.border_strong = Color::srgb_u8(0xcf, 0xcf, 0xca);
+        out.fg_primary = Color::srgb_u8(0x1f, 0x1f, 0x1e);
+        out.fg_secondary = Color::srgb_u8(0x55, 0x55, 0x52);
+        out.fg_muted = c(p.tokens.colors.text.muted);
+        out.accent = Color::srgb_u8(0x25, 0x63, 0xeb);
+        out.blue = c(p.tokens.colors.action.primary);
+        out.accent_soft = out.accent.alpha(0.12);
+        out.safe = Color::srgb_u8(0x16, 0x80, 0x3d);
+        out.advisor = Color::srgb_u8(0xb4, 0x53, 0x09);
+        out.danger = Color::srgb_u8(0xdc, 0x26, 0x26);
+        out.remote = Color::srgb_u8(0x6b, 0x6b, 0x68);
+    }
+    out
+}
+
+fn settings_sidebar_bg(p: &Palette) -> Color {
+    if p.tokens.kind == ThemeKind::Dark {
+        Color::srgb_u8(0x11, 0x11, 0x11)
+    } else {
+        Color::srgb_u8(0xee, 0xee, 0xeb)
+    }
+}
+
 fn c(rgba: Rgba) -> Color {
     // 设计稿的字节值是 sRGB，Rune 的 Color 分量是线性值。
     Color::srgb_u8(
@@ -4895,16 +5071,16 @@ fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         .w(card_w)
         .max_h(340.)
         .fill(if p.layout.blur_allowed {
-            p.overlay.alpha(0.92)
+            p.panel.alpha(0.94)
         } else {
-            p.overlay
+            p.panel
         })
-        .border(1., p.border_strong)
-        .radius(10.)
-        .shadow(14., 36., Color::BLACK.alpha(0.32))
-        .px(10.)
-        .py(8.)
-        .gap(8.);
+        .border(1., p.border_subtle)
+        .radius(18.)
+        .shadow(20., 52., Color::BLACK.alpha(0.46))
+        .px(14.)
+        .py(12.)
+        .gap(10.);
     card = with_backdrop_blur(card, p, 10.);
 
     let ie_model_label =
@@ -4922,16 +5098,16 @@ fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         .child(
             row()
                 .key("inline-edit-model-btn")
-                .h(22.)
-                .px(7.)
-                .gap(3.)
+                .h(24.)
+                .px(8.)
+                .gap(4.)
                 .center_y()
-                .radius(5.)
-                .fill(p.canvas)
+                .radius(999.)
+                .fill(p.elevated)
                 .border(1., p.border_subtle)
                 .hover_border(p.border_strong)
-                .on_press(|s: &mut DesktopState| {
-                    s.inline_edit_model_menu = !s.inline_edit_model_menu;
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.toggle_picker(PickerMenu::InlineEditModel, tx);
                 })
                 .child(
                     text(ie_model_label)
@@ -4945,97 +5121,12 @@ fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         .child(hint("Esc", p.fg_muted));
     card = card.child(header);
 
-    if s.inline_edit_model_menu {
-        let mut picker = col()
-            .key("inline-edit-model-picker")
-            .w_full()
-            .max_h(160.)
-            .px(4.)
-            .py(4.)
-            .gap(2.)
-            .radius(6.)
-            .fill(p.canvas)
-            .border(1., p.border_strong)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            });
-        let auto_active = ie.provider == "auto" || ie.model == "auto";
-        picker = picker.child(
-            row()
-                .key("inline-edit-model-opt-auto")
-                .w_full()
-                .px(8.)
-                .py(5.)
-                .gap(6.)
-                .radius(4.)
-                .fill(if auto_active {
-                    p.accent.alpha(0.14)
-                } else {
-                    p.canvas
-                })
-                .hover_fill(p.hover)
-                .on_press(|s: &mut DesktopState| {
-                    if let Some(ie) = s.inline_edit.as_mut() {
-                        ie.provider = "auto".to_string();
-                        ie.model = "auto".to_string();
-                    }
-                    s.inline_edit_model_menu = false;
-                })
-                .child(small(
-                    s.tr("自动 (Auto)", "Auto"),
-                    if auto_active { p.accent } else { p.fg_primary },
-                ))
-                .child(hint(
-                    s.tr("优先快速代码模型", "Fast coding model"),
-                    p.fg_muted,
-                )),
-        );
-        for m in s.catalog_models() {
-            let active = !auto_active && ie.provider == m.provider && ie.model == m.id;
-            let mp = m.provider.clone();
-            let mid = m.id.clone();
-            let key_id = format!("inline-edit-model-opt-{}-{}", m.provider, m.id);
-            picker = picker.child(
-                row()
-                    .key(key_id)
-                    .w_full()
-                    .px(8.)
-                    .py(4.)
-                    .gap(6.)
-                    .center_y()
-                    .radius(4.)
-                    .fill(if active {
-                        p.accent.alpha(0.14)
-                    } else {
-                        p.canvas
-                    })
-                    .hover_fill(p.hover)
-                    .on_press(move |s: &mut DesktopState| {
-                        if let Some(ie) = s.inline_edit.as_mut() {
-                            ie.provider = mp.clone();
-                            ie.model = mid.clone();
-                        }
-                        s.inline_edit_model_menu = false;
-                    })
-                    .child(
-                        text(m.id.clone())
-                            .font(ui_text(11., 400., 16.).mono())
-                            .color(if active { p.accent } else { p.fg_primary })
-                            .grow(1.)
-                            .truncate(),
-                    )
-                    .child(hint(m.provider.clone(), p.fg_muted)),
-            );
-        }
-        card = card.child(picker);
-    }
-
     let input_row = row()
         .w_full()
         .h(32.)
-        .px(8.)
-        .radius(6.)
-        .border(1., p.border_strong)
+        .px(10.)
+        .radius(10.)
+        .border(1., p.border_subtle)
         .fill(p.canvas)
         .center_y()
         .gap(6.)
@@ -5074,9 +5165,9 @@ fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
                 .key("inline-edit-diff")
                 .w_full()
                 .max_h(160.)
-                .px(8.)
-                .py(6.)
-                .radius(6.)
+                .px(10.)
+                .py(8.)
+                .radius(10.)
                 .fill(p.canvas)
                 .border(1., p.border_subtle)
                 .scroll(ScrollSpec {
@@ -5131,6 +5222,7 @@ fn single_line_field(
     let hint: String = placeholder.into();
     text_input(edit, style)
         .single_line()
+        .align_y(Align::Center)
         .w_full()
         .h_full()
         .py(4.0)
@@ -5157,11 +5249,25 @@ fn setting_row(
     if divider {
         wrap = wrap.child(el().w_full().h(1.0).fill(p.border_subtle));
     }
-    let stacked = p.layout.drawer < 690. && !key.starts_with("provider-row-");
+    let full_width_control = matches!(
+        key,
+        "mod-name" | "mod-sugg" | "prov-base-url" | "prov-api-key" | "app-theme-row"
+    ) || key.starts_with("mcp-draft-name")
+        || key.starts_with("mcp-draft-url")
+        || key.starts_with("mcp-draft-cmd")
+        || key.starts_with("mcp-draft-args")
+        || key.starts_with("mcp-draft-caps");
+    let stacked =
+        (p.layout.width < 720.0 && !key.starts_with("provider-row-")) || full_width_control;
+    let _ = style_sm_med;
     let labels = col()
         .min_w(0.)
-        .gap(2.)
-        .child(small(title, p.fg_primary).font(style_sm_med))
+        .gap(3.)
+        .child(
+            text(title.to_string())
+                .font(ui_text(13.5, 500.0, 19.0))
+                .color(p.fg_primary),
+        )
         .child(
             text(desc.to_string())
                 .wrap_anywhere()
@@ -5169,12 +5275,19 @@ fn setting_row(
                 .color(p.fg_secondary),
         );
     let content = if stacked {
-        col().w_full().py(8.).gap(6.).child(labels).child(control)
+        col()
+            .w_full()
+            .px(16.)
+            .py(14.)
+            .gap(10.)
+            .child(labels)
+            .child(control)
     } else {
         row()
             .w_full()
-            .py(8.)
-            .gap(8.)
+            .px(16.)
+            .py(14.)
+            .gap(24.)
             .center_y()
             .child(labels.grow(1.))
             .child(control)
@@ -5190,19 +5303,19 @@ fn setting_toggle(
 ) -> El {
     let pill = el()
         .key(key)
-        .w(36.0)
-        .h(20.0)
-        .px(2.0)
-        .py(2.0)
-        .radius(p.tokens.layout.radius_pill)
+        .w(42.0)
+        .h(24.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(999.0)
         .fill(if on { p.accent } else { p.elevated })
         .border(1.0, if on { p.accent } else { p.border_strong })
         .on_press(on_press);
     let knob = el()
-        .w(14.0)
-        .h(14.0)
-        .radius(p.tokens.layout.radius_pill)
-        .fill(if on { p.canvas } else { p.fg_secondary });
+        .w(18.0)
+        .h(18.0)
+        .radius(999.0)
+        .fill(if on { Color::WHITE } else { p.fg_muted });
     pill.child(if on {
         row().w_full().center_y().child(el().grow(1.0)).child(knob)
     } else {
@@ -5217,18 +5330,25 @@ fn setting_dropdown_pill(
     style_sm: TextStyle,
     on_press: impl Fn(&mut DesktopState, &mut Tx) + 'static,
 ) -> El {
-    el().key(key)
-        .px(10.0)
-        .py(5.0)
-        .radius(p.tokens.layout.radius_sm)
-        .fill(p.canvas)
+    let _ = style_sm;
+    row()
+        .key(key)
+        .h(30.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .radius(999.0)
+        .fill(p.elevated)
         .border(1.0, p.border_subtle)
+        .hover_fill(p.hover)
+        .hover_border(p.border_strong)
         .on_press(on_press)
         .child(
-            text(format!("{label} ▾"))
-                .font(style_sm)
+            text(label)
+                .font(ui_text(12.5, 500.0, 18.0))
                 .color(p.fg_primary),
         )
+        .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted))
 }
 
 fn build_settings_modal(
@@ -5238,48 +5358,12 @@ fn build_settings_modal(
     style_sm: TextStyle,
     style_sm_med: TextStyle,
 ) -> El {
-    const RADIUS: f32 = 12.;
+    const RADIUS: f32 = 18.;
     const BORDER: f32 = 1.;
-    let modal_w = (p.layout.width - 48.).clamp(320., 960.);
-    let header = row()
-        .key("settings-modal-header")
-        .w_full()
-        .h(46.)
-        .px(16.)
-        .gap(10.)
-        .center_y()
-        .fill(p.panel)
-        .child(glyph(&icons::SETTINGS, p.fg_primary))
-        .child(
-            text(s.tr("设置", "Settings"))
-                .font(ui_text(14., 600., 21.))
-                .color(p.fg_primary),
-        )
-        .child(
-            small(
-                s.tr(
-                    "偏好与连接配置 · 常规项即时生效，模型与路由按页保存",
-                    "Preferences & connections · save per section where needed",
-                ),
-                p.fg_muted,
-            )
-            .truncate()
-            .shrink(),
-        )
-        .child(el().grow(1.))
-        .child(kbd(p, "Esc"))
-        .child(
-            tool(
-                p,
-                "settings-close-btn",
-                s.tr("关闭设置", "Close settings"),
-                &icons::CLOSE,
-            )
-            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                s.blur_text_inputs(Some(tx));
-                s.leave_settings();
-            }),
-        );
+    let sp = settings_palette(p);
+    let p = &sp;
+    let modal_w = (p.layout.width - 96.).clamp(320., 1040.);
+    let _ = style_sm_med;
     col()
         .key("settings-modal-backdrop")
         .modal(false, |s: &mut DesktopState| s.leave_settings())
@@ -5288,18 +5372,18 @@ fn build_settings_modal(
         .h_full()
         .center()
         .px(((p.layout.width - modal_w) / 2.).max(12.))
-        .py(28.)
+        .py(24.)
         .child(with_backdrop_blur(
             el().absolute(0., 0.)
                 .w_full()
                 .h_full()
-                .fill(Color::BLACK.alpha(0.54))
+                .fill(Color::BLACK.alpha(0.64))
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
                     s.leave_settings();
                 }),
             p,
-            5.,
+            8.,
         ))
         .child(
             col()
@@ -5312,7 +5396,9 @@ fn build_settings_modal(
                 .border(BORDER, p.border_strong)
                 .border_layout()
                 .fill(p.canvas)
-                .shadow(18., 48., Color::BLACK.alpha(0.42))
+                .shadow(28., 72., Color::BLACK.alpha(0.55))
+                // 卡片自己吞掉空白处点击，避免穿透到后面的遮罩把弹窗关掉。
+                .on_press(|_: &mut DesktopState, _: &mut Tx| {})
                 // 只裁切弹窗内容，保留外层的边框和阴影。
                 .child(
                     col()
@@ -5320,8 +5406,6 @@ fn build_settings_modal(
                         .grow(1.)
                         .min_h(0.)
                         .clip_rounded(RADIUS - BORDER)
-                        .child(header)
-                        .child(line(p))
                         .child(build_settings_page(
                             s,
                             p,
@@ -5334,6 +5418,14 @@ fn build_settings_modal(
         )
 }
 
+fn settings_group_title(label: &str, p: &Palette) -> El {
+    el().w_full().pt(10.).child(
+        text(label.to_string())
+            .font(ui_text(13.5, 600.0, 19.0))
+            .color(p.fg_primary),
+    )
+}
+
 fn build_settings_page(
     s: &DesktopState,
     p: &Palette,
@@ -5342,121 +5434,257 @@ fn build_settings_page(
     style_sm_med: TextStyle,
     container_w: f32,
 ) -> El {
+    let sp = settings_palette(p);
+    let p = &sp;
     let q = s.settings_search_input.text.trim().to_ascii_lowercase();
-    let narrow = container_w < 560.;
-    let mut nav = if narrow {
-        row().w_full().h(42.).scroll_x().center_y()
-    } else {
-        scroll_column("settings-nav")
+    let narrow = container_w < 700.;
+    let heading = match s.settings_section {
+        SettingsSection::Preferences => s.tr("偏好设置", "Preferences"),
+        SettingsSection::Appearance => s.tr("外观与语言", "Appearance"),
+        SettingsSection::Shortcuts => s.tr("快捷键", "Shortcuts"),
+        SettingsSection::Providers => s.tr("服务商与密钥", "Providers & keys"),
+        SettingsSection::Models => s.tr("模型与角色", "Models & roles"),
+        SettingsSection::Extensions => s.tr("扩展与 MCP", "Extensions & MCP"),
+        SettingsSection::Security => s.tr("安全与信任", "Security & trust"),
+        SettingsSection::Server => s.tr("连接与远程", "Connection & SSH"),
+        SettingsSection::About => s.tr("关于 Harnix", "About Harnix"),
     };
-    let mut heading = s.settings_section.title();
-    for (section, icon, label) in [
+    let groups: [(&str, &[SettingsSection]); 3] = [
         (
-            SettingsSection::Models,
-            &icons::BRANCH,
-            s.tr("模型与角色", "Models & roles"),
+            s.tr("通用", "GENERAL"),
+            &[
+                SettingsSection::Preferences,
+                SettingsSection::Appearance,
+                SettingsSection::Shortcuts,
+            ],
         ),
         (
-            SettingsSection::Extensions,
-            &icons::SERVER,
-            s.tr("扩展与 MCP", "Extensions & MCP"),
+            s.tr("智能体", "AGENT"),
+            &[
+                SettingsSection::Models,
+                SettingsSection::Providers,
+                SettingsSection::Extensions,
+            ],
         ),
         (
-            SettingsSection::Security,
-            &icons::SHIELD,
-            s.tr("安全与信任", "Security & trust"),
+            s.tr("系统", "SYSTEM"),
+            &[
+                SettingsSection::Security,
+                SettingsSection::Server,
+                SettingsSection::About,
+            ],
         ),
-        (
-            SettingsSection::Server,
-            &icons::TERMINAL,
-            s.tr("连接与远程", "Connection & SSH"),
-        ),
-        (
-            SettingsSection::Appearance,
-            &icons::SUN,
-            s.tr("外观与语言", "Appearance"),
-        ),
-        (
-            SettingsSection::Providers,
-            &icons::KEY,
-            s.tr("服务商与密钥", "Providers & keys"),
-        ),
-        (
-            SettingsSection::Preferences,
-            &icons::SETTINGS,
-            s.tr("偏好设置", "Preferences"),
-        ),
-        (
-            SettingsSection::Shortcuts,
-            &icons::ZAP,
-            s.tr("快捷键", "Shortcuts"),
-        ),
-        (
-            SettingsSection::About,
-            &icons::INFO,
-            s.tr("关于 Harnix", "About Harnix"),
-        ),
-    ] {
-        let active = s.settings_section == section;
-        if active {
-            heading = label;
+    ];
+    let mut nav = if narrow {
+        row()
+            .key("settings-nav")
+            .w_full()
+            .h(38.)
+            .gap(4.)
+            .scroll_x()
+            .center_y()
+    } else {
+        scroll_column("settings-nav").gap(0.)
+    };
+    for (group_label, sections) in groups {
+        let mut visible = Vec::new();
+        for section in sections {
+            let (icon, label) = match section {
+                SettingsSection::Models => (&icons::BRANCH, s.tr("模型与角色", "Models & roles")),
+                SettingsSection::Extensions => {
+                    (&icons::SERVER, s.tr("扩展与 MCP", "Extensions & MCP"))
+                }
+                SettingsSection::Security => {
+                    (&icons::SHIELD, s.tr("安全与信任", "Security & trust"))
+                }
+                SettingsSection::Server => {
+                    (&icons::TERMINAL, s.tr("连接与远程", "Connection & SSH"))
+                }
+                SettingsSection::Appearance => (&icons::SUN, s.tr("外观与语言", "Appearance")),
+                SettingsSection::Providers => {
+                    (&icons::KEY, s.tr("服务商与密钥", "Providers & keys"))
+                }
+                SettingsSection::Preferences => (&icons::SETTINGS, s.tr("偏好设置", "Preferences")),
+                SettingsSection::Shortcuts => (&icons::ZAP, s.tr("快捷键", "Shortcuts")),
+                SettingsSection::About => (&icons::INFO, s.tr("关于 Harnix", "About Harnix")),
+            };
+            if !q.is_empty()
+                && ![label, section.title(), section.subtitle()]
+                    .iter()
+                    .any(|x| x.to_lowercase().contains(&q))
+            {
+                continue;
+            }
+            visible.push((*section, icon, label));
         }
-        if !q.is_empty()
-            && ![label, section.title(), section.subtitle()]
-                .iter()
-                .any(|x| x.to_lowercase().contains(&q))
-        {
+        if visible.is_empty() {
             continue;
         }
-        let color = if active { p.fg_primary } else { p.fg_secondary };
-        nav = nav.child(
-            row()
+        if !narrow {
+            nav = nav.child(
+                row().w_full().h(30.).px(10.).center_y().child(
+                    text(group_label.to_string())
+                        .font(ui_text(11.0, 600.0, 14.0))
+                        .color(p.fg_muted),
+                ),
+            );
+        }
+        for (section, icon, label) in visible {
+            let active = s.settings_section == section;
+            let color = if active { p.fg_primary } else { p.fg_secondary };
+            let mut item = row()
                 .key(format!("settings-nav-{}", section.title()))
-                .h(33.)
-                .px(9.)
-                .gap(7.)
+                .h(34.)
+                .px(10.)
+                .gap(10.)
                 .center_y()
-                .radius(6.)
-                .fill(if active { p.elevated } else { p.panel })
+                .radius(8.)
                 .hover_fill(p.hover)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.close_picker(None);
                     s.blur_text_inputs(Some(tx));
                     s.settings_section = section;
                 })
                 .child(glyph(icon, color))
-                .child(small(label, color)),
-        );
+                .child(
+                    text(label.to_string())
+                        .font(ui_text(13., if active { 500. } else { 400. }, 18.))
+                        .color(color),
+                );
+            if active {
+                item = item.fill(p.overlay);
+            }
+            if !narrow {
+                item = item.w_full();
+            }
+            nav = nav.child(item);
+        }
     }
-    let search = el()
+    let search = row()
         .key("settings-search-box")
         .w_full()
-        .h(28.)
-        .px(6.)
-        .fill(p.canvas)
+        .h(34.)
+        .px(10.)
+        .gap(8.)
+        .center_y()
+        .radius(10.)
+        .fill(p.elevated)
         .border(1., p.border_subtle)
-        .radius(5.)
-        .child(single_line_field(
+        .child(glyph(&icons::SEARCH, p.fg_muted))
+        .child(el().grow(1.).min_w(0.).h_full().child(single_line_field(
             &s.settings_search_input,
-            style_xs,
+            style_sm,
             "settings-search-input",
             s.tr("搜索设置", "Find settings"),
             p,
             |s| &mut s.settings_search_input,
-        ));
+        )));
     let sidebar = if narrow {
-        col().w_full().px(6.).fill(p.panel).child(nav).child(search)
+        col()
+            .w_full()
+            .px(12.)
+            .py(10.)
+            .gap(6.)
+            .fill(settings_sidebar_bg(p))
+            .child(search)
+            .child(nav)
     } else {
         col()
             .key("settings-sidebar")
-            .w(180.)
+            .w(232.)
             .h_full()
-            .px(6.)
-            .py(8.)
-            .gap(6.)
-            .fill(p.panel)
-            .child(nav)
+            .px(12.)
+            .py(14.)
+            .gap(12.)
+            .fill(settings_sidebar_bg(p))
             .child(search)
+            .child(nav)
+            .child(
+                row()
+                    .key("settings-workspace-footer")
+                    .w_full()
+                    .px(8.)
+                    .py(8.)
+                    .gap(10.)
+                    .center_y()
+                    .radius(10.)
+                    .child(
+                        el().w(30.)
+                            .h(30.)
+                            .radius(15.)
+                            .center()
+                            .fill(p.accent_soft)
+                            .border(1., p.accent.alpha(0.35))
+                            .child(glyph(&icons::FOLDER, p.accent)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(1.)
+                            .child(
+                                text(s.project())
+                                    .font(ui_text(12.5, 500., 17.))
+                                    .color(p.fg_primary)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(if s.snapshot.is_remote {
+                                    format!(
+                                        "{} · {}",
+                                        s.tr("远程工作区", "Remote workspace"),
+                                        s.host()
+                                    )
+                                } else {
+                                    s.tr("本机工作区", "Local workspace").to_string()
+                                })
+                                .font(style_xs)
+                                .color(p.fg_muted)
+                                .truncate(),
+                            ),
+                    ),
+            )
     };
+    let close = el()
+        .key("settings-close-btn")
+        .w(30.)
+        .h(30.)
+        .center()
+        .radius(8.)
+        .hover_fill(p.hover)
+        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+            s.blur_text_inputs(Some(tx));
+            s.leave_settings();
+        })
+        .child(glyph(&icons::CLOSE, p.fg_secondary));
+    let page_px = if narrow { 20. } else { 36. };
+    let header = row()
+        .key("settings-modal-header")
+        .w_full()
+        .px(page_px)
+        .pt(if narrow { 16. } else { 24. })
+        .pb(10.)
+        .gap(12.)
+        .center_y()
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(4.)
+                .child(
+                    text(heading.to_string())
+                        .font(ui_text(22., 600., 28.))
+                        .color(p.fg_primary),
+                )
+                .child(
+                    text(s.settings_section.subtitle().to_string())
+                        .font(ui_text(12.5, 400., 18.))
+                        .color(p.fg_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(kbd(p, "Esc"))
+        .child(close);
     let mut content = (if narrow {
         col().w_full()
     } else {
@@ -5466,18 +5694,13 @@ fn build_settings_page(
     .grow(1.)
     .min_w(0.)
     .min_h(0.)
-    .px(16.)
-    .py(14.)
-    .gap(10.)
+    .px(page_px)
+    .pt(4.)
+    .pb(32.)
+    .gap(14.)
     .scroll(ScrollSpec {
         stick_bottom: false,
-    })
-    .child(
-        text(heading)
-            .font(ui_text(14., 600., 21.))
-            .color(p.fg_primary),
-    )
-    .child(small(s.settings_section.subtitle(), p.fg_secondary).wrap());
+    });
 
     match s.settings_section {
         SettingsSection::Preferences => {
@@ -5489,9 +5712,9 @@ fn build_settings_page(
             let card = col()
                 .key("settings-pref-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
@@ -5503,8 +5726,8 @@ fn build_settings_page(
                         mode_label.to_string(),
                         p,
                         style_sm,
-                        |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.toggle_exec_mode();
+                        |s: &mut DesktopState, tx: &mut Tx| {
+                            s.toggle_picker(PickerMenu::SettingsExecMode, tx);
                         },
                     ),
                     true,
@@ -5521,8 +5744,8 @@ fn build_settings_page(
                         s.agent_role.clone(),
                         p,
                         style_sm,
-                        |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.cycle_agent_role();
+                        |s: &mut DesktopState, tx: &mut Tx| {
+                            s.toggle_picker(PickerMenu::SettingsDefaultRole, tx);
                         },
                     ),
                     true,
@@ -5565,9 +5788,7 @@ fn build_settings_page(
                     style_sm_med,
                 ));
 
-            content = content
-                .child(text("通用").font(style_sm_med).color(p.fg_primary))
-                .child(card);
+            content = content.child(settings_group_title("通用", p)).child(card);
         }
         SettingsSection::Appearance => {
             let lang_label = match s.locale {
@@ -5576,14 +5797,17 @@ fn build_settings_page(
             };
             let dark_active = s.theme_kind == ThemeKind::Dark;
             let theme_cards = row()
-                .gap(10.0)
+                .w_full()
+                .gap(12.0)
+                .flex_wrap()
                 .child(
                     el().key("settings-theme-dark")
-                        .w(128.0)
-                        .px(10.0)
-                        .py(10.0)
-                        .radius(p.tokens.layout.radius_md)
-                        .fill(p.canvas)
+                        .grow(1.0)
+                        .min_w(200.0)
+                        .px(14.0)
+                        .py(12.0)
+                        .radius(12.0)
+                        .fill(if dark_active { p.accent_soft } else { p.canvas })
                         .border(
                             1.5,
                             if dark_active {
@@ -5596,38 +5820,84 @@ fn build_settings_page(
                             s.theme_kind = ThemeKind::Dark;
                         })
                         .child(
-                            col()
-                                .gap(6.0)
+                            row()
+                                .w_full()
+                                .gap(12.0)
+                                .center_y()
                                 .child(
-                                    row()
-                                        .w_full()
-                                        .justify_between()
+                                    el().w(36.0)
+                                        .h(36.0)
+                                        .radius(10.0)
+                                        .center()
+                                        .fill(Color::srgb_u8(0x1E, 0x1E, 0x1E))
+                                        .border(1.0, p.border_subtle)
                                         .child(
-                                            el().w(72.0)
-                                                .h(28.0)
-                                                .radius(4.0)
-                                                .fill(Color::srgba_u8(0x13, 0x16, 0x1B, 0xFF)),
-                                        )
-                                        .child(
-                                            text(if dark_active { "●" } else { "○" })
-                                                .font(style_xs)
-                                                .color(if dark_active {
-                                                    p.accent
-                                                } else {
-                                                    p.fg_muted
-                                                }),
+                                            col()
+                                                .gap(3.0)
+                                                .child(
+                                                    el().w(16.0)
+                                                        .h(3.0)
+                                                        .radius(1.5)
+                                                        .fill(Color::srgb_u8(0xE8, 0xE8, 0xE6)),
+                                                )
+                                                .child(
+                                                    el().w(11.0)
+                                                        .h(3.0)
+                                                        .radius(1.5)
+                                                        .fill(Color::srgb_u8(0x77, 0x77, 0x75)),
+                                                ),
                                         ),
                                 )
-                                .child(text("深色 Dark").font(style_xs).color(p.fg_primary)),
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text("深色")
+                                                .font(ui_text(13.5, 500.0, 19.0))
+                                                .color(p.fg_primary),
+                                        )
+                                        .child(
+                                            text("近黑背景与中性灰，适合长时间编码")
+                                                .font(style_xs)
+                                                .color(p.fg_secondary)
+                                                .wrap(),
+                                        ),
+                                )
+                                .child(
+                                    el().w(18.0)
+                                        .h(18.0)
+                                        .radius(9.0)
+                                        .center()
+                                        .border(
+                                            1.5,
+                                            if dark_active {
+                                                p.accent
+                                            } else {
+                                                p.border_strong
+                                            },
+                                        )
+                                        .child(if dark_active {
+                                            el().w(8.0).h(8.0).radius(4.0).fill(p.accent)
+                                        } else {
+                                            el().w(8.0).h(8.0)
+                                        }),
+                                ),
                         ),
                 )
                 .child(
                     el().key("settings-theme-light")
-                        .w(128.0)
-                        .px(10.0)
-                        .py(10.0)
-                        .radius(p.tokens.layout.radius_md)
-                        .fill(p.canvas)
+                        .grow(1.0)
+                        .min_w(200.0)
+                        .px(14.0)
+                        .py(12.0)
+                        .radius(12.0)
+                        .fill(if !dark_active {
+                            p.accent_soft
+                        } else {
+                            p.canvas
+                        })
                         .border(
                             1.5,
                             if !dark_active {
@@ -5640,38 +5910,79 @@ fn build_settings_page(
                             s.theme_kind = ThemeKind::Light;
                         })
                         .child(
-                            col()
-                                .gap(6.0)
+                            row()
+                                .w_full()
+                                .gap(12.0)
+                                .center_y()
                                 .child(
-                                    row()
-                                        .w_full()
-                                        .justify_between()
+                                    el().w(36.0)
+                                        .h(36.0)
+                                        .radius(10.0)
+                                        .center()
+                                        .fill(Color::srgb_u8(0xF2, 0xF2, 0xF0))
+                                        .border(1.0, p.border_subtle)
                                         .child(
-                                            el().w(72.0)
-                                                .h(28.0)
-                                                .radius(4.0)
-                                                .fill(Color::srgba_u8(0xEE, 0xF0, 0xF4, 0xFF)),
-                                        )
-                                        .child(
-                                            text(if !dark_active { "●" } else { "○" })
-                                                .font(style_xs)
-                                                .color(if !dark_active {
-                                                    p.accent
-                                                } else {
-                                                    p.fg_muted
-                                                }),
+                                            col()
+                                                .gap(3.0)
+                                                .child(
+                                                    el().w(16.0)
+                                                        .h(3.0)
+                                                        .radius(1.5)
+                                                        .fill(Color::srgb_u8(0x2A, 0x2A, 0x28)),
+                                                )
+                                                .child(
+                                                    el().w(11.0)
+                                                        .h(3.0)
+                                                        .radius(1.5)
+                                                        .fill(Color::srgb_u8(0xA0, 0xA0, 0x9C)),
+                                                ),
                                         ),
                                 )
-                                .child(text("浅色 Light").font(style_xs).color(p.fg_primary)),
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text("浅色")
+                                                .font(ui_text(13.5, 500.0, 19.0))
+                                                .color(p.fg_primary),
+                                        )
+                                        .child(
+                                            text("清爽浅灰与白色卡片，适合明亮环境")
+                                                .font(style_xs)
+                                                .color(p.fg_secondary)
+                                                .wrap(),
+                                        ),
+                                )
+                                .child(
+                                    el().w(18.0)
+                                        .h(18.0)
+                                        .radius(9.0)
+                                        .center()
+                                        .border(
+                                            1.5,
+                                            if !dark_active {
+                                                p.accent
+                                            } else {
+                                                p.border_strong
+                                            },
+                                        )
+                                        .child(if !dark_active {
+                                            el().w(8.0).h(8.0).radius(4.0).fill(p.accent)
+                                        } else {
+                                            el().w(8.0).h(8.0)
+                                        }),
+                                ),
                         ),
                 );
 
             let card = col()
                 .key("settings-appearance-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
@@ -5684,7 +5995,7 @@ fn build_settings_page(
                         p,
                         style_sm,
                         |s: &mut DesktopState, tx: &mut Tx| {
-                            s.execute_command("view.toggle_locale", Some(tx));
+                            s.toggle_picker(PickerMenu::SettingsLocale, tx);
                         },
                     ),
                     false,
@@ -5729,7 +6040,7 @@ fn build_settings_page(
                 ));
 
             content = content
-                .child(text("外观与布局").font(style_sm_med).color(p.fg_primary))
+                .child(settings_group_title("外观与布局", p))
                 .child(card);
         }
         SettingsSection::Shortcuts => {
@@ -5763,11 +6074,11 @@ fn build_settings_page(
             let total_models = s.catalog_models().len();
             let summary_bar = row()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
+                .px(16.0)
+                .py(10.0)
                 .center_y()
                 .gap(8.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(
@@ -5780,12 +6091,13 @@ fn build_settings_page(
                 )
                 .child(
                     el().key("settings-refresh-models-btn")
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.canvas)
+                        .h(28.0)
+                        .px(11.0)
+                        .center_y()
+                        .radius(999.0)
+                        .fill(p.elevated)
                         .border(1.0, p.border_subtle)
-                        .hover_border(p.accent)
+                        .hover_border(p.border_strong)
                         .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
                             s.trigger_agent_models_refresh();
                         })
@@ -5795,9 +6107,9 @@ fn build_settings_page(
             let mut provider_card = col()
                 .key("settings-providers-list-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle);
 
@@ -5833,20 +6145,17 @@ fn build_settings_page(
                     pname,
                     domain,
                     el().key(format!("settings-preset-{pid}"))
-                        .px(10.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if selected {
-                            p.accent.alpha(0.16)
-                        } else {
-                            p.canvas
-                        })
+                        .h(28.0)
+                        .px(11.0)
+                        .center_y()
+                        .radius(999.0)
+                        .fill(if selected { p.accent_soft } else { p.elevated })
                         .border(1.0, if selected { p.accent } else { p.border_subtle })
                         .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
                             s.select_cloud_preset(pid);
                         })
                         .child(text(status_txt).font(style_xs).color(if selected {
-                            p.accent
+                            p.fg_primary
                         } else if has_cred {
                             p.safe
                         } else {
@@ -5938,9 +6247,9 @@ fn build_settings_page(
             let cred_card = col()
                 .key("settings-cred-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
@@ -5985,7 +6294,7 @@ fn build_settings_page(
                 .child(summary_bar)
                 .child(cred_card)
                 .child(provider_check::view(s, p, style_xs, style_sm_med))
-                .child(small(s.tr("云端与兼容服务商", "Providers"), p.fg_primary))
+                .child(settings_group_title("云端与兼容服务商", p))
                 .child(provider_card);
         }
         SettingsSection::Models => {
@@ -5994,13 +6303,14 @@ fn build_settings_page(
             let mut sugg_row = row().scroll_x().gap(6.0).center_y();
             sugg_row = sugg_row.child(
                 el().key("settings-model-auto-btn")
-                    .px(9.0)
-                    .py(4.0)
-                    .radius(p.tokens.layout.radius_sm)
+                    .h(26.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(999.0)
                     .fill(if auto_selected {
-                        p.accent.alpha(0.18)
+                        p.accent_soft
                     } else {
-                        p.canvas
+                        p.elevated
                     })
                     .border(
                         1.0,
@@ -6010,6 +6320,7 @@ fn build_settings_page(
                             p.border_subtle
                         },
                     )
+                    .hover_border(p.border_strong)
                     .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
                         s.provider_check.reset();
                         s.agent_provider = "auto".to_string();
@@ -6017,9 +6328,9 @@ fn build_settings_page(
                         s.agent_model_input = TextEdit::new("auto");
                     })
                     .child(text("自动 (Auto)").font(style_xs).color(if auto_selected {
-                        p.accent
-                    } else {
                         p.fg_primary
+                    } else {
+                        p.fg_secondary
                     })),
             );
             for (m_idx, item) in catalog.iter().take(24).enumerate() {
@@ -6031,11 +6342,17 @@ fn build_settings_page(
                 let label = format!("{} · {}", item.provider, item.id);
                 sugg_row = sugg_row.child(
                     el().key(format!("settings-sugg-model-{m_idx}"))
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if selected { p.elevated } else { p.canvas })
+                        .h(26.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(999.0)
+                        .fill(if selected {
+                            p.elevated
+                        } else {
+                            p.elevated.alpha(0.5)
+                        })
                         .border(1.0, if selected { p.accent } else { p.border_subtle })
+                        .hover_border(p.border_strong)
                         .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
                             s.agent_provider = mp.clone();
                             s.agent_model = m_clone.clone();
@@ -6043,7 +6360,7 @@ fn build_settings_page(
                             s.agent_model_input = TextEdit::new(&m_clone);
                         })
                         .child(text(label).font(style_xs).color(if selected {
-                            p.accent
+                            p.fg_primary
                         } else {
                             p.fg_secondary
                         })),
@@ -6058,11 +6375,13 @@ fn build_settings_page(
             }
             sugg_row = sugg_row.child(
                 el().key("settings-models-refresh-btn")
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.canvas)
+                    .h(26.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(999.0)
+                    .fill(p.elevated)
                     .border(1.0, p.border_subtle)
+                    .hover_border(p.border_strong)
                     .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
                         s.trigger_agent_models_refresh();
                     })
@@ -6074,53 +6393,42 @@ fn build_settings_page(
                 ("client_proxy", "经客户端代理"),
                 ("local_only", "仅限本机"),
             ];
-            let mut egress_row = row().gap(6.0).center_y();
+            let mut egress_row = row()
+                .gap(2.0)
+                .center_y()
+                .px(3.0)
+                .py(3.0)
+                .radius(999.0)
+                .fill(p.elevated)
+                .border(1.0, p.border_subtle);
             for &(em_id, em_label) in egress_choices {
                 let active = s.agent_egress_mode == em_id;
-                egress_row = egress_row.child(
-                    el().key(format!("settings-egress-{em_id}"))
-                        .px(9.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if active {
-                            if em_id == "local_only" {
-                                p.safe.alpha(0.18)
-                            } else {
-                                p.advisor.alpha(0.18)
-                            }
-                        } else {
-                            p.canvas
-                        })
-                        .border(
-                            1.0,
-                            if active {
-                                if em_id == "local_only" {
-                                    p.safe
-                                } else {
-                                    p.advisor
-                                }
-                            } else {
-                                p.border_subtle
-                            },
-                        )
-                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.provider_check.reset();
-                            s.agent_egress_mode = em_id.to_string();
-                        })
-                        .child(text(em_label).font(style_xs).color(if active {
-                            p.fg_primary
-                        } else {
-                            p.fg_muted
-                        })),
-                );
+                let chip = el()
+                    .key(format!("settings-egress-{em_id}"))
+                    .h(26.0)
+                    .px(10.0)
+                    .center_y()
+                    .radius(999.0)
+                    .fill(if active { p.accent_soft } else { p.elevated })
+                    .border(1.0, if active { p.accent } else { p.elevated })
+                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                        s.provider_check.reset();
+                        s.agent_egress_mode = em_id.to_string();
+                    })
+                    .child(text(em_label).font(style_xs).color(if active {
+                        p.fg_primary
+                    } else {
+                        p.fg_secondary
+                    }));
+                egress_row = egress_row.child(chip);
             }
 
             let card = col()
                 .key("settings-models-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
@@ -6194,18 +6502,24 @@ fn build_settings_page(
             let mut role_card = col()
                 .key("settings-role-routing-card")
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(10.0)
-                .radius(p.tokens.layout.radius_md)
+                .px(0.0)
+                .py(4.0)
+                .gap(0.0)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle);
 
             if s.agent_roles.is_empty() {
                 role_card = role_card.child(
-                    text("连接服务后将显示各角色的模型分工，可在项目的 .harnix/agents/ 目录自定义角色。")
-                        .font(style_xs)
-                        .color(p.fg_muted),
+                    el().w_full()
+                        .px(16.0)
+                        .py(14.0)
+                        .child(
+                            text("连接服务后将显示各角色的模型分工，可在项目的 .harnix/agents/ 目录自定义角色。")
+                                .font(style_xs)
+                                .color(p.fg_muted)
+                                .wrap_anywhere(),
+                        ),
                 );
             } else {
                 for role in &s.agent_roles {
@@ -6234,8 +6548,9 @@ fn build_settings_page(
                     let mut role_block = col()
                         .key(format!("role-route-row-{r_name}"))
                         .w_full()
-                        .py(8.0)
-                        .gap(6.0)
+                        .px(16.0)
+                        .py(14.0)
+                        .gap(8.0)
                         .child(
                             row()
                                 .w_full()
@@ -6256,10 +6571,10 @@ fn build_settings_page(
                                         ),
                                 )
                                 .child(
-                                    el().px(8.0)
-                                        .py(3.0)
-                                        .radius(p.tokens.layout.radius_sm)
-                                        .fill(p.canvas)
+                                    el().px(10.0)
+                                        .py(4.0)
+                                        .radius(999.0)
+                                        .fill(p.elevated)
                                         .border(1.0, p.border_subtle)
                                         .child(
                                             text(format!(
@@ -6280,35 +6595,42 @@ fn build_settings_page(
                                 .center_y()
                                 .child(
                                     el().key(format!("role-pick-btn-{r_name}"))
-                                        .px(8.0)
-                                        .h(28.0)
+                                        .h(30.0)
+                                        .px(11.0)
+                                        .gap(6.0)
+                                        .center_y()
                                         .center()
-                                        .radius(p.tokens.layout.radius_sm)
-                                        .fill(p.canvas)
+                                        .radius(999.0)
+                                        .fill(p.elevated)
                                         .border(1.0, p.border_subtle)
                                         .hover_border(p.accent)
                                         .on_press({
                                             let rn = r_name.clone();
-                                            move |s: &mut DesktopState| {
-                                                if s.role_picker_open.as_deref()
-                                                    == Some(rn.as_str())
-                                                {
-                                                    s.role_picker_open = None;
-                                                } else {
-                                                    s.role_picker_open = Some(rn.clone());
-                                                }
+                                            move |s: &mut DesktopState, tx: &mut Tx| {
+                                                s.toggle_picker(
+                                                    PickerMenu::SettingsRoleModel(rn.clone()),
+                                                    tx,
+                                                );
                                             }
                                         })
                                         .child(
-                                            text("选择模型 ▾").font(style_xs).color(p.fg_primary),
+                                            row()
+                                                .gap(6.0)
+                                                .center_y()
+                                                .child(
+                                                    text("选择模型")
+                                                        .font(ui_text(12.5, 500.0, 18.0))
+                                                        .color(p.fg_primary),
+                                                )
+                                                .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted)),
                                         ),
                                 )
                                 .child(
                                     el().key(format!("role-bind-box-{r_name}"))
                                         .grow(1.0)
-                                        .h(28.0)
-                                        .px(8.0)
-                                        .radius(p.tokens.layout.radius_sm)
+                                        .h(30.0)
+                                        .px(9.0)
+                                        .radius(8.0)
                                         .fill(p.canvas)
                                         .border(1.0, p.border_subtle)
                                         .child(single_line_field(
@@ -6327,9 +6649,9 @@ fn build_settings_page(
                                 .child(
                                     el().key(format!("role-fb-box-{r_name}"))
                                         .grow(1.0)
-                                        .h(28.0)
-                                        .px(8.0)
-                                        .radius(p.tokens.layout.radius_sm)
+                                        .h(30.0)
+                                        .px(9.0)
+                                        .radius(8.0)
                                         .fill(p.canvas)
                                         .border(1.0, p.border_subtle)
                                         .child(single_line_field(
@@ -6346,68 +6668,6 @@ fn build_settings_page(
                                         )),
                                 ),
                         );
-                    if s.role_picker_open.as_deref() == Some(r_name.as_str()) {
-                        let mut role_opts = row()
-                            .key(format!("role-picker-panel-{r_name}"))
-                            .w_full()
-                            .scroll_x()
-                            .gap(6.0)
-                            .py(4.0)
-                            .center_y();
-                        let rn_clear = r_name.clone();
-                        role_opts = role_opts.child(
-                            el().key(format!("role-opt-default-{r_name}"))
-                                .px(8.0)
-                                .py(4.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_subtle)
-                                .on_press(move |s: &mut DesktopState| {
-                                    s.agent_role_binding_inputs
-                                        .insert(rn_clear.clone(), TextEdit::new(""));
-                                    s.role_picker_open = None;
-                                })
-                                .child(text("跟随默认").font(style_xs).color(p.fg_secondary)),
-                        );
-                        let rn_auto = r_name.clone();
-                        role_opts = role_opts.child(
-                            el().key(format!("role-opt-auto-{r_name}"))
-                                .px(8.0)
-                                .py(4.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.accent.alpha(0.6))
-                                .on_press(move |s: &mut DesktopState| {
-                                    s.agent_role_binding_inputs
-                                        .insert(rn_auto.clone(), TextEdit::new("auto"));
-                                    s.role_picker_open = None;
-                                })
-                                .child(text("自动 (Auto)").font(style_xs).color(p.accent)),
-                        );
-                        for item in s.catalog_models().into_iter().take(24) {
-                            let rn_pick = r_name.clone();
-                            let spec = format!("{}::{}", item.provider, item.id);
-                            let label = format!("{} / {}", item.provider, item.id);
-                            role_opts = role_opts.child(
-                                el().key(format!(
-                                    "role-opt-{}-{}-{}",
-                                    r_name, item.provider, item.id
-                                ))
-                                .px(8.0)
-                                .py(4.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_subtle)
-                                .on_press(move |s: &mut DesktopState| {
-                                    s.agent_role_binding_inputs
-                                        .insert(rn_pick.clone(), TextEdit::new(&spec));
-                                    s.role_picker_open = None;
-                                })
-                                .child(text(label).font(style_xs).color(p.fg_primary)),
-                            );
-                        }
-                        role_block = role_block.child(role_opts);
-                    }
                     if !role.warnings.is_empty() {
                         role_block = role_block.child(
                             text(role.warnings.join("；"))
@@ -6488,8 +6748,8 @@ fn build_settings_page(
                         .to_string(),
                         p,
                         style_sm,
-                        |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.cycle_reasoning_effort();
+                        |s: &mut DesktopState, tx: &mut Tx| {
+                            s.toggle_picker(PickerMenu::SettingsReasoningEffort, tx);
                         },
                     ),
                     false,
@@ -6519,17 +6779,9 @@ fn build_settings_page(
                 ));
 
             content = content
-                .child(
-                    text("模型与隐私策略")
-                        .font(style_sm_med)
-                        .color(p.fg_primary),
-                )
+                .child(settings_group_title("模型与隐私策略", p))
                 .child(card)
-                .child(
-                    text("角色分工与模型配置")
-                        .font(style_sm_med)
-                        .color(p.fg_primary),
-                )
+                .child(settings_group_title("角色分工与模型配置", p))
                 .child(role_card);
         }
         SettingsSection::Extensions => {
@@ -6537,9 +6789,9 @@ fn build_settings_page(
                 content = content.child(
                     el().key("mcp-empty-card")
                         .w_full()
-                        .px(10.0)
-                        .py(16.0)
-                        .radius(p.tokens.layout.radius_md)
+                        .px(16.0)
+                        .py(18.0)
+                        .radius(12.0)
                         .fill(p.panel)
                         .border(1.0, p.border_subtle)
                         .child(
@@ -6689,10 +6941,10 @@ fn build_settings_page(
                     let mut card = col()
                         .key(format!("mcp-card-{}", srv.name))
                         .w_full()
-                        .px(11.)
+                        .px(12.)
                         .py(10.)
                         .gap(8.)
-                        .radius(8.)
+                        .radius(12.)
                         .fill(p.panel)
                         .border(
                             1.,
@@ -6712,20 +6964,20 @@ fn build_settings_page(
                                 .child(small(srv.name.clone(), p.fg_primary).wrap_anywhere())
                                 .child(
                                     hint(scope, p.fg_secondary)
-                                        .px(5.)
+                                        .px(7.)
                                         .py(2.)
                                         .fill(p.canvas)
-                                        .radius(4.),
+                                        .radius(999.),
                                 )
                                 .child(el().grow(1.))
                                 .child(badge(p, status, badge_color)),
                         )
                         .child(
                             el().w_full()
-                                .px(7.)
-                                .py(6.)
+                                .px(9.)
+                                .py(7.)
                                 .fill(p.canvas)
-                                .radius(5.)
+                                .radius(8.)
                                 .border(1., p.border_subtle)
                                 .child(
                                     text(srv.command_preview.clone())
@@ -6826,11 +7078,11 @@ fn build_settings_page(
                         row()
                             .key("mcp-add-btn")
                             .h(26.)
-                            .px(8.)
+                            .px(10.)
                             .gap(6.)
                             .center_y()
-                            .radius(5.)
-                            .border(1., p.border_strong)
+                            .radius(999.)
+                            .border(1., p.border_subtle)
                             .hover_fill(p.hover)
                             .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                                 s.blur_text_inputs(Some(tx));
@@ -6970,9 +7222,9 @@ fn build_settings_page(
                 let mut add_card = col()
                     .key("mcp-add-card")
                     .w_full()
-                    .px(10.0)
+                    .px(0.0)
                     .py(4.0)
-                    .radius(p.tokens.layout.radius_md)
+                    .radius(12.0)
                     .fill(p.panel)
                     .border(1.0, p.border_subtle)
                     .child(setting_row(
@@ -7208,9 +7460,9 @@ fn build_settings_page(
             let card = col()
                 .key("settings-security-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
@@ -7253,11 +7505,7 @@ fn build_settings_page(
                 ));
 
             content = content
-                .child(
-                    text("项目信任与操作记录")
-                        .font(style_sm_med)
-                        .color(p.fg_primary),
-                )
+                .child(settings_group_title("项目信任与操作记录", p))
                 .child(card);
         }
         SettingsSection::Server => {
@@ -7268,9 +7516,9 @@ fn build_settings_page(
             let card = col()
                 .key("settings-server-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
@@ -7320,20 +7568,16 @@ fn build_settings_page(
                 ));
 
             content = content
-                .child(
-                    text("服务状态与远程开发")
-                        .font(style_sm_med)
-                        .color(p.fg_primary),
-                )
+                .child(settings_group_title("服务状态与远程开发", p))
                 .child(card);
         }
         SettingsSection::About => {
             let card = col()
                 .key("settings-about-card")
                 .w_full()
-                .px(10.0)
+                .px(0.0)
                 .py(4.0)
-                .radius(p.tokens.layout.radius_md)
+                .radius(12.0)
                 .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
@@ -7360,10 +7604,29 @@ fn build_settings_page(
                 ));
 
             content = content
-                .child(text("关于项目").font(style_sm_med).color(p.fg_primary))
+                .child(settings_group_title("关于项目", p))
                 .child(card);
         }
     }
+
+    let right = if narrow {
+        col()
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .fill(p.canvas)
+            .child(header)
+            .child(content)
+    } else {
+        col()
+            .h_full()
+            .grow(1.)
+            .min_w(0.)
+            .min_h(0.)
+            .fill(p.canvas)
+            .child(header)
+            .child(content)
+    };
 
     (if narrow { col() } else { row() })
         .key("settings-page-root")
@@ -7372,8 +7635,12 @@ fn build_settings_page(
         .min_h(0.0)
         .fill(p.canvas)
         .child(sidebar)
-        .child(if narrow { line(p) } else { divider(p) })
-        .child(content)
+        .child(if narrow {
+            el().w_full().h(1.).fill(p.border_subtle)
+        } else {
+            el().w(1.).h_full().fill(p.border_subtle)
+        })
+        .child(right)
 }
 
 fn with_backdrop_blur(el: El, p: &Palette, sigma: f32) -> El {
@@ -7579,12 +7846,12 @@ fn build_center_agent(
                 .child(
                     row().w_full().child(el().grow(1.0)).child(
                         col()
-                            .px(13.0)
-                            .py(9.0)
-                            .radius(12.)
+                            .px(14.0)
+                            .py(10.0)
+                            .radius(14.)
                             .max_w((p.layout.stage - 2. * p.layout.thread_margin()) * 0.88)
-                            .fill(p.accent_soft)
-                            .border(1., p.accent.alpha(0.4))
+                            .fill(p.elevated)
+                            .border(1., p.border_subtle)
                             .child(
                                 conversation::inline(&item.body, p)
                                     .font(style_base)
@@ -7639,8 +7906,8 @@ fn build_center_agent(
                         el().key(format!("agent-tool-detail-{idx}-{c_idx}"))
                             .w_full()
                             .px(10.0)
-                            .py(6.0)
-                            .radius(p.tokens.layout.radius_sm)
+                            .py(7.0)
+                            .radius(p.tokens.layout.radius_md)
                             .fill(p.panel)
                             .border(1.0, p.border_subtle)
                             .child(
@@ -7793,10 +8060,10 @@ fn build_center_agent(
         let mut plan_card = col()
             .key("agent-plan-card")
             .w_full()
-            .px(10.0)
-            .py(8.0)
-            .gap(5.0)
-            .radius(p.tokens.layout.radius_sm)
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(p.tokens.layout.radius_md)
             .fill(p.panel)
             .border(1.0, p.border_subtle)
             .child(
@@ -7943,12 +8210,12 @@ fn build_center_agent(
                     .key("agent-live-tool-output")
                     .w_full()
                     .px(10.0)
-                    .py(6.0)
-                    .gap(3.0)
-                    .max_h(160.0)
-                    .radius(p.tokens.layout.radius_sm)
+                    .py(7.0)
+                    .gap(4.0)
+                    .radius(p.tokens.layout.radius_md)
                     .fill(p.panel)
                     .border(1.0, p.border_subtle)
+                    .max_h(160.0)
                     .child(
                         text(s.tr("命令实时输出", "Live output"))
                             .font(style_xs)
@@ -7971,7 +8238,7 @@ fn build_center_agent(
                     .px(10.0)
                     .py(7.0)
                     .gap(4.0)
-                    .radius(p.tokens.layout.radius_sm)
+                    .radius(p.tokens.layout.radius_md)
                     .fill(p.panel)
                     .border(1.0, p.border_subtle)
                     .child(text("思考过程").font(style_xs).color(p.fg_muted))
@@ -8099,98 +8366,6 @@ fn build_center_agent(
         );
     }
 
-    let custom_cmds = s
-        .agent_status
-        .as_ref()
-        .map(|st| st.custom_commands.as_slice())
-        .unwrap_or(&[]);
-    let slash_sugg =
-        slash_command_suggestions(&s.agent_prompt_input.text, custom_cmds, &s.mcp_servers);
-    if !slash_sugg.is_empty() {
-        let mut sugg_row = row()
-            .scroll_x()
-            .key("agent-slash-suggestions")
-            .w_full()
-            .px(10.0)
-            .py(6.0)
-            .gap(6.0)
-            .radius(p.tokens.layout.radius_sm)
-            .fill(p.panel)
-            .border(1.0, p.border_subtle);
-        for (cmd, desc, needs_args) in slash_sugg {
-            let cmd_owned = cmd.clone();
-            sugg_row = sugg_row.child(
-                el().key(format!("slash-opt-{cmd}"))
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.elevated)
-                    .border(1.0, p.border_subtle)
-                    .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                        if needs_args {
-                            s.agent_prompt_input = TextEdit::new(format!("{cmd_owned} "));
-                            s.agent_prompt_input.focused = true;
-                        } else {
-                            s.agent_prompt_input = TextEdit::new("");
-                            s.try_handle_slash_command(&cmd_owned);
-                        }
-                    })
-                    .child(
-                        text(format!("{cmd} {desc}"))
-                            .font(style_xs)
-                            .color(p.fg_primary),
-                    ),
-            );
-        }
-        composer_dock = composer_dock.child(sugg_row);
-    } else {
-        let at_sugg = at_mention_suggestions(
-            &s.agent_prompt_input.text,
-            s.workspace_tree.as_ref(),
-            &s.mcp_servers,
-        );
-        if !at_sugg.is_empty() {
-            let mut sugg_row = row()
-                .scroll_x()
-                .key("agent-at-suggestions")
-                .w_full()
-                .px(10.0)
-                .py(6.0)
-                .gap(6.0)
-                .radius(p.tokens.layout.radius_sm)
-                .fill(p.panel)
-                .border(1.0, p.border_subtle);
-            for (prefix, rel_path) in at_sugg {
-                let pfx = prefix.clone();
-                let target = rel_path.clone();
-                sugg_row = sugg_row.child(
-                    el().key(format!("at-opt-{rel_path}"))
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                            let cur = s.agent_prompt_input.text.clone();
-                            let needle = format!("@{pfx}");
-                            if let Some(pos) = cur.rfind(&needle) {
-                                let mut next = String::with_capacity(cur.len() + target.len() + 2);
-                                next.push_str(&cur[..pos]);
-                                next.push('@');
-                                next.push_str(&target);
-                                next.push(' ');
-                                next.push_str(&cur[pos + needle.len()..]);
-                                s.agent_prompt_input = TextEdit::new(&next);
-                                s.agent_prompt_input.focused = true;
-                            }
-                        })
-                        .child(text(format!("@{rel_path}")).font(style_xs).color(p.accent)),
-                );
-            }
-            composer_dock = composer_dock.child(sugg_row);
-        }
-    }
-
     if let Some(pq) = &s.agent_pending_question {
         let mut q_card = col()
             .key("agent-question-card")
@@ -8294,11 +8469,11 @@ fn build_center_agent(
         let mut bg_bar = col()
             .key("agent-bg-procs-bar")
             .w_full()
-            .px(8.0)
-            .py(6.0)
+            .px(12.0)
+            .py(8.0)
             .gap(4.0)
-            .radius(p.tokens.layout.radius_sm)
-            .fill(p.elevated)
+            .radius(p.tokens.layout.radius_md)
+            .fill(p.panel)
             .border(1.0, p.border_subtle)
             .child(
                 text(format!("后台进程（{running_count} 运行中）"))
@@ -8340,9 +8515,9 @@ fn build_center_agent(
                 let stop_id = bg_id.clone();
                 proc_row = proc_row.child(
                     el().key(format!("agent-bg-proc-stop-{bg_id}"))
-                        .px(6.0)
+                        .px(8.0)
                         .py(2.0)
-                        .radius(4.0)
+                        .radius(999.)
                         .border(1.0, p.danger)
                         .hover_fill(p.hover)
                         .on_press(move |s: &mut DesktopState| {
@@ -8360,11 +8535,11 @@ fn build_center_agent(
         let mut q_bar = col()
             .key("agent-queue-bar")
             .w_full()
-            .px(8.0)
+            .px(12.0)
             .py(8.0)
             .gap(4.0)
-            .radius(p.tokens.layout.radius_sm)
-            .fill(p.elevated)
+            .radius(p.tokens.layout.radius_md)
+            .fill(p.panel)
             .border(1.0, p.border_subtle)
             .child(
                 text(format!("待发队列（{} 条）", s.agent_queued_prompts.len()))
@@ -8388,10 +8563,10 @@ fn build_center_agent(
             if can_steer_item {
                 item_row = item_row.child(
                     el().key(format!("agent-queue-steer-{idx}"))
-                        .px(6.0)
+                        .px(8.0)
                         .py(2.0)
-                        .radius(4.0)
-                        .border(1.0, p.accent)
+                        .radius(999.)
+                        .border(1.0, p.border_subtle)
                         .hover_fill(p.hover)
                         .on_press(move |s: &mut DesktopState| {
                             s.promote_queued_prompt_to_steer(idx);
@@ -8401,9 +8576,9 @@ fn build_center_agent(
             }
             item_row = item_row.child(
                 el().key(format!("agent-queue-remove-{idx}"))
-                    .px(6.0)
+                    .px(8.0)
                     .py(2.0)
-                    .radius(4.0)
+                    .radius(999.)
                     .border(1.0, p.border_subtle)
                     .hover_fill(p.hover)
                     .on_press(move |s: &mut DesktopState| {
@@ -8416,11 +8591,6 @@ fn build_center_agent(
         composer_dock = composer_dock.child(q_bar);
     }
 
-    if s.model_menu {
-        composer_dock = composer_dock.child(conversation::model_picker(s, p));
-    } else if s.role_menu || s.mode_menu {
-        composer_dock = composer_dock.child(conversation::picker(s, p));
-    }
     composer_dock = composer_dock.child(conversation::composer(s, p));
     let mut stage = col()
         .key("agent-stage")
@@ -8470,20 +8640,13 @@ fn build_center_agent(
             bar = bar.child(
                 col()
                     .key(format!("parallel-task-{}", task.task_id))
-                    .px(8.0)
-                    .py(4.0)
+                    .px(10.0)
+                    .py(5.0)
                     .gap(2.0)
-                    .radius(6.0)
-                    .fill(if is_current { p.accent_soft } else { p.canvas })
-                    .border(
-                        1.0,
-                        if is_current {
-                            p.accent
-                        } else {
-                            p.border_subtle
-                        },
-                    )
-                    .hover_border(p.accent)
+                    .radius(10.0)
+                    .fill(if is_current { p.overlay } else { p.panel })
+                    .border(1.0, p.border_subtle)
+                    .hover_border(p.border_strong)
                     .on_press(move |s: &mut DesktopState| {
                         s.select_session(switch_sid.clone());
                     })
@@ -8518,12 +8681,12 @@ fn build_center_agent(
         }
         bar = bar.child(
             el().key("new-parallel-task-btn")
-                .px(8.0)
-                .py(4.0)
-                .radius(6.0)
+                .px(10.0)
+                .py(5.0)
+                .radius(999.)
                 .fill(p.elevated)
                 .border(1.0, p.border_subtle)
-                .hover_border(p.accent)
+                .hover_border(p.border_strong)
                 .on_press(|s: &mut DesktopState| {
                     s.start_parallel_task();
                 })
@@ -8765,7 +8928,7 @@ fn build_markdown_preview(
                             .px(12.0)
                             .py(10.0)
                             .gap(4.0)
-                            .radius(p_local.tokens.layout.radius_sm)
+                            .radius(p_local.tokens.layout.radius_md)
                             .fill(p_local.panel)
                             .border(1.0, p_local.border_subtle)
                             .child(
@@ -9343,14 +9506,10 @@ fn build_drawer_files(
                         .label(row_item.name.clone())
                         .w_full()
                         .pl(indent)
-                        .pr(4.)
-                        .h(23.)
+                        .pr(6.)
+                        .h(25.)
                         .radius(p.tokens.layout.radius_sm)
-                        .fill(if is_active {
-                            p.accent.alpha(0.14)
-                        } else {
-                            p.panel
-                        })
+                        .fill(if is_active { p.elevated } else { p.panel })
                         .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                             s.blur_text_inputs(Some(tx));
                             if is_dir {
@@ -9389,10 +9548,10 @@ fn build_drawer_files(
         .child(
             el().px(8.0).py(8.0).child(
                 el().w_full()
-                    .h(26.0)
-                    .px(8.0)
-                    .radius(p.tokens.layout.radius_sm)
-                    .fill(p.canvas)
+                    .h(32.0)
+                    .px(10.0)
+                    .radius(10.0)
+                    .fill(p.elevated)
                     .border(1.0, p.border_subtle)
                     .child(single_line_field(
                         &s.tree_filter_input,
@@ -9683,20 +9842,20 @@ fn build_drawer_search(s: &DesktopState, p: &Palette, _xs: TextStyle, med: TextS
     let input = row()
         .key("global-search-box")
         .w_full()
-        .h(32.)
+        .h(36.)
         .center_y()
-        .px(8.)
-        .gap(6.)
-        .radius(6.)
+        .px(10.)
+        .gap(8.)
+        .radius(12.)
         .border(
             1.,
             if s.search_input.focused {
                 p.accent
             } else {
-                p.border_strong
+                p.border_subtle
             },
         )
-        .fill(p.canvas)
+        .fill(p.panel)
         .child(
             tool(
                 p,
@@ -9736,11 +9895,11 @@ fn build_drawer_search(s: &DesktopState, p: &Palette, _xs: TextStyle, med: TextS
     {
         options = options.child(
             el().key(format!("search-option-{idx}"))
-                .px(7.)
-                .h(23.)
+                .px(9.)
+                .h(25.)
                 .center()
-                .radius(4.)
-                .fill(if value { p.accent_soft } else { p.canvas })
+                .radius(999.)
+                .fill(if value { p.accent_soft } else { p.elevated })
                 .border(
                     1.,
                     if value {
@@ -9783,7 +9942,7 @@ fn build_drawer_search(s: &DesktopState, p: &Palette, _xs: TextStyle, med: TextS
         let mut card = col()
             .w_full()
             .fill(p.panel)
-            .radius(8.)
+            .radius(12.)
             .border(1., p.border_subtle)
             .child(
                 row()
@@ -9844,7 +10003,7 @@ fn build_drawer_search(s: &DesktopState, p: &Palette, _xs: TextStyle, med: TextS
         list = list.child(card);
     }
     col()
-        .key("drawer-search")
+        .key("global-search-body")
         .w_full()
         .grow(1.)
         .min_h(0.)
@@ -10466,6 +10625,11 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.files.pending.is_some() {
         return files::key(s, ev, tx);
     }
+    // 输入法还在组合文字时，Esc 先取消组合，不能顺手把弹窗或对话框关掉。
+    if matches!(ev.key, Key::Escape) && s.preedit.is_active() {
+        s.preedit.clear();
+        return true;
+    }
     if matches!(s.dialog, Some(conversation::Dialog::Rename)) {
         return rename::key(s, ev, tx);
     }
@@ -10480,19 +10644,9 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(ev.key, Key::Escape)
         && !s.command_palette_open
-        && (s.role_menu
-            || s.mode_menu
-            || s.model_menu
-            || s.inline_edit_model_menu
-            || s.role_picker_open.is_some()
-            || s.terminal_max
-            || s.overlay_open)
+        && (s.picker_menu != PickerMenu::None || s.terminal_max || s.overlay_open)
     {
-        s.role_menu = false;
-        s.mode_menu = false;
-        s.model_menu = false;
-        s.inline_edit_model_menu = false;
-        s.role_picker_open = None;
+        s.close_picker(Some(tx));
         s.terminal_max = false;
         s.overlay_open = false;
         return true;
@@ -10512,6 +10666,16 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.leave_settings();
         return true;
     }
+    if matches!(ev.key, Key::Escape) && s.launcher_open && !s.command_palette_open {
+        s.blur_text_inputs(Some(tx));
+        s.close_launcher();
+        return true;
+    }
+    if matches!(ev.key, Key::Escape) && s.global_search_open && !s.command_palette_open {
+        s.blur_text_inputs(Some(tx));
+        s.close_global_search();
+        return true;
+    }
 
     if assist::key(s, ev, tx) {
         return true;
@@ -10519,6 +10683,9 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(chord) = key_to_chord(ev)
         && let Some(cmd_id) = s.keymap.lookup(&chord)
     {
+        if s.picker_menu != PickerMenu::None {
+            s.close_picker(Some(tx));
+        }
         s.execute_command(cmd_id, Some(tx));
         return true;
     }
@@ -10563,11 +10730,6 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         return false;
-    }
-
-    if matches!(ev.key, Key::Escape) && s.preedit.is_active() {
-        s.preedit.clear();
-        return true;
     }
 
     let lh = ThemeTokens::for_kind(s.theme_kind)
@@ -10783,6 +10945,8 @@ fn on_ime(s: &mut DesktopState, ime: &Ime, tx: &mut Tx) -> bool {
     }
     if s.dialog.is_some()
         || s.settings_open
+        || s.launcher_open
+        || s.global_search_open
         || s.text_inputs_focused()
         || !s.editor_visible()
         || s.command_palette_open
@@ -10987,6 +11151,8 @@ fn poll_connection(s: &mut DesktopState, mut focus: Option<&mut Tx>) -> bool {
                         && !s.text_inputs_focused()
                         && s.dialog.is_none()
                         && !s.settings_open
+                        && !s.launcher_open
+                        && !s.global_search_open
                         && !s.command_palette_open
                         && s.files.pending.is_none()
                         && let Some(tx) = focus.as_deref_mut()
@@ -11407,7 +11573,16 @@ mod tests {
             "remote.port_forward",
         ] {
             rt.state.execute_command(cmd, None);
-            assert!(rt.state.drawer_open);
+            rt.frame(1.0 / 60.0);
+            if cmd == "search.global" {
+                assert!(rt.state.global_search_open);
+                rt.state.close_global_search();
+            } else if cmd == "config.inspect" {
+                assert!(rt.state.launcher_open);
+                rt.state.close_launcher();
+            } else {
+                assert!(rt.state.drawer_open);
+            }
             rt.frame(1.0 / 60.0);
             if cmd == "remote.connect" {
                 assert!(matches!(rt.state.dialog, Some(conversation::Dialog::Hosts)));
@@ -11570,9 +11745,12 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         // 检查工作台入口、文件树和各个设置页。
-        rt.state.drawer_tab = DrawerTab::Launcher;
+        rt.state.open_launcher();
         rt.frame(1.0 / 60.0);
-        rt.state.drawer_tab = DrawerTab::Files;
+        assert!(rt.state.launcher_open);
+        rt.state.close_launcher();
+        rt.frame(1.0 / 60.0);
+        rt.state.show_tab(DrawerTab::Files);
         assert!(rt.state.embedded_tree_open);
         rt.frame(1.0 / 60.0);
         rt.state.embedded_tree_open = false;
