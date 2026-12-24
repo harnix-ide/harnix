@@ -1076,6 +1076,7 @@ fn quick_fix_applies_cross_file_unopened_workspace_file_with_single_undo_and_rej
             new_text: "x".into(),
         }],
     };
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut actions = vec![cross_ok, bad_outside, bad_git];
     #[cfg(unix)]
     actions.push(LspCodeAction {

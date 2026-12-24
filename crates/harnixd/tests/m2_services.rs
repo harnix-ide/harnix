@@ -1306,6 +1306,7 @@ async fn workspace_access_grants_only_current_request_and_refuses_stale_writes()
     let other = dir.join("other");
     fs::create_dir_all(&project).unwrap();
     fs::create_dir_all(&other).unwrap();
+    #[cfg(unix)]
     let alias = dir.join("alias");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&project, &alias).unwrap();
