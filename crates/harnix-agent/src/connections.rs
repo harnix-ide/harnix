@@ -1,0 +1,503 @@
+//! 供应商连接：查找、地址规范化、凭据优先级和旧配置内存迁移。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use harnix_workspace::config::{AgentConfig, ProviderConnectionConfig};
+
+use crate::provider::{ProviderPreset, ResolvedCredential, find_preset, preset_providers};
+
+/// 按编号精确查找连接与预设类型；未知类型按 custom 预设处理。
+pub fn find_connection<'a>(
+    connections: &'a [ProviderConnectionConfig],
+    id: &str,
+) -> Option<(&'a ProviderConnectionConfig, ProviderPreset)> {
+    let conn = connections.iter().find(|c| c.id == id)?;
+    let preset = find_preset(&conn.kind)
+        .or_else(|| find_preset("custom"))
+        .expect("custom preset exists");
+    Some((conn, preset))
+}
+
+/// 规范化接口地址：去首尾空白，协议和域名小写，去掉末尾多余的 `/`。
+pub fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lowered = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            format!(
+                "{}://{}{}",
+                scheme.to_ascii_lowercase(),
+                authority.to_ascii_lowercase(),
+                path
+            )
+        }
+        None => trimmed.to_string(),
+    };
+    lowered.trim_end_matches('/').to_string()
+}
+
+fn kind_default_base_url(preset: &ProviderPreset) -> String {
+    normalize_base_url(preset.default_base_url)
+}
+
+/// 连接的有效地址：显式地址优先，否则用类型默认地址。
+pub fn effective_base_url(conn: &ProviderConnectionConfig) -> String {
+    let explicit = conn.base_url.as_deref().map(str::trim).unwrap_or("");
+    if !explicit.is_empty() {
+        return normalize_base_url(explicit);
+    }
+    let preset = find_preset(&conn.kind)
+        .or_else(|| find_preset("custom"))
+        .expect("custom preset exists");
+    kind_default_base_url(&preset)
+}
+
+/// 进程内凭据快照，避免运行时反复读文件，也便于测试注入环境变量。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialSnapshot {
+    pub saved: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl CredentialSnapshot {
+    /// 文件不存在返回空映射；存在但读取或解析失败必须报错，不能当成没有密钥。
+    pub fn load(credentials_path: Option<&Path>) -> Result<Self, String> {
+        let mut saved = BTreeMap::new();
+        if let Some(path) = credentials_path
+            && path.exists()
+        {
+            let raw = fs::read_to_string(path).map_err(|err| format!("凭据文件不可读: {err}"))?;
+            saved = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+                .map_err(|err| format!("凭据文件不可读: {err}"))?;
+        }
+        let mut env = BTreeMap::new();
+        for preset in preset_providers() {
+            if preset.api_key_env.is_empty() {
+                continue;
+            }
+            if let Ok(value) = std::env::var(preset.api_key_env) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    env.insert(preset.api_key_env.to_string(), trimmed.to_string());
+                }
+            }
+        }
+        Ok(Self { saved, env })
+    }
+
+    pub fn with_values(
+        saved: BTreeMap<String, String>,
+        env: BTreeMap<String, String>,
+    ) -> Self {
+        Self { saved, env }
+    }
+}
+
+/// 按连接解析可用密钥：地址匹配的保存密钥优先，其次仅默认地址回退环境变量。
+pub fn resolve_connection_credential(
+    conn: &ProviderConnectionConfig,
+    creds: &CredentialSnapshot,
+) -> ResolvedCredential {
+    let effective = effective_base_url(conn);
+    let bound = conn
+        .credential_base_url
+        .as_deref()
+        .map(normalize_base_url)
+        .unwrap_or_default();
+    if !bound.is_empty()
+        && bound == effective
+        && let Some(key) = creds.saved.get(&conn.id)
+    {
+        let key = key.trim();
+        if !key.is_empty() {
+            return ResolvedCredential {
+                api_key: key.to_string(),
+                source: "credentials".to_string(),
+            };
+        }
+    }
+    let preset = find_preset(&conn.kind)
+        .or_else(|| find_preset("custom"))
+        .expect("custom preset exists");
+    if !preset.api_key_env.is_empty()
+        && effective == kind_default_base_url(&preset)
+        && let Some(key) = creds.env.get(preset.api_key_env)
+    {
+        let key = key.trim();
+        if !key.is_empty() {
+            return ResolvedCredential {
+                api_key: key.to_string(),
+                source: format!("env:{}", preset.api_key_env),
+            };
+        }
+    }
+    ResolvedCredential {
+        api_key: String::new(),
+        source: "none".to_string(),
+    }
+}
+
+/// 返回是否有有效密钥及来源标签，不暴露明文。
+pub fn connection_credential_status(
+    conn: &ProviderConnectionConfig,
+    creds: &CredentialSnapshot,
+) -> (bool, String) {
+    let resolved = resolve_connection_credential(conn, creds);
+    (!resolved.api_key.is_empty(), resolved.source)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationResult {
+    pub connections: Vec<ProviderConnectionConfig>,
+    pub notices: Vec<String>,
+}
+
+/// 纯函数迁移：只读配置和凭据快照，不写任何文件。
+pub fn resolve_provider_connections(
+    agent_cfg: &AgentConfig,
+    creds: &CredentialSnapshot,
+) -> MigrationResult {
+    if let Some(connections) = &agent_cfg.provider_connections {
+        return MigrationResult {
+            connections: connections.clone(),
+            notices: Vec::new(),
+        };
+    }
+
+    let mut legacy_ids: BTreeSet<String> = BTreeSet::new();
+    for (id, key) in &creds.saved {
+        if !key.trim().is_empty() {
+            legacy_ids.insert(id.clone());
+        }
+    }
+    for id in agent_cfg.provider_base_urls.keys() {
+        legacy_ids.insert(id.clone());
+    }
+    let default_provider = agent_cfg.default_provider.trim();
+    if !default_provider.is_empty() && !default_provider.eq_ignore_ascii_case("auto") {
+        legacy_ids.insert(default_provider.to_string());
+    }
+    for preset in preset_providers() {
+        if preset.api_key_env.is_empty() {
+            continue;
+        }
+        if creds
+            .env
+            .get(preset.api_key_env)
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            legacy_ids.insert(preset.id.to_string());
+        }
+    }
+
+    let presets = preset_providers();
+    let mut ordered: Vec<String> = presets
+        .iter()
+        .filter(|p| legacy_ids.contains(p.id))
+        .map(|p| p.id.to_string())
+        .collect();
+    let mut extras: Vec<String> = legacy_ids
+        .into_iter()
+        .filter(|id| !presets.iter().any(|p| p.id == id))
+        .collect();
+    extras.sort();
+    ordered.extend(extras);
+
+    let mut connections = Vec::new();
+    let mut notices = Vec::new();
+    for legacy_id in ordered {
+        let preset_for_id = find_preset(&legacy_id);
+        let (kind, display_name, default_url) = match preset_for_id {
+            Some(preset) => (
+                preset.id.to_string(),
+                preset.display_name.to_string(),
+                normalize_base_url(preset.default_base_url),
+            ),
+            None => (
+                "custom".to_string(),
+                legacy_id.clone(),
+                normalize_base_url(
+                    find_preset("custom")
+                        .expect("custom preset exists")
+                        .default_base_url,
+                ),
+            ),
+        };
+        let raw_url = agent_cfg
+            .provider_base_urls
+            .get(&legacy_id)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if legacy_id == default_provider {
+                    agent_cfg
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| default_url.clone());
+        let effective = normalize_base_url(&raw_url);
+        let has_saved = creds
+            .saved
+            .get(&legacy_id)
+            .is_some_and(|v| !v.trim().is_empty());
+        let kind_preset = find_preset(&kind).or_else(|| find_preset("custom")).unwrap();
+        let has_env = !kind_preset.api_key_env.is_empty()
+            && creds
+                .env
+                .get(kind_preset.api_key_env)
+                .is_some_and(|v| !v.trim().is_empty());
+        if !has_saved && effective != default_url && has_env {
+            notices.push(format!(
+                "供应商 {legacy_id} 使用非默认地址 {effective}，只有环境变量密钥；请重新添加供应商连接并填写 API Key，或改回默认地址"
+            ));
+            continue;
+        }
+        let stored_base_url = if effective == default_url {
+            None
+        } else {
+            Some(effective.clone())
+        };
+        let credential_base_url = if has_saved {
+            Some(effective)
+        } else {
+            None
+        };
+        connections.push(ProviderConnectionConfig {
+            id: legacy_id,
+            kind,
+            display_name,
+            base_url: stored_base_url,
+            credential_base_url,
+        });
+    }
+    MigrationResult {
+        connections,
+        notices,
+    }
+}
+
+/// 严格读取凭据快照后再迁移或返回现有连接；不在本函数写配置或凭据。
+pub fn load_and_resolve_provider_connections(
+    user_dir: &Path,
+    agent_cfg: &AgentConfig,
+) -> Result<MigrationResult, String> {
+    let creds = CredentialSnapshot::load(Some(&user_dir.join("credentials.json")))?;
+    Ok(resolve_provider_connections(agent_cfg, &creds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn con(
+        id: &str,
+        kind: &str,
+        display_name: Option<String>,
+        base_url: Option<&str>,
+    ) -> ProviderConnectionConfig {
+        ProviderConnectionConfig {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            display_name: display_name.unwrap_or_else(|| id.to_string()),
+            base_url: base_url.map(str::to_string),
+            credential_base_url: base_url
+                .map(normalize_base_url)
+                .or_else(|| find_preset(kind).map(|p| normalize_base_url(p.default_base_url))),
+        }
+    }
+
+    #[test]
+    fn saved_key_wins_over_environment_for_same_kind_connections() {
+        let oa = con(
+            "openai-1",
+            "openai",
+            None,
+            Some("https://api.openai.com/v1"),
+        );
+        let oa2 = con(
+            "openai-2",
+            "openai",
+            None,
+            Some("https://api.openai.com/v1"),
+        );
+        let oa3 = con(
+            "openai-3",
+            "openai",
+            None,
+            Some("https://api.openai.com/v1"),
+        );
+        let oa4 = con(
+            "openai-4",
+            "openai",
+            None,
+            Some("https://proxy.example/v1"),
+        );
+        let saved = BTreeMap::from([
+            ("openai-1".into(), "sk-one".into()),
+            ("openai-2".into(), "sk-two".into()),
+        ]);
+        let env = BTreeMap::from([("OPENAI_API_KEY".into(), "sk-env".into())]);
+        let creds = CredentialSnapshot::with_values(saved, env);
+        assert_eq!(resolve_connection_credential(&oa, &creds).api_key, "sk-one");
+        assert_eq!(
+            resolve_connection_credential(&oa2, &creds).api_key,
+            "sk-two"
+        );
+        let third = resolve_connection_credential(&oa3, &creds);
+        assert_eq!(third.api_key, "sk-env");
+        assert_eq!(third.source, "env:OPENAI_API_KEY");
+        let fourth = resolve_connection_credential(&oa4, &creds);
+        assert!(fourth.api_key.is_empty());
+        assert_eq!(fourth.source, "none");
+    }
+
+    #[test]
+    fn corrupt_credentials_file_is_an_error_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let err = CredentialSnapshot::load(Some(&path)).unwrap_err();
+        assert!(err.contains("凭据文件不可读"));
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = None;
+        assert!(load_and_resolve_provider_connections(dir.path(), &cfg).is_err());
+    }
+
+    #[test]
+    fn env_only_custom_address_is_not_migrated_and_has_notice() {
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = None;
+        cfg.default_provider = "deepseek".into();
+        cfg.provider_base_urls
+            .insert("deepseek".into(), "https://proxy.example/v1".into());
+        let creds = CredentialSnapshot::with_values(
+            BTreeMap::new(),
+            BTreeMap::from([("DEEPSEEK_API_KEY".into(), "sk-env".into())]),
+        );
+        let out = resolve_provider_connections(&cfg, &creds);
+        assert!(out.connections.is_empty());
+        assert!(
+            out.notices
+                .iter()
+                .any(|n| n.contains("deepseek") && n.contains("proxy.example"))
+        );
+    }
+
+    #[test]
+    fn some_empty_stays_empty_and_some_list_is_untouched() {
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = Some(Vec::new());
+        let creds = CredentialSnapshot::with_values(
+            BTreeMap::from([("deepseek".into(), "sk".into())]),
+            BTreeMap::new(),
+        );
+        let out = resolve_provider_connections(&cfg, &creds);
+        assert!(out.connections.is_empty());
+        assert!(out.notices.is_empty());
+    }
+
+    #[test]
+    fn migration_keeps_saved_keys_custom_ids_and_normalizes_urls() {
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = None;
+        cfg.default_provider = "deepseek".into();
+        cfg.base_url = Some(" https://API.DEEPSEEK.COM/ ".into());
+        cfg.provider_base_urls.insert(
+            "openrouter".into(),
+            "https://openrouter.ai/api/v1/".into(),
+        );
+        let creds = CredentialSnapshot::with_values(
+            BTreeMap::from([
+                ("deepseek".into(), "sk-ds".into()),
+                ("openrouter".into(), "sk-or".into()),
+            ]),
+            BTreeMap::new(),
+        );
+        let out = resolve_provider_connections(&cfg, &creds);
+        assert_eq!(out.connections.len(), 2);
+        let ds = out.connections.iter().find(|c| c.id == "deepseek").unwrap();
+        assert_eq!(ds.kind, "deepseek");
+        assert!(ds.base_url.is_none());
+        assert_eq!(
+            ds.credential_base_url.as_deref(),
+            Some("https://api.deepseek.com")
+        );
+        let or = out
+            .connections
+            .iter()
+            .find(|c| c.id == "openrouter")
+            .unwrap();
+        assert_eq!(or.kind, "custom");
+        assert_eq!(or.display_name, "openrouter");
+        assert_eq!(or.base_url.as_deref(), Some("https://openrouter.ai/api/v1"));
+        assert_eq!(
+            or.credential_base_url.as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
+    }
+
+    #[test]
+    fn default_address_env_provider_is_migrated() {
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = None;
+        cfg.default_provider = "auto".into();
+        let creds = CredentialSnapshot::with_values(
+            BTreeMap::new(),
+            BTreeMap::from([("OPENAI_API_KEY".into(), "sk-env".into())]),
+        );
+        let out = resolve_provider_connections(&cfg, &creds);
+        assert!(out.connections.iter().any(|c| c.id == "openai"
+            && c.kind == "openai"
+            && c.base_url.is_none()
+            && c.credential_base_url.is_none()));
+    }
+
+    #[test]
+    fn missing_credentials_file_is_empty_and_load_never_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = None;
+        let before = std::fs::read_dir(dir.path()).unwrap().count();
+        let out = load_and_resolve_provider_connections(dir.path(), &cfg).unwrap();
+        assert!(!out.connections.is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
+        assert!(!dir.path().join("credentials.json").exists());
+    }
+
+    #[test]
+    fn migrated_credential_rebinds_after_credentials_are_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(&path, "broken").unwrap();
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = None;
+        cfg.default_provider = "deepseek".into();
+        assert!(load_and_resolve_provider_connections(dir.path(), &cfg).is_err());
+        std::fs::write(&path, r#"{"deepseek":"sk-restored"}"#).unwrap();
+        let out = load_and_resolve_provider_connections(dir.path(), &cfg).unwrap();
+        let conn = out.connections.iter().find(|c| c.id == "deepseek").unwrap();
+        assert_eq!(
+            conn.credential_base_url.as_deref(),
+            Some("https://api.deepseek.com")
+        );
+        let creds = CredentialSnapshot::load(Some(&path)).unwrap();
+        assert_eq!(
+            resolve_connection_credential(conn, &creds).api_key,
+            "sk-restored"
+        );
+    }
+}

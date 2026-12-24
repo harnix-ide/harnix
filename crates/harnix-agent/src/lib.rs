@@ -1,6 +1,7 @@
 //! Harnix 单 Agent 顾问模式内核：双类 Provider 适配器、OS 沙箱与防篡改审计（M4a）。
 
 pub mod audit;
+pub mod connections;
 pub mod crypto;
 pub mod extensions;
 pub mod index;
@@ -16,6 +17,11 @@ pub mod web;
 
 pub use audit::{
     AuditVerificationReport, DecryptedAuditRecord, SecretRedactor, TamperEvidentAuditLog,
+};
+pub use connections::{
+    CredentialSnapshot, MigrationResult, connection_credential_status, effective_base_url,
+    find_connection, load_and_resolve_provider_connections, normalize_base_url,
+    resolve_connection_credential, resolve_provider_connections,
 };
 pub use extensions::{
     BUILTIN_SLASH_COMMANDS, CustomSlashCommand, PostToolUseHook, PreToolUseHook, StopHook,
