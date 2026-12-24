@@ -39,15 +39,19 @@ pub use permissions::{
 };
 pub use provider::{
     AnthropicNativeAdapter, ChatMessage, ChatRequest, ChatResponse, ChatRole, ContentBlock,
-    DataEgressMode, DegradationNotice, OpenAiCompatAdapter, ProviderCapabilities, ProviderConfig,
-    ProviderError, ProviderKind, ProviderPreset, ReasoningEffort, ResilientProvider,
-    ResolvedCredential, StreamDelta, ToolSpec, Usage, check_egress_allowed, credential_status,
-    detect_image_mime, encode_base64, find_preset, model_supports_vision, preset_providers,
+    DataEgressMode, DegradationNotice, DiscoveredModel, OpenAiCompatAdapter, ProviderCapabilities,
+    ProviderConfig, ProviderError, ProviderKind, ProviderModelsResult, ProviderPreset,
+    ReasoningEffort, ResilientProvider, ResolvedCredential, StreamDelta, ToolSpec, Usage,
+    build_models_endpoint_url, check_egress_allowed, configured_provider_preset_models,
+    credential_status, delete_provider_credential, detect_image_mime, encode_base64,
+    fetch_all_configured_provider_models, fetch_provider_models, find_preset,
+    is_chat_capable_model, model_supports_reasoning, model_supports_vision, preset_providers,
     resolve_api_key, save_provider_credential,
 };
 pub use roles::{
-    ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,
-    parse_provider_model_spec, parse_provider_model_target, preset_roles, resolve_model_binding,
+    AutoModelDecision, AutoSelectionContext, ModelBinding, RoleProfile,
+    check_role_model_capabilities, is_auto_spec, load_roles, parse_provider_model_spec,
+    parse_provider_model_target, preset_roles, resolve_model_binding, select_auto_model,
 };
 pub use runtime::{
     ActiveTaskInfo, AgentEvent, AgentLspBridge, AgentLspCodeAction, AgentLspTextEdit,

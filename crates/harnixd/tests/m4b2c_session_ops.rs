@@ -321,6 +321,9 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
+            save_provider_only: false,
+            clear_api_key: false,
+            refresh_models: false,
         }),
     )
     .await

@@ -532,6 +532,9 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
+            save_provider_only: false,
+            clear_api_key: false,
+            refresh_models: false,
         }),
     )
     .await

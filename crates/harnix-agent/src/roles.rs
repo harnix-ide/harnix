@@ -6,6 +6,173 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::provider::DiscoveredModel;
+
+/// 判断 `(provider, model)` 是否请求自动选型模式（Auto）。
+pub fn is_auto_spec(provider: &str, model: &str) -> bool {
+    let p = provider.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    p == "auto" || m == "auto" || (p.is_empty() && m.is_empty())
+}
+
+/// 自动模式选型上下文。
+#[derive(Debug, Clone, Default)]
+pub struct AutoSelectionContext<'a> {
+    pub role: &'a str,
+    pub is_plan_mode: bool,
+    pub has_images: bool,
+    pub is_inline_edit: bool,
+}
+
+/// 自动模式选型结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoModelDecision {
+    pub provider: String,
+    pub model: String,
+    pub reason: String,
+    pub fallbacks: Vec<String>,
+}
+
+fn auto_model_score(m: &DiscoveredModel, ctx: &AutoSelectionContext<'_>) -> i32 {
+    let id = m.id.to_ascii_lowercase();
+    let mut score = if m.source == "live" { 20 } else { 5 };
+
+    // 基础编程/通用能力权重
+    if id.contains("claude-sonnet-4")
+        || id.contains("claude-3-7-sonnet")
+        || id.contains("claude-opus-4")
+    {
+        score += 45;
+    } else if id.contains("deepseek-chat")
+        || id.contains("deepseek-reasoner")
+        || id.contains("gpt-4.1")
+        || id.contains("o3")
+        || id.contains("o4-mini")
+        || id.contains("gpt-5")
+    {
+        score += 40;
+    } else if id.contains("qwen-coder") || id.contains("coder") || id.contains("glm-4-plus") {
+        score += 32;
+    } else if id.contains("mini")
+        || id.contains("haiku")
+        || id.contains("air")
+        || id.contains("lite")
+    {
+        score += 18;
+    } else {
+        score += 22;
+    }
+
+    if ctx.has_images {
+        if m.supports_vision {
+            score += 120;
+        } else {
+            score -= 80;
+        }
+    }
+
+    let wants_reasoning =
+        ctx.is_plan_mode || matches!(ctx.role, "designer" | "reviewer" | "diagnoser");
+    if ctx.is_inline_edit {
+        // 内联改写追求低延迟与稳定代码输出，避免纯慢速推理模型。
+        if id.contains("reasoner")
+            || id.contains("-r1")
+            || id.starts_with("o1")
+            || id == "o3"
+            || id.starts_with("o3-")
+        {
+            score -= 50;
+        }
+        if id.contains("flash")
+            || id.contains("mini")
+            || id.contains("haiku")
+            || id.contains("deepseek-chat")
+            || id.contains("sonnet")
+            || id.contains("gpt-4.1")
+            || id.contains("coder")
+        {
+            score += 35;
+        }
+    } else if wants_reasoning {
+        if m.supports_reasoning {
+            score += 65;
+        }
+    } else if matches!(ctx.role, "implementer" | "fixer") {
+        if id.contains("coder")
+            || id.contains("sonnet")
+            || id.contains("deepseek-chat")
+            || id.contains("gpt-4.1")
+        {
+            score += 35;
+        }
+        if id.contains("reasoner") || id.contains("-r1") {
+            score -= 5;
+        }
+    }
+
+    score
+}
+
+/// 根据任务上下文从所有已配置供应商的可用模型目录中自动择优选型，并组装跨供应商备用链。
+pub fn select_auto_model(
+    catalog: &[DiscoveredModel],
+    ctx: &AutoSelectionContext<'_>,
+) -> Option<AutoModelDecision> {
+    if catalog.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<&DiscoveredModel> = catalog.iter().collect();
+    ranked.sort_by(|a, b| {
+        auto_model_score(b, ctx)
+            .cmp(&auto_model_score(a, ctx))
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let chosen = ranked[0];
+    let reason = if ctx.has_images && chosen.supports_vision {
+        "多模态图片".to_string()
+    } else if ctx.is_inline_edit {
+        "快速代码改写".to_string()
+    } else if ctx.is_plan_mode || matches!(ctx.role, "designer" | "reviewer" | "diagnoser") {
+        if chosen.supports_reasoning {
+            "推理分析".to_string()
+        } else {
+            "规划审查".to_string()
+        }
+    } else {
+        "代码实现".to_string()
+    };
+
+    let mut fallbacks = Vec::new();
+    let mut used_providers = vec![chosen.provider.as_str()];
+    for cand in ranked.iter().skip(1) {
+        if fallbacks.len() >= 3 {
+            break;
+        }
+        if !used_providers.contains(&cand.provider.as_str()) {
+            used_providers.push(cand.provider.as_str());
+            fallbacks.push(format!("{}::{}", cand.provider, cand.id));
+        }
+    }
+    if fallbacks.is_empty() {
+        for cand in ranked.iter().skip(1) {
+            if fallbacks.len() >= 2 {
+                break;
+            }
+            if cand.id != chosen.id || cand.provider != chosen.provider {
+                fallbacks.push(format!("{}::{}", cand.provider, cand.id));
+            }
+        }
+    }
+
+    Some(AutoModelDecision {
+        provider: chosen.provider.clone(),
+        model: chosen.id.clone(),
+        reason,
+        fallbacks,
+    })
+}
+
 /// 角色与模型绑定解析结果（D26 四层：全局 → 角色默认 → 项目级 → 单任务）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelBinding {
@@ -444,5 +611,88 @@ mod tests {
         assert!(
             check_role_model_capabilities("reviewer", &ProviderCapabilities::default()).is_empty()
         );
+    }
+
+    #[test]
+    fn select_auto_model_routes_by_vision_reasoning_inline_edit_and_cross_provider_fallbacks() {
+        let catalog = vec![
+            DiscoveredModel {
+                provider: "deepseek".to_string(),
+                provider_name: "DeepSeek".to_string(),
+                id: "deepseek-chat".to_string(),
+                display_name: "deepseek-chat".to_string(),
+                supports_vision: false,
+                supports_reasoning: false,
+                context_window: 128_000,
+                source: "live".to_string(),
+            },
+            DiscoveredModel {
+                provider: "deepseek".to_string(),
+                provider_name: "DeepSeek".to_string(),
+                id: "deepseek-reasoner".to_string(),
+                display_name: "deepseek-reasoner".to_string(),
+                supports_vision: false,
+                supports_reasoning: true,
+                context_window: 128_000,
+                source: "live".to_string(),
+            },
+            DiscoveredModel {
+                provider: "openai".to_string(),
+                provider_name: "OpenAI".to_string(),
+                id: "gpt-4.1".to_string(),
+                display_name: "gpt-4.1".to_string(),
+                supports_vision: true,
+                supports_reasoning: false,
+                context_window: 128_000,
+                source: "live".to_string(),
+            },
+        ];
+
+        assert!(is_auto_spec("auto", "auto"));
+        assert!(is_auto_spec("deepseek", "auto"));
+        assert!(!is_auto_spec("deepseek", "deepseek-chat"));
+
+        // 带图片任务优先多模态模型
+        let img = select_auto_model(
+            &catalog,
+            &AutoSelectionContext {
+                role: "implementer",
+                is_plan_mode: false,
+                has_images: true,
+                is_inline_edit: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(img.provider, "openai");
+        assert_eq!(img.model, "gpt-4.1");
+        assert!(img.fallbacks.iter().any(|f| f.starts_with("deepseek::")));
+
+        // 规划/审查任务优先推理模型
+        let plan = select_auto_model(
+            &catalog,
+            &AutoSelectionContext {
+                role: "reviewer",
+                is_plan_mode: true,
+                has_images: false,
+                is_inline_edit: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.provider, "deepseek");
+        assert_eq!(plan.model, "deepseek-reasoner");
+        assert!(plan.fallbacks.iter().any(|f| f.starts_with("openai::")));
+
+        // 内联改写优先低延迟代码模型，避免慢速 reasoner
+        let ie = select_auto_model(
+            &catalog,
+            &AutoSelectionContext {
+                role: "implementer",
+                is_plan_mode: false,
+                has_images: false,
+                is_inline_edit: true,
+            },
+        )
+        .unwrap();
+        assert_ne!(ie.model, "deepseek-reasoner");
     }
 }

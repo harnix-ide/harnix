@@ -94,6 +94,8 @@ pub enum TextKey {
     AgentReviewDrawerCmd,
     AgentAuditVerifyCmd,
     AgentInlineEditCmd,
+    AgentSwitchModelCmd,
+    AgentRefreshModelsCmd,
 }
 
 impl TextKey {
@@ -166,6 +168,8 @@ impl TextKey {
         Self::AgentReviewDrawerCmd,
         Self::AgentAuditVerifyCmd,
         Self::AgentInlineEditCmd,
+        Self::AgentSwitchModelCmd,
+        Self::AgentRefreshModelsCmd,
     ];
 }
 
@@ -312,6 +316,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::EnUs, TextKey::AgentAuditVerifyCmd) => "Verify Agent Audit Chain & Checkpoint",
         (Locale::ZhCn, TextKey::AgentInlineEditCmd) => "编辑器内联 AI 改写",
         (Locale::EnUs, TextKey::AgentInlineEditCmd) => "Inline AI Edit",
+        (Locale::ZhCn, TextKey::AgentSwitchModelCmd) => "切换 Agent 模型",
+        (Locale::EnUs, TextKey::AgentSwitchModelCmd) => "Switch Agent Model",
+        (Locale::ZhCn, TextKey::AgentRefreshModelsCmd) => "刷新可用模型列表",
+        (Locale::EnUs, TextKey::AgentRefreshModelsCmd) => "Refresh Available Models",
     }
 }
 

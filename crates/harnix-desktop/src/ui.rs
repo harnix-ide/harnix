@@ -13,10 +13,10 @@ use harnix_editor::{
     ViewportCache, parse_markdown,
 };
 use harnix_protocol::{
-    AgentAuditExportReq, AgentAuditVerifyResp, AgentCancelReq, AgentGrantDecisionReq,
-    AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq, AgentPatchBatchDecisionReq,
-    AgentPatchBatchItem, AgentPatchDecisionReq, AgentPatchRebaseReq, AgentProvenanceReq,
-    AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
+    AgentAuditExportReq, AgentAuditVerifyResp, AgentAvailableModelProto, AgentCancelReq,
+    AgentGrantDecisionReq, AgentMcpServerInfo, AgentMcpTrustReq, AgentMcpUpsertReq,
+    AgentPatchBatchDecisionReq, AgentPatchBatchItem, AgentPatchDecisionReq, AgentPatchRebaseReq,
+    AgentProvenanceReq, AgentProvenanceSummary, AgentProviderConfigReq, AgentProviderPresetProto,
     AgentRoleBindingProto, AgentRoleBindingUpdateProto, AgentRollbackReq, AgentSessionBranchReq,
     AgentSessionSearchHitProto, AgentSessionSummaryProto, AgentSessionTurnReq, AgentStatusResp,
     ConfigInspectReq, ConfigInspectResp, FsEntry, FsListReq, FsReadReq, FsWriteReq, GitActionReq,
@@ -348,6 +348,8 @@ pub struct InlineEditState {
     pub replacement: Option<String>,
     pub unified_diff: String,
     pub error: String,
+    pub provider: String,
+    pub model: String,
 }
 
 pub struct DesktopState {
@@ -395,6 +397,10 @@ pub struct DesktopState {
     context_tokens: u64,
     role_menu: bool,
     mode_menu: bool,
+    model_menu: bool,
+    pub model_search_input: TextEdit,
+    inline_edit_model_menu: bool,
+    role_picker_open: Option<String>,
     pub workspace_tree: Option<WorkspaceTree>,
     pub tabs: Vec<TabDoc>,
     pub active_tab: usize,
@@ -477,6 +483,9 @@ pub struct DesktopState {
     pub agent_exec_mode: String,
     pub agent_egress_mode: String,
     pub agent_presets: Vec<AgentProviderPresetProto>,
+    pub agent_available_models: Vec<AgentAvailableModelProto>,
+    pub agent_auto_resolved_label: String,
+    pub settings_editing_provider: String,
     pub agent_roles: Vec<AgentRoleBindingProto>,
     pub agent_role_binding_inputs: HashMap<String, TextEdit>,
     pub agent_role_fallback_inputs: HashMap<String, TextEdit>,
@@ -620,6 +629,10 @@ impl DesktopState {
             context_tokens: 0,
             role_menu: false,
             mode_menu: false,
+            model_menu: false,
+            model_search_input: TextEdit::new(""),
+            inline_edit_model_menu: false,
+            role_picker_open: None,
             workspace_tree,
             tabs: Vec::new(),
             active_tab: 0,
@@ -713,6 +726,9 @@ impl DesktopState {
             agent_exec_mode: "advisor".to_string(),
             agent_egress_mode: "cloud_direct".to_string(),
             agent_presets: Vec::new(),
+            agent_available_models: Vec::new(),
+            agent_auto_resolved_label: String::new(),
+            settings_editing_provider: "deepseek".to_string(),
             agent_roles: Vec::new(),
             agent_role_binding_inputs: HashMap::new(),
             agent_role_fallback_inputs: HashMap::new(),
@@ -818,6 +834,7 @@ impl DesktopState {
             || self.tree_filter_input.focused
             || self.settings_search_input.focused
             || self.session_search_input.focused
+            || self.model_search_input.focused
             || self.mcp_draft_name.focused
             || self.mcp_draft_command.focused
             || self.mcp_draft_args.focused
@@ -854,6 +871,7 @@ impl DesktopState {
         self.tree_filter_input.focused = false;
         self.settings_search_input.focused = false;
         self.session_search_input.focused = false;
+        self.model_search_input.focused = false;
         self.mcp_draft_name.focused = false;
         self.mcp_draft_command.focused = false;
         self.mcp_draft_args.focused = false;
@@ -1263,6 +1281,19 @@ impl DesktopState {
             }
             "lsp.rename" => self.open_rename(tx),
             "agent.inline_edit" => self.open_inline_edit(tx),
+            "agent.switch_model" => {
+                self.center_mode = CenterMode::Agent;
+                self.mobile_panel = false;
+                self.model_menu = true;
+                self.role_menu = false;
+                self.mode_menu = false;
+                self.model_search_input = TextEdit::new("");
+                self.model_search_input.focused = true;
+                if let Some(tx) = tx {
+                    tx.focus("model-picker-search", true);
+                }
+            }
+            "agent.refresh_models" => self.trigger_agent_models_refresh(),
             "lsp.completion" | "lsp.signature" | "lsp.format" | "lsp.quick_fix" => {
                 self.blur_text_inputs(tx);
                 self.show_tab(DrawerTab::Files);
@@ -1696,7 +1727,10 @@ impl DesktopState {
             replacement: None,
             unified_diff: String::new(),
             error: String::new(),
+            provider: self.agent_provider.clone(),
+            model: self.agent_model.clone(),
         };
+        self.inline_edit_model_menu = false;
         self.assist.close();
         self.blur_text_inputs(None);
         self.show_tab(DrawerTab::Files);
@@ -1729,11 +1763,16 @@ impl DesktopState {
             return;
         }
         let workspace_root = self.workspace_root_str();
-        let provider_override = self.agent_provider.clone();
-        let model_override = self.agent_model.clone();
-        let base_url_override = self.agent_base_url_input.text.trim().to_string();
-        let api_key_override = self.agent_api_key_input.text.trim().to_string();
-        let egress_mode_override = self.agent_egress_mode.clone();
+        let (ie_provider, ie_model) = match self.inline_edit.as_ref() {
+            Some(ie) => (ie.provider.clone(), ie.model.clone()),
+            None => return,
+        };
+        let (provider_override, model_override) =
+            if ie_provider == "auto" || ie_model == "auto" || ie_model.trim().is_empty() {
+                ("auto".to_string(), "auto".to_string())
+            } else {
+                (ie_provider, ie_model)
+            };
         let Some(ie) = self.inline_edit.as_mut() else {
             return;
         };
@@ -1750,9 +1789,9 @@ impl DesktopState {
             instruction,
             provider_override,
             model_override,
-            base_url_override,
-            api_key_override,
-            egress_mode_override,
+            base_url_override: String::new(),
+            api_key_override: String::new(),
+            egress_mode_override: self.agent_egress_mode.clone(),
         };
         if let Some(client) = &self.client {
             client.request_agent_inline_edit(req);
@@ -1815,6 +1854,7 @@ impl DesktopState {
 
     pub fn cancel_inline_edit(&mut self, tx: Option<&mut Tx>) {
         self.inline_edit = None;
+        self.inline_edit_model_menu = false;
         self.inline_edit_input.focused = false;
         if let Some(tx) = tx {
             tx.blur();
@@ -2094,52 +2134,232 @@ impl DesktopState {
         }
     }
 
+    fn is_auto_model(&self) -> bool {
+        self.agent_provider == "auto"
+            || self.agent_model == "auto"
+            || (self.agent_provider.trim().is_empty() && self.agent_model.trim().is_empty())
+    }
+
+    fn catalog_models(&self) -> Vec<AgentAvailableModelProto> {
+        if !self.agent_available_models.is_empty() {
+            return self.agent_available_models.clone();
+        }
+        let mut out = Vec::new();
+        for pr in &self.agent_presets {
+            let include = pr.has_credential
+                || !pr.configured_base_url.trim().is_empty()
+                || (pr.is_local && pr.id == self.agent_provider);
+            if !include {
+                continue;
+            }
+            let ids: &[String] = if pr.fetched_models.is_empty() {
+                &pr.suggested_models
+            } else {
+                &pr.fetched_models
+            };
+            for id in ids {
+                let lower = id.to_ascii_lowercase();
+                let vision = lower.contains("flash")
+                    || lower.contains("vision")
+                    || lower.contains("gpt-4o")
+                    || lower.contains("gpt-4.1")
+                    || lower.contains("claude-3")
+                    || lower.contains("claude-4")
+                    || lower.contains("sonnet")
+                    || lower.contains("opus");
+                let reasoning = lower.contains("reasoner")
+                    || lower.contains("r1")
+                    || lower.starts_with("o1")
+                    || lower.starts_with("o3")
+                    || lower.starts_with("o4")
+                    || lower.contains("opus-4")
+                    || lower.contains("sonnet-4")
+                    || lower.contains("qwq")
+                    || lower.contains("thinking");
+                out.push(AgentAvailableModelProto {
+                    provider: pr.id.clone(),
+                    provider_name: pr.display_name.clone(),
+                    id: id.clone(),
+                    display_name: id.clone(),
+                    supports_vision: vision,
+                    supports_reasoning: reasoning,
+                    context_window: 128_000,
+                    source: if pr.models_fetched_live {
+                        "live".to_string()
+                    } else {
+                        "preset".to_string()
+                    },
+                });
+            }
+        }
+        out
+    }
+
+    fn select_active_model(&mut self, provider: &str, model: &str) {
+        self.agent_actual_provider.clear();
+        self.agent_actual_model.clear();
+        if provider == "auto" || model == "auto" {
+            self.agent_provider = "auto".to_string();
+            self.agent_model = "auto".to_string();
+            self.agent_model_input = TextEdit::new("auto");
+            self.status_notice = "已切换为自动选型模式".to_string();
+        } else {
+            self.agent_provider = provider.to_string();
+            self.agent_model = model.to_string();
+            self.agent_model_input = TextEdit::new(model);
+            self.status_notice = format!("已切换模型为 {provider}/{model}");
+        }
+        self.model_menu = false;
+        self.model_search_input = TextEdit::new("");
+        self.model_search_input.focused = false;
+    }
+
+    fn active_model_badge_label(&self, wide: bool) -> String {
+        if self.is_auto_model() {
+            if wide && !self.agent_auto_resolved_label.is_empty() {
+                let short = self
+                    .agent_auto_resolved_label
+                    .split_once('/')
+                    .map_or(self.agent_auto_resolved_label.as_str(), |(_, m)| m);
+                return format!("自动 · {short}");
+            }
+            return self.tr("自动", "Auto").to_string();
+        }
+        let model = self.active_role_display_model();
+        model
+            .split_once('/')
+            .map_or(model.as_str(), |(_, m)| m)
+            .to_string()
+    }
+
     fn select_cloud_preset(&mut self, id: &str) {
         self.provider_check.reset();
-        if self.agent_provider != id {
+        if self.settings_editing_provider != id || self.agent_provider != id {
             self.agent_api_key_input = TextEdit::new("").secure();
         }
-        self.agent_provider = id.to_string();
+        self.settings_editing_provider = id.to_string();
         if let Some(p) = self.agent_presets.iter().find(|p| p.id == id).cloned() {
-            self.agent_model = p.default_model.clone();
-            self.agent_model_input = TextEdit::new(&p.default_model);
-            self.agent_base_url_input = TextEdit::new(&p.default_base_url);
-            self.agent_egress_mode = if p.is_local {
-                "local_only".to_string()
+            let url = if !p.configured_base_url.trim().is_empty() {
+                p.configured_base_url
             } else {
-                "cloud_direct".to_string()
+                p.default_base_url
             };
+            self.agent_base_url_input = TextEdit::new(&url);
         } else {
-            let (model, url, is_local) = match id {
-                "deepseek" => ("deepseek-chat", "https://api.deepseek.com", false),
-                "anthropic" => ("claude-sonnet-4-5", "https://api.anthropic.com", false),
-                "openai" => ("gpt-4o", "https://api.openai.com", false),
-                "qwen" => (
-                    "qwen-plus",
-                    "https://dashscope.aliyuncs.com/compatible-mode",
-                    false,
-                ),
-                "glm" => ("glm-4-plus", "https://open.bigmodel.cn/api/paas", false),
-                "kimi" => ("moonshot-v1-auto", "https://api.moonshot.cn", false),
-                "custom" => ("", "", false),
-                _ => ("qwen2.5-coder:7b", "http://127.0.0.1:11434/v1", true),
+            let url = match id {
+                "deepseek" => "https://api.deepseek.com",
+                "anthropic" => "https://api.anthropic.com",
+                "openai" => "https://api.openai.com/v1",
+                "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "glm" => "https://open.bigmodel.cn/api/paas/v4",
+                "kimi" => "https://api.moonshot.cn/v1",
+                "custom" => "",
+                _ => "http://127.0.0.1:11434/v1",
             };
-            if !model.is_empty() {
-                self.agent_model = model.to_string();
-                self.agent_model_input = TextEdit::new(model);
-            }
-            if !url.is_empty() {
-                self.agent_base_url_input = TextEdit::new(url);
-            }
-            self.agent_egress_mode = if is_local {
-                "local_only".to_string()
-            } else {
-                "cloud_direct".to_string()
-            };
+            self.agent_base_url_input = TextEdit::new(url);
+        }
+    }
+
+    fn trigger_agent_provider_save_only(&mut self) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        let target_pid = if self.settings_editing_provider.trim().is_empty()
+            || self.settings_editing_provider == "auto"
+        {
+            self.agent_provider.clone()
+        } else {
+            self.settings_editing_provider.clone()
+        };
+        if let Some(client) = &self.client {
+            client.request_agent_provider_config(AgentProviderConfigReq {
+                workspace_root: self.workspace_root_str(),
+                save: false,
+                default_provider: target_pid,
+                default_model: String::new(),
+                base_url: self.agent_base_url_input.text.trim().to_string(),
+                egress_mode: String::new(),
+                api_key: self.agent_api_key_input.text.trim().to_string(),
+                save_roles: false,
+                role_updates: Vec::new(),
+                task_max_steps: 0,
+                task_token_budget: 0,
+                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
+                require_verification_before_finish: self.agent_require_verification_before_finish,
+                enable_project_hooks: self.agent_enable_project_hooks,
+                reasoning_effort: self.agent_reasoning_effort.clone(),
+                save_provider_only: true,
+                clear_api_key: false,
+                refresh_models: true,
+            });
+        }
+    }
+
+    fn trigger_agent_provider_clear_key(&mut self) {
+        if !self.whole_workspace() {
+            self.readonly_notice();
+            return;
+        }
+        let target_pid = self.settings_editing_provider.clone();
+        if target_pid.trim().is_empty() || target_pid == "auto" {
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.request_agent_provider_config(AgentProviderConfigReq {
+                workspace_root: self.workspace_root_str(),
+                save: false,
+                default_provider: target_pid,
+                default_model: String::new(),
+                base_url: String::new(),
+                egress_mode: String::new(),
+                api_key: String::new(),
+                save_roles: false,
+                role_updates: Vec::new(),
+                task_max_steps: 0,
+                task_token_budget: 0,
+                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
+                require_verification_before_finish: self.agent_require_verification_before_finish,
+                enable_project_hooks: self.agent_enable_project_hooks,
+                reasoning_effort: self.agent_reasoning_effort.clone(),
+                save_provider_only: false,
+                clear_api_key: true,
+                refresh_models: true,
+            });
+        }
+    }
+
+    fn trigger_agent_models_refresh(&mut self) {
+        if let Some(client) = &self.client {
+            client.request_agent_provider_config(AgentProviderConfigReq {
+                workspace_root: self.workspace_root_str(),
+                save: false,
+                default_provider: String::new(),
+                default_model: String::new(),
+                base_url: String::new(),
+                egress_mode: String::new(),
+                api_key: String::new(),
+                save_roles: false,
+                role_updates: Vec::new(),
+                task_max_steps: 0,
+                task_token_budget: 0,
+                ignore_same_model_review_warning: self.agent_ignore_same_model_warning,
+                require_verification_before_finish: self.agent_require_verification_before_finish,
+                enable_project_hooks: self.agent_enable_project_hooks,
+                reasoning_effort: self.agent_reasoning_effort.clone(),
+                save_provider_only: false,
+                clear_api_key: false,
+                refresh_models: true,
+            });
+            self.status_notice = "正在刷新所有已配置供应商的可用模型列表…".to_string();
         }
     }
 
     fn trigger_agent_provider_config(&mut self, save: bool) {
+        self.trigger_agent_provider_config_ex(save, false);
+    }
+
+    fn trigger_agent_provider_config_ex(&mut self, save: bool, refresh_models: bool) {
         if save && !self.whole_workspace() {
             self.readonly_notice();
             return;
@@ -2148,6 +2368,9 @@ impl DesktopState {
             let m = self.agent_model_input.text.trim().to_string();
             if !m.is_empty() {
                 self.agent_model = m;
+                if self.agent_model == "auto" {
+                    self.agent_provider = "auto".to_string();
+                }
             }
         }
         if let Some(client) = &self.client {
@@ -2156,9 +2379,13 @@ impl DesktopState {
                 save,
                 default_provider: self.agent_provider.clone(),
                 default_model: self.agent_model_input.text.trim().to_string(),
-                base_url: self.agent_base_url_input.text.trim().to_string(),
+                base_url: if self.agent_provider == "auto" {
+                    String::new()
+                } else {
+                    self.agent_base_url_input.text.trim().to_string()
+                },
                 egress_mode: self.agent_egress_mode.clone(),
-                api_key: if save {
+                api_key: if save && self.agent_provider != "auto" {
                     self.agent_api_key_input.text.trim().to_string()
                 } else {
                     String::new()
@@ -2171,6 +2398,9 @@ impl DesktopState {
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
                 reasoning_effort: self.agent_reasoning_effort.clone(),
+                save_provider_only: false,
+                clear_api_key: false,
+                refresh_models,
             });
         }
     }
@@ -2234,6 +2464,9 @@ impl DesktopState {
                 require_verification_before_finish: self.agent_require_verification_before_finish,
                 enable_project_hooks: self.agent_enable_project_hooks,
                 reasoning_effort: self.agent_reasoning_effort.clone(),
+                save_provider_only: false,
+                clear_api_key: false,
+                refresh_models: false,
             });
         }
     }
@@ -2245,7 +2478,22 @@ impl DesktopState {
         self.command_palette_open = false;
         self.role_menu = false;
         self.mode_menu = false;
-        self.trigger_agent_provider_config(false);
+        self.model_menu = false;
+        self.role_picker_open = None;
+        if self.settings_editing_provider.trim().is_empty()
+            || self.settings_editing_provider == "auto"
+        {
+            self.settings_editing_provider = if self.agent_provider == "auto" {
+                self.agent_presets
+                    .iter()
+                    .find(|p| p.has_credential)
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| "deepseek".to_string())
+            } else {
+                self.agent_provider.clone()
+            };
+        }
+        self.trigger_agent_provider_config_ex(false, true);
         self.trigger_config_inspect(None);
         self.trigger_agent_mcp_list();
     }
@@ -2513,6 +2761,7 @@ impl DesktopState {
             let mode = self.agent_egress_mode.clone();
             self.agent_base_url_input = TextEdit::new("");
             self.select_cloud_preset(provider);
+            self.agent_provider = provider.to_string();
             self.agent_egress_mode = mode;
             if provider == self.agent_global_default_provider && !self.agent_default_url.is_empty()
             {
@@ -2911,7 +3160,14 @@ impl DesktopState {
                 .into();
             return;
         }
-        if self.agent_provider == "custom" && self.agent_base_url_input.text.trim().is_empty() {
+        if self.agent_provider == "custom"
+            && self
+                .agent_presets
+                .iter()
+                .find(|p| p.id == "custom")
+                .is_none_or(|p| p.configured_base_url.trim().is_empty())
+            && self.agent_base_url_input.text.trim().is_empty()
+        {
             self.status_notice = self
                 .tr(
                     "请先填写兼容接口地址，已保留草稿",
@@ -2976,8 +3232,31 @@ impl DesktopState {
             && self.agent_roles.iter().any(|r| r.name == self.agent_role);
         let (provider_override, model_override) = if use_role_routing {
             (String::new(), String::new())
+        } else if self.is_auto_model() {
+            ("auto".to_string(), "auto".to_string())
         } else {
             (self.agent_provider.clone(), self.agent_model.clone())
+        };
+        let is_unsaved_custom = self.agent_provider == "custom"
+            && self
+                .agent_presets
+                .iter()
+                .find(|p| p.id == "custom")
+                .is_none_or(|p| p.configured_base_url.trim().is_empty());
+        let (base_url_override, api_key_override) = if !use_role_routing
+            && !self.is_auto_model()
+            && (is_unsaved_custom || self.agent_provider == self.settings_editing_provider)
+        {
+            (
+                if is_unsaved_custom {
+                    self.agent_base_url_input.text.trim().to_string()
+                } else {
+                    String::new()
+                },
+                self.agent_api_key_input.text.trim().to_string(),
+            )
+        } else {
+            (String::new(), String::new())
         };
         if let Some(client) = &self.client {
             self.session_generation += 1;
@@ -2992,12 +3271,8 @@ impl DesktopState {
                     active_file,
                     provider_override,
                     model_override,
-                    base_url_override: if use_role_routing {
-                        String::new()
-                    } else {
-                        self.agent_base_url_input.text.trim().to_string()
-                    },
-                    api_key_override: self.agent_api_key_input.text.trim().to_string(),
+                    base_url_override,
+                    api_key_override,
                     egress_mode_override: self.agent_egress_mode.clone(),
                     dirty_files: self.dirty_tab_paths(),
                     max_steps: 0,
@@ -4281,14 +4556,36 @@ impl DesktopState {
                     self.agent_model_input = TextEdit::new(&resp.default_model);
                 }
                 self.agent_default_url = resp.base_url;
-                let address = if self.agent_default_url.is_empty() {
-                    resp.presets
-                        .iter()
-                        .find(|p| p.id == self.agent_provider && p.id != "custom")
-                        .map_or("", |p| p.default_base_url.as_str())
-                } else {
-                    &self.agent_default_url
-                };
+                self.agent_available_models = resp.available_models;
+                self.agent_auto_resolved_label = resp.auto_resolved_label;
+                if self.settings_editing_provider.trim().is_empty()
+                    || self.settings_editing_provider == "auto"
+                {
+                    self.settings_editing_provider = if self.agent_provider != "auto" {
+                        self.agent_provider.clone()
+                    } else {
+                        resp.presets
+                            .iter()
+                            .find(|p| p.has_credential)
+                            .map(|p| p.id.clone())
+                            .unwrap_or_else(|| "deepseek".to_string())
+                    };
+                }
+                let edit_pid = self.settings_editing_provider.clone();
+                let address = resp
+                    .presets
+                    .iter()
+                    .find(|p| p.id == edit_pid)
+                    .map(|p| {
+                        if !p.configured_base_url.trim().is_empty() {
+                            p.configured_base_url.as_str()
+                        } else if p.id != "custom" {
+                            p.default_base_url.as_str()
+                        } else {
+                            ""
+                        }
+                    })
+                    .unwrap_or(self.agent_default_url.as_str());
                 self.agent_base_url_input = TextEdit::new(address);
                 if !resp.egress_mode.is_empty() {
                     self.agent_egress_mode = resp.egress_mode;
@@ -4668,14 +4965,128 @@ fn view_inline_edit(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
         .gap(8.);
     card = with_backdrop_blur(card, p, 10.);
 
+    let ie_model_label =
+        if ie.provider == "auto" || ie.model == "auto" || ie.model.trim().is_empty() {
+            s.tr("自动", "Auto").to_string()
+        } else {
+            ie.model.clone()
+        };
     let header = row()
         .w_full()
         .center_y()
         .gap(8.)
         .child(small(s.tr("内联 AI 改写", "Inline AI Edit"), p.fg_primary))
         .child(el().grow(1.))
-        .child(hint("Cmd/Ctrl+I · Esc", p.fg_muted));
+        .child(
+            row()
+                .key("inline-edit-model-btn")
+                .h(22.)
+                .px(7.)
+                .gap(3.)
+                .center_y()
+                .radius(5.)
+                .fill(p.canvas)
+                .border(1., p.border_subtle)
+                .hover_border(p.border_strong)
+                .on_press(|s: &mut DesktopState| {
+                    s.inline_edit_model_menu = !s.inline_edit_model_menu;
+                })
+                .child(
+                    text(ie_model_label)
+                        .font(ui_text(11., 400., 15.).mono())
+                        .color(p.fg_secondary)
+                        .max_w(160.)
+                        .truncate(),
+                )
+                .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted)),
+        )
+        .child(hint("Esc", p.fg_muted));
     card = card.child(header);
+
+    if s.inline_edit_model_menu {
+        let mut picker = col()
+            .key("inline-edit-model-picker")
+            .w_full()
+            .max_h(160.)
+            .px(4.)
+            .py(4.)
+            .gap(2.)
+            .radius(6.)
+            .fill(p.canvas)
+            .border(1., p.border_strong)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        let auto_active = ie.provider == "auto" || ie.model == "auto";
+        picker = picker.child(
+            row()
+                .key("inline-edit-model-opt-auto")
+                .w_full()
+                .px(8.)
+                .py(5.)
+                .gap(6.)
+                .radius(4.)
+                .fill(if auto_active {
+                    p.accent.alpha(0.14)
+                } else {
+                    p.canvas
+                })
+                .hover_fill(p.hover)
+                .on_press(|s: &mut DesktopState| {
+                    if let Some(ie) = s.inline_edit.as_mut() {
+                        ie.provider = "auto".to_string();
+                        ie.model = "auto".to_string();
+                    }
+                    s.inline_edit_model_menu = false;
+                })
+                .child(small(
+                    s.tr("自动 (Auto)", "Auto"),
+                    if auto_active { p.accent } else { p.fg_primary },
+                ))
+                .child(hint(
+                    s.tr("优先快速代码模型", "Fast coding model"),
+                    p.fg_muted,
+                )),
+        );
+        for m in s.catalog_models() {
+            let active = !auto_active && ie.provider == m.provider && ie.model == m.id;
+            let mp = m.provider.clone();
+            let mid = m.id.clone();
+            let key_id = format!("inline-edit-model-opt-{}-{}", m.provider, m.id);
+            picker = picker.child(
+                row()
+                    .key(key_id)
+                    .w_full()
+                    .px(8.)
+                    .py(4.)
+                    .gap(6.)
+                    .center_y()
+                    .radius(4.)
+                    .fill(if active {
+                        p.accent.alpha(0.14)
+                    } else {
+                        p.canvas
+                    })
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut DesktopState| {
+                        if let Some(ie) = s.inline_edit.as_mut() {
+                            ie.provider = mp.clone();
+                            ie.model = mid.clone();
+                        }
+                        s.inline_edit_model_menu = false;
+                    })
+                    .child(
+                        text(m.id.clone())
+                            .font(ui_text(11., 400., 16.).mono())
+                            .color(if active { p.accent } else { p.fg_primary })
+                            .grow(1.)
+                            .truncate(),
+                    )
+                    .child(hint(m.provider.clone(), p.fg_muted)),
+            );
+        }
+        card = card.child(picker);
+    }
 
     let input_row = row()
         .w_full()
@@ -5396,6 +5807,49 @@ fn build_settings_page(
                     "兼容 OpenAI 接口的自定义地址",
                 ),
             ];
+            let configured_count = s
+                .agent_presets
+                .iter()
+                .filter(|pr| {
+                    pr.has_credential
+                        || (!pr.is_local && !pr.configured_base_url.trim().is_empty())
+                        || (pr.is_local
+                            && (pr.id == s.agent_provider
+                                || !pr.configured_base_url.trim().is_empty()))
+                })
+                .count();
+            let total_models = s.catalog_models().len();
+            let summary_bar = row()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .center_y()
+                .gap(8.0)
+                .radius(p.tokens.layout.radius_md)
+                .fill(p.panel)
+                .border(1.0, p.border_subtle)
+                .child(
+                    text(format!(
+                        "已配置 {configured_count} 个供应商 · 共 {total_models} 个可用模型"
+                    ))
+                    .font(style_sm_med)
+                    .color(p.fg_primary)
+                    .grow(1.),
+                )
+                .child(
+                    el().key("settings-refresh-models-btn")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .hover_border(p.accent)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.trigger_agent_models_refresh();
+                        })
+                        .child(text("刷新全部模型").font(style_xs).color(p.fg_primary)),
+                );
+
             let mut provider_card = col()
                 .key("settings-providers-list-card")
                 .w_full()
@@ -5405,21 +5859,32 @@ fn build_settings_page(
                 .fill(p.panel)
                 .border(1.0, p.border_subtle);
 
+            let editing_pid = if s.settings_editing_provider.trim().is_empty()
+                || s.settings_editing_provider == "auto"
+            {
+                "deepseek"
+            } else {
+                s.settings_editing_provider.as_str()
+            };
+
             for (idx, &(pid, pname, domain)) in cloud_pills.iter().enumerate() {
-                let active = s.agent_provider == pid;
-                let has_cred = s
-                    .agent_presets
-                    .iter()
-                    .find(|pr| pr.id == pid)
-                    .is_some_and(|pr| pr.has_credential);
-                let status_txt = if active && has_cred {
-                    "当前使用 · 已就绪"
-                } else if active {
-                    "当前选中"
+                let selected = editing_pid == pid;
+                let preset_opt = s.agent_presets.iter().find(|pr| pr.id == pid);
+                let has_cred = preset_opt.is_some_and(|pr| pr.has_credential);
+                let model_count = preset_opt.map_or(0, |pr| pr.fetched_models.len());
+                let fetched_live = preset_opt.is_some_and(|pr| pr.models_fetched_live);
+                let status_txt = if has_cred && model_count > 0 {
+                    if fetched_live {
+                        format!("已就绪 · {model_count} 个模型")
+                    } else {
+                        format!("已配置 · {model_count} 个推荐")
+                    }
                 } else if has_cred {
-                    "已配置密钥"
+                    "已配置密钥".to_string()
+                } else if selected {
+                    "编辑中".to_string()
                 } else {
-                    "选择"
+                    "配置".to_string()
                 };
                 provider_card = provider_card.child(setting_row(
                     &format!("provider-row-{pid}"),
@@ -5429,16 +5894,16 @@ fn build_settings_page(
                         .px(10.0)
                         .py(4.0)
                         .radius(p.tokens.layout.radius_sm)
-                        .fill(if active {
+                        .fill(if selected {
                             p.accent.alpha(0.16)
                         } else {
                             p.canvas
                         })
-                        .border(1.0, if active { p.accent } else { p.border_subtle })
+                        .border(1.0, if selected { p.accent } else { p.border_subtle })
                         .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
                             s.select_cloud_preset(pid);
                         })
-                        .child(text(status_txt).font(style_xs).color(if active {
+                        .child(text(status_txt).font(style_xs).color(if selected {
                             p.accent
                         } else if has_cred {
                             p.safe
@@ -5452,29 +5917,81 @@ fn build_settings_page(
                 ));
             }
 
-            let active_cred_hint = s
-                .agent_presets
-                .iter()
-                .find(|pr| pr.id == s.agent_provider)
-                .map_or_else(
-                    || "填写密钥后点击保存，将仅加密保存在本机".to_string(),
-                    |pr| {
-                        if pr.has_credential {
-                            if pr.credential_source.starts_with("env:") {
-                                "密钥已就绪（来自环境变量）".to_string()
-                            } else {
-                                "密钥已保存在本机".to_string()
-                            }
-                        } else if pr.api_key_env.is_empty() {
-                            "未配置密钥".to_string()
+            let editing_preset = s.agent_presets.iter().find(|pr| pr.id == editing_pid);
+            let editing_has_local_key = editing_preset
+                .is_some_and(|pr| pr.has_credential && pr.credential_source == "credentials");
+            let active_cred_hint = editing_preset.map_or_else(
+                || "填写密钥后点击保存，将仅保存在本机".to_string(),
+                |pr| {
+                    if pr.has_credential {
+                        if pr.credential_source.starts_with("env:") {
+                            "密钥已就绪（来自环境变量）".to_string()
                         } else {
-                            format!(
-                                "未配置（可直接填写保存，或通过环境变量 {} 提供）",
-                                pr.api_key_env
-                            )
+                            "密钥已保存在本机".to_string()
                         }
-                    },
+                    } else if pr.api_key_env.is_empty() {
+                        "未配置密钥".to_string()
+                    } else {
+                        format!(
+                            "未配置（可直接填写保存，或通过环境变量 {} 提供）",
+                            pr.api_key_env
+                        )
+                    }
+                },
+            );
+
+            let mut key_actions = row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().key("settings-api-key-box")
+                        .grow(1.)
+                        .min_w(0.)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .child(single_line_field(
+                            &s.agent_api_key_input,
+                            style_sm,
+                            "agent-api-key-input",
+                            "留空保留现有密钥",
+                            p,
+                            |s: &mut DesktopState| {
+                                s.provider_check.reset();
+                                &mut s.agent_api_key_input
+                            },
+                        )),
+                )
+                .child(
+                    el().key("settings-save-provider-btn")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.blue)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_agent_provider_save_only();
+                        })
+                        .child(text("保存供应商配置").font(style_xs).color(Color::WHITE)),
                 );
+            if editing_has_local_key {
+                key_actions = key_actions.child(
+                    el().key("settings-clear-key-btn")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.canvas)
+                        .border(1.0, p.danger.alpha(0.5))
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.blur_text_inputs(Some(tx));
+                            s.trigger_agent_provider_clear_key();
+                        })
+                        .child(text("清除密钥").font(style_xs).color(p.danger)),
+                );
+            }
 
             let cred_card = col()
                 .key("settings-cred-card")
@@ -5486,8 +6003,8 @@ fn build_settings_page(
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
                     "prov-base-url",
-                    "接口地址 (Base URL)",
-                    "服务商默认地址，也可改为兼容接口或网关地址",
+                    &format!("接口地址 ({editing_pid})"),
+                    "每个供应商独立保存，也可改为兼容网关地址",
                     el().key("settings-base-url-box")
                         .w_full()
                         .h(30.0)
@@ -5515,43 +6032,7 @@ fn build_settings_page(
                     "prov-api-key",
                     "API 密钥",
                     &active_cred_hint,
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            el().key("settings-api-key-box")
-                                .grow(1.)
-                                .min_w(0.)
-                                .h(30.0)
-                                .px(10.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_subtle)
-                                .child(single_line_field(
-                                    &s.agent_api_key_input,
-                                    style_sm,
-                                    "agent-api-key-input",
-                                    "留空保留现有密钥",
-                                    p,
-                                    |s: &mut DesktopState| {
-                                        s.provider_check.reset();
-                                        &mut s.agent_api_key_input
-                                    },
-                                )),
-                        )
-                        .child(
-                            el().key("settings-save-default-btn")
-                                .px(12.0)
-                                .py(6.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.blue)
-                                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                                    s.blur_text_inputs(Some(tx));
-                                    s.trigger_agent_provider_config(true);
-                                })
-                                .child(text("保存为默认").font(style_xs).color(Color::WHITE)),
-                        ),
+                    key_actions,
                     true,
                     p,
                     style_xs,
@@ -5559,45 +6040,92 @@ fn build_settings_page(
                 ));
 
             content = content
+                .child(summary_bar)
                 .child(cred_card)
                 .child(provider_check::view(s, p, style_xs, style_sm_med))
                 .child(small(s.tr("云端与兼容服务商", "Providers"), p.fg_primary))
                 .child(provider_card);
         }
         SettingsSection::Models => {
-            let active_preset = s
-                .agent_presets
-                .iter()
-                .find(|pr| pr.id == s.agent_provider)
-                .cloned();
+            let catalog = s.catalog_models();
+            let auto_selected = s.is_auto_model();
             let mut sugg_row = row().scroll_x().gap(6.0).center_y();
-            if let Some(pr) = active_preset {
-                for (m_idx, m_name) in pr.suggested_models.iter().take(4).enumerate() {
-                    let selected = s.agent_model_input.text.trim() == m_name;
-                    let m_clone = m_name.clone();
-                    sugg_row = sugg_row.child(
-                        el().key(format!("settings-sugg-model-{m_idx}"))
-                            .px(8.0)
-                            .py(4.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(if selected { p.elevated } else { p.canvas })
-                            .border(1.0, if selected { p.accent } else { p.border_subtle })
-                            .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                                s.agent_model = m_clone.clone();
-                                s.provider_check.reset();
-                                s.agent_model_input = TextEdit::new(&m_clone);
-                            })
-                            .child(text(m_name.clone()).font(style_xs).color(if selected {
-                                p.accent
-                            } else {
-                                p.fg_secondary
-                            })),
-                    );
-                }
-            } else {
-                sugg_row =
-                    sugg_row.child(text("请直接输入模型 ID").font(style_xs).color(p.fg_muted));
+            sugg_row = sugg_row.child(
+                el().key("settings-model-auto-btn")
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(if auto_selected {
+                        p.accent.alpha(0.18)
+                    } else {
+                        p.canvas
+                    })
+                    .border(
+                        1.0,
+                        if auto_selected {
+                            p.accent
+                        } else {
+                            p.border_subtle
+                        },
+                    )
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.provider_check.reset();
+                        s.agent_provider = "auto".to_string();
+                        s.agent_model = "auto".to_string();
+                        s.agent_model_input = TextEdit::new("auto");
+                    })
+                    .child(text("自动 (Auto)").font(style_xs).color(if auto_selected {
+                        p.accent
+                    } else {
+                        p.fg_primary
+                    })),
+            );
+            for (m_idx, item) in catalog.iter().take(24).enumerate() {
+                let selected = !auto_selected
+                    && s.agent_provider == item.provider
+                    && s.agent_model_input.text.trim() == item.id;
+                let mp = item.provider.clone();
+                let m_clone = item.id.clone();
+                let label = format!("{} · {}", item.provider, item.id);
+                sugg_row = sugg_row.child(
+                    el().key(format!("settings-sugg-model-{m_idx}"))
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(if selected { p.elevated } else { p.canvas })
+                        .border(1.0, if selected { p.accent } else { p.border_subtle })
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            s.agent_provider = mp.clone();
+                            s.agent_model = m_clone.clone();
+                            s.provider_check.reset();
+                            s.agent_model_input = TextEdit::new(&m_clone);
+                        })
+                        .child(text(label).font(style_xs).color(if selected {
+                            p.accent
+                        } else {
+                            p.fg_secondary
+                        })),
+                );
             }
+            if catalog.is_empty() {
+                sugg_row = sugg_row.child(
+                    text("请先配置供应商密钥或直接输入模型 ID")
+                        .font(style_xs)
+                        .color(p.fg_muted),
+                );
+            }
+            sugg_row = sugg_row.child(
+                el().key("settings-models-refresh-btn")
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.canvas)
+                    .border(1.0, p.border_subtle)
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.trigger_agent_models_refresh();
+                    })
+                    .child(text("刷新列表").font(style_xs).color(p.fg_secondary)),
+            );
 
             let egress_choices: &[(&str, &str)] = &[
                 ("cloud_direct", "云端直连"),
@@ -5806,8 +6334,33 @@ fn build_settings_page(
                         .child(
                             row()
                                 .w_full()
-                                .gap(10.0)
+                                .gap(8.0)
                                 .center_y()
+                                .child(
+                                    el().key(format!("role-pick-btn-{r_name}"))
+                                        .px(8.0)
+                                        .h(28.0)
+                                        .center()
+                                        .radius(p.tokens.layout.radius_sm)
+                                        .fill(p.canvas)
+                                        .border(1.0, p.border_subtle)
+                                        .hover_border(p.accent)
+                                        .on_press({
+                                            let rn = r_name.clone();
+                                            move |s: &mut DesktopState| {
+                                                if s.role_picker_open.as_deref()
+                                                    == Some(rn.as_str())
+                                                {
+                                                    s.role_picker_open = None;
+                                                } else {
+                                                    s.role_picker_open = Some(rn.clone());
+                                                }
+                                            }
+                                        })
+                                        .child(
+                                            text("选择模型 ▾").font(style_xs).color(p.fg_primary),
+                                        ),
+                                )
                                 .child(
                                     el().key(format!("role-bind-box-{r_name}"))
                                         .grow(1.0)
@@ -5851,6 +6404,68 @@ fn build_settings_page(
                                         )),
                                 ),
                         );
+                    if s.role_picker_open.as_deref() == Some(r_name.as_str()) {
+                        let mut role_opts = row()
+                            .key(format!("role-picker-panel-{r_name}"))
+                            .w_full()
+                            .scroll_x()
+                            .gap(6.0)
+                            .py(4.0)
+                            .center_y();
+                        let rn_clear = r_name.clone();
+                        role_opts = role_opts.child(
+                            el().key(format!("role-opt-default-{r_name}"))
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.agent_role_binding_inputs
+                                        .insert(rn_clear.clone(), TextEdit::new(""));
+                                    s.role_picker_open = None;
+                                })
+                                .child(text("跟随默认").font(style_xs).color(p.fg_secondary)),
+                        );
+                        let rn_auto = r_name.clone();
+                        role_opts = role_opts.child(
+                            el().key(format!("role-opt-auto-{r_name}"))
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.accent.alpha(0.6))
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.agent_role_binding_inputs
+                                        .insert(rn_auto.clone(), TextEdit::new("auto"));
+                                    s.role_picker_open = None;
+                                })
+                                .child(text("自动 (Auto)").font(style_xs).color(p.accent)),
+                        );
+                        for item in s.catalog_models().into_iter().take(24) {
+                            let rn_pick = r_name.clone();
+                            let spec = format!("{}::{}", item.provider, item.id);
+                            let label = format!("{} / {}", item.provider, item.id);
+                            role_opts = role_opts.child(
+                                el().key(format!(
+                                    "role-opt-{}-{}-{}",
+                                    r_name, item.provider, item.id
+                                ))
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.canvas)
+                                .border(1.0, p.border_subtle)
+                                .on_press(move |s: &mut DesktopState| {
+                                    s.agent_role_binding_inputs
+                                        .insert(rn_pick.clone(), TextEdit::new(&spec));
+                                    s.role_picker_open = None;
+                                })
+                                .child(text(label).font(style_xs).color(p.fg_primary)),
+                            );
+                        }
+                        role_block = role_block.child(role_opts);
+                    }
                     if !role.warnings.is_empty() {
                         role_block = role_block.child(
                             text(role.warnings.join("；"))
@@ -7912,7 +8527,9 @@ fn build_center_agent(
         composer_dock = composer_dock.child(q_bar);
     }
 
-    if s.role_menu || s.mode_menu {
+    if s.model_menu {
+        composer_dock = composer_dock.child(conversation::model_picker(s, p));
+    } else if s.role_menu || s.mode_menu {
         composer_dock = composer_dock.child(conversation::picker(s, p));
     }
     composer_dock = composer_dock.child(conversation::composer(s, p));
@@ -9966,10 +10583,19 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(ev.key, Key::Escape)
         && !s.command_palette_open
-        && (s.role_menu || s.mode_menu || s.terminal_max || s.overlay_open)
+        && (s.role_menu
+            || s.mode_menu
+            || s.model_menu
+            || s.inline_edit_model_menu
+            || s.role_picker_open.is_some()
+            || s.terminal_max
+            || s.overlay_open)
     {
         s.role_menu = false;
         s.mode_menu = false;
+        s.model_menu = false;
+        s.inline_edit_model_menu = false;
+        s.role_picker_open = None;
         s.terminal_max = false;
         s.overlay_open = false;
         return true;
@@ -11060,8 +11686,7 @@ mod tests {
         rt.state.toggle_exec_mode();
         assert_eq!(rt.state.agent_exec_mode, "execute");
         rt.state.select_cloud_preset("anthropic");
-        assert_eq!(rt.state.agent_provider, "anthropic");
-        assert_eq!(rt.state.agent_egress_mode, "cloud_direct");
+        assert_eq!(rt.state.settings_editing_provider, "anthropic");
 
         rt.state.open_settings(SettingsSection::Preferences);
         assert!(rt.state.settings_open);
@@ -11304,7 +11929,17 @@ mod tests {
         assert!(rt.state.session_search_input.focused);
         assert_eq!(rt.state.session_search_input.text, "bug");
 
-        // 3. 通过界面按钮打开设置页面（Providers），测试各设置输入框均可鼠标点击聚焦与输入
+        // 3. 通过界面按钮打开模型选择器并跳转到供应商设置页面，测试各设置输入框均可鼠标点击聚焦与输入
+        let open_picker = rect_of(&rt, "agent-model-picker-btn");
+        rt.pointer_down(
+            open_picker[0] + open_picker[2] * 0.5,
+            open_picker[1] + open_picker[3] * 0.5,
+        );
+        rt.pointer_up(
+            open_picker[0] + open_picker[2] * 0.5,
+            open_picker[1] + open_picker[3] * 0.5,
+        );
+        rt.frame(1.0 / 60.0);
         let open_btn = rect_of(&rt, "agent-open-model-settings-btn");
         rt.pointer_down(
             open_btn[0] + open_btn[2] * 0.5,

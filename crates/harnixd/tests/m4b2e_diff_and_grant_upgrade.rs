@@ -340,6 +340,9 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
+            save_provider_only: false,
+            clear_api_key: false,
+            refresh_models: false,
         }),
     )
     .await

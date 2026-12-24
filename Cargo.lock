@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-agent"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "getrandom 0.3.4",
@@ -468,14 +468,14 @@ dependencies = [
 
 [[package]]
 name = "harnix-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "harnix-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "harnix-core",
  "harnix-editor",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-editor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "crop",
  "harnix-core",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "proptest",
@@ -524,11 +524,11 @@ dependencies = [
 
 [[package]]
 name = "harnix-theme"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "harnix-workspace"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "harnix-editor",
  "serde",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "harnixd"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.3.4",
  "harnix-agent",

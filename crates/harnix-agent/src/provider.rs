@@ -340,6 +340,117 @@ pub fn save_provider_credential(
     Ok(())
 }
 
+/// 从 `credentials.json` 原子删除指定服务商保存的 API Key，并保持 Unix `0600` 权限。
+pub fn delete_provider_credential(credentials_path: &Path, provider_id: &str) -> io::Result<bool> {
+    if !credentials_path.is_file() {
+        return Ok(false);
+    }
+    let mut map: BTreeMap<String, String> = fs::read_to_string(credentials_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let key = provider_id.trim().to_ascii_lowercase();
+    let removed = map.remove(&key).is_some();
+    if !removed {
+        return Ok(false);
+    }
+    let body = serde_json::to_vec_pretty(&map)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tmp = credentials_path.with_extension("json.tmp");
+    fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, credentials_path)?;
+    Ok(true)
+}
+
+/// 判断模型名是否默认具备较强推理能力。
+pub fn model_supports_reasoning(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    if matches!(m.as_str(), "o1" | "o3" | "o4" | "r1")
+        || m.starts_with("o1-")
+        || m.starts_with("o3-")
+        || m.starts_with("o4-")
+    {
+        return true;
+    }
+    const PATTERNS: &[&str] = &[
+        "reasoner",
+        "-r1",
+        "r1-",
+        "thinking",
+        "qwq",
+        "glm-z1",
+        "opus-4",
+        "sonnet-4",
+        "claude-3-7",
+        "gemini-2.5-pro",
+        "k1.5",
+        "k2",
+    ];
+    PATTERNS.iter().any(|p| m.contains(p))
+}
+
+/// 过滤掉明显非对话/编程用途的模型（如 embedding、语音、生图、审校）。
+pub fn is_chat_capable_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    const EXCLUDE: &[&str] = &[
+        "embedding",
+        "bge-",
+        "rerank",
+        "whisper",
+        "transcribe",
+        "tts-",
+        "-tts",
+        "dall-e",
+        "gpt-image",
+        "imagen",
+        "flux",
+        "sdxl",
+        "moderation",
+        "omni-moderation",
+        "realtime",
+        "audio-preview",
+        "sora",
+        "veo-",
+    ];
+    !EXCLUDE.iter().any(|p| m.contains(p))
+}
+
+/// 从服务商发现或预设回退得到的单个可用模型条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub provider: String,
+    pub provider_name: String,
+    pub id: String,
+    pub display_name: String,
+    pub supports_vision: bool,
+    pub supports_reasoning: bool,
+    pub context_window: u32,
+    /// `"live"` 表示接口实时拉取，`"preset"` 表示预设兜底。
+    pub source: String,
+}
+
+/// 单个服务商一次模型拉取结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelsResult {
+    pub provider: String,
+    pub provider_name: String,
+    pub base_url: String,
+    pub models: Vec<DiscoveredModel>,
+    pub fetched_live: bool,
+    pub error: Option<String>,
+}
+
 /// 按服务商标识查找预设配置。
 pub fn find_preset(id: &str) -> Option<ProviderPreset> {
     let lower = id.trim().to_ascii_lowercase();
@@ -2187,6 +2298,304 @@ where
     Ok(())
 }
 
+/// 按服务商协议族拼装拉取可用模型列表的端点 URL。
+pub fn build_models_endpoint_url(kind: ProviderKind, base_url: &str) -> String {
+    let mut trimmed = base_url.trim().trim_end_matches('/').to_string();
+    match kind {
+        ProviderKind::OpenAiCompat => {
+            if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+                trimmed = prefix.trim_end_matches('/').to_string();
+            }
+            if trimmed.ends_with("/models") {
+                trimmed
+            } else {
+                format!("{trimmed}/models")
+            }
+        }
+        ProviderKind::AnthropicNative => {
+            if let Some(prefix) = trimmed.strip_suffix("/messages") {
+                trimmed = prefix.trim_end_matches('/').to_string();
+            }
+            if trimmed.ends_with("/models") {
+                trimmed
+            } else if trimmed.ends_with("/v1") {
+                format!("{trimmed}/models")
+            } else {
+                format!("{trimmed}/v1/models")
+            }
+        }
+    }
+}
+
+fn parse_model_ids_from_json(raw: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let collect = |arr: &[Value], out: &mut Vec<String>| {
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .unwrap_or("");
+            if !id.is_empty() && is_chat_capable_model(id) {
+                let cleaned = id.strip_prefix("models/").unwrap_or(id).to_string();
+                if !cleaned.is_empty() && !out.contains(&cleaned) {
+                    out.push(cleaned);
+                }
+            }
+        }
+    };
+    if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        collect(arr, &mut out);
+    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        collect(arr, &mut out);
+    } else if let Some(arr) = val.as_array() {
+        collect(arr, &mut out);
+    }
+    out
+}
+
+fn build_discovered_model(
+    preset: &ProviderPreset,
+    provider_id: &str,
+    model_id: String,
+    source: &str,
+) -> DiscoveredModel {
+    let supports_vision = preset.default_caps.supports_vision || model_supports_vision(&model_id);
+    let supports_reasoning = model_supports_reasoning(&model_id);
+    DiscoveredModel {
+        provider: provider_id.to_string(),
+        provider_name: preset.display_name.to_string(),
+        display_name: model_id.clone(),
+        id: model_id,
+        supports_vision,
+        supports_reasoning,
+        context_window: preset.default_caps.context_window,
+        source: source.to_string(),
+    }
+}
+
+fn preset_fallback_models(
+    provider_id: &str,
+    base_url: &str,
+    error: Option<String>,
+) -> ProviderModelsResult {
+    let preset = find_preset(provider_id).unwrap_or_else(|| ProviderPreset {
+        id: "custom",
+        display_name: "自定义 OpenAI 兼容接口",
+        kind: ProviderKind::OpenAiCompat,
+        default_base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4.1",
+        suggested_models: &["gpt-4.1"],
+        api_key_env: "OPENAI_API_KEY",
+        is_local: false,
+        default_caps: ProviderCapabilities::default(),
+    });
+    let models = preset
+        .suggested_models
+        .iter()
+        .map(|m| build_discovered_model(&preset, provider_id, (*m).to_string(), "preset"))
+        .collect();
+    ProviderModelsResult {
+        provider: provider_id.to_string(),
+        provider_name: preset.display_name.to_string(),
+        base_url: base_url.to_string(),
+        models,
+        fetched_live: false,
+        error,
+    }
+}
+
+/// 实时拉取单个已配置供应商的可用模型列表；遵守 D60 出境检查，失败时平滑回退到预设列表。
+pub async fn fetch_provider_models(
+    provider_id: &str,
+    base_url: &str,
+    api_key: &str,
+    egress_mode: DataEgressMode,
+) -> ProviderModelsResult {
+    let pid = provider_id.trim().to_ascii_lowercase();
+    let preset = find_preset(&pid).unwrap_or_else(|| ProviderPreset {
+        id: "custom",
+        display_name: "自定义 OpenAI 兼容接口",
+        kind: ProviderKind::OpenAiCompat,
+        default_base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4.1",
+        suggested_models: &["gpt-4.1"],
+        api_key_env: "OPENAI_API_KEY",
+        is_local: false,
+        default_caps: ProviderCapabilities::default(),
+    });
+    let eff_base = if base_url.trim().is_empty() {
+        preset.default_base_url.to_string()
+    } else {
+        base_url.trim().trim_end_matches('/').to_string()
+    };
+    if let Err(err) = check_egress_allowed(&eff_base, egress_mode) {
+        return preset_fallback_models(&pid, &eff_base, Some(err.to_string()));
+    }
+    let endpoint = build_models_endpoint_url(preset.kind, &eff_base);
+    let client = match shared_http_client() {
+        Ok(c) => c,
+        Err(err) => return preset_fallback_models(&pid, &eff_base, Some(err.to_string())),
+    };
+    let timeout_secs = if preset.is_local { 2 } else { 8 };
+    let mut rb = client
+        .get(&endpoint)
+        .timeout(Duration::from_secs(timeout_secs))
+        .header("Accept", "application/json");
+    match preset.kind {
+        ProviderKind::OpenAiCompat => {
+            if !api_key.trim().is_empty() {
+                rb = rb.header("Authorization", format!("Bearer {}", api_key.trim()));
+            }
+        }
+        ProviderKind::AnthropicNative => {
+            if !api_key.trim().is_empty() {
+                rb = rb.header("x-api-key", api_key.trim());
+            }
+            rb = rb.header("anthropic-version", "2023-06-01");
+        }
+    }
+    let resp = match rb.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return preset_fallback_models(
+                &pid,
+                &eff_base,
+                Some(format!("拉取模型列表失败: {err}")),
+            );
+        }
+    };
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return preset_fallback_models(
+            &pid,
+            &eff_base,
+            Some(format!("拉取模型列表返回 HTTP {status}")),
+        );
+    }
+    let body = match resp.text().await {
+        Ok(t) => t,
+        Err(err) => {
+            return preset_fallback_models(
+                &pid,
+                &eff_base,
+                Some(format!("读取模型列表响应失败: {err}")),
+            );
+        }
+    };
+    let mut ids = parse_model_ids_from_json(&body);
+    if ids.is_empty() {
+        return preset_fallback_models(
+            &pid,
+            &eff_base,
+            Some("接口返回为空，已回退到推荐模型列表".to_string()),
+        );
+    }
+    // 预设推荐模型排在前面，其余按字母序稳定排列。
+    ids.sort_by(|a, b| {
+        let pos_a = preset.suggested_models.iter().position(|s| s == a);
+        let pos_b = preset.suggested_models.iter().position(|s| s == b);
+        match (pos_a, pos_b) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.cmp(b),
+        }
+    });
+    let models = ids
+        .into_iter()
+        .map(|id| build_discovered_model(&preset, &pid, id, "live"))
+        .collect();
+    ProviderModelsResult {
+        provider: pid,
+        provider_name: preset.display_name.to_string(),
+        base_url: eff_base,
+        models,
+        fetched_live: true,
+        error: None,
+    }
+}
+
+/// 收集全部已配置供应商（有密钥的云端/自定义供应商，或显式配置地址/作为默认的本机供应商）的目标列表。
+fn collect_configured_provider_targets(
+    credentials_path: Option<&Path>,
+    provider_base_urls: &BTreeMap<String, String>,
+    default_provider: &str,
+    default_base_url: Option<&str>,
+) -> Vec<(String, String, String)> {
+    let default_pid = default_provider.trim().to_ascii_lowercase();
+    let mut targets: Vec<(String, String, String)> = Vec::new();
+    for preset in preset_providers() {
+        let pid = preset.id.to_string();
+        let cred = resolve_api_key(&pid, "", credentials_path);
+        let has_cred = !cred.api_key.is_empty();
+        let configured_url = provider_base_urls
+            .get(&pid)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                (pid == default_pid)
+                    .then_some(default_base_url)
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let include = if preset.is_local {
+            configured_url.is_some() || pid == default_pid
+        } else {
+            has_cred || (pid == "custom" && configured_url.is_some())
+        };
+        if include {
+            let eff_url = configured_url.unwrap_or_else(|| preset.default_base_url.to_string());
+            targets.push((pid, eff_url, cred.api_key));
+        }
+    }
+    targets
+}
+
+/// 纯本地返回所有已配置供应商的推荐模型列表，不发起任何网络请求。
+pub fn configured_provider_preset_models(
+    credentials_path: Option<&Path>,
+    provider_base_urls: &BTreeMap<String, String>,
+    default_provider: &str,
+    default_base_url: Option<&str>,
+) -> Vec<ProviderModelsResult> {
+    collect_configured_provider_targets(
+        credentials_path,
+        provider_base_urls,
+        default_provider,
+        default_base_url,
+    )
+    .into_iter()
+    .map(|(pid, url, _)| preset_fallback_models(&pid, &url, None))
+    .collect()
+}
+
+/// 并发拉取所有已配置供应商的可用模型列表（有密钥的云端供应商 + 显式配置地址或作为默认的本机供应商）。
+pub async fn fetch_all_configured_provider_models(
+    credentials_path: Option<&Path>,
+    provider_base_urls: &BTreeMap<String, String>,
+    default_provider: &str,
+    default_base_url: Option<&str>,
+    egress_mode: DataEgressMode,
+) -> Vec<ProviderModelsResult> {
+    let targets = collect_configured_provider_targets(
+        credentials_path,
+        provider_base_urls,
+        default_provider,
+        default_base_url,
+    );
+    let futs = targets.into_iter().map(|(pid, url, key)| async move {
+        fetch_provider_models(&pid, &url, &key, egress_mode).await
+    });
+    futures::future::join_all(futs).await
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct HttpHead {
@@ -3122,5 +3531,92 @@ mod tests {
         assert!(!ds_chat.capabilities.supports_vision);
         assert!(ds_flash.capabilities.supports_vision);
         assert!(custom_flash.capabilities.supports_vision);
+    }
+
+    #[tokio::test]
+    async fn fetch_provider_models_live_filters_non_chat_and_blocks_local_only() {
+        let openai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let openai_addr = openai_listener.local_addr().unwrap();
+        let openai_srv = tokio::spawn(async move {
+            let (mut sock, _) = openai_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /v1/models HTTP/1.1"), "{req}");
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer sk-test-oa")
+            );
+            let body = r#"{"data":[{"id":"text-embedding-3-large"},{"id":"whisper-1"},{"id":"gpt-4.1"},{"id":"o3-mini"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let oa_res = fetch_provider_models(
+            "openai",
+            &format!("http://{openai_addr}/v1"),
+            "sk-test-oa",
+            DataEgressMode::CloudDirect,
+        )
+        .await;
+        openai_srv.await.unwrap();
+        assert!(oa_res.fetched_live);
+        let ids: Vec<&str> = oa_res.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-4.1", "o3-mini"]);
+        assert!(oa_res.models[0].supports_vision);
+        assert!(oa_res.models[1].supports_reasoning);
+
+        let ant_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ant_addr = ant_listener.local_addr().unwrap();
+        let ant_srv = tokio::spawn(async move {
+            let (mut sock, _) = ant_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /v1/models HTTP/1.1"), "{req}");
+            assert!(req.to_ascii_lowercase().contains("x-api-key: sk-ant-test"));
+            let body =
+                r#"{"data":[{"id":"claude-sonnet-4-20250514"},{"id":"claude-opus-4-20250514"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let ant_res = fetch_provider_models(
+            "anthropic",
+            &format!("http://{ant_addr}"),
+            "sk-ant-test",
+            DataEgressMode::CloudDirect,
+        )
+        .await;
+        ant_srv.await.unwrap();
+        assert!(ant_res.fetched_live);
+        assert_eq!(ant_res.models.len(), 2);
+
+        // D60 local_only 阻止访问非 loopback 地址并回退预设
+        let blocked = fetch_provider_models(
+            "openai",
+            "https://api.openai.com/v1",
+            "sk-blocked",
+            DataEgressMode::LocalOnly,
+        )
+        .await;
+        assert!(!blocked.fetched_live);
+        assert!(!blocked.models.is_empty());
+        assert!(blocked.error.unwrap_or_default().contains("local_only"));
+
+        // delete_provider_credential 原子删除指定供应商密钥
+        let dir = tempfile::tempdir().unwrap();
+        let cred_path = dir.path().join("credentials.json");
+        save_provider_credential(&cred_path, "deepseek", "sk-ds").unwrap();
+        save_provider_credential(&cred_path, "openai", "sk-oa").unwrap();
+        assert!(delete_provider_credential(&cred_path, "deepseek").unwrap());
+        assert!(!credential_status("deepseek", Some(&cred_path)).0);
+        assert!(credential_status("openai", Some(&cred_path)).0);
     }
 }

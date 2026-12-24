@@ -30,8 +30,16 @@ impl DesktopState {
         }
         self.blur_text_inputs(Some(tx));
         self.provider_check.reset();
+        let target_provider = if self.settings_open
+            && !self.settings_editing_provider.trim().is_empty()
+            && self.settings_editing_provider != "auto"
+        {
+            self.settings_editing_provider.clone()
+        } else {
+            self.agent_provider.clone()
+        };
         let req = ProviderCheckReq {
-            provider: self.agent_provider.clone(),
+            provider: target_provider,
             model: self.agent_model_input.text.trim().into(),
             base_url: self.agent_base_url_input.text.trim().into(),
             api_key: self.agent_api_key_input.text.trim().into(),

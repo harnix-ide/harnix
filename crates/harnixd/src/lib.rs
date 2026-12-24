@@ -530,7 +530,11 @@ fn write_permission(
         P::AgentAuditExportReq(r) => &r.workspace_root,
         P::AgentRollbackReq(r) => &r.workspace_root,
         P::AgentSessionTurnReq(r) => &r.workspace_root,
-        P::AgentProviderConfigReq(r) if r.save || r.save_roles => &r.workspace_root,
+        P::AgentProviderConfigReq(r)
+            if r.save || r.save_roles || r.save_provider_only || r.clear_api_key =>
+        {
+            &r.workspace_root
+        }
         P::AgentSessionDeleteReq(r) => &r.workspace_root,
         P::AgentMcpUpsertReq(r) => &r.workspace_root,
         P::AgentMcpTrustReq(r) => &r.workspace_root,

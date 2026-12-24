@@ -162,6 +162,7 @@ pub struct AgentConfig {
     /// D60 数据出境模式：`local_only`（默认）/ `client_proxy` / `cloud_direct`。
     pub egress_mode: String,
     pub base_url: Option<String>,
+    pub provider_base_urls: BTreeMap<String, String>,
     pub project_model_override: Option<String>,
     pub role_bindings: BTreeMap<String, String>,
     pub role_fallbacks: BTreeMap<String, Vec<String>>,
@@ -184,6 +185,7 @@ impl Default for AgentConfig {
             default_role: "implementer".to_string(),
             egress_mode: "local_only".to_string(),
             base_url: None,
+            provider_base_urls: BTreeMap::new(),
             project_model_override: None,
             role_bindings: BTreeMap::new(),
             role_fallbacks: BTreeMap::new(),
@@ -300,6 +302,7 @@ impl HarnixConfig {
                         "default_role": { "type": "string", "default": "implementer" },
                         "egress_mode": { "type": "string", "enum": ["local_only", "client_proxy", "cloud_direct"], "default": "local_only" },
                         "base_url": { "type": ["string", "null"] },
+                        "provider_base_urls": { "type": "object", "additionalProperties": { "type": "string" } },
                         "project_model_override": { "type": ["string", "null"] },
                         "role_bindings": { "type": "object", "additionalProperties": { "type": "string" } },
                         "role_fallbacks": {

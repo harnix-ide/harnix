@@ -1778,6 +1778,26 @@ pub struct AgentSessionTurnResp {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct AgentAvailableModelProto {
+    #[prost(string, tag = "1")]
+    pub provider: String,
+    #[prost(string, tag = "2")]
+    pub provider_name: String,
+    #[prost(string, tag = "3")]
+    pub id: String,
+    #[prost(string, tag = "4")]
+    pub display_name: String,
+    #[prost(bool, tag = "5")]
+    pub supports_vision: bool,
+    #[prost(bool, tag = "6")]
+    pub supports_reasoning: bool,
+    #[prost(uint32, tag = "7")]
+    pub context_window: u32,
+    #[prost(string, tag = "8")]
+    pub source: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct AgentProviderPresetProto {
     #[prost(string, tag = "1")]
     pub id: String,
@@ -1797,6 +1817,14 @@ pub struct AgentProviderPresetProto {
     pub has_credential: bool,
     #[prost(string, tag = "9")]
     pub credential_source: String,
+    #[prost(string, tag = "10")]
+    pub configured_base_url: String,
+    #[prost(string, repeated, tag = "11")]
+    pub fetched_models: Vec<String>,
+    #[prost(bool, tag = "12")]
+    pub models_fetched_live: bool,
+    #[prost(string, tag = "13")]
+    pub fetch_error: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1896,6 +1924,12 @@ pub struct AgentProviderConfigReq {
     pub enable_project_hooks: bool,
     #[prost(string, tag = "15")]
     pub reasoning_effort: String,
+    #[prost(bool, tag = "16")]
+    pub save_provider_only: bool,
+    #[prost(bool, tag = "17")]
+    pub clear_api_key: bool,
+    #[prost(bool, tag = "18")]
+    pub refresh_models: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1928,6 +1962,10 @@ pub struct AgentProviderConfigResp {
     pub enable_project_hooks: bool,
     #[prost(string, tag = "14")]
     pub reasoning_effort: String,
+    #[prost(message, repeated, tag = "15")]
+    pub available_models: Vec<AgentAvailableModelProto>,
+    #[prost(string, tag = "16")]
+    pub auto_resolved_label: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

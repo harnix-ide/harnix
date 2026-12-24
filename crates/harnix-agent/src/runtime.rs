@@ -36,12 +36,13 @@ use crate::permissions::{
 };
 use crate::provider::{
     ChatMessage, ChatRequest, ChatRole, ContentBlock, DataEgressMode, DegradationNotice,
-    ProviderConfig, ProviderError, ProviderKind, ReasoningEffort, ResilientProvider, StreamDelta,
-    ToolSpec, detect_image_mime, encode_base64, find_preset, resolve_api_key,
+    DiscoveredModel, ProviderConfig, ProviderError, ProviderKind, ReasoningEffort,
+    ResilientProvider, StreamDelta, ToolSpec, detect_image_mime, encode_base64, find_preset,
+    model_supports_reasoning, model_supports_vision, preset_providers, resolve_api_key,
 };
 use crate::roles::{
-    ModelBinding, RoleProfile, check_role_model_capabilities, load_roles,
-    parse_provider_model_target, resolve_model_binding,
+    AutoSelectionContext, ModelBinding, RoleProfile, check_role_model_capabilities, is_auto_spec,
+    load_roles, parse_provider_model_target, resolve_model_binding, select_auto_model,
 };
 use crate::sandbox::{
     BackgroundSandboxProcess, CommandOutputCallback, CommandRunOptions, DegradePolicy,
@@ -328,6 +329,10 @@ pub struct AgentRuntimeConfig {
     pub default_model: String,
     pub default_role: String,
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub provider_base_urls: BTreeMap<String, String>,
+    #[serde(default)]
+    pub available_models: Vec<DiscoveredModel>,
     pub api_key: String,
     pub egress_mode: DataEgressMode,
     pub role_bindings: BTreeMap<String, String>,
@@ -363,6 +368,8 @@ impl Default for AgentRuntimeConfig {
             default_model: "qwen2.5-coder:7b".to_string(),
             default_role: "implementer".to_string(),
             base_url: None,
+            provider_base_urls: BTreeMap::new(),
+            available_models: Vec::new(),
             api_key: String::new(),
             egress_mode: DataEgressMode::LocalOnly,
             role_bindings: BTreeMap::new(),
@@ -965,6 +972,8 @@ impl AgentRuntime {
             None,
             &[],
             None,
+            false,
+            false,
         );
         crate::provider::check_egress_allowed(
             &prepared.provider_cfg.base_url,
@@ -1615,6 +1624,8 @@ impl AgentRuntime {
             None,
             &[],
             None,
+            false,
+            false,
         );
         let context_char_budget =
             (prepared.provider_cfg.capabilities.context_window as usize).saturating_mul(3);
@@ -2202,6 +2213,8 @@ impl AgentRuntime {
             req.egress_mode_override,
             &req.extra_instruction_files,
             inferred_impl_model.as_deref(),
+            !loaded_images.is_empty(),
+            false,
         );
 
         session.mode = req.mode;
@@ -2397,6 +2410,8 @@ impl AgentRuntime {
             req.egress_mode_override,
             &req.extra_instruction_files,
             req.implementer_model.as_deref(),
+            false,
+            false,
         );
         let prompt_with_template = match self.expand_mcp_slash_prompt(&req.prompt).await {
             Ok(Some((rendered, _label))) => rendered,
@@ -2513,6 +2528,8 @@ impl AgentRuntime {
         egress_mode_override: Option<DataEgressMode>,
         extra_instruction_files: &[String],
         implementer_model: Option<&str>,
+        has_images: bool,
+        is_inline_edit: bool,
     ) -> PreparedTurnContext {
         let roles = load_roles(&self.workspace_canon);
         let role_name = if req_role.trim().is_empty() {
@@ -2539,15 +2556,43 @@ impl AgentRuntime {
             implementer_model,
             cfg.ignore_same_model_review_warning,
         );
+        if is_auto_spec(&model_binding.provider, &model_binding.model) {
+            let fallback_catalog = if cfg.available_models.is_empty() {
+                build_fallback_catalog(cfg)
+            } else {
+                cfg.available_models.clone()
+            };
+            let ctx = AutoSelectionContext {
+                role: &role_profile.name,
+                is_plan_mode: mode == ExecutionMode::Plan,
+                has_images,
+                is_inline_edit,
+            };
+            if let Some(decision) = select_auto_model(&fallback_catalog, &ctx) {
+                model_binding.provider = decision.provider;
+                model_binding.model = decision.model;
+                model_binding.source_layer = format!("auto({})", decision.reason);
+                if model_binding.fallbacks.is_empty() {
+                    model_binding.fallbacks = decision.fallbacks;
+                }
+            }
+        }
 
         let egress_mode = egress_mode_override.unwrap_or(cfg.egress_mode);
         let api_key = resolve_provider_api_key(cfg, &model_binding.provider, api_key_override);
         let spec_base_url = winning_spec_base_url(&role_profile, cfg, model_override);
+        let per_provider_url = cfg
+            .provider_base_urls
+            .get(&model_binding.provider)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
         let base_url_eff = base_url_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or(spec_base_url)
+            .or(per_provider_url)
             .or_else(|| {
                 (model_binding.provider == cfg.default_provider)
                     .then_some(cfg.base_url.clone())
@@ -6478,6 +6523,8 @@ impl AgentRuntime {
             egress_mode_override,
             &[],
             None,
+            false,
+            false,
         );
         let mut resilient = ResilientProvider::new(prepared.provider_cfg);
         let req = ChatRequest {
@@ -6563,6 +6610,8 @@ impl AgentRuntime {
             egress_mode_override,
             &[],
             None,
+            false,
+            true,
         );
         crate::provider::check_egress_allowed(
             &prepared.provider_cfg.base_url,
@@ -7352,6 +7401,8 @@ impl AgentRuntime {
                 "{}/{}",
                 prov.model_binding.provider, prov.model_binding.model
             )),
+            false,
+            false,
         );
         let mut sub_cfg = if let Some(p) = active_provider
             && prepared.model_binding.source_layer == "default"
@@ -10792,13 +10843,76 @@ fn resolve_provider_api_key(
     String::new()
 }
 
+fn build_fallback_catalog(cfg: &AgentRuntimeConfig) -> Vec<DiscoveredModel> {
+    let cred_path = cfg
+        .user_config_dir
+        .as_ref()
+        .map(|d| d.join("credentials.json"));
+    let mut out = Vec::new();
+    for preset in preset_providers() {
+        let cred = resolve_api_key(preset.id, "", cred_path.as_deref());
+        let has_url = cfg
+            .provider_base_urls
+            .get(preset.id)
+            .is_some_and(|u| !u.trim().is_empty());
+        let include = if preset.is_local {
+            has_url || preset.id == cfg.default_provider
+        } else {
+            !cred.api_key.is_empty() || (preset.id == "custom" && has_url)
+        };
+        if include {
+            for m in preset.suggested_models {
+                out.push(DiscoveredModel {
+                    provider: preset.id.to_string(),
+                    provider_name: preset.display_name.to_string(),
+                    id: (*m).to_string(),
+                    display_name: (*m).to_string(),
+                    supports_vision: preset.default_caps.supports_vision
+                        || model_supports_vision(m),
+                    supports_reasoning: model_supports_reasoning(m),
+                    context_window: preset.default_caps.context_window,
+                    source: "preset".to_string(),
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        let pid = if cfg.default_provider == "auto" {
+            "ollama"
+        } else {
+            cfg.default_provider.as_str()
+        };
+        let model = if cfg.default_model == "auto" || cfg.default_model.trim().is_empty() {
+            "qwen2.5-coder:7b"
+        } else {
+            cfg.default_model.as_str()
+        };
+        out.push(DiscoveredModel {
+            provider: pid.to_string(),
+            provider_name: pid.to_string(),
+            id: model.to_string(),
+            display_name: model.to_string(),
+            supports_vision: model_supports_vision(model),
+            supports_reasoning: model_supports_reasoning(model),
+            context_window: 128_000,
+            source: "preset".to_string(),
+        });
+    }
+    out
+}
+
 /// 按工作区 `.harnix/agents/*.md` 与用户配置组装各角色生效模型路由视图。
 pub fn build_role_routing_snapshot(
     workspace_root: &Path,
     cfg: &AgentRuntimeConfig,
 ) -> Vec<RoleRoutingEntry> {
     let roles = load_roles(workspace_root);
-    let impl_binding = resolve_model_binding(
+    let catalog = if cfg.available_models.is_empty() {
+        build_fallback_catalog(cfg)
+    } else {
+        cfg.available_models.clone()
+    };
+    let mut impl_binding = resolve_model_binding(
         "implementer",
         &cfg.default_provider,
         &cfg.default_model,
@@ -10814,6 +10928,18 @@ pub fn build_role_routing_snapshot(
         None,
         cfg.ignore_same_model_review_warning,
     );
+    if is_auto_spec(&impl_binding.provider, &impl_binding.model)
+        && let Some(dec) = select_auto_model(
+            &catalog,
+            &AutoSelectionContext {
+                role: "implementer",
+                ..Default::default()
+            },
+        )
+    {
+        impl_binding.provider = dec.provider;
+        impl_binding.model = dec.model;
+    }
     let impl_label = format!("{}/{}", impl_binding.provider, impl_binding.model);
 
     roles
@@ -10833,6 +10959,22 @@ pub fn build_role_routing_snapshot(
                 (role.name == "reviewer").then_some(impl_label.as_str()),
                 cfg.ignore_same_model_review_warning,
             );
+            if is_auto_spec(&binding.provider, &binding.model)
+                && let Some(dec) = select_auto_model(
+                    &catalog,
+                    &AutoSelectionContext {
+                        role: &role.name,
+                        ..Default::default()
+                    },
+                )
+            {
+                binding.provider = dec.provider;
+                binding.model = dec.model;
+                binding.source_layer = format!("auto({})", dec.reason);
+                if binding.fallbacks.is_empty() {
+                    binding.fallbacks = dec.fallbacks;
+                }
+            }
             let probe_cfg = ProviderConfig::from_preset_or_default(
                 &binding.provider,
                 Some(&binding.model),
@@ -18068,6 +18210,8 @@ mod tests {
             None,
             &[],
             None,
+            false,
+            false,
         );
         assert!(prepared.system_prompt.contains("cargo test --offline"));
         assert!(prepared.system_prompt.contains("回复保持白话文"));

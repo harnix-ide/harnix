@@ -445,10 +445,17 @@ impl AgentLspBridge for DaemonLspBridge {
 }
 
 /// 按工作区路径隔离管理的 Agent 运行时表。
+struct CachedModelCatalog {
+    fingerprint: String,
+    fetched_at: std::time::Instant,
+    results: Vec<harnix_agent::ProviderModelsResult>,
+}
+
 pub struct AgentManager {
     runtime_dir: PathBuf,
     lsp_bridge: Arc<DaemonLspBridge>,
     workspaces: Mutex<HashMap<PathBuf, Arc<AgentRuntime>>>,
+    model_catalog_cache: Mutex<Option<CachedModelCatalog>>,
 }
 
 impl AgentManager {
@@ -460,7 +467,64 @@ impl AgentManager {
                 disk: LspManager::disk_only(),
             }),
             workspaces: Mutex::new(HashMap::new()),
+            model_catalog_cache: Mutex::new(None),
         }
+    }
+
+    async fn resolve_provider_catalog(
+        &self,
+        cred_path: Option<&Path>,
+        agent_cfg: &AgentConfig,
+        force_refresh: bool,
+        allow_live_fetch: bool,
+    ) -> Vec<harnix_agent::ProviderModelsResult> {
+        let mut fp_parts = vec![
+            agent_cfg.default_provider.clone(),
+            agent_cfg.base_url.clone().unwrap_or_default(),
+            agent_cfg.egress_mode.clone(),
+        ];
+        for (k, v) in &agent_cfg.provider_base_urls {
+            fp_parts.push(format!("{k}={v}"));
+        }
+        for preset in harnix_agent::preset_providers() {
+            let (has, src) = harnix_agent::credential_status(preset.id, cred_path);
+            if has {
+                fp_parts.push(format!("cred:{}:{src}", preset.id));
+            }
+        }
+        let fingerprint = sha256_hex(fp_parts.join("|").as_bytes());
+        if !force_refresh {
+            let cache = self.model_catalog_cache.lock().await;
+            if let Some(entry) = cache.as_ref()
+                && entry.fingerprint == fingerprint
+                && entry.fetched_at.elapsed() < std::time::Duration::from_secs(300)
+            {
+                return entry.results.clone();
+            }
+        }
+        if !allow_live_fetch {
+            return harnix_agent::configured_provider_preset_models(
+                cred_path,
+                &agent_cfg.provider_base_urls,
+                &agent_cfg.default_provider,
+                agent_cfg.base_url.as_deref(),
+            );
+        }
+        let egress_mode = DataEgressMode::parse_str(&agent_cfg.egress_mode).unwrap_or_default();
+        let results = harnix_agent::fetch_all_configured_provider_models(
+            cred_path,
+            &agent_cfg.provider_base_urls,
+            &agent_cfg.default_provider,
+            agent_cfg.base_url.as_deref(),
+            egress_mode,
+        )
+        .await;
+        *self.model_catalog_cache.lock().await = Some(CachedModelCatalog {
+            fingerprint,
+            fetched_at: std::time::Instant::now(),
+            results: results.clone(),
+        });
+        results
     }
 
     pub async fn get_or_open(&self, workspace_root: &str) -> Result<Arc<AgentRuntime>, String> {
@@ -1353,7 +1417,56 @@ impl AgentManager {
 
         let resolved = harnix_workspace::load_resolved_config(user_dir.as_deref(), &ws_path);
         let mut agent_cfg = resolved.effective.agent;
+        let mut mutated = false;
+        let mut status_msg = String::new();
 
+        if req.clear_api_key {
+            let target_pid = req.default_provider.trim().to_ascii_lowercase();
+            if !target_pid.is_empty()
+                && let Some(cpath) = cred_path.as_deref()
+            {
+                let _ = harnix_agent::delete_provider_credential(cpath, &target_pid)
+                    .map_err(|e| format!("清除 API Key 失败: {e}"))?;
+                mutated = true;
+                status_msg = format!("已清除 {target_pid} 的本机密钥");
+            }
+        }
+        if req.save_provider_only {
+            let target_pid = req.default_provider.trim().to_ascii_lowercase();
+            if target_pid.is_empty() || target_pid == "auto" {
+                return Err("请先选择要保存的具体供应商".to_string());
+            }
+            if !req.base_url.trim().is_empty() {
+                agent_cfg
+                    .provider_base_urls
+                    .insert(target_pid.clone(), req.base_url.trim().to_string());
+            } else {
+                agent_cfg.provider_base_urls.remove(&target_pid);
+            }
+            let udir = user_dir
+                .as_ref()
+                .ok_or_else(|| "无法定位用户配置目录".to_string())?;
+            if !req.api_key.trim().is_empty()
+                && let Some(cpath) = cred_path.as_deref()
+            {
+                harnix_agent::save_provider_credential(cpath, &target_pid, req.api_key.trim())
+                    .map_err(|e| format!("保存 API Key 失败: {e}"))?;
+            }
+            let target_is_local =
+                harnix_agent::find_preset(&target_pid).is_some_and(|p| p.is_local);
+            let was_unconfigured_local = agent_cfg.egress_mode == "local_only"
+                && agent_cfg.default_provider == "ollama"
+                && !target_is_local;
+            if was_unconfigured_local {
+                agent_cfg.egress_mode = "cloud_direct".to_string();
+                agent_cfg.default_provider = "auto".to_string();
+                agent_cfg.default_model = "auto".to_string();
+            }
+            harnix_workspace::save_user_agent_config(udir, &agent_cfg)
+                .map_err(|e| format!("保存供应商配置失败: {e}"))?;
+            mutated = true;
+            status_msg = format!("已保存 {target_pid} 供应商配置并刷新可用模型列表");
+        }
         if req.save {
             if !req.default_provider.trim().is_empty() {
                 agent_cfg.default_provider = req.default_provider.trim().to_string();
@@ -1361,8 +1474,17 @@ impl AgentManager {
             if !req.default_model.trim().is_empty() {
                 agent_cfg.default_model = req.default_model.trim().to_string();
             }
-            agent_cfg.base_url =
-                (!req.base_url.trim().is_empty()).then(|| req.base_url.trim().to_string());
+            let is_auto = agent_cfg.default_provider == "auto" || agent_cfg.default_model == "auto";
+            if !is_auto {
+                agent_cfg.base_url =
+                    (!req.base_url.trim().is_empty()).then(|| req.base_url.trim().to_string());
+                if !req.base_url.trim().is_empty() {
+                    agent_cfg.provider_base_urls.insert(
+                        agent_cfg.default_provider.trim().to_ascii_lowercase(),
+                        req.base_url.trim().to_string(),
+                    );
+                }
+            }
             if !req.egress_mode.trim().is_empty() {
                 let parsed = DataEgressMode::parse_str(&req.egress_mode)
                     .ok_or_else(|| format!("未知数据出境模式: {}", req.egress_mode))?;
@@ -1417,6 +1539,7 @@ impl AgentManager {
                 .map_err(|e| format!("保存用户级 Agent 配置失败: {e}"))?;
             if req.save
                 && !req.api_key.trim().is_empty()
+                && agent_cfg.default_provider != "auto"
                 && let Some(cpath) = cred_path.as_deref()
             {
                 harnix_agent::save_provider_credential(
@@ -1426,8 +1549,51 @@ impl AgentManager {
                 )
                 .map_err(|e| format!("保存 API Key 失败: {e}"))?;
             }
+            mutated = true;
+            let updated = harnix_workspace::load_resolved_config(user_dir.as_deref(), &ws_path);
+            agent_cfg = updated.effective.agent;
+        }
+        if mutated {
+            *self.model_catalog_cache.lock().await = None;
+        }
 
-            // 刷新已打开的工作区运行时配置，使后续轮次立刻生效。
+        let catalog_results = self
+            .resolve_provider_catalog(
+                cred_path.as_deref(),
+                &agent_cfg,
+                req.refresh_models,
+                req.refresh_models,
+            )
+            .await;
+        let flat_models: Vec<harnix_agent::DiscoveredModel> = catalog_results
+            .iter()
+            .flat_map(|r| r.models.iter().cloned())
+            .collect();
+        let available_models: Vec<harnix_protocol::AgentAvailableModelProto> = flat_models
+            .iter()
+            .map(|m| harnix_protocol::AgentAvailableModelProto {
+                provider: m.provider.clone(),
+                provider_name: m.provider_name.clone(),
+                id: m.id.clone(),
+                display_name: m.display_name.clone(),
+                supports_vision: m.supports_vision,
+                supports_reasoning: m.supports_reasoning,
+                context_window: m.context_window,
+                source: m.source.clone(),
+            })
+            .collect();
+        let auto_resolved_label = harnix_agent::select_auto_model(
+            &flat_models,
+            &harnix_agent::AutoSelectionContext {
+                role: &agent_cfg.default_role,
+                ..Default::default()
+            },
+        )
+        .map(|d| format!("{}/{}", d.provider, d.model))
+        .unwrap_or_default();
+
+        // 刷新已打开的工作区运行时配置及可用模型目录，使后续轮次立刻生效。
+        if mutated || req.refresh_models {
             let open_rts: Vec<(std::path::PathBuf, Arc<AgentRuntime>)> = self
                 .workspaces
                 .lock()
@@ -1440,17 +1606,36 @@ impl AgentManager {
                     harnix_workspace::load_resolved_config(user_dir.as_deref(), &open_ws);
                 let mut refreshed_cfg = map_agent_config(&refreshed.effective.agent);
                 refreshed_cfg.user_config_dir = user_dir.clone();
+                refreshed_cfg.available_models = flat_models.clone();
                 rt.update_config(refreshed_cfg).await;
             }
-            let updated = harnix_workspace::load_resolved_config(user_dir.as_deref(), &ws_path);
-            agent_cfg = updated.effective.agent;
         }
 
+        let catalog_by_pid: HashMap<&str, &harnix_agent::ProviderModelsResult> = catalog_results
+            .iter()
+            .map(|r| (r.provider.as_str(), r))
+            .collect();
         let presets = harnix_agent::preset_providers()
             .iter()
             .map(|p| {
                 let (has_cred, cred_src) =
                     harnix_agent::credential_status(p.id, cred_path.as_deref());
+                let configured_base_url = agent_cfg
+                    .provider_base_urls
+                    .get(p.id)
+                    .cloned()
+                    .or_else(|| {
+                        (p.id == agent_cfg.default_provider)
+                            .then_some(agent_cfg.base_url.clone())
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                let res = catalog_by_pid.get(p.id).copied();
+                let fetched_models = res
+                    .map(|r| r.models.iter().map(|m| m.id.clone()).collect())
+                    .unwrap_or_default();
+                let models_fetched_live = res.is_some_and(|r| r.fetched_live);
+                let fetch_error = res.and_then(|r| r.error.clone()).unwrap_or_default();
                 harnix_protocol::AgentProviderPresetProto {
                     id: p.id.to_string(),
                     display_name: p.display_name.to_string(),
@@ -1465,27 +1650,48 @@ impl AgentManager {
                     is_local: p.is_local,
                     has_credential: has_cred,
                     credential_source: cred_src,
+                    configured_base_url,
+                    fetched_models,
+                    models_fetched_live,
+                    fetch_error,
                 }
             })
             .collect();
 
-        let roles =
-            harnix_agent::build_role_routing_snapshot(&ws_path, &map_agent_config(&agent_cfg))
-                .into_iter()
-                .map(|entry| harnix_protocol::AgentRoleBindingProto {
-                    name: entry.role.name,
-                    title: entry.role.title,
-                    description: entry.role.description,
-                    source: entry.role.source,
-                    template_model: entry.role.default_model.unwrap_or_default(),
-                    configured_binding: entry.configured_binding,
-                    configured_fallbacks: entry.configured_fallbacks,
-                    effective_provider: entry.binding.provider,
-                    effective_model: entry.binding.model,
-                    source_layer: entry.binding.source_layer,
-                    warnings: entry.binding.warnings,
-                })
-                .collect();
+        let mut rt_cfg = map_agent_config(&agent_cfg);
+        rt_cfg.user_config_dir = user_dir;
+        rt_cfg.available_models = flat_models;
+        let roles = harnix_agent::build_role_routing_snapshot(&ws_path, &rt_cfg)
+            .into_iter()
+            .map(|entry| harnix_protocol::AgentRoleBindingProto {
+                name: entry.role.name,
+                title: entry.role.title,
+                description: entry.role.description,
+                source: entry.role.source,
+                template_model: entry.role.default_model.unwrap_or_default(),
+                configured_binding: entry.configured_binding,
+                configured_fallbacks: entry.configured_fallbacks,
+                effective_provider: entry.binding.provider,
+                effective_model: entry.binding.model,
+                source_layer: entry.binding.source_layer,
+                warnings: entry.binding.warnings,
+            })
+            .collect();
+
+        let message = if !status_msg.is_empty() {
+            status_msg
+        } else if req.refresh_models {
+            format!("已刷新可用模型列表（共 {} 个）", available_models.len())
+        } else if req.save_roles && !req.save {
+            "已保存角色模型路由与预算配置".to_string()
+        } else if req.save {
+            "已保存默认模型与凭据配置".to_string()
+        } else {
+            format!(
+                "已加载当前模型配置（{} 个可用模型）",
+                available_models.len()
+            )
+        };
 
         Ok(harnix_protocol::AgentProviderConfigResp {
             ok: true,
@@ -1494,13 +1700,7 @@ impl AgentManager {
             base_url: agent_cfg.base_url.unwrap_or_default(),
             egress_mode: agent_cfg.egress_mode,
             presets,
-            message: if req.save_roles && !req.save {
-                "已保存角色模型路由与预算配置".to_string()
-            } else if req.save {
-                "已保存默认模型与凭据配置".to_string()
-            } else {
-                "已加载当前模型配置".to_string()
-            },
+            message,
             roles,
             task_max_steps: agent_cfg.task_max_steps,
             task_token_budget: agent_cfg.task_token_budget,
@@ -1508,6 +1708,8 @@ impl AgentManager {
             require_verification_before_finish: agent_cfg.require_verification_before_finish,
             enable_project_hooks: agent_cfg.enable_project_hooks,
             reasoning_effort: agent_cfg.reasoning_effort,
+            available_models,
+            auto_resolved_label,
         })
     }
 
@@ -2055,6 +2257,7 @@ fn map_agent_config(cfg: &AgentConfig) -> AgentRuntimeConfig {
         default_model: cfg.default_model.clone(),
         default_role: cfg.default_role.clone(),
         base_url: cfg.base_url.clone(),
+        provider_base_urls: cfg.provider_base_urls.clone(),
         egress_mode: DataEgressMode::parse_str(&cfg.egress_mode).unwrap_or_default(),
         role_bindings: cfg.role_bindings.clone(),
         role_fallbacks: cfg.role_fallbacks.clone(),

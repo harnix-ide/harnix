@@ -2348,3 +2348,182 @@ fn rune_ui_enhancements_render_selectable_markdown_quote_and_boundaries() {
     assert!(rect(&rt, "boundary-center-agent-fallback").is_none());
     assert!(rect(&rt, "boundary-right-drawer-fallback").is_none());
 }
+
+#[test]
+fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().canonicalize().unwrap();
+    let file = ws.join("lib.rs");
+    std::fs::write(&file, "pub fn a() -> i32 { 1 }\n").unwrap();
+
+    let (client, mut rx) = crate::client::DaemonClientHandle::test_connected_client_pair();
+    let mut s = state();
+    s.workspace_root = ws;
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.client = Some(client);
+    s.open_file(&file);
+    s.handle_client_event(ClientEvent::AgentProviderConfig(
+        harnix_protocol::AgentProviderConfigResp {
+            ok: true,
+            default_provider: "auto".into(),
+            default_model: "auto".into(),
+            base_url: String::new(),
+            egress_mode: "cloud_direct".into(),
+            presets: vec![
+                harnix_protocol::AgentProviderPresetProto {
+                    id: "deepseek".into(),
+                    display_name: "DeepSeek".into(),
+                    default_base_url: "https://api.deepseek.com".into(),
+                    default_model: "deepseek-chat".into(),
+                    suggested_models: vec!["deepseek-chat".into()],
+                    api_key_env: "DEEPSEEK_API_KEY".into(),
+                    is_local: false,
+                    has_credential: true,
+                    credential_source: "credentials".into(),
+                    configured_base_url: "https://api.deepseek.com".into(),
+                    fetched_models: vec!["deepseek-chat".into(), "deepseek-reasoner".into()],
+                    models_fetched_live: true,
+                    fetch_error: String::new(),
+                },
+                harnix_protocol::AgentProviderPresetProto {
+                    id: "openai".into(),
+                    display_name: "OpenAI".into(),
+                    default_base_url: "https://api.openai.com/v1".into(),
+                    default_model: "gpt-4.1".into(),
+                    suggested_models: vec!["gpt-4.1".into()],
+                    api_key_env: "OPENAI_API_KEY".into(),
+                    is_local: false,
+                    has_credential: true,
+                    credential_source: "credentials".into(),
+                    configured_base_url: "https://api.openai.com/v1".into(),
+                    fetched_models: vec!["gpt-4.1".into()],
+                    models_fetched_live: true,
+                    fetch_error: String::new(),
+                },
+            ],
+            message: "ok".into(),
+            roles: vec![harnix_protocol::AgentRoleBindingProto {
+                name: "reviewer".into(),
+                title: "代码审查 (reviewer)".into(),
+                description: "审查".into(),
+                source: "builtin".into(),
+                template_model: String::new(),
+                configured_binding: String::new(),
+                configured_fallbacks: Vec::new(),
+                effective_provider: "deepseek".into(),
+                effective_model: "deepseek-reasoner".into(),
+                source_layer: "auto(推理分析)".into(),
+                warnings: Vec::new(),
+            }],
+            task_max_steps: 24,
+            task_token_budget: 500_000,
+            ignore_same_model_review_warning: false,
+            require_verification_before_finish: false,
+            enable_project_hooks: false,
+            reasoning_effort: "auto".into(),
+            available_models: vec![
+                harnix_protocol::AgentAvailableModelProto {
+                    provider: "deepseek".into(),
+                    provider_name: "DeepSeek".into(),
+                    id: "deepseek-chat".into(),
+                    display_name: "deepseek-chat".into(),
+                    supports_vision: false,
+                    supports_reasoning: false,
+                    context_window: 128_000,
+                    source: "live".into(),
+                },
+                harnix_protocol::AgentAvailableModelProto {
+                    provider: "deepseek".into(),
+                    provider_name: "DeepSeek".into(),
+                    id: "deepseek-reasoner".into(),
+                    display_name: "deepseek-reasoner".into(),
+                    supports_vision: false,
+                    supports_reasoning: true,
+                    context_window: 128_000,
+                    source: "live".into(),
+                },
+                harnix_protocol::AgentAvailableModelProto {
+                    provider: "openai".into(),
+                    provider_name: "OpenAI".into(),
+                    id: "gpt-4.1".into(),
+                    display_name: "gpt-4.1".into(),
+                    supports_vision: true,
+                    supports_reasoning: false,
+                    context_window: 128_000,
+                    source: "live".into(),
+                },
+            ],
+            auto_resolved_label: "deepseek/deepseek-chat".into(),
+        },
+    ));
+
+    let mut rt = runtime(s, 1280.);
+    // 1. 打开对话底栏模型选择器，确认自动模式和跨供应商模型均可见
+    click(&mut rt, "agent-model-picker-btn");
+    assert!(rect(&rt, "model-picker-panel").is_some());
+    assert!(rect(&rt, "model-opt-auto").is_some());
+    assert!(rect(&rt, "model-opt-deepseek-deepseek-chat").is_some());
+    assert!(rect(&rt, "model-opt-openai-gpt-4.1").is_some());
+
+    // 2. 搜索过滤后只保留 openai/gpt-4.1，并切换过去
+    rt.update(|st, _| st.model_search_input = TextEdit::new("gpt-4"));
+    rt.frame(0.016);
+    assert!(rect(&rt, "model-opt-deepseek-deepseek-chat").is_none());
+    assert!(rect(&rt, "model-opt-openai-gpt-4.1").is_some());
+    click(&mut rt, "model-opt-openai-gpt-4.1");
+    assert_eq!(rt.state.agent_provider, "openai");
+    assert_eq!(rt.state.agent_model, "gpt-4.1");
+    assert!(rect(&rt, "model-picker-panel").is_none());
+
+    // 3. 在设置-模型供应商页编辑另一供应商，不覆盖当前活跃对话模型
+    rt.update(|st, _| st.open_settings(SettingsSection::Providers));
+    rt.frame(0.016);
+    click(&mut rt, "settings-preset-deepseek");
+    assert_eq!(rt.state.settings_editing_provider, "deepseek");
+    assert_eq!(rt.state.agent_provider, "openai");
+    assert_eq!(rt.state.agent_model, "gpt-4.1");
+    click(&mut rt, "settings-save-provider-btn");
+    let save_req = rx
+        .next_provider_config()
+        .expect("expected save_provider_only req");
+    // 先取出 open_settings 触发的只读拉取请求
+    let save_req = if save_req.save_provider_only {
+        save_req
+    } else {
+        rx.next_provider_config()
+            .expect("expected save_provider_only req")
+    };
+    assert!(save_req.save_provider_only);
+    assert_eq!(save_req.default_provider, "deepseek");
+
+    // 4. 在设置-模型与隐私页通过角色下拉直接选中跨供应商模型
+    rt.update(|st, _| st.open_settings(SettingsSection::Models));
+    rt.frame(0.016);
+    click(&mut rt, "role-pick-btn-reviewer");
+    assert!(rect(&rt, "role-picker-panel-reviewer").is_some());
+    click(&mut rt, "role-opt-reviewer-openai-gpt-4.1");
+    assert_eq!(
+        rt.state
+            .agent_role_binding_inputs
+            .get("reviewer")
+            .unwrap()
+            .text,
+        "openai::gpt-4.1"
+    );
+
+    // 5. 关闭设置后在内联 AI 改写浮卡里切换模型并验证发出的请求
+    click(&mut rt, "settings-close-btn");
+    rt.update(|st, tx| {
+        st.execute_command("agent.inline_edit", Some(tx));
+        st.inline_edit_input = TextEdit::new("改成 2");
+    });
+    rt.frame(0.016);
+    click(&mut rt, "inline-edit-model-btn");
+    assert!(rect(&rt, "inline-edit-model-picker").is_some());
+    click(&mut rt, "inline-edit-model-opt-deepseek-deepseek-reasoner");
+    click(&mut rt, "inline-edit-run-btn");
+    let ie_req = rx.next_inline_edit().expect("expected inline edit req");
+    assert_eq!(ie_req.provider_override, "deepseek");
+    assert_eq!(ie_req.model_override, "deepseek-reasoner");
+}

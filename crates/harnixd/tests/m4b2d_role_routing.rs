@@ -356,6 +356,9 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
+            save_provider_only: false,
+            clear_api_key: false,
+            refresh_models: false,
         }),
     )
     .await
@@ -490,6 +493,9 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
+            save_provider_only: false,
+            clear_api_key: false,
+            refresh_models: false,
         }),
     )
     .await
@@ -574,6 +580,9 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
             require_verification_before_finish: false,
             enable_project_hooks: false,
             reasoning_effort: String::new(),
+            save_provider_only: false,
+            clear_api_key: false,
+            refresh_models: false,
         }),
     )
     .await;
@@ -688,6 +697,181 @@ async fn m4b2d_role_routing_fallback_budget_and_warnings_e2e() {
         other => panic!("unexpected: {other:?}"),
     };
     assert!(audit_resp.ok, "{}", audit_resp.summary);
+
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
+    let dir = unique_test_dir("multi-provider");
+    let _cleanup = DirCleanup(dir.clone());
+    let ws = dir.join("ws");
+    let runtime_dir = dir.join("user").join("rt");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+
+    // Mock OpenAI 与 DeepSeek 两个独立服务端，同时支持 GET /models 与 POST /chat/completions
+    async fn start_mock(models_json: &'static str, reply_tag: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("GET ") && first_line.contains("/models") {
+                        models_json.to_string()
+                    } else {
+                        format!(
+                            r#"{{"id":"c1","object":"chat.completion","choices":[{{"index":0,"message":{{"role":"assistant","content":"{reply_tag}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":5,"completion_tokens":3}}}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    let ds_url = start_mock(
+        r#"{"data":[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"}]}"#,
+        "from-deepseek",
+    )
+    .await;
+    let oa_url = start_mock(
+        r#"{"data":[{"id":"gpt-4.1"},{"id":"o3-mini"}]}"#,
+        "from-openai",
+    )
+    .await;
+
+    let (_mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&runtime_dir).await;
+    let mut id = 10u64;
+
+    // 1. 独立保存 DeepSeek（不覆盖默认），初始为 local_only 时应自动切到 auto + cloud_direct
+    let r1 = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
+            workspace_root: ws.display().to_string(),
+            save: false,
+            default_provider: "deepseek".to_string(),
+            default_model: String::new(),
+            base_url: ds_url,
+            egress_mode: String::new(),
+            api_key: "sk-ds-multi".to_string(),
+            save_roles: false,
+            role_updates: Vec::new(),
+            task_max_steps: 0,
+            task_token_budget: 0,
+            ignore_same_model_review_warning: false,
+            require_verification_before_finish: false,
+            enable_project_hooks: false,
+            reasoning_effort: String::new(),
+            save_provider_only: true,
+            clear_api_key: false,
+            refresh_models: true,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentProviderConfigResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(r1.default_provider, "auto");
+    assert_eq!(r1.default_model, "auto");
+    assert_eq!(r1.egress_mode, "cloud_direct");
+    assert!(
+        r1.available_models
+            .iter()
+            .any(|m| m.provider == "deepseek" && m.id == "deepseek-chat" && m.source == "live")
+    );
+
+    // 2. 再独立保存 OpenAI，不应覆盖全局默认 auto，并且聚合两个供应商的全部实时模型
+    let r2 = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentProviderConfigReq(AgentProviderConfigReq {
+            workspace_root: ws.display().to_string(),
+            save: false,
+            default_provider: "openai".to_string(),
+            default_model: String::new(),
+            base_url: oa_url,
+            egress_mode: String::new(),
+            api_key: "sk-oa-multi".to_string(),
+            save_roles: false,
+            role_updates: Vec::new(),
+            task_max_steps: 0,
+            task_token_budget: 0,
+            ignore_same_model_review_warning: false,
+            require_verification_before_finish: false,
+            enable_project_hooks: false,
+            reasoning_effort: String::new(),
+            save_provider_only: true,
+            clear_api_key: false,
+            refresh_models: true,
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentProviderConfigResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(r2.default_provider, "auto");
+    assert_eq!(r2.default_model, "auto");
+    assert!(
+        r2.available_models
+            .iter()
+            .any(|m| m.provider == "deepseek" && m.id == "deepseek-reasoner")
+    );
+    assert!(
+        r2.available_models
+            .iter()
+            .any(|m| m.provider == "openai" && m.id == "gpt-4.1")
+    );
+    assert!(!r2.auto_resolved_label.is_empty());
+
+    // 3. 显式跨供应商调用内联改写（指定 openai/gpt-4.1）
+    let ie = match rpc(
+        &mut ctrl,
+        &mut id,
+        control_envelope::Payload::AgentInlineEditReq(harnix_protocol::AgentInlineEditReq {
+            workspace_root: ws.display().to_string(),
+            file_path: "main.rs".to_string(),
+            selected_text: "fn a() {}".to_string(),
+            prefix_context: String::new(),
+            suffix_context: String::new(),
+            instruction: "改写".to_string(),
+            provider_override: "openai".to_string(),
+            model_override: "gpt-4.1".to_string(),
+            base_url_override: String::new(),
+            api_key_override: String::new(),
+            egress_mode_override: "cloud_direct".to_string(),
+        }),
+    )
+    .await
+    {
+        control_envelope::Payload::AgentInlineEditResp(r) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(ie.ok, "{}", ie.message);
+    assert_eq!(ie.provider, "openai");
+    assert_eq!(ie.model, "gpt-4.1");
+    assert_eq!(ie.replacement, "from-openai");
 
     let _ = shutdown_tx.send(());
     let _ = server.await;

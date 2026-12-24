@@ -532,6 +532,7 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .on_press(|s: &mut DesktopState| {
                     s.mode_menu = !s.mode_menu;
                     s.role_menu = false;
+                    s.model_menu = false;
                 })
                 .child(small(mode, p.fg_secondary))
                 .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
@@ -549,6 +550,7 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .on_press(|s: &mut DesktopState| {
                     s.role_menu = !s.role_menu;
                     s.mode_menu = false;
+                    s.model_menu = false;
                 })
                 .child(
                     small(s.agent_role.clone(), p.fg_secondary)
@@ -558,26 +560,57 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 )
                 .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
         );
-    let model = s.active_role_display_model();
     if !compact {
+        let label = s.active_model_badge_label(p.layout.stage > 560.);
+        let full_label = if s.is_auto_model() {
+            if s.agent_auto_resolved_label.is_empty() {
+                "自动选型 (Auto)".to_string()
+            } else {
+                format!("自动选型 → {}", s.agent_auto_resolved_label)
+            }
+        } else {
+            s.active_role_display_model()
+        };
         bottom = bottom.child(
-            text(
-                model
-                    .split_once('/')
-                    .map_or(model.as_str(), |(_, m)| m)
-                    .to_string(),
-            )
-            .key("agent-open-model-settings-btn")
-            .label(model)
-            .font(ui_text(11., 400., 18.).mono())
-            .color(p.fg_secondary)
-            .shrink()
-            .truncate()
-            .hover_fill(p.hover)
-            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                s.blur_text_inputs(Some(tx));
-                s.open_settings(SettingsSection::Providers);
-            }),
+            row()
+                .key("agent-model-picker-btn")
+                .label(full_label)
+                .h(26.)
+                .px(7.)
+                .gap(3.)
+                .center_y()
+                .radius(5.)
+                .hover_fill(p.hover)
+                .shrink()
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.model_menu = !s.model_menu;
+                    s.mode_menu = false;
+                    s.role_menu = false;
+                    if s.model_menu {
+                        s.model_search_input = TextEdit::new("");
+                        s.model_search_input.focused = true;
+                        tx.focus("model-picker-search", true);
+                        if !s.agent_available_models.iter().any(|m| m.source == "live") {
+                            s.trigger_agent_models_refresh();
+                        }
+                    } else {
+                        s.model_search_input.focused = false;
+                        tx.blur();
+                    }
+                })
+                .child(
+                    text(label)
+                        .font(ui_text(11., 400., 18.).mono())
+                        .color(if s.is_auto_model() {
+                            p.accent
+                        } else {
+                            p.fg_secondary
+                        })
+                        .max_w(180.)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(glyph(&i::CHEVRON_DOWN, p.fg_muted)),
         );
     }
     let mut sandbox = row()
@@ -741,6 +774,223 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
         card_final = card_final.child(bar);
     }
     card_final.child(input).child(bottom)
+}
+
+pub(super) fn model_picker(s: &DesktopState, p: &Palette) -> El {
+    let query = s.model_search_input.text.trim().to_ascii_lowercase();
+    let mut panel = col()
+        .key("model-picker-panel")
+        .w_full()
+        .max_h(320.)
+        .px(8.)
+        .py(8.)
+        .gap(6.)
+        .fill(p.overlay)
+        .border(1., p.border_strong)
+        .radius(10.)
+        .shadow(12., 32., Color::BLACK.alpha(0.32));
+
+    let toolbar = row()
+        .w_full()
+        .gap(6.)
+        .center_y()
+        .child(
+            el().grow(1.)
+                .min_w(0.)
+                .h(28.)
+                .px(8.)
+                .radius(6.)
+                .fill(p.canvas)
+                .border(1., p.border_subtle)
+                .child(single_line_field(
+                    &s.model_search_input,
+                    ui_text(12., 400., 18.),
+                    "model-picker-search",
+                    s.tr("筛选供应商或模型…", "Filter provider or model…"),
+                    p,
+                    |s| &mut s.model_search_input,
+                )),
+        )
+        .child(
+            el().key("model-picker-refresh-btn")
+                .h(28.)
+                .px(9.)
+                .center()
+                .radius(6.)
+                .fill(p.canvas)
+                .border(1., p.border_subtle)
+                .hover_border(p.accent)
+                .on_press(|s: &mut DesktopState| s.trigger_agent_models_refresh())
+                .child(small(s.tr("刷新", "Refresh"), p.fg_primary)),
+        )
+        .child(
+            el().key("agent-open-model-settings-btn")
+                .h(28.)
+                .px(9.)
+                .center()
+                .radius(6.)
+                .fill(p.canvas)
+                .border(1., p.border_subtle)
+                .hover_border(p.accent)
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.open_settings(SettingsSection::Providers);
+                })
+                .child(small(s.tr("管理供应商", "Providers"), p.fg_secondary)),
+        );
+    panel = panel.child(toolbar);
+
+    let mut list = col()
+        .w_full()
+        .max_h(256.)
+        .min_h(0.)
+        .gap(3.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    let auto_active = s.is_auto_model();
+    let auto_sub = if s.agent_auto_resolved_label.is_empty() {
+        s.tr(
+            "按任务自动从已配置供应商中择优",
+            "Auto-pick the best configured model for each task",
+        )
+        .to_string()
+    } else {
+        format!("当前推荐：{}", s.agent_auto_resolved_label)
+    };
+    list = list.child(
+        row()
+            .key("model-opt-auto")
+            .w_full()
+            .px(9.)
+            .py(6.)
+            .gap(8.)
+            .center_y()
+            .radius(6.)
+            .fill(if auto_active {
+                p.accent.alpha(0.14)
+            } else {
+                p.canvas
+            })
+            .border(
+                1.,
+                if auto_active {
+                    p.accent.alpha(0.5)
+                } else {
+                    p.border_subtle
+                },
+            )
+            .hover_fill(p.hover)
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.select_active_model("auto", "auto");
+                tx.blur();
+            })
+            .child(
+                col()
+                    .grow(1.)
+                    .gap(1.)
+                    .child(small(
+                        s.tr("自动 (Auto)", "Auto"),
+                        if auto_active { p.accent } else { p.fg_primary },
+                    ))
+                    .child(hint(auto_sub, p.fg_muted)),
+            )
+            .child(small(if auto_active { "✓" } else { "" }, p.accent)),
+    );
+
+    let catalog = s.catalog_models();
+    let mut shown = 0usize;
+    let mut last_provider = String::new();
+    for m in catalog {
+        if !query.is_empty()
+            && !m.id.to_ascii_lowercase().contains(&query)
+            && !m.provider.to_ascii_lowercase().contains(&query)
+            && !m.provider_name.to_ascii_lowercase().contains(&query)
+        {
+            continue;
+        }
+        if m.provider != last_provider {
+            last_provider = m.provider.clone();
+            let header_label = if m.provider_name.is_empty() {
+                m.provider.clone()
+            } else {
+                format!("{} ({})", m.provider_name, m.provider)
+            };
+            list = list.child(
+                el().w_full()
+                    .px(6.)
+                    .pt(5.)
+                    .pb(1.)
+                    .child(hint(header_label, p.fg_muted)),
+            );
+        }
+        let selected = !auto_active && s.agent_provider == m.provider && s.agent_model == m.id;
+        let mp = m.provider.clone();
+        let mid = m.id.clone();
+        let mut tags = Vec::new();
+        if m.supports_vision {
+            tags.push(s.tr("图片", "Vision"));
+        }
+        if m.supports_reasoning {
+            tags.push(s.tr("推理", "Reason"));
+        }
+        if m.source == "live" {
+            tags.push(s.tr("实时", "Live"));
+        }
+        let mut opt_row = row()
+            .key(format!("model-opt-{}-{}", m.provider, m.id))
+            .w_full()
+            .px(9.)
+            .py(5.)
+            .gap(6.)
+            .center_y()
+            .radius(6.)
+            .fill(if selected {
+                p.accent.alpha(0.14)
+            } else {
+                p.overlay
+            })
+            .hover_fill(p.hover)
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                s.select_active_model(&mp, &mid);
+                tx.blur();
+            })
+            .child(
+                text(m.id.clone())
+                    .font(ui_text(12., 400., 18.).mono())
+                    .color(if selected { p.accent } else { p.fg_primary })
+                    .grow(1.)
+                    .truncate(),
+            );
+        if !tags.is_empty() {
+            opt_row = opt_row.child(hint(tags.join(" · "), p.fg_muted));
+        }
+        if selected {
+            opt_row = opt_row.child(small("✓", p.accent));
+        }
+        list = list.child(opt_row);
+        shown += 1;
+    }
+
+    if shown == 0 {
+        let empty_msg = if query.is_empty() {
+            s.tr(
+                "尚未配置可用供应商，点击右上角「管理供应商」添加 API 密钥。",
+                "No configured providers yet. Click Providers above to add an API key.",
+            )
+        } else {
+            s.tr("没有匹配的模型", "No matching models")
+        };
+        list = list.child(
+            el().w_full()
+                .px(9.)
+                .py(10.)
+                .child(hint(empty_msg, p.fg_muted).wrap_anywhere()),
+        );
+    }
+
+    panel.child(list)
 }
 
 pub(super) fn picker(s: &DesktopState, p: &Palette) -> El {
