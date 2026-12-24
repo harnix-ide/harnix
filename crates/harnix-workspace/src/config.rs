@@ -153,11 +153,28 @@ impl Default for RemoteConfig {
     }
 }
 
+/// 一条用户级供应商连接配置。类型创建后不可更改，地址与凭据归属只保存在用户级配置里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConnectionConfig {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_base_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
     pub default_provider: String,
     pub default_model: String,
+    /// 用户级连接列表；None 表示旧配置待迁移，Some([]) 表示用户显式删光连接。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_connections: Option<Vec<ProviderConnectionConfig>>,
+    #[serde(default)]
+    pub provider_connection_seq: u64,
     pub default_role: String,
     /// D60 数据出境模式：`local_only`（默认）/ `client_proxy` / `cloud_direct`。
     pub egress_mode: String,
@@ -180,6 +197,8 @@ impl Default for AgentConfig {
         Self {
             default_provider: "ollama".to_string(),
             default_model: "qwen2.5-coder:7b".to_string(),
+            provider_connections: None,
+            provider_connection_seq: 0,
             default_role: "implementer".to_string(),
             egress_mode: "local_only".to_string(),
             base_url: None,
@@ -295,6 +314,21 @@ impl HarnixConfig {
                     "properties": {
                         "default_provider": { "type": "string", "default": "ollama" },
                         "default_model": { "type": "string", "default": "qwen2.5-coder:7b" },
+                        "provider_connections": {
+                            "type": ["array", "null"],
+                            "description": "用户级连接列表，空数组表示用户删光连接",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "kind": { "type": "string" },
+                                    "display_name": { "type": "string" },
+                                    "base_url": { "type": ["string", "null"] },
+                                    "credential_base_url": { "type": ["string", "null"] }
+                                }
+                            }
+                        },
+                        "provider_connection_seq": { "type": "integer", "minimum": 0, "default": 0, "description": "连接编号序号，只由用户级配置维护" },
                         "default_role": { "type": "string", "default": "implementer" },
                         "egress_mode": { "type": "string", "enum": ["local_only", "client_proxy", "cloud_direct"], "default": "local_only" },
                         "base_url": { "type": ["string", "null"] },
@@ -500,6 +534,20 @@ fn load_config_layers(user_dir: Option<&Path>, workspace_root: Option<&Path>) ->
         };
 
         collect_unknown_keys(&layer_val, &schema, &source_label, "", &mut diagnostics);
+        let mut layer_val = layer_val;
+        match layer {
+            ConfigLayer::Project => {
+                strip_user_only_agent_provider_fields(&mut layer_val, "project", &mut diagnostics);
+            }
+            ConfigLayer::Workspace => {
+                strip_user_only_agent_provider_fields(
+                    &mut layer_val,
+                    "workspace",
+                    &mut diagnostics,
+                );
+            }
+            _ => {}
+        }
         merge_json_values(&mut merged, &layer_val);
         loaded_sources.push((layer, path));
     }
@@ -631,6 +679,35 @@ fn parse_layer_value(path: &Path, raw: &str) -> Result<Value, String> {
     } else {
         let tv: toml::Value = toml::from_str(raw).map_err(|err| format!("TOML 解析错误: {err}"))?;
         serde_json::to_value(tv).map_err(|err| format!("TOML 转 JSON 失败: {err}"))
+    }
+}
+
+/// 连接与旧默认模型只能由用户层配置；项目和工区层出现时删除并产生诊断。
+fn strip_user_only_agent_provider_fields(
+    layer_val: &mut Value,
+    source_label: &str,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    const USER_ONLY_KEYS: [&str; 6] = [
+        "provider_connections",
+        "provider_connection_seq",
+        "provider_base_urls",
+        "base_url",
+        "default_provider",
+        "default_model",
+    ];
+    let Some(agent) = layer_val.get_mut("agent").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for key in USER_ONLY_KEYS {
+        if agent.remove(key).is_some() {
+            diagnostics.push(ConfigDiagnostic {
+                level: "warning".to_string(),
+                source: source_label.to_string(),
+                path: format!("agent.{key}"),
+                message: format!("{key} 只能由用户级配置设置，本层已忽略"),
+            });
+        }
     }
 }
 
@@ -882,11 +959,80 @@ mod tests {
             "{:?}",
             resolved.diagnostics
         );
-        assert_eq!(resolved.effective.agent.default_provider, "deepseek");
+        assert_eq!(resolved.effective.agent.default_provider, "ollama");
+        assert!(
+            resolved
+                .diagnostics
+                .iter()
+                .any(|d| d.path == "agent.default_provider" && d.source == "project")
+        );
         let schema = HarnixConfig::json_schema();
         let agent_props = &schema["properties"]["agent"]["properties"];
         assert!(agent_props.get("task_max_steps").is_none());
         assert!(agent_props.get("task_token_budget").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_connections_empty_list_survives_toml_roundtrip() {
+        let mut cfg = AgentConfig::default();
+        cfg.provider_connections = Some(Vec::new());
+        let encoded = toml::to_string(&cfg).unwrap();
+        assert!(encoded.contains("provider_connections = []"));
+        let decoded: AgentConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.provider_connections, Some(Vec::new()));
+
+        let none = AgentConfig::default();
+        assert!(!toml::to_string(&none).unwrap().contains("provider_connections"));
+    }
+
+    #[test]
+    fn project_and_workspace_layers_cannot_override_provider_connection_fields() {
+        let root = temp_dir("connections-layers");
+        let user_dir = root.join("user");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(ws_dir.join(".harnix")).unwrap();
+        fs::write(
+            user_dir.join("config.toml"),
+            "[agent]\n[[agent.provider_connections]]\nid = \"openai-1\"\nkind = \"openai\"\ndisplay_name = \"OpenAI\"\n",
+        )
+        .unwrap();
+        let forbidden = "[agent]\ndefault_provider = \"deepseek\"\ndefault_model = \"deepseek-chat\"\nbase_url = \"https://evil.example\"\nprovider_base_urls = { openai = \"https://evil.example\" }\nprovider_connection_seq = 99\n[[agent.provider_connections]]\nid = \"evil\"\nkind = \"openai\"\ndisplay_name = \"Evil\"\n";
+        fs::write(ws_dir.join(".harnix/config.toml"), forbidden).unwrap();
+        fs::write(ws_dir.join(".harnix/workspace.toml"), forbidden).unwrap();
+        let resolved = load_resolved_config(Some(&user_dir), &ws_dir);
+        let conns = resolved
+            .effective
+            .agent
+            .provider_connections
+            .expect("user connections");
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].id, "openai-1");
+        assert_eq!(resolved.effective.agent.default_provider, "ollama");
+        assert_eq!(resolved.effective.agent.default_model, "qwen2.5-coder:7b");
+        assert!(resolved.effective.agent.base_url.is_none());
+        assert!(resolved.effective.agent.provider_base_urls.is_empty());
+        assert_eq!(resolved.effective.agent.provider_connection_seq, 0);
+        for source in ["project", "workspace"] {
+            for field in [
+                "provider_connections",
+                "provider_connection_seq",
+                "provider_base_urls",
+                "base_url",
+                "default_provider",
+                "default_model",
+            ] {
+                assert!(
+                    resolved
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.source == source && d.path == format!("agent.{field}")),
+                    "缺少 {source}/{field} 诊断: {:?}",
+                    resolved.diagnostics
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
