@@ -874,8 +874,8 @@ fn roles_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm_med:
         ))
         .child(setting_row(
             "mod-require-verification",
-            "修改代码后自动提醒运行验证",
-            "开启后，执行模式下改完代码若未运行测试或检查，结束前会提醒补跑验证",
+            "修改代码后要求通过检查",
+            "执行模式下会先提醒补跑检查。仍未通过时任务标为失败，保留改动",
             setting_toggle(
                 "settings-require-verification-toggle",
                 s.agent_require_verification_before_finish,

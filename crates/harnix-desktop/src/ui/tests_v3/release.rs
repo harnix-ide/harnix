@@ -1,4 +1,6 @@
 //! 用临时 Git 仓库和回环 SSH 验证第一阶段日常开发流程。
+#[path = "../../../../harnixd/tests/support/mock_connection.rs"]
+mod mock_connection;
 use super::workspace::{type_text, wait_for};
 use super::*;
 use crate::test_ssh::{LocalSshdFixture, PidKillGuard};
@@ -90,6 +92,7 @@ async fn desktop_release_edit_review_test_commit_and_deploy_over_ssh() {
     git(&root, &["add", "index.html"]);
     git(&root, &["commit", "-s", "-qm", "初始页面"]);
     let dir = tmp.path().join("runtime");
+    mock_connection::configure_mock(&dir, "custom", &format!("{}/v1", model().await));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (end_tx, end_rx) = tokio::sync::oneshot::channel();
     let daemon = tokio::spawn(harnixd::run_daemon_until(
@@ -120,12 +123,9 @@ async fn desktop_release_edit_review_test_commit_and_deploy_over_ssh() {
     let edited = format!("<!doctype html>\n{html}");
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
 
-    let url = model().await;
     rt.update(|s, _| {
-        s.agent_provider = "custom".into();
-        s.agent_model_input = TextEdit::new("test");
-        s.agent_api_key_input = TextEdit::new("test-only");
-        s.agent_base_url_input = TextEdit::new(&url);
+        s.selected_connection_id = "custom".into();
+        s.selected_model = "test".into();
         s.agent_egress_mode = "local_only".into();
         s.agent_exec_mode = "advisor".into();
         s.agent_prompt_input = TextEdit::new("把 index.html 的页面语言改成简体中文。");

@@ -1,5 +1,7 @@
 # Agent 专项开发计划与能力差距清单
 
+2026-12-24 的[能力对照与可靠性审查](agent-reliability-review.md)记录了后续发现的缺陷、复现条件和修复顺序。
+
 > 历史记录：以下内容描述当时版本；文中提到的任务步数/Token 上限、预算告警与 `harnix-resume` 入口已按 D70（2026-12-24）取消。
 
 更新时间：2026-12-24。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）、**`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`）、**第 3 轮日常工作流与扩展能力补齐**（运行中插话/排队与 `ask_user`、`lsp_rename`/`lsp_code_actions` 与后台进程面板、截图粘贴/拖拽/SSH 远端内联传图、自定义斜杠命令与沙箱化 `PostToolUse` 钩子）、**第 4 轮规划/思考深度/记忆/完整钩子与 `deepseek-flash` 视觉验收**，以及 **第 5 轮日常高频缺口收口**（受控联网 `web_fetch`/`web_search`、Git 提交与 PR 草案辅助、独立代码审查与 Worktree 隔离子代理、编辑器内联 AI 改写 `Cmd/Ctrl+I`）。

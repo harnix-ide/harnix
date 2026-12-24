@@ -38,6 +38,10 @@ impl Drop for DirCleanup {
     }
 }
 
+#[path = "support/mock_connection.rs"]
+mod mock_connection;
+use mock_connection::configure_mock;
+
 async fn spawn_test_daemon(
     runtime_dir: &Path,
 ) -> (
@@ -289,6 +293,7 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
     let (mock_url, captured_reqs) =
         spawn_mock_llm_capture(vec![(hdr.clone(), s1.to_string()), (hdr, s2.to_string())]).await;
 
+    configure_mock(&rt_dir, "deepseek", &mock_url);
     let (mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
     let events = subscribe_agent_events(&mux, &ws).await;
     let mut id = 0u64;
@@ -359,8 +364,8 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             active_file: String::new(),
             provider_override: "deepseek".to_string(),
             model_override: "deepseek-chat".to_string(),
-            base_url_override: mock_url,
-            api_key_override: "sk-mcp-test-key".to_string(),
+            base_url_override: String::new(),
+            api_key_override: String::new(),
             egress_mode_override: "cloud_direct".to_string(),
             dirty_files: Vec::new(),
             enable_package_proxy: false,

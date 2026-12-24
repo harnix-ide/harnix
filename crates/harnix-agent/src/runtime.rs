@@ -1,5 +1,15 @@
 //! 单 Agent 顾问模式运行时：工具调度、沙箱命令、待审补丁队列、授权审批与任务溯源。
 
+mod files;
+mod line_diff;
+mod verification;
+mod worktree;
+use files::{Change, PatchStore, check_base, commit_changes, preserve_crlf, read_text, write_text};
+use line_diff::build_simple_unified_diff;
+pub use line_diff::three_way_merge_text;
+#[cfg(test)]
+mod reliability_tests;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -469,6 +479,10 @@ pub struct PendingPatch {
     pub unified_diff: String,
     #[serde(default)]
     pub base_content: String,
+    #[serde(default)]
+    pub base_exists: bool,
+    #[serde(default)]
+    pub delete: bool,
     pub base_sha256: String,
     pub new_content: String,
     pub new_sha256: String,
@@ -785,6 +799,9 @@ pub struct AgentRuntime {
     grants: Mutex<GrantStore>,
     snapshots: ShadowSnapshotManager,
     pending_patches: Mutex<Vec<PendingPatch>>,
+    patch_store: PatchStore,
+    workspace_write: Mutex<()>,
+    observed_versions: std::sync::Mutex<HashMap<String, HashMap<PathBuf, Option<String>>>>,
     pending_grants: Mutex<Vec<PendingGrantRequest>>,
     pending_questions: Mutex<
         HashMap<
@@ -857,7 +874,9 @@ impl AgentRuntime {
 
         let audit_key_path = state_dir.join("keys").join("audit.key");
         let approval_key_path = state_dir.join("keys").join("approval.key");
-        let approval_secret = load_or_create_key(&approval_key_path)?;
+        let token_mgr = ApprovalTokenManager::new(load_or_create_key(&approval_key_path)?);
+        let patch_store = PatchStore::open(&state_dir)?;
+        let pending_patches = patch_store.load(&token_mgr)?;
 
         let audit = TamperEvidentAuditLog::open(
             state_dir.join("logs").join("audit.jsonl"),
@@ -892,10 +911,13 @@ impl AgentRuntime {
             sessions_dir,
             config: Mutex::new(config),
             audit: Mutex::new(audit),
-            token_mgr: Mutex::new(ApprovalTokenManager::new(approval_secret)),
+            token_mgr: Mutex::new(token_mgr),
             grants: Mutex::new(GrantStore::default()),
             snapshots,
-            pending_patches: Mutex::new(Vec::new()),
+            pending_patches: Mutex::new(pending_patches),
+            patch_store,
+            workspace_write: Mutex::new(()),
+            observed_versions: Default::default(),
             pending_grants: Mutex::new(Vec::new()),
             pending_questions: Mutex::new(HashMap::new()),
             steer_queues: Mutex::new(HashMap::new()),
@@ -1877,6 +1899,7 @@ impl AgentRuntime {
                 })
             }
             SessionBranchAction::RestoreCodeOnly | SessionBranchAction::RewindBoth => {
+                let _write = self.workspace_write.lock().await;
                 if !is_trusted_input {
                     return Err(
                         "安全拦截：恢复代码快照必须由真实人工界面点击触发（is_trusted_input=true）"
@@ -2007,6 +2030,7 @@ impl AgentRuntime {
     }
 
     async fn cleanup_task_interactions(&self, task_id: &str) {
+        self.observed_versions.lock().unwrap().remove(task_id);
         self.steer_queues.lock().await.remove(task_id);
         self.pending_questions
             .lock()
@@ -2107,6 +2131,30 @@ impl AgentRuntime {
         let _ = audit.flush_checkpoint();
         drop(audit);
         self.emit_event(&task_id, "task_paused", &message, &detail);
+    }
+
+    async fn finish_failed(
+        &self,
+        prov: &mut TaskProvenance,
+        session_id: Option<&str>,
+        message: String,
+    ) -> String {
+        prov.status = "failed".into();
+        prov.error = Some(message.clone());
+        prov.finished_ms = Some(now_unix_ms());
+        let _ = self.save_provenance(prov);
+        let task_id = &prov.task_id;
+        let detail = json!({"session_id":session_id.unwrap_or(""),"error":message,
+            "verification_status":prov.verification_status,"last_verification_command":prov.last_verification_command,
+            "modified_files":prov.modified_files});
+        let mut audit = self.audit.lock().await;
+        let _ = audit.append("task_failed", task_id, detail.clone());
+        let _ = audit.flush_checkpoint();
+        drop(audit);
+        self.emit_event(task_id, "task_failed", &message, &detail);
+        self.cancel_flags.lock().await.remove(task_id);
+        self.pause_flags.lock().await.remove(task_id);
+        message
     }
 
     async fn finish_cancelled(
@@ -2884,9 +2932,7 @@ impl AgentRuntime {
         let mut last_prompt_tokens: u64 = 0;
         let mut consecutive_same_failure: HashMap<String, u32> = HashMap::new();
         let mut readonly_repeat_counts: HashMap<String, u32> = HashMap::new();
-        let mut last_write_step: Option<u32> = None;
-        let mut last_verify_step: Option<u32> = None;
-        let mut last_verify_ok: Option<bool> = None;
+        let mut verification = verification::Verification::default();
         let mut verification_nudged = false;
         let mut stop_hook_nudged = false;
         let context_window_tokens = prepared.provider_cfg.capabilities.context_window as u64;
@@ -3174,25 +3220,7 @@ impl AgentRuntime {
                         if cancel_flag.load(Ordering::SeqCst) {
                             return Err(self.finish_cancelled(prov, session_id).await);
                         }
-                        prov.status = "failed".into();
-                        prov.error = Some(final_msg.clone());
-                        prov.finished_ms = Some(now_unix_ms());
-                        let _ = self.save_provenance(prov);
-                        let _ = self.audit.lock().await.append(
-                            "task_failed",
-                            task_id,
-                            json!({ "error": final_msg }),
-                        );
-                        let _ = self.audit.lock().await.flush_checkpoint();
-                        self.emit_event(
-                            task_id,
-                            "task_failed",
-                            &final_msg,
-                            &json!({ "session_id": session_id.unwrap_or("") }),
-                        );
-                        self.cancel_flags.lock().await.remove(task_id);
-                        self.pause_flags.lock().await.remove(task_id);
-                        return Err(final_msg);
+                        return Err(self.finish_failed(prov, session_id, final_msg).await);
                     }
                 }
             };
@@ -3285,16 +3313,12 @@ impl AgentRuntime {
                     );
                     continue;
                 }
-                let verify_status = compute_verification_status(
-                    &prov.modified_files,
-                    last_write_step,
-                    last_verify_step,
-                    last_verify_ok,
-                );
+                let verify_status = verification.status();
                 prov.verification_status = verify_status.to_string();
                 if mode == ExecutionMode::Execute
                     && cfg.require_verification_before_finish
                     && matches!(verify_status, "unverified" | "failed")
+                    && !prov.modified_files.is_empty()
                     && !verification_nudged
                 {
                     verification_nudged = true;
@@ -3330,6 +3354,21 @@ impl AgentRuntime {
                         }),
                     );
                     continue;
+                }
+                if mode == ExecutionMode::Execute
+                    && cfg.require_verification_before_finish
+                    && matches!(verify_status, "unverified" | "failed")
+                    && !prov.modified_files.is_empty()
+                {
+                    prov.assistant_summary = resp.text_concat();
+                    let message = if verify_status == "failed" {
+                        "检查未通过，代码改动已保留。请修复后重跑检查。"
+                    } else {
+                        "修改代码后未完成有效检查，改动已保留。请运行测试、编译或静态检查。"
+                    };
+                    return Err(self
+                        .finish_failed(prov, session_id, message.to_owned())
+                        .await);
                 }
                 if mode == ExecutionMode::Execute
                     && cfg.enable_project_hooks
@@ -3513,6 +3552,7 @@ impl AgentRuntime {
 
                 let (call_id, tool_name, arguments) = calls[idx].clone();
                 idx += 1;
+                let mut written_paths = Vec::new();
                 let prev_snap_count = prov.snapshot_ids.len();
                 let prev_in_tokens = prov.total_input_tokens;
                 let prev_out_tokens = prov.total_output_tokens;
@@ -3605,7 +3645,7 @@ impl AgentRuntime {
                         exit_code: None,
                     }
                 } else {
-                    self.execute_agent_tool_with_provider(
+                    self.execute_tool_recording_writes(
                         task_id,
                         session_id,
                         mode,
@@ -3618,6 +3658,7 @@ impl AgentRuntime {
                         Some(Arc::clone(&cancel_flag)),
                         Some(&active_resilient.config),
                         prov,
+                        &mut written_paths,
                     )
                     .await
                 };
@@ -3645,48 +3686,26 @@ impl AgentRuntime {
                     && rec.output != "用户已取消，未执行此工具。"
                 {
                     readonly_repeat_counts.clear();
-                    last_verify_step = Some(step);
-                    last_verify_ok = Some(!rec.is_error && rec.exit_code == Some(0));
-                    let prog = rec
-                        .arguments
-                        .get("program")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let args_str = rec
-                        .arguments
-                        .get("args")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_default();
-                    let cmd_label = format!("{prog} {args_str}").trim().to_string();
-                    if !cmd_label.is_empty() {
-                        prov.last_verification_command = Some(cmd_label);
-                    }
+                    verification
+                        .command(&calls[idx - 1].2, !rec.is_error && rec.exit_code == Some(0));
                 }
-                let edited_paths = extract_write_tool_paths(&rec.tool_name, &rec.arguments);
-                if !rec.is_error && !edited_paths.is_empty() {
-                    readonly_repeat_counts.clear();
-                    if prov.snapshot_ids.len() > prev_snap_count {
-                        for rel in &edited_paths {
-                            if !prov.modified_files.contains(rel) {
-                                prov.modified_files.push(rel.clone());
-                            }
+                let mut edited_paths = extract_write_tool_paths(&rec.tool_name, &rec.arguments);
+                if !rec.is_error && !written_paths.is_empty() {
+                    verification.written(&written_paths);
+                    for rel in &written_paths {
+                        if !prov.modified_files.contains(rel) {
+                            prov.modified_files.push(rel.clone());
                         }
-                        last_write_step = Some(step);
                     }
+                    edited_paths = written_paths;
                 }
-                prov.verification_status = compute_verification_status(
-                    &prov.modified_files,
-                    last_write_step,
-                    last_verify_step,
-                    last_verify_ok,
-                )
-                .to_string();
+                if !rec.is_error && !edited_paths.is_empty() {
+                    // 写盘和待审预览都会改变后续工具看到的内容。
+                    readonly_repeat_counts.clear();
+                    consecutive_same_failure.clear();
+                }
+                prov.verification_status = verification.status().to_owned();
+                prov.last_verification_command = verification.last_command();
                 self.emit_event(
                     task_id,
                     "tool_result",
@@ -4003,7 +4022,7 @@ impl AgentRuntime {
                     );
                     Ok(format!("// [待审预览 {pid}，尚未写入磁盘]\n{body}"))
                 } else {
-                    self.tool_fs_read_range(rel, start_line, end_line)
+                    self.tool_fs_read_range(task_id, rel, start_line, end_line)
                 };
                 match res {
                     Ok(content) => ToolExecutionRecord {
@@ -4409,6 +4428,7 @@ impl AgentRuntime {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn execute_agent_tool_with_provider(
         &self,
@@ -4425,6 +4445,41 @@ impl AgentRuntime {
         active_provider: Option<&ProviderConfig>,
         prov: &mut TaskProvenance,
     ) -> ToolExecutionRecord {
+        self.execute_tool_recording_writes(
+            task_id,
+            session_id,
+            mode,
+            call_id,
+            tool_name,
+            args,
+            cfg,
+            dirty_files,
+            proxy_port,
+            cancel_flag,
+            active_provider,
+            prov,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tool_recording_writes(
+        &self,
+        task_id: &str,
+        session_id: Option<&str>,
+        mode: ExecutionMode,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentRuntimeConfig,
+        dirty_files: &[String],
+        proxy_port: Option<u16>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        active_provider: Option<&ProviderConfig>,
+        prov: &mut TaskProvenance,
+        written_paths_for_hooks: &mut Vec<String>,
+    ) -> ToolExecutionRecord {
         self.emit_event(
             task_id,
             "tool_call",
@@ -4432,7 +4487,7 @@ impl AgentRuntime {
             &json!({ "session_id": session_id.unwrap_or(""), "tool": tool_name, "args": args }),
         );
 
-        let mut written_paths_for_hooks: Vec<String> = Vec::new();
+        let before_snapshots = prov.snapshot_ids.len();
         let mut rec = if mode == ExecutionMode::Plan
             && !is_readonly_agent_tool(tool_name)
             && !matches!(
@@ -4462,6 +4517,20 @@ impl AgentRuntime {
         {
             blocked
         } else {
+            let _write = if matches!(
+                tool_name,
+                "fs_write"
+                    | "fs_edit"
+                    | "fs_propose_patch"
+                    | "fs_delete"
+                    | "fs_multi_edit"
+                    | "lsp_rename"
+                    | "lsp_code_actions"
+            ) {
+                Some(self.workspace_write.lock().await)
+            } else {
+                None
+            };
             match tool_name {
                 "memory_write" => {
                     let scope = args
@@ -5111,13 +5180,25 @@ impl AgentRuntime {
                 "sandbox_backend": rec.sandbox_backend,
             }),
         );
+        if !rec.is_error
+            && prov.snapshot_ids.len() > before_snapshots
+            && written_paths_for_hooks.is_empty()
+        {
+            written_paths_for_hooks.extend(extract_write_tool_paths(tool_name, args));
+        }
         if cfg.enable_project_hooks
             && mode == ExecutionMode::Execute
             && !rec.is_error
             && !written_paths_for_hooks.is_empty()
             && matches!(
                 rec.tool_name.as_str(),
-                "fs_edit" | "fs_write" | "fs_delete" | "lsp_rename" | "lsp_code_actions"
+                "fs_edit"
+                    | "fs_write"
+                    | "fs_multi_edit"
+                    | "fs_propose_patch"
+                    | "fs_delete"
+                    | "lsp_rename"
+                    | "lsp_code_actions"
             )
         {
             let hook_summary = self
@@ -5126,7 +5207,7 @@ impl AgentRuntime {
                     session_id,
                     call_id,
                     &rec.tool_name,
-                    &written_paths_for_hooks,
+                    written_paths_for_hooks,
                     cfg,
                     proxy_port,
                 )
@@ -6039,6 +6120,7 @@ impl AgentRuntime {
         if mode == ExecutionMode::Plan {
             return Err("规划模式（Plan）不允许写入或生成修改补丁，请先输出方案。".to_string());
         }
+        let pending = self.pending_patch_content(task_id, &rel).await.is_some();
         let trigger = detect_human_exec_trigger(&rel);
         let is_dirty = dirty_files.iter().any(|d| {
             let dn = d.replace('\\', "/");
@@ -6046,7 +6128,7 @@ impl AgentRuntime {
         });
 
         // 顾问模式一律入待审队列；执行模式下若命中人类执行触发器或脏缓冲区，强制降级入待审队列（D16/FR-F7/FR-F9）。
-        if mode == ExecutionMode::Advisor || trigger.is_some() || is_dirty {
+        if mode == ExecutionMode::Advisor || trigger.is_some() || is_dirty || pending {
             let patch = self
                 .tool_propose_patch(task_id, &rel, new_content, summary)
                 .await?;
@@ -6056,41 +6138,34 @@ impl AgentRuntime {
                 let reason = if let Some(warn) = trigger {
                     format!("命中人类执行触发器（{warn}）")
                 } else {
-                    "文件存在未保存的编辑器脏修改（FR-F7）".to_string()
+                    if is_dirty {
+                        "文件存在未保存的编辑器脏修改（FR-F7）".to_string()
+                    } else {
+                        "已有待审补丁".to_string()
+                    }
                 };
                 note = format!("执行模式安全降级：因{reason}，已改为生成待审补丁队列。\n{note}");
             }
             return Ok(note);
         }
 
-        let target = self.workspace_canon.join(&rel);
-        if let Some(parent) = target.parent()
-            && parent.exists()
-        {
-            let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
-            if !canon_parent.starts_with(&self.workspace_canon) {
-                return Err(format!("安全拦截：目标路径 `{rel}` 试图指向工作区外部"));
-            }
-        }
-        let old_content = if target.is_file() {
-            fs::read_to_string(&target).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let unified_diff = build_simple_unified_diff(&rel, &old_content, new_content);
-
+        let target = self.write_target(&rel)?;
+        let old = read_text(&target)?;
+        self.check_observed(task_id, &target, old.as_deref())?;
+        let base = old.as_deref().unwrap_or_default();
+        let new_content = preserve_crlf(base, new_content);
+        let unified_diff = build_simple_unified_diff(&rel, base, &new_content);
         let snap = self
             .capture_snapshot_async(format!("auto-exec-{task_id}"))
             .await
             .map_err(|e| format!("写前创建外部影子快照失败: {e}"))?;
 
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
-        }
-        let tmp = target.with_extension("harnix.exec.tmp");
-        fs::write(&tmp, new_content.as_bytes()).map_err(|e| format!("写临时文件失败: {e}"))?;
-        fs::rename(&tmp, &target).map_err(|e| format!("原子落盘失败: {e}"))?;
-
+        write_text(
+            &self.write_target(&rel)?,
+            old.as_deref(),
+            Some(&new_content),
+        )?;
+        self.observe(task_id, &target, Some(new_content.as_bytes()));
         prov.snapshot_ids.push(snap.id.clone());
         let _ = self.audit.lock().await.append(
             "file_edited",
@@ -6123,6 +6198,7 @@ impl AgentRuntime {
 
     fn tool_fs_read_range(
         &self,
+        task_id: &str,
         rel_path: &str,
         start_line: Option<usize>,
         end_line: Option<usize>,
@@ -6131,12 +6207,20 @@ impl AgentRuntime {
         if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
             return Err(format!("非法相对路径: `{trimmed}`"));
         }
-        let target = ensure_inside_workspace(&self.workspace_canon, Path::new(&trimmed))
-            .ok_or_else(|| format!("权限拒绝：路径 `{trimmed}` 越出当前工作区或不存在"))?;
+        let Some(target) = ensure_inside_workspace(&self.workspace_canon, Path::new(&trimmed))
+        else {
+            if let Ok(path) = self.write_target(&trimmed)
+                && matches!(path.try_exists(), Ok(false))
+            {
+                self.observe(task_id, &path, None);
+            }
+            return Err(format!("权限拒绝：路径 {trimmed} 越出当前工作区或不存在"));
+        };
         if target.is_dir() {
             return Err(format!("`{trimmed}` 是目录，请改用 fs_list 查看"));
         }
         let bytes = fs::read(&target).map_err(|e| format!("读取失败: {e}"))?;
+        self.observe(task_id, &target, Some(&bytes));
         let text = String::from_utf8_lossy(&bytes);
         Ok(format_numbered_lines(
             &trimmed,
@@ -6319,34 +6403,41 @@ impl AgentRuntime {
         if mode == ExecutionMode::Plan {
             return Err("规划模式（Plan）不允许删除文件。".to_string());
         }
+        let pending = self.pending_patch_content(task_id, &rel).await.is_some();
         let trigger = detect_human_exec_trigger(&rel);
         let is_dirty = dirty_files.iter().any(|d| {
             let dn = d.replace('\\', "/");
             dn == rel || dn.ends_with(&format!("/{rel}"))
         });
 
-        if mode == ExecutionMode::Advisor || trigger.is_some() || is_dirty {
-            let patch = self
-                .tool_propose_patch(task_id, &rel, "", &format!("[删除请求] {summary}"))
-                .await?;
+        if mode == ExecutionMode::Advisor || trigger.is_some() || is_dirty || pending {
+            let patch = self.propose_change(task_id, &rel, None, summary).await?;
             prov.patch_ids.push(patch.patch_id.clone());
             let mut note = pending_note(&patch);
             if mode == ExecutionMode::Execute {
                 let reason = if let Some(warn) = trigger {
                     format!("命中人类执行触发器（{warn}）")
                 } else {
-                    "文件存在未保存的编辑器脏修改（FR-F7）".to_string()
+                    if is_dirty {
+                        "文件存在未保存的编辑器脏修改（FR-F7）".to_string()
+                    } else {
+                        "已有待审补丁".to_string()
+                    }
                 };
                 note = format!("执行模式安全降级：因{reason}，已改为生成待审删除提案。\n{note}");
             }
             return Ok(note);
         }
 
+        let target = self.write_target(&rel)?;
+        let old = read_text(&target)?.ok_or("文件已不存在")?;
+        self.check_observed(task_id, &target, Some(&old))?;
         let snap = self
             .capture_snapshot_async(format!("auto-delete-{task_id}"))
             .await
             .map_err(|e| format!("删前创建外部影子快照失败: {e}"))?;
-        fs::remove_file(&target).map_err(|e| format!("删除文件失败: {e}"))?;
+        write_text(&self.write_target(&rel)?, Some(&old), None)?;
+        self.observe(task_id, &target, None);
         prov.snapshot_ids.push(snap.id.clone());
 
         let _ = self.audit.lock().await.append(
@@ -6675,6 +6766,23 @@ impl AgentRuntime {
     }
 
     async fn run_readonly_git(&self, args: &[&str]) -> Result<String, String> {
+        let bytes = match self.git_bytes(args).await {
+            Err(e) if e.to_ascii_lowercase().contains("not a git repository") => {
+                return Ok("当前工作区不是 Git 仓库。".into());
+            }
+            other => other?,
+        };
+        let mut stdout = String::from_utf8_lossy(&bytes).into_owned();
+        if stdout.trim().is_empty() {
+            return Ok("(无输出)".to_string());
+        }
+        if stdout.len() > 64 * 1024 {
+            stdout.truncate(stdout.floor_char_boundary(64 * 1024));
+            stdout.push_str("\n... [输出已截断至 64KiB]");
+        }
+        Ok(stdout)
+    }
+    async fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut cmd = tokio::process::Command::new("git");
         cmd.args([
             "--no-optional-locks",
@@ -6704,24 +6812,13 @@ impl AgentRuntime {
             .map_err(|e| format!("启动 git 失败: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if err.to_ascii_lowercase().contains("not a git repository") {
-                return Ok("当前工作区不是 Git 仓库。".to_string());
-            }
             return Err(if err.is_empty() {
                 format!("git 命令失败 (exit={:?})", out.status.code())
             } else {
                 format!("git 命令失败: {err}")
             });
         }
-        let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if stdout.trim().is_empty() {
-            return Ok("(无输出)".to_string());
-        }
-        if stdout.len() > 64 * 1024 {
-            stdout.truncate(stdout.floor_char_boundary(64 * 1024));
-            stdout.push_str("\n... [输出已截断至 64KiB]");
-        }
-        Ok(stdout)
+        Ok(out.stdout)
     }
 
     async fn tool_git_status(&self) -> Result<String, String> {
@@ -6868,6 +6965,7 @@ impl AgentRuntime {
         let planned: Vec<PlannedEdit> = planned_inputs
             .into_iter()
             .map(|(rel, target, old_content, new_content)| {
+                let new_content = preserve_crlf(&old_content, &new_content);
                 let unified_diff = build_simple_unified_diff(&rel, &old_content, &new_content);
                 let trigger = detect_human_exec_trigger(&rel);
                 let is_dirty = dirty_files.iter().any(|d| {
@@ -6899,12 +6997,26 @@ impl AgentRuntime {
                 None
             }
         });
+        let mut downgrade_reason = downgrade_reason;
+        for p in &planned {
+            let target = self.write_target(&p.rel)?;
+            if target != p.target {
+                return Err(format!("文件路径不一致 {}", p.rel));
+            }
+            if self.pending_patch_content(task_id, &p.rel).await.is_some() {
+                downgrade_reason.get_or_insert_with(|| format!("{} 已有待审补丁", p.rel));
+            } else {
+                check_base(&target, Some(&p.old_content))?;
+                self.check_observed(task_id, &target, Some(&p.old_content))?;
+            }
+        }
         if mode == ExecutionMode::Advisor || downgrade_reason.is_some() {
             let mut notes = Vec::with_capacity(planned.len());
-            for p in &planned {
-                let patch = self
-                    .tool_propose_patch(task_id, &p.rel, &p.new_content, batch_summary)
-                    .await?;
+            let changes: Vec<_> = planned
+                .iter()
+                .map(|p| (p.rel.as_str(), Some(p.new_content.as_str()), batch_summary))
+                .collect();
+            for patch in self.propose_changes(task_id, &changes).await? {
                 prov.patch_ids.push(patch.patch_id.clone());
                 notes.push(pending_note(&patch));
             }
@@ -6929,29 +7041,22 @@ impl AgentRuntime {
             .await
             .map_err(|e| format!("写前创建外部影子快照失败: {e}"))?;
 
-        let write_res: Result<(), String> = (|| {
-            for p in &planned {
-                if let Some(parent) = p.target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("创建父目录失败 ({}): {e}", p.rel))?;
-                }
-                let tmp = p.target.with_extension("harnix.multi.tmp");
-                fs::write(&tmp, p.new_content.as_bytes())
-                    .map_err(|e| format!("写临时文件失败 ({}): {e}", p.rel))?;
-                fs::rename(&tmp, &p.target)
-                    .map_err(|e| format!("原子落盘失败 ({}): {e}", p.rel))?;
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let rollback_note = match self.restore_snapshot_async(snap.id.clone()).await {
-                Ok(_) => "已自动回滚至批前快照".to_string(),
-                Err(re) => format!("自动回滚失败（请手动恢复快照 {}）: {re}", snap.id),
-            };
-            return Err(format!("跨文件写入中断，{rollback_note}: {err}"));
+        for p in &planned {
+            self.write_target(&p.rel)?;
         }
-
+        let changes: Vec<_> = planned
+            .iter()
+            .map(|p| Change {
+                path: &p.target,
+                old: Some(&p.old_content),
+                new: Some(&p.new_content),
+            })
+            .collect();
+        commit_changes(&changes, || Ok(()))
+            .map_err(|e| format!("跨文件写入中断，快照 {}，{e}", snap.id))?;
+        for p in &planned {
+            self.observe(task_id, &p.target, Some(p.new_content.as_bytes()));
+        }
         prov.snapshot_ids.push(snap.id.clone());
         let mut diffs = Vec::with_capacity(planned.len());
         for p in &planned {
@@ -7309,7 +7414,12 @@ impl AgentRuntime {
                 }
             }
             let pending = self.pending_patch_content(task_id, &rel).await;
-            let base_override = pending.as_ref().map(|(_, c)| c.as_str());
+            let old_content = match pending {
+                Some((_, text)) => text,
+                None => read_text(&self.write_target(&rel)?)?
+                    .ok_or_else(|| format!("文件不存在 {rel}"))?,
+            };
+            let base_override = Some(old_content.as_str());
             let new_content = if let Some(edits_arr) = item.get("edits").and_then(Value::as_array) {
                 self.compute_batch_edit_content(&rel, edits_arr, base_override)
                     .map_err(|e| format!("跨文件编辑已整批取消（files[{idx}] `{rel}`）：{e}"))?
@@ -7331,11 +7441,6 @@ impl AgentRuntime {
                     base_override,
                 )
                 .map_err(|e| format!("跨文件编辑已整批取消（files[{idx}] `{rel}`）：{e}"))?
-            };
-            let old_content = if target.is_file() {
-                fs::read_to_string(&target).unwrap_or_default()
-            } else {
-                String::new()
             };
             planned_inputs.push((rel, target, old_content, new_content));
         }
@@ -7640,7 +7745,8 @@ impl AgentRuntime {
             .map(str::trim)
             .unwrap_or(".");
 
-        self.run_readonly_git(&["rev-parse", "--verify", "HEAD"])
+        let base = self
+            .run_readonly_git(&["rev-parse", "--verify", "HEAD"])
             .await
             .map_err(|_| {
                 "subagent_worktree 需要当前目录为包含至少一次提交的 Git 仓库".to_string()
@@ -7662,7 +7768,7 @@ impl AgentRuntime {
                 "add",
                 "--detach",
                 &wt_path.to_string_lossy(),
-                "HEAD",
+                base.trim(),
             ])
             .output()
             .await
@@ -7675,12 +7781,16 @@ impl AgentRuntime {
         }
 
         struct WorktreeCleanup {
+            retain: bool,
             repo_root: PathBuf,
             wt_path: PathBuf,
             state_path: PathBuf,
         }
         impl Drop for WorktreeCleanup {
             fn drop(&mut self) {
+                if self.retain {
+                    return;
+                }
                 let _ = std::process::Command::new("git")
                     .current_dir(&self.repo_root)
                     .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -7695,7 +7805,8 @@ impl AgentRuntime {
                 let _ = fs::remove_dir_all(&self.state_path);
             }
         }
-        let _cleanup = WorktreeCleanup {
+        let mut cleanup = WorktreeCleanup {
+            retain: false,
             repo_root: self.workspace_canon.clone(),
             wt_path: wt_path.clone(),
             state_path: state_path.clone(),
@@ -7765,6 +7876,7 @@ impl AgentRuntime {
                     | "fs_edit"
                     | "fs_write"
                     | "fs_multi_edit"
+                    | "fs_delete"
                     | "proc_exec"
             )
         });
@@ -7819,6 +7931,7 @@ impl AgentRuntime {
         let mut final_text = String::new();
         let mut sub_err: Option<String> = None;
 
+        let mut written = Vec::new();
         for step in 0u32.. {
             if cancel_flag
                 .as_ref()
@@ -7868,6 +7981,7 @@ impl AgentRuntime {
                         | "fs_edit"
                         | "fs_write"
                         | "fs_multi_edit"
+                        | "fs_delete"
                         | "proc_exec"
                 ) {
                     ToolExecutionRecord {
@@ -7880,7 +7994,7 @@ impl AgentRuntime {
                         exit_code: None,
                     }
                 } else {
-                    Box::pin(child_rt.execute_agent_tool_with_provider(
+                    Box::pin(child_rt.execute_tool_recording_writes(
                         &sub_id,
                         None,
                         ExecutionMode::Execute,
@@ -7893,6 +8007,7 @@ impl AgentRuntime {
                         cancel_flag.clone(),
                         Some(&child_provider),
                         &mut child_prov,
+                        &mut written,
                     ))
                     .await
                 };
@@ -7910,59 +8025,29 @@ impl AgentRuntime {
         child_rt.shutdown().await;
 
         let mut staged_patches = Vec::new();
-        if sub_err.is_none()
-            && let Ok(wt_status) = tokio::process::Command::new("git")
-                .current_dir(&wt_path)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args(["status", "--porcelain"])
-                .output()
+        if sub_err.is_none() {
+            let summary = format!(
+                "[隔离工作树子任务] {}",
+                task_desc.chars().take(48).collect::<String>()
+            );
+            match self
+                .collect_worktree(&child_rt, base.trim(), task_id, &written, &summary)
                 .await
-            && wt_status.status.success()
-        {
-            let text = String::from_utf8_lossy(&wt_status.stdout);
-            for line in text.lines() {
-                if staged_patches.len() >= 10 || line.len() < 4 {
-                    continue;
+            {
+                Ok(patches) => {
+                    for patch in patches {
+                        prov.patch_ids.push(patch.patch_id.clone());
+                        staged_patches.push(format!("{} ({})", patch.patch_id, patch.rel_path));
+                    }
                 }
-                let raw_rel = line[3..].trim();
-                let rel = raw_rel
-                    .rsplit(" -> ")
-                    .next()
-                    .unwrap_or(raw_rel)
-                    .trim_matches('"')
-                    .replace('\\', "/");
-                if rel.is_empty()
-                    || rel.starts_with('/')
-                    || rel.contains("..")
-                    || rel == ".git"
-                    || rel.starts_with(".git/")
-                    || rel.starts_with("target/")
-                    || rel.starts_with("node_modules/")
-                {
-                    continue;
-                }
-                let src_file = wt_path.join(&rel);
-                let Ok(meta) = fs::symlink_metadata(&src_file) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
-                    continue;
-                }
-                let Ok(content) = fs::read_to_string(&src_file) else {
-                    continue;
-                };
-                let summary = format!(
-                    "[隔离工作树子任务] {}",
-                    task_desc.chars().take(48).collect::<String>()
-                );
-                if let Ok(patch) = self
-                    .tool_propose_patch(task_id, &rel, &content, &summary)
-                    .await
-                {
-                    prov.patch_ids.push(patch.patch_id.clone());
-                    staged_patches.push(format!("{} (`{}`)", patch.patch_id, rel));
-                }
+                Err(err) => sub_err = Some(err),
             }
+        }
+        if let Some(err) = sub_err.as_mut()
+            && total_tools > 0
+        {
+            cleanup.retain = true;
+            err.push_str(&format!("。未回收的工作树已保留在 {}", wt_path.display()));
         }
 
         prov.total_input_tokens = prov.total_input_tokens.saturating_add(sub_in);
@@ -7994,7 +8079,7 @@ impl AgentRuntime {
             task_id,
             "subagent_completed",
             &format!(
-                "隔离工作树子任务已完成（{} 个待审补丁，临时目录已清理）",
+                "隔离工作树子任务结束（{} 个待审补丁）",
                 staged_patches.len()
             ),
             &json!({
@@ -8010,7 +8095,7 @@ impl AgentRuntime {
             }),
         );
         if let Some(err) = sub_err {
-            return Err(format!("隔离工作树子任务失败（临时目录已清理）: {err}"));
+            return Err(format!("隔离工作树子任务失败: {err}"));
         }
         let patch_note = if staged_patches.is_empty() {
             "未产生可提交的待审补丁。".to_string()
@@ -8674,7 +8759,7 @@ impl AgentRuntime {
                 ToolExecutionRecord {
                     call_id: call_id.to_string(),
                     tool_name: "proc_exec".to_string(),
-                    arguments: json!({ "program": program, "args": cmd_args }),
+                    arguments: json!({ "program": program, "args": cmd_args, "cwd": rel_cwd }),
                     output: combined,
                     is_error: out.exit_code != 0 || out.timed_out || out.cancelled,
                     sandbox_backend: Some(backend_name),
@@ -8684,7 +8769,7 @@ impl AgentRuntime {
             Err(err) => ToolExecutionRecord {
                 call_id: call_id.to_string(),
                 tool_name: "proc_exec".to_string(),
-                arguments: json!({ "program": program, "args": cmd_args }),
+                arguments: json!({ "program": program, "args": cmd_args, "cwd": rel_cwd }),
                 output: format!("沙箱执行失败: {err}"),
                 is_error: true,
                 sandbox_backend: Some(backend_name),
@@ -9341,143 +9426,114 @@ impl AgentRuntime {
         new_content: &str,
         summary: &str,
     ) -> Result<PendingPatch, String> {
+        self.propose_change(task_id, rel_path, Some(new_content), summary)
+            .await
+    }
+
+    async fn propose_change(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+        content: Option<&str>,
+        summary: &str,
+    ) -> Result<PendingPatch, String> {
         let rel = rel_path.trim().replace('\\', "/");
-        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
-            return Err(format!("非法相对路径: `{rel}`"));
-        }
-        let target = self.workspace_canon.join(&rel);
-        // 校验已存在的父路径不会通过符号链接逃逸工作区
-        if let Some(parent) = target.parent()
-            && parent.exists()
-        {
-            let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
-            if !canon_parent.starts_with(&self.workspace_canon) {
-                return Err(format!("安全拦截：目标路径 `{rel}` 试图指向工作区外部"));
+        let mut changes = self
+            .propose_changes(task_id, &[(&rel, content, summary)])
+            .await?;
+        Ok(changes.remove(0))
+    }
+
+    // 批量提案也要整批保存。空串表示保留空文件，None 表示删除。
+    async fn propose_changes(
+        &self,
+        task_id: &str,
+        changes: &[(&str, Option<&str>, &str)],
+    ) -> Result<Vec<PendingPatch>, String> {
+        let mut queue = self.pending_patches.lock().await;
+        let mut staged = queue.clone();
+        let mut proposed = Vec::new();
+        let mut targets = HashSet::new();
+        let mut manager = self.token_mgr.lock().await;
+        for &(rel, content, summary) in changes {
+            let target = self.write_target(rel)?;
+            if !targets.insert(target.clone()) {
+                return Err(format!("重复的提案路径 {rel}"));
             }
-        }
-
-        let old_content = if target.is_file() {
-            fs::read_to_string(&target).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let disk_base_sha256 = sha256_hex(old_content.as_bytes());
-        let new_sha256 = sha256_hex(new_content.as_bytes());
-        let unified_diff = build_simple_unified_diff(&rel, &old_content, new_content);
-        let trigger_warning = detect_human_exec_trigger(&rel).map(ToOwned::to_owned);
-
-        let existing_idx = {
-            let patches = self.pending_patches.lock().await;
-            patches
+            let old = read_text(&target)?;
+            self.check_observed(task_id, &target, old.as_deref())?;
+            let existing = staged
                 .iter()
-                .rposition(|p| p.task_id == task_id && p.rel_path == rel && p.status == "pending")
-        };
-
-        if let Some(idx) = existing_idx {
-            let mut patches = self.pending_patches.lock().await;
-            let patch_id = patches[idx].patch_id.clone();
-            let base_sha256 = patches[idx].base_sha256.clone();
-            // 如果抵消回磁盘原文则消耗旧令牌并标记 reverted；否则新内容哈希变更会自动让旧 HMAC 令牌失效，不占消费位。
-            if new_sha256 == base_sha256 {
-                self.token_mgr.lock().await.consume(task_id, &patch_id);
-                patches[idx].status = "reverted".to_string();
-                patches[idx].new_content = new_content.to_string();
-                patches[idx].new_sha256 = new_sha256;
-                patches[idx].unified_diff = String::new();
-                patches[idx].summary = format!("{summary}（已抵消回磁盘原文）");
-                patches[idx].approval_token.clear();
-                let updated = patches[idx].clone();
-                drop(patches);
-                self.emit_event(
-                    task_id,
-                    "patch_reverted",
-                    &format!("待审改动已抵消: {rel}"),
-                    &json!({"patch_id": updated.patch_id, "rel_path": updated.rel_path}),
-                );
-                return Ok(updated);
+                .rposition(|p| p.task_id == task_id && p.rel_path == rel && p.status == "pending");
+            let patch_id = if let Some(idx) = existing {
+                if staged[idx].original() != old.as_deref() {
+                    return Err(format!("冲突：{rel} 在上次提案后已变化，请先处理原补丁"));
+                }
+                staged[idx].patch_id.clone()
+            } else {
+                let mut nonce = [0u8; 16];
+                getrandom::fill(&mut nonce).map_err(|e| format!("生成补丁编号失败 {e}"))?;
+                format!("patch-{}", crate::crypto::bytes_to_hex(&nonce))
+            };
+            let base = old.as_deref().unwrap_or_default();
+            let new = preserve_crlf(base, content.unwrap_or_default());
+            let reverted = existing.is_some() && old.as_deref() == content.map(|_| new.as_str());
+            let mut patch = PendingPatch {
+                patch_id,
+                task_id: task_id.into(),
+                rel_path: rel.into(),
+                summary: if content.is_none() {
+                    format!("[删除请求] {summary}")
+                } else {
+                    summary.to_owned()
+                },
+                unified_diff: build_simple_unified_diff(rel, base, &new),
+                base_exists: old.is_some(),
+                delete: content.is_none(),
+                base_sha256: sha256_hex(base.as_bytes()),
+                new_sha256: sha256_hex(new.as_bytes()),
+                base_content: old.unwrap_or_default(),
+                new_content: new,
+                human_exec_trigger_warning: detect_human_exec_trigger(rel).map(ToOwned::to_owned),
+                approval_token: String::new(),
+                expires_at_ms: 0,
+                status: if reverted { "reverted" } else { "pending" }.into(),
+            };
+            if !reverted {
+                (patch.approval_token, patch.expires_at_ms) =
+                    manager.issue(task_id, &patch.patch_id, &patch.payload(), 3_600_000);
             }
-            let payload =
-                canonical_patch_payload(task_id, &patch_id, &rel, &base_sha256, &new_sha256);
-            let (token, expires_at_ms) = self
-                .token_mgr
+            if let Some(idx) = existing {
+                staged[idx] = patch.clone();
+            } else {
+                staged.push(patch.clone());
+            }
+            proposed.push(patch);
+        }
+        self.patch_store.save(&staged)?;
+        *queue = staged;
+        for patch in &proposed {
+            if patch.status == "reverted" {
+                manager.consume(task_id, &patch.patch_id);
+            }
+        }
+        drop(manager);
+        drop(queue);
+        for patch in &proposed {
+            let kind = if patch.status == "reverted" {
+                "patch_reverted"
+            } else {
+                "patch_proposed"
+            };
+            let detail = json!({"patch_id":patch.patch_id,"rel_path":patch.rel_path,"delete":patch.delete,"human_exec_trigger":patch.human_exec_trigger_warning});
+            let _ = self
+                .audit
                 .lock()
                 .await
-                .issue(task_id, &patch_id, &payload, 3_600_000);
-            patches[idx].summary = summary.to_string();
-            patches[idx].unified_diff = unified_diff;
-            patches[idx].new_content = new_content.to_string();
-            patches[idx].new_sha256 = new_sha256;
-            patches[idx].human_exec_trigger_warning = trigger_warning.clone();
-            patches[idx].approval_token = token;
-            patches[idx].expires_at_ms = expires_at_ms;
-            let updated = patches[idx].clone();
-            drop(patches);
-
-            let _ = self.audit.lock().await.append(
-                "patch_proposed",
-                task_id,
-                json!({
-                    "patch_id": patch_id,
-                    "rel_path": rel,
-                    "stacked": true,
-                    "human_exec_trigger": trigger_warning,
-                }),
-            );
-            self.emit_event(
-                task_id,
-                "patch_proposed",
-                &format!("已合并待审补丁: {rel}"),
-                &json!({"patch_id": updated.patch_id, "rel_path": updated.rel_path, "stacked": true}),
-            );
-            return Ok(updated);
+                .append(kind, task_id, detail.clone());
+            self.emit_event(task_id, kind, &patch.rel_path, &detail);
         }
-
-        let base_sha256 = disk_base_sha256;
-        let patch_id = format!(
-            "patch-{}-{}",
-            now_unix_ms(),
-            self.pending_patches.lock().await.len() + 1
-        );
-        let payload = canonical_patch_payload(task_id, &patch_id, &rel, &base_sha256, &new_sha256);
-        let (token, expires_at_ms) = self
-            .token_mgr
-            .lock()
-            .await
-            .issue(task_id, &patch_id, &payload, 3_600_000);
-
-        let patch = PendingPatch {
-            patch_id: patch_id.clone(),
-            task_id: task_id.to_string(),
-            rel_path: rel.clone(),
-            summary: summary.to_string(),
-            unified_diff,
-            base_content: old_content,
-            base_sha256,
-            new_content: new_content.to_string(),
-            new_sha256,
-            human_exec_trigger_warning: trigger_warning.clone(),
-            approval_token: token,
-            expires_at_ms,
-            status: "pending".to_string(),
-        };
-        self.pending_patches.lock().await.push(patch.clone());
-
-        let _ = self.audit.lock().await.append(
-            "patch_proposed",
-            task_id,
-            json!({
-                "patch_id": patch_id,
-                "rel_path": rel,
-                "human_exec_trigger": trigger_warning,
-            }),
-        );
-        self.emit_event(
-            task_id,
-            "patch_proposed",
-            &format!("待审补丁: {rel}"),
-            &json!({"patch_id":patch.patch_id,"rel_path":patch.rel_path}),
-        );
-        Ok(patch)
+        Ok(proposed)
     }
 
     /// 审批并决定是否落地待审补丁（严格验证 `is_trusted_input`、HMAC 令牌、脏缓冲区保护与外部快照）。
@@ -9510,164 +9566,20 @@ impl AgentRuntime {
         dirty_files: &[String],
         accepted_hunks: &[u32],
     ) -> Result<(PendingPatch, Option<ShadowSnapshot>), String> {
-        let mut patches = self.pending_patches.lock().await;
-        let idx = patches
-            .iter()
-            .position(|p| p.patch_id == patch_id)
-            .ok_or_else(|| format!("未找到待审补丁 `{patch_id}`"))?;
-        if patches[idx].status != "pending" {
-            return Err(format!(
-                "补丁 `{patch_id}` 状态为 {}，不可重复审批",
-                patches[idx].status
-            ));
-        }
-
-        let patch_snapshot = patches[idx].clone();
-        let payload = canonical_patch_payload(
-            &patch_snapshot.task_id,
-            &patch_snapshot.patch_id,
-            &patch_snapshot.rel_path,
-            &patch_snapshot.base_sha256,
-            &patch_snapshot.new_sha256,
-        );
-        self.token_mgr.lock().await.verify(
-            is_trusted_input,
-            &patch_snapshot.task_id,
-            &patch_snapshot.patch_id,
-            &payload,
-            approval_token,
-        )?;
-
-        if !approved {
-            self.token_mgr
-                .lock()
-                .await
-                .consume(&patch_snapshot.task_id, &patch_snapshot.patch_id);
-            patches[idx].status = "rejected".to_string();
-            let updated = patches[idx].clone();
-            drop(patches);
-            let _ = self.audit.lock().await.append(
-                "patch_rejected",
-                &updated.task_id,
-                json!({ "patch_id": updated.patch_id, "rel_path": updated.rel_path }),
-            );
-            let _ = self.audit.lock().await.flush_checkpoint();
-            self.emit_event(
-                &updated.task_id,
-                "patch_rejected",
-                &updated.rel_path,
-                &json!({}),
-            );
-            return Ok((updated, None));
-        }
-
-        // FR-F7: 脏缓冲区保护（在消耗令牌前检查，保存编辑器后仍可凭原令牌继续审批）。
-        let norm_rel = patch_snapshot.rel_path.replace('\\', "/");
-        if dirty_files.iter().any(|d| {
-            let dn = d.replace('\\', "/");
-            dn == norm_rel || dn.ends_with(&format!("/{norm_rel}"))
-        }) {
-            return Err(format!(
-                "安全保护（FR-F7）：文件 `{}` 在编辑器中有未保存的脏修改，请先保存或丢弃本地编辑后再批准落地",
-                patch_snapshot.rel_path
-            ));
-        }
-
-        let target = self.workspace_canon.join(&patch_snapshot.rel_path);
-        let cur_content = if target.is_file() {
-            fs::read_to_string(&target).unwrap_or_default()
-        } else {
-            String::new()
+        let item = PatchBatchItem {
+            patch_id: patch_id.into(),
+            approval_token: approval_token.into(),
+            accepted_hunks: accepted_hunks.to_vec(),
         };
-        if sha256_hex(cur_content.as_bytes()) != patch_snapshot.base_sha256 {
+        let (mut patches, snapshot, blocked) = self
+            .decide_changes(&[item], approved, is_trusted_input, dirty_files, false)
+            .await?;
+        if let Some(path) = blocked.first() {
             return Err(format!(
-                "冲突：磁盘文件 `{}` 在补丁生成后已被外部修改，已中止覆盖",
-                patch_snapshot.rel_path
+                "冲突：文件 {path} 已被外部修改或有未保存的脏修改，请先处理后再批准"
             ));
         }
-
-        let total_hunks = patch_snapshot
-            .unified_diff
-            .lines()
-            .filter(|l| l.starts_with("@@ "))
-            .count();
-        let (target_content, is_partial) = if accepted_hunks.is_empty() {
-            (patch_snapshot.new_content.clone(), false)
-        } else {
-            let applied =
-                apply_selected_hunks(&cur_content, &patch_snapshot.unified_diff, accepted_hunks)?;
-            let mut uniq = accepted_hunks.to_vec();
-            uniq.sort_unstable();
-            uniq.dedup();
-            (applied, uniq.len() < total_hunks)
-        };
-
-        // 所有前置校验通过，正式消耗审批令牌并生成外部快照 + 原子落盘
-        self.token_mgr
-            .lock()
-            .await
-            .consume(&patch_snapshot.task_id, &patch_snapshot.patch_id);
-
-        // 落地前生成外部 `GIT_DIR` 影子快照
-        let snap = self
-            .capture_snapshot_async(format!("pre-apply-{}", patch_snapshot.patch_id))
-            .await
-            .map_err(|e| format!("创建外部影子快照失败: {e}"))?;
-
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
-        }
-        let tmp = target.with_extension("harnix.patch.tmp");
-        fs::write(&tmp, target_content.as_bytes()).map_err(|e| format!("写入临时文件失败: {e}"))?;
-        fs::rename(&tmp, &target).map_err(|e| format!("原子落盘失败: {e}"))?;
-
-        patches[idx].status = if is_partial {
-            "partially_applied"
-        } else {
-            "applied"
-        }
-        .to_string();
-        let updated = patches[idx].clone();
-        drop(patches);
-
-        if let Ok(mut prov) = self.load_provenance(&updated.task_id) {
-            prov.snapshot_ids.push(snap.id.clone());
-            let _ = self.save_provenance(&prov);
-        }
-
-        let _ = self.audit.lock().await.append(
-            "patch_applied",
-            &updated.task_id,
-            json!({
-                "patch_id": updated.patch_id,
-                "rel_path": updated.rel_path,
-                "snapshot_id": snap.id,
-                "human_exec_trigger": updated.human_exec_trigger_warning,
-                "accepted_hunks": accepted_hunks,
-                "partial": is_partial,
-            }),
-        );
-        let _ = self.audit.lock().await.flush_checkpoint();
-        self.emit_event(
-            &updated.task_id,
-            "patch_applied",
-            &format!(
-                "{} {} (快照 {})",
-                if is_partial {
-                    "已部分落地"
-                } else {
-                    "已落地"
-                },
-                updated.rel_path,
-                snap.id
-            ),
-            &json!({
-                "patch_id": updated.patch_id,
-                "snapshot_id": snap.id,
-                "partial": is_partial,
-            }),
-        );
-        Ok((updated, Some(snap)))
+        Ok((patches.remove(0), snapshot))
     }
 
     /// 检查待审补丁对应的磁盘文件是否已被外部修改。
@@ -9675,17 +9587,9 @@ impl AgentRuntime {
         if patch.status != "pending" {
             return None;
         }
-        let target = self.workspace_canon.join(&patch.rel_path);
-        let cur = if target.is_file() {
-            fs::read_to_string(&target).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        if sha256_hex(cur.as_bytes()) != patch.base_sha256 {
-            Some("磁盘文件在补丁生成后已被外部修改".to_string())
-        } else {
-            None
-        }
+        self.write_target(&patch.rel_path)
+            .and_then(|path| check_base(&path, patch.original()))
+            .err()
     }
 
     /// 对存在磁盘冲突的待审补丁执行三方合并刷新并重新签发 HMAC 令牌。
@@ -9699,7 +9603,9 @@ impl AgentRuntime {
                 "安全拦截：刷新待审补丁必须由真实人工交互触发（is_trusted_input=true）".into(),
             );
         }
-        let mut patches = self.pending_patches.lock().await;
+        let _write = self.workspace_write.lock().await;
+        let mut queue = self.pending_patches.lock().await;
+        let mut patches = queue.clone();
         let idx = patches
             .iter()
             .position(|p| p.patch_id == patch_id)
@@ -9711,24 +9617,15 @@ impl AgentRuntime {
             ));
         }
         let rel = patches[idx].rel_path.clone();
-        let target = self.workspace_canon.join(&rel);
-        if let Some(parent) = target.parent()
-            && parent.exists()
-        {
-            let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
-            if !canon_parent.starts_with(&self.workspace_canon) {
-                return Err(format!("安全拦截：目标路径 `{rel}` 试图指向工作区外部"));
-            }
-        }
-        let ours = if target.is_file() {
-            fs::read_to_string(&target).map_err(|e| format!("读取当前磁盘文件失败: {e}"))?
-        } else {
-            String::new()
-        };
-        let ours_sha = sha256_hex(ours.as_bytes());
-        if ours_sha == patches[idx].base_sha256 {
+        let disk = read_text(&self.write_target(&rel)?)?;
+        if disk.as_deref() == patches[idx].original() {
             return Ok(patches[idx].clone());
         }
+        if !patches[idx].base_exists || patches[idx].delete {
+            return Err(format!("冲突：{rel} 的新建或删除操作无法自动合并"));
+        }
+        let ours = disk.ok_or_else(|| format!("冲突：{rel} 已被删除"))?;
+        let ours_sha = sha256_hex(ours.as_bytes());
         let merged =
             three_way_merge_text(&patches[idx].base_content, &ours, &patches[idx].new_content)
                 .map_err(|conflicts| {
@@ -9745,12 +9642,14 @@ impl AgentRuntime {
         patches[idx].new_content = merged.clone();
         patches[idx].new_sha256 = merged_sha.clone();
         if merged_sha == ours_sha {
-            self.token_mgr.lock().await.consume(&task_id, patch_id);
             patches[idx].unified_diff = String::new();
             patches[idx].status = "reverted".to_string();
             patches[idx].approval_token.clear();
             let updated = patches[idx].clone();
-            drop(patches);
+            self.patch_store.save(&patches)?;
+            *queue = patches;
+            drop(queue);
+            self.token_mgr.lock().await.consume(&task_id, patch_id);
             let _ = self.audit.lock().await.append(
                 "patch_rebased",
                 &task_id,
@@ -9766,7 +9665,7 @@ impl AgentRuntime {
         }
 
         let unified_diff = build_simple_unified_diff(&rel, &ours, &merged);
-        let payload = canonical_patch_payload(&task_id, patch_id, &rel, &ours_sha, &merged_sha);
+        let payload = patches[idx].payload();
         let (token, expires_at_ms) = self
             .token_mgr
             .lock()
@@ -9776,8 +9675,9 @@ impl AgentRuntime {
         patches[idx].approval_token = token;
         patches[idx].expires_at_ms = expires_at_ms;
         let updated = patches[idx].clone();
-        drop(patches);
-
+        self.patch_store.save(&patches)?;
+        *queue = patches;
+        drop(queue);
         let _ = self.audit.lock().await.append(
             "patch_rebased",
             &task_id,
@@ -9801,208 +9701,139 @@ impl AgentRuntime {
         is_trusted_input: bool,
         dirty_files: &[String],
     ) -> Result<(Vec<PendingPatch>, Option<ShadowSnapshot>, Vec<String>), String> {
+        self.decide_changes(items, approved, is_trusted_input, dirty_files, true)
+            .await
+    }
+
+    async fn decide_changes(
+        &self,
+        items: &[PatchBatchItem],
+        approved: bool,
+        is_trusted_input: bool,
+        dirty_files: &[String],
+        batch: bool,
+    ) -> Result<(Vec<PendingPatch>, Option<ShadowSnapshot>, Vec<String>), String> {
         if items.is_empty() {
-            return Err("批量操作至少需要一个待审补丁".to_string());
+            return Err("至少需要一个待审补丁".into());
         }
-        let mut seen_ids = HashSet::new();
+        let _write = self.workspace_write.lock().await;
+        let mut queue = self.pending_patches.lock().await;
+        let mut staged = queue.clone();
+        let mut ids = HashSet::new();
+        let mut paths = HashSet::new();
+        let mut blocked = Vec::new();
+        let mut writes = Vec::new();
+        let mut updated = Vec::new();
         for item in items {
-            if !seen_ids.insert(item.patch_id.as_str()) {
-                return Err(format!("批量请求包含重复补丁编号 `{}`", item.patch_id));
+            if !ids.insert(&item.patch_id) {
+                return Err(format!("重复补丁编号 {}", item.patch_id));
             }
-        }
-
-        let mut patches = self.pending_patches.lock().await;
-        let mut indices = Vec::with_capacity(items.len());
-        let mut blocked_paths = Vec::new();
-        let mut planned_writes: Vec<(usize, PathBuf, String, bool)> = Vec::new();
-
-        for item in items {
-            let idx = patches
-                .iter()
-                .position(|p| p.patch_id == item.patch_id)
-                .ok_or_else(|| format!("未找到待审补丁 `{}`", item.patch_id))?;
-            let snap = &patches[idx];
-            if snap.status != "pending" {
-                return Err(format!(
-                    "补丁 `{}` 状态为 {}，不可重复审批",
-                    snap.patch_id, snap.status
-                ));
+            let p = staged
+                .iter_mut()
+                .find(|p| p.patch_id == item.patch_id)
+                .ok_or_else(|| format!("未找到待审补丁 {}", item.patch_id))?;
+            if p.status != "pending" {
+                return Err(format!("补丁 {} 不可重复审批", p.patch_id));
             }
-            let payload = canonical_patch_payload(
-                &snap.task_id,
-                &snap.patch_id,
-                &snap.rel_path,
-                &snap.base_sha256,
-                &snap.new_sha256,
-            );
             self.token_mgr.lock().await.verify(
                 is_trusted_input,
-                &snap.task_id,
-                &snap.patch_id,
-                &payload,
+                &p.task_id,
+                &p.patch_id,
+                &p.payload(),
                 &item.approval_token,
             )?;
-
+            if p.approval_token != item.approval_token {
+                return Err("审批令牌已更新，请重新审阅".into());
+            }
             if approved {
-                let norm_rel = snap.rel_path.replace('\\', "/");
-                if let Some(parent) = self.workspace_canon.join(&norm_rel).parent()
-                    && parent.exists()
-                {
-                    let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
-                    if !canon_parent.starts_with(&self.workspace_canon) {
-                        return Err(format!(
-                            "安全拦截：目标路径 `{norm_rel}` 试图指向工作区外部"
-                        ));
-                    }
+                let rel = &p.rel_path;
+                let target = self.write_target(rel)?;
+                if !paths.insert(target.clone()) {
+                    return Err(format!("同一文件有多个待审补丁，请分别审阅 {rel}"));
                 }
-                let is_dirty = dirty_files.iter().any(|d| {
-                    let dn = d.replace('\\', "/");
-                    dn == norm_rel || dn.ends_with(&format!("/{norm_rel}"))
+                let dirty = dirty_files.iter().any(|d| {
+                    let normalized = d.replace('\\', "/");
+                    normalized == *rel || normalized.ends_with(&format!("/{rel}"))
                 });
-                let target = self.workspace_canon.join(&norm_rel);
-                let cur_content = if target.is_file() {
-                    fs::read_to_string(&target).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let is_conflicted = sha256_hex(cur_content.as_bytes()) != snap.base_sha256;
-                if is_dirty || is_conflicted {
-                    blocked_paths.push(snap.rel_path.clone());
-                    indices.push(idx);
+                if dirty || self.patch_disk_conflict(p).is_some() {
+                    blocked.push(rel.clone());
                     continue;
                 }
-                let total_hunks = snap
-                    .unified_diff
-                    .lines()
-                    .filter(|l| l.starts_with("@@ "))
-                    .count();
-                let (target_content, is_partial) = if item.accepted_hunks.is_empty() {
-                    (snap.new_content.clone(), false)
+                let (content, partial) = p.target_content(&item.accepted_hunks)?;
+                writes.push((target, content));
+                p.status = if partial {
+                    "partially_applied"
                 } else {
-                    let applied = apply_selected_hunks(
-                        &cur_content,
-                        &snap.unified_diff,
-                        &item.accepted_hunks,
-                    )?;
-                    let mut uniq = item.accepted_hunks.clone();
-                    uniq.sort_unstable();
-                    uniq.dedup();
-                    (applied, uniq.len() < total_hunks)
-                };
-                planned_writes.push((idx, target, target_content, is_partial));
-            }
-            indices.push(idx);
-        }
-
-        if approved && !blocked_paths.is_empty() {
-            return Ok((Vec::new(), None, blocked_paths));
-        }
-
-        if !approved {
-            let mut updated_list = Vec::with_capacity(indices.len());
-            for &idx in &indices {
-                self.token_mgr
-                    .lock()
-                    .await
-                    .consume(&patches[idx].task_id, &patches[idx].patch_id);
-                patches[idx].status = "rejected".to_string();
-                updated_list.push(patches[idx].clone());
-            }
-            drop(patches);
-            let patch_ids: Vec<String> = updated_list.iter().map(|p| p.patch_id.clone()).collect();
-            let first_task = updated_list
-                .first()
-                .map(|p| p.task_id.clone())
-                .unwrap_or_default();
-            let _ = self.audit.lock().await.append(
-                "patch_batch_rejected",
-                &first_task,
-                json!({ "patch_ids": patch_ids }),
-            );
-            let _ = self.audit.lock().await.flush_checkpoint();
-            self.emit_event(
-                &first_task,
-                "patch_rejected",
-                &format!("已批量拒绝 {} 个补丁", updated_list.len()),
-                &json!({ "patch_ids": patch_ids, "batch": true }),
-            );
-            return Ok((updated_list, None, Vec::new()));
-        }
-
-        // 所有校验通过：拍单次外部快照，消耗令牌，逐个原子写入，中途失败立即整批回滚。
-        let snap = self
-            .capture_snapshot_async(format!("pre-batch-{}-patches", planned_writes.len()))
-            .await
-            .map_err(|e| format!("创建外部影子快照失败: {e}"))?;
-
-        let write_result: Result<(), String> = (|| {
-            for (_, target, content, _) in &planned_writes {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+                    "applied"
                 }
-                let tmp = target.with_extension("harnix.patch.tmp");
-                fs::write(&tmp, content.as_bytes())
-                    .map_err(|e| format!("写入临时文件失败 ({}): {e}", target.display()))?;
-                fs::rename(&tmp, target)
-                    .map_err(|e| format!("原子落盘失败 ({}): {e}", target.display()))?;
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let rollback_note = match self.restore_snapshot_async(snap.id.clone()).await {
-                Ok(_) => "已自动回滚至批前快照".to_string(),
-                Err(re) => format!("自动回滚失败（请手动恢复快照 {}）: {re}", snap.id),
-            };
-            return Err(format!("批量落盘中断，{rollback_note}: {err}"));
-        }
-
-        let mut updated_list = Vec::with_capacity(planned_writes.len());
-        let mut touched_tasks = HashSet::new();
-        for (idx, _, _, is_partial) in planned_writes {
-            self.token_mgr
-                .lock()
-                .await
-                .consume(&patches[idx].task_id, &patches[idx].patch_id);
-            patches[idx].status = if is_partial {
-                "partially_applied"
+                .into();
             } else {
-                "applied"
+                p.status = "rejected".into();
             }
-            .to_string();
-            touched_tasks.insert(patches[idx].task_id.clone());
-            updated_list.push(patches[idx].clone());
+            updated.push(p.clone());
         }
-        drop(patches);
-
-        for tid in &touched_tasks {
-            if let Ok(mut prov) = self.load_provenance(tid) {
+        if !blocked.is_empty() {
+            return Ok((Vec::new(), None, blocked));
+        }
+        let snapshot = if approved {
+            let snap = self
+                .capture_snapshot_async(format!("pre-apply-{}", items[0].patch_id))
+                .await
+                .map_err(|e| format!("创建外部影子快照失败: {e}"))?;
+            for p in &updated {
+                self.write_target(&p.rel_path)?;
+            }
+            let changes: Vec<_> = updated
+                .iter()
+                .zip(&writes)
+                .map(|(p, (path, new))| Change {
+                    path,
+                    old: p.original(),
+                    new: new.as_deref(),
+                })
+                .collect();
+            commit_changes(&changes, || self.patch_store.save(&staged))
+                .map_err(|e| format!("写入失败，快照 {}，{e}", snap.id))?;
+            Some(snap)
+        } else {
+            self.patch_store.save(&staged)?;
+            None
+        };
+        *queue = staged;
+        drop(queue);
+        let mut touched = HashSet::new();
+        for p in &updated {
+            self.token_mgr.lock().await.consume(&p.task_id, &p.patch_id);
+            if let Some(snap) = &snapshot
+                && touched.insert(&p.task_id)
+                && let Ok(mut prov) = self.load_provenance(&p.task_id)
+            {
                 prov.snapshot_ids.push(snap.id.clone());
                 let _ = self.save_provenance(&prov);
             }
         }
-        let patch_ids: Vec<String> = updated_list.iter().map(|p| p.patch_id.clone()).collect();
-        let first_task = updated_list
-            .first()
-            .map(|p| p.task_id.clone())
-            .unwrap_or_default();
-        let _ = self.audit.lock().await.append(
-            "patch_batch_applied",
-            &first_task,
-            json!({ "patch_ids": patch_ids, "snapshot_id": snap.id }),
-        );
-        let _ = self.audit.lock().await.flush_checkpoint();
-        self.emit_event(
-            &first_task,
-            "patch_applied",
-            &format!(
-                "已批量落地 {} 个补丁 (快照 {})",
-                updated_list.len(),
-                snap.id
-            ),
-            &json!({ "patch_ids": patch_ids, "snapshot_id": snap.id, "batch": true }),
-        );
-        Ok((updated_list, Some(snap), Vec::new()))
+        let patch = &updated[0];
+        let kind = if approved {
+            "patch_applied"
+        } else {
+            "patch_rejected"
+        };
+        let audit_kind = if batch && approved {
+            "patch_batch_applied"
+        } else if batch {
+            "patch_batch_rejected"
+        } else {
+            kind
+        };
+        let detail = json!({"patch_id":patch.patch_id,"rel_path":patch.rel_path,"batch":batch,"patch_ids":updated.iter().map(|p|&p.patch_id).collect::<Vec<_>>(),
+            "snapshot_id":snapshot.as_ref().map(|s|&s.id),"partial":patch.status=="partially_applied",
+            "human_exec_trigger":patch.human_exec_trigger_warning,"accepted_hunks":items[0].accepted_hunks});
+        let mut audit = self.audit.lock().await;
+        let _ = audit.append(audit_kind, &patch.task_id, detail.clone());
+        let _ = audit.flush_checkpoint();
+        drop(audit);
+        self.emit_event(&patch.task_id, kind, &patch.rel_path, &detail);
+        Ok((updated, snapshot, Vec::new()))
     }
 
     /// 审批或拒绝权限画像申请。
@@ -10231,6 +10062,7 @@ impl AgentRuntime {
         snapshot_id: &str,
         is_trusted_input: bool,
     ) -> Result<ShadowSnapshot, String> {
+        let _write = self.workspace_write.lock().await;
         if !is_trusted_input {
             return Err(
                 "安全拦截：回滚快照必须由真实人工交互触发（is_trusted_input=true）".to_string(),
@@ -10717,16 +10549,6 @@ impl AgentRuntime {
     }
 }
 
-fn canonical_patch_payload(
-    task_id: &str,
-    patch_id: &str,
-    rel_path: &str,
-    base_sha256: &str,
-    new_sha256: &str,
-) -> Vec<u8> {
-    format!("patch|{task_id}|{patch_id}|{rel_path}|{base_sha256}|{new_sha256}").into_bytes()
-}
-
 struct PreparedTurnContext {
     role_profile: RoleProfile,
     model_binding: ModelBinding,
@@ -11193,34 +11015,6 @@ fn is_readonly_agent_tool(name: &str) -> bool {
             | "git_diff"
             | "git_log"
     )
-}
-
-fn compute_verification_status(
-    modified_files: &[String],
-    last_write_step: Option<u32>,
-    last_verify_step: Option<u32>,
-    last_verify_ok: Option<bool>,
-) -> &'static str {
-    if modified_files.is_empty() && last_verify_ok.is_none() {
-        return "none";
-    }
-    if last_verify_ok == Some(false) {
-        return "failed";
-    }
-    if let Some(ws) = last_write_step
-        && last_verify_step.is_none_or(|vs| vs < ws)
-    {
-        let only_docs = !modified_files.is_empty()
-            && modified_files
-                .iter()
-                .all(|f| f.ends_with(".md") || f.ends_with(".txt"));
-        return if only_docs { "none" } else { "unverified" };
-    }
-    if last_verify_ok == Some(true) {
-        "verified"
-    } else {
-        "none"
-    }
 }
 
 fn extract_write_tool_paths(tool_name: &str, args: &Value) -> Vec<String> {
@@ -11991,7 +11785,7 @@ fn apply_edit_to_text(
 ) -> Result<String, String> {
     let mut match_count = current.match_indices(old_text).count();
     let mut owned_old = None;
-    let mut owned_new = None;
+    let mut owned_new = Some(preserve_crlf(current, new_text));
     // fs_read 按行剥离了 \r\n；当原文为 CRLF 且模型传了 LF 多行片段时，自动按 CRLF 匹配并保持原文件行尾
     if match_count == 0
         && current.contains("\r\n")
@@ -12779,11 +12573,7 @@ fn pending_note(patch: &PendingPatch) -> String {
             patch.patch_id, patch.rel_path
         );
     }
-    let op = if patch.summary.starts_with("[删除请求]") {
-        "[删除请求] "
-    } else {
-        ""
-    };
+    let op = if patch.delete { "[删除请求] " } else { "" };
     format!(
         "{op}待审补丁 {}，文件 {}。尚未写入磁盘，请等待用户审批。",
         patch.patch_id, patch.rel_path
@@ -12799,314 +12589,6 @@ fn clean_legacy_patch(text: &mut String) {
         text.truncate(start);
         text.push_str(&pending_note(&patch));
     }
-}
-
-// 先裁掉公共前后缀，再在中间窗口用 LCS 生成多 hunk unified diff；超大变更退回单 hunk 保底。
-fn build_simple_unified_diff(rel_path: &str, old: &str, new: &str) -> String {
-    if old == new {
-        return String::new();
-    }
-    let a: Vec<&str> = old.split_inclusive('\n').collect();
-    let b: Vec<&str> = new.split_inclusive('\n').collect();
-    let prefix = a.iter().zip(&b).take_while(|(l, r)| l == r).count();
-    let suffix = a[prefix..]
-        .iter()
-        .rev()
-        .zip(b[prefix..].iter().rev())
-        .take_while(|(l, r)| l == r)
-        .count();
-
-    let mid_a = &a[prefix..a.len() - suffix];
-    let mid_b = &b[prefix..b.len() - suffix];
-    let ops: Vec<(char, &str, usize, usize)> =
-        if mid_a.len().saturating_mul(mid_b.len()) <= 2_000_000 {
-            let m = mid_a.len();
-            let n = mid_b.len();
-            let cols = n + 1;
-            let mut dp = vec![0u32; (m + 1) * cols];
-            for i in (0..m).rev() {
-                for j in (0..n).rev() {
-                    dp[i * cols + j] = if mid_a[i] == mid_b[j] {
-                        dp[(i + 1) * cols + (j + 1)] + 1
-                    } else {
-                        dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-                    };
-                }
-            }
-            let mut out = Vec::new();
-            let (mut i, mut j) = (0usize, 0usize);
-            while i < m && j < n {
-                if mid_a[i] == mid_b[j] {
-                    out.push((' ', mid_a[i], prefix + i, prefix + j));
-                    i += 1;
-                    j += 1;
-                } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                    out.push(('-', mid_a[i], prefix + i, prefix + j));
-                    i += 1;
-                } else {
-                    out.push(('+', mid_b[j], prefix + i, prefix + j));
-                    j += 1;
-                }
-            }
-            while i < m {
-                out.push(('-', mid_a[i], prefix + i, prefix + j));
-                i += 1;
-            }
-            while j < n {
-                out.push(('+', mid_b[j], prefix + i, prefix + j));
-                j += 1;
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(mid_a.len() + mid_b.len());
-            for (i, line) in mid_a.iter().enumerate() {
-                out.push(('-', *line, prefix + i, prefix));
-            }
-            for (j, line) in mid_b.iter().enumerate() {
-                out.push(('+', *line, prefix + mid_a.len(), prefix + j));
-            }
-            out
-        };
-
-    // 收集变更下标区间，相邻间隔 <= 6 行的合并为同一 hunk，前后各带 3 行上下文。
-    let mut changed_ranges: Vec<(usize, usize)> = Vec::new();
-    for (idx, (kind, _, _, _)) in ops.iter().enumerate() {
-        if *kind != ' ' {
-            if let Some(last) = changed_ranges.last_mut()
-                && idx <= last.1 + 7
-            {
-                last.1 = idx;
-            } else {
-                changed_ranges.push((idx, idx));
-            }
-        }
-    }
-    if changed_ranges.is_empty() {
-        return String::new();
-    }
-
-    let mut out = format!("--- a/{rel_path}\n+++ b/{rel_path}\n");
-    for (first_chg, last_chg) in changed_ranges {
-        let ctx_before = 3_usize.saturating_sub(first_chg);
-        let ctx_after = if last_chg + 4 > ops.len() {
-            last_chg + 4 - ops.len()
-        } else {
-            0
-        };
-        let pre_start = prefix.saturating_sub(ctx_before);
-        let pre_lines = &a[pre_start..prefix];
-        let op_start = first_chg.saturating_sub(3);
-        let op_end = (last_chg + 4).min(ops.len());
-        let post_start = a.len() - suffix;
-        let post_end = (post_start + ctx_after).min(a.len());
-        let post_lines = &a[post_start..post_end];
-
-        let old_start_idx = if first_chg < 3 {
-            pre_start
-        } else {
-            ops[op_start].2
-        };
-        let new_start_idx = if first_chg < 3 {
-            pre_start
-        } else {
-            ops[op_start].3
-        };
-        let old_count = pre_lines.len()
-            + ops[op_start..op_end]
-                .iter()
-                .filter(|(k, _, _, _)| *k != '+')
-                .count()
-            + post_lines.len();
-        let new_count = pre_lines.len()
-            + ops[op_start..op_end]
-                .iter()
-                .filter(|(k, _, _, _)| *k != '-')
-                .count()
-            + post_lines.len();
-
-        let old_hdr = format!("{},{old_count}", old_start_idx + usize::from(old_count > 0));
-        let new_hdr = format!("{},{new_count}", new_start_idx + usize::from(new_count > 0));
-        out.push_str(&format!("@@ -{old_hdr} +{new_hdr} @@\n"));
-
-        let push_line = |buf: &mut String, kind: char, line: &str| {
-            buf.push(kind);
-            buf.push_str(line);
-            if !line.ends_with('\n') {
-                buf.push_str("\n\\ No newline at end of file\n");
-            }
-        };
-        for line in pre_lines {
-            push_line(&mut out, ' ', line);
-        }
-        for (kind, line, _, _) in &ops[op_start..op_end] {
-            push_line(&mut out, *kind, line);
-        }
-        for line in post_lines {
-            push_line(&mut out, ' ', line);
-        }
-    }
-    out
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LineEdit<'a> {
-    start: usize,
-    end: usize,
-    repl: Vec<&'a str>,
-}
-
-fn compute_line_edits<'a>(base: &[&'a str], target: &[&'a str]) -> Vec<LineEdit<'a>> {
-    let prefix = base.iter().zip(target).take_while(|(l, r)| l == r).count();
-    let suffix = base[prefix..]
-        .iter()
-        .rev()
-        .zip(target[prefix..].iter().rev())
-        .take_while(|(l, r)| l == r)
-        .count();
-    let mid_a = &base[prefix..base.len() - suffix];
-    let mid_b = &target[prefix..target.len() - suffix];
-    if mid_a.is_empty() && mid_b.is_empty() {
-        return Vec::new();
-    }
-    if mid_a.len().saturating_mul(mid_b.len()) > 2_000_000 {
-        return vec![LineEdit {
-            start: prefix,
-            end: base.len() - suffix,
-            repl: mid_b.to_vec(),
-        }];
-    }
-    let m = mid_a.len();
-    let n = mid_b.len();
-    let cols = n + 1;
-    let mut dp = vec![0u32; (m + 1) * cols];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i * cols + j] = if mid_a[i] == mid_b[j] {
-                dp[(i + 1) * cols + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-            };
-        }
-    }
-    let mut edits = Vec::new();
-    let mut cur: Option<LineEdit<'a>> = None;
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < m && j < n {
-        if mid_a[i] == mid_b[j] {
-            if let Some(e) = cur.take() {
-                edits.push(e);
-            }
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-            let e = cur.get_or_insert(LineEdit {
-                start: prefix + i,
-                end: prefix + i,
-                repl: Vec::new(),
-            });
-            e.end = prefix + i + 1;
-            i += 1;
-        } else {
-            let e = cur.get_or_insert(LineEdit {
-                start: prefix + i,
-                end: prefix + i,
-                repl: Vec::new(),
-            });
-            e.repl.push(mid_b[j]);
-            j += 1;
-        }
-    }
-    while i < m {
-        let e = cur.get_or_insert(LineEdit {
-            start: prefix + i,
-            end: prefix + i,
-            repl: Vec::new(),
-        });
-        e.end = prefix + i + 1;
-        i += 1;
-    }
-    while j < n {
-        let e = cur.get_or_insert(LineEdit {
-            start: prefix + i,
-            end: prefix + i,
-            repl: Vec::new(),
-        });
-        e.repl.push(mid_b[j]);
-        j += 1;
-    }
-    if let Some(e) = cur.take() {
-        edits.push(e);
-    }
-    edits
-}
-
-/// 纯函数三方合并文本（保留 CRLF 与无尾换行）；重叠或相邻不同修改返回可读冲突位置。
-pub fn three_way_merge_text(base: &str, ours: &str, theirs: &str) -> Result<String, Vec<String>> {
-    if ours == theirs {
-        return Ok(ours.to_string());
-    }
-    if base == ours {
-        return Ok(theirs.to_string());
-    }
-    if base == theirs {
-        return Ok(ours.to_string());
-    }
-    let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
-    let ours_lines: Vec<&str> = ours.split_inclusive('\n').collect();
-    let theirs_lines: Vec<&str> = theirs.split_inclusive('\n').collect();
-    let ours_edits = compute_line_edits(&base_lines, &ours_lines);
-    let theirs_edits = compute_line_edits(&base_lines, &theirs_lines);
-
-    let mut merged: Vec<LineEdit<'_>> = Vec::new();
-    let mut conflicts = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < ours_edits.len() && j < theirs_edits.len() {
-        let a = &ours_edits[i];
-        let b = &theirs_edits[j];
-        if a.start == b.start && a.end == b.end && a.repl == b.repl {
-            merged.push(a.clone());
-            i += 1;
-            j += 1;
-        } else if a.end < b.start {
-            merged.push(a.clone());
-            i += 1;
-        } else if b.end < a.start {
-            merged.push(b.clone());
-            j += 1;
-        } else {
-            let s = a.start.min(b.start) + 1;
-            let e = a.end.max(b.end).max(s);
-            conflicts.push(format!("第 {s}-{e} 行与当前磁盘修改冲突"));
-            i += 1;
-            j += 1;
-        }
-    }
-    while i < ours_edits.len() {
-        merged.push(ours_edits[i].clone());
-        i += 1;
-    }
-    while j < theirs_edits.len() {
-        merged.push(theirs_edits[j].clone());
-        j += 1;
-    }
-    if !conflicts.is_empty() {
-        return Err(conflicts);
-    }
-    let mut out = String::with_capacity(ours.len().max(theirs.len()));
-    let mut cursor = 0usize;
-    for edit in merged {
-        for line in &base_lines[cursor..edit.start] {
-            out.push_str(line);
-        }
-        for line in edit.repl {
-            out.push_str(line);
-        }
-        cursor = edit.end;
-    }
-    for line in &base_lines[cursor..] {
-        out.push_str(line);
-    }
-    Ok(out)
 }
 
 fn append_go_project_context(root: &Path, filter: &str, out: &mut String) {
@@ -14662,7 +14144,7 @@ mod tests {
 
             // 1. 分段带行号读取
             let ranged = runtime
-                .tool_fs_read_range("src/sample.rs", Some(2), Some(3))
+                .tool_fs_read_range("test", "src/sample.rs", Some(2), Some(3))
                 .expect("read range");
             assert!(ranged.contains("lines 2-3 of 4"));
             assert!(ranged.contains("   2 | line two NEEDLE"));
@@ -14741,7 +14223,7 @@ mod tests {
 
             let exec_del = runtime
                 .tool_fs_delete(
-                    "task-del-1",
+                    "task-del-2",
                     None,
                     ExecutionMode::Execute,
                     "src/sample.rs",
@@ -15925,7 +15407,7 @@ mod tests {
             .unwrap();
 
         // 1. 连续 3 次相同只读查询触发 duplicate_readonly 拦截，编辑后计数清零；
-        //    改完代码直接结束时触发 1 次自动验证提醒，跑通 proc_exec 后标为 verified。
+        //    改完代码直接结束时触发 1 次自动验证提醒，只执行 ls 仍然没有验证代码。
         let url = spawn_sse(vec![
             tool_sse("r1", "fs_read", json!({"path":"src_a.rs"})),
             tool_sse("r2", "fs_read", json!({"path":"src_a.rs"})),
@@ -15936,6 +15418,14 @@ mod tests {
                 json!({"path":"src_a.rs","old_text":"1","new_text":"2","summary":"bump"}),
             ),
             // 改完不验证直接声称完成 -> 触发 1 次提醒
+            tool_sse("m1", "fs_read", json!({"path":"missing.rs"})),
+            tool_sse("m2", "fs_read", json!({"path":"missing.rs"})),
+            tool_sse(
+                "w",
+                "fs_write",
+                json!({"path":"missing.rs","content":"// new"}),
+            ),
+            tool_sse("m3", "fs_read", json!({"path":"missing.rs"})),
             text_sse("done without check"),
             // 收到提醒后执行验证命令并再次读取 src_a.rs（计数应已清零）
             tool_sse("r4", "fs_read", json!({"path":"src_a.rs"})),
@@ -15989,13 +15479,18 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
-        assert_eq!(prov.status, "completed");
-        assert_eq!(prov.modified_files, vec!["src_a.rs".to_string()]);
-        assert_eq!(prov.verification_status, "verified");
+        assert_eq!(prov.status, "failed");
         assert_eq!(
-            prov.last_verification_command.as_deref(),
-            Some("ls src_a.rs")
+            prov.modified_files,
+            vec!["src_a.rs".to_string(), "missing.rs".to_string()]
         );
+        assert!(
+            !prov.tool_records[7].is_error,
+            "{}",
+            prov.tool_records[7].output
+        );
+        assert_eq!(prov.verification_status, "unverified");
+        assert_eq!(prov.last_verification_command, None);
         // 第 3 次只读查询被 loop-guard 拦截；编辑后 r4 正常执行
         assert!(prov.tool_records[2].is_error);
         assert!(
@@ -16004,7 +15499,7 @@ mod tests {
                 .contains("已用相同参数返回过结果")
         );
         assert!(
-            !prov.tool_records[4].is_error,
+            !prov.tool_records[8].is_error,
             "r4 should succeed after edit"
         );
 
@@ -16030,6 +15525,11 @@ mod tests {
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.shutdown().await;
         });
+        rt.update_config(with_mock_connection(
+            AgentRuntimeConfig::default(),
+            &format!("http://{addr}/v1"),
+        ))
+        .await;
         let (p_sess, p_task) = rt
             .start_session_turn(SessionTurnRequest {
                 workspace_root: root.clone(),
@@ -16054,7 +15554,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let _ = hit_rx.await;
+        tokio::time::timeout(Duration::from_secs(5), hit_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(rt.pause_task(&p_task).await);
         let p_prov = loop {
             if let Ok(s) = rt.load_session(&p_sess)
@@ -16992,6 +16495,7 @@ mod tests {
             // 子代理第 1 步：故意尝试调用 fs_edit（必须被拒）并同时调用只读 fs_search
             json!({
                 "choices": [{
+                    "finish_reason":"tool_calls",
                     "message": {
                         "role": "assistant",
                         "tool_calls": [
@@ -17019,6 +16523,11 @@ mod tests {
         ])
         .await;
 
+        rt.update_config(with_mock_connection(
+            AgentRuntimeConfig::default(),
+            &mock_url,
+        ))
+        .await;
         let mut rx = rt.subscribe();
         let final_prov = rt
             .run_advisor_task(AgentRunRequest {
@@ -18933,6 +18442,7 @@ mod tests {
             }
         });
 
+        let cfg = with_mock_connection(cfg, &format!("http://{addr}/v1"));
         let rt2 = AgentRuntime::open(ws.clone(), root.join("state2"), root.join("cp2.json"), cfg)
             .unwrap();
         let (sid, _) = rt2
@@ -19319,23 +18829,19 @@ mod tests {
                         }],
                         "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
                     }),
-                    14 => json!({
-                        "choices": [{
-                            "message": {
-                                "content": "",
-                                "tool_calls": [{
-                                    "id": "wt7",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "fs_write",
-                                        "arguments": "{\"path\":\"a.rs\",\"content\":\"pub fn orig() -> i32 { 42 }\\n\"}"
-                                    }
-                                }]
-                            },
-                            "finish_reason": "tool_calls"
-                        }],
-                        "usage": { "prompt_tokens": 40, "completion_tokens": 18 }
-                    }),
+                    14 => {
+                        let mut calls=Vec::new();
+                        for n in 0..12 {
+                            let path=match n {
+                                0 => "a.rs".to_string(),
+                                1 => "新目录/新文件.rs".to_string(),
+                                _ => format!("extra{n}.rs"),
+                            };
+                            let args=json!({"path":path,"content":"pub fn orig() -> i32 { 42 }\n"});
+                            calls.push(json!({"id":format!("wt-write-{n}"),"type":"function","function":{"name":"fs_write","arguments":args.to_string()}}));
+                        }
+                        json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":18}})
+                    }
                     _ => json!({
                         "choices": [{
                             "message": { "content": "已将 orig 返回值改为 42" },
@@ -19454,10 +18960,11 @@ mod tests {
             .await;
         assert!(!wt.is_error, "{}", wt.output);
         assert!(wt.output.contains("待审补丁"));
-        assert!(wt.output.contains("8 步 / 7 工具"), "{}", wt.output);
+        assert!(wt.output.contains("8 步 / 18 工具"), "{}", wt.output);
         assert!(fs::read_to_string(ws.join("a.rs")).unwrap().contains("1"));
         let patches = rt.pending_patches.lock().await.clone();
-        assert_eq!(patches.len(), 1);
+        assert_eq!(patches.len(), 12);
+        assert!(patches.iter().any(|p| p.rel_path == "新目录/新文件.rs"));
         assert!(!patches[0].approval_token.is_empty());
         assert!(!wt.output.contains(&patches[0].approval_token));
         assert_eq!(prov.total_input_tokens, 225);

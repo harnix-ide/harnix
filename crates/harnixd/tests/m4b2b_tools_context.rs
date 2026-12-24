@@ -37,6 +37,10 @@ impl Drop for DirCleanup {
     }
 }
 
+#[path = "support/mock_connection.rs"]
+mod mock_connection;
+use mock_connection::configure_mock;
+
 async fn spawn_test_daemon(
     runtime_dir: &Path,
 ) -> (
@@ -319,6 +323,7 @@ async fn m4b2b_tools_and_at_mention_e2e() {
     ])
     .await;
 
+    configure_mock(&rt_dir, "deepseek", &mock_url);
     let (mux, mut ctrl, shutdown_tx, server) = spawn_test_daemon(&rt_dir).await;
     let events = subscribe_agent_events(&mux, &ws).await;
     let mut id = 0u64;
@@ -335,8 +340,8 @@ async fn m4b2b_tools_and_at_mention_e2e() {
             active_file: String::new(),
             provider_override: "deepseek".to_string(),
             model_override: "deepseek-chat".to_string(),
-            base_url_override: mock_url,
-            api_key_override: "sk-m4b2b-test".to_string(),
+            base_url_override: Default::default(),
+            api_key_override: Default::default(),
             egress_mode_override: "cloud_direct".to_string(),
             dirty_files: Vec::new(),
             enable_package_proxy: false,
@@ -457,6 +462,7 @@ async fn agent_repairs_harnix_core_with_live_diagnostics() {
         ),
     ])
     .await;
+    configure_mock(&root.join("rt"), "deepseek", &url);
     let (mux, mut ctrl, stop, server) = spawn_test_daemon(&root.join("rt")).await;
     let events = subscribe_agent_events(&mux, &ws).await;
     let mut id = 0;
@@ -471,8 +477,8 @@ async fn agent_repairs_harnix_core_with_live_diagnostics() {
             active_file: "src/lib.rs".into(),
             provider_override: "deepseek".into(),
             model_override: "deepseek-chat".into(),
-            base_url_override: url,
-            api_key_override: "test".into(),
+            base_url_override: Default::default(),
+            api_key_override: Default::default(),
             egress_mode_override: "cloud_direct".into(),
             enable_package_proxy: true,
             proxy_offline_only: true,
@@ -625,6 +631,17 @@ async fn cancel_during_command_skips_queued_edit() {
         format!("data: {event}\n\ndata: [DONE]\n\n"),
     )])
     .await;
+    rt.update_config(AgentRuntimeConfig {
+        provider_connections: vec![harnix_workspace::config::ProviderConnectionConfig {
+            id: "deepseek".into(),
+            kind: "openai".into(),
+            display_name: "Mock".into(),
+            base_url: Some(url),
+            credential_base_url: None,
+        }],
+        ..Default::default()
+    })
+    .await;
     let (session_id, task_id) = rt
         .start_session_turn(SessionTurnRequest {
             workspace_root: ws,
@@ -635,8 +652,8 @@ async fn cancel_during_command_skips_queued_edit() {
             active_file: None,
             provider_override: Some("deepseek".into()),
             model_override: Some("deepseek-chat".into()),
-            base_url_override: Some(url),
-            api_key_override: Some("test".into()),
+            base_url_override: Default::default(),
+            api_key_override: Default::default(),
             egress_mode_override: None,
             extra_instruction_files: vec![],
             dirty_files: vec![],
@@ -1117,6 +1134,7 @@ async fn batch_patch_decision_and_rebase_rpc_e2e() {
     ])
     .await;
 
+    configure_mock(&rt, "custom", &mock_url);
     let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
     let ws_str = ws.display().to_string();
     let mut seq = 1u64;
@@ -1146,7 +1164,7 @@ async fn batch_patch_decision_and_rebase_rpc_e2e() {
             role: "implementer".into(),
             provider_override: "custom".into(),
             model_override: "mock".into(),
-            base_url_override: mock_url,
+            base_url_override: Default::default(),
             egress_mode_override: "local_only".into(),
             ..Default::default()
         }),
@@ -1288,7 +1306,7 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
         }))
     };
 
-    // 1. headless require_verification: 改完未测提醒 1 次 -> 执行 ls -> 返回 verified
+    // 1. headless require_verification: 改完未测提醒 1 次 -> 执行 ls 仍然没有验证代码
     let (v_url, _) = spawn_mock_llm_capture(vec![
         tool(
             "e1",
@@ -1323,9 +1341,9 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
     })
     .await
     .expect("headless verify");
-    assert_eq!(prov.status, "completed");
+    assert_eq!(prov.status, "failed");
     assert_eq!(prov.modified_files, vec!["demo.rs".to_string()]);
-    assert_eq!(prov.verification_status, "verified");
+    assert_eq!(prov.verification_status, "unverified");
 
     // 2. AgentCancelReq { pause_after_step: true } 端到端优雅暂停
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1349,6 +1367,7 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
         let _ = sock.shutdown().await;
     });
 
+    configure_mock(&rt, "custom", &format!("http://{addr}/v1"));
     let (_mux, mut client, end, server) = spawn_test_daemon(&rt).await;
     let ws_str = ws.display().to_string();
     let mut seq = 1u64;
@@ -1376,7 +1395,7 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
             role: "implementer".into(),
             provider_override: "custom".into(),
             model_override: "mock".into(),
-            base_url_override: format!("http://{addr}/v1"),
+            base_url_override: Default::default(),
             egress_mode_override: "local_only".into(),
             ..Default::default()
         }),
@@ -2177,6 +2196,7 @@ async fn steer_and_ask_user_rpc_e2e() {
         }
     });
 
+    configure_mock(&rt_dir, "custom", &format!("http://{mock_addr}/v1"));
     let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
     let mut seq = 1u64;
     async fn call(
@@ -2204,7 +2224,7 @@ async fn steer_and_ask_user_rpc_e2e() {
             role: "implementer".into(),
             provider_override: "custom".into(),
             model_override: "mock".into(),
-            base_url_override: format!("http://{mock_addr}/v1"),
+            base_url_override: Default::default(),
             egress_mode_override: "local_only".into(),
             ..Default::default()
         }),
@@ -2389,6 +2409,7 @@ async fn lsp_rename_and_bg_proc_stop_rpc_e2e() {
         }
     });
 
+    configure_mock(&rt_dir, "custom", &format!("http://{mock_addr}/v1"));
     let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
     let ws_str = ws.display().to_string();
     let mut seq = 1u64;
@@ -2417,7 +2438,7 @@ async fn lsp_rename_and_bg_proc_stop_rpc_e2e() {
             role: "implementer".into(),
             provider_override: "custom".into(),
             model_override: "mock".into(),
-            base_url_override: format!("http://{mock_addr}/v1"),
+            base_url_override: Default::default(),
             egress_mode_override: "local_only".into(),
             ..Default::default()
         }),
@@ -2527,6 +2548,7 @@ async fn inline_image_over_mux_rpc_e2e() {
         let _ = sock.shutdown().await;
     });
 
+    configure_mock(&rt_dir, "openai", &format!("http://{mock_addr}/v1"));
     let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
     let ws_str = ws.display().to_string();
     let mut seq = 1u64;
@@ -2554,7 +2576,7 @@ async fn inline_image_over_mux_rpc_e2e() {
             role: "implementer".into(),
             provider_override: "openai".into(),
             model_override: "gpt-4.1".into(),
-            base_url_override: format!("http://{mock_addr}/v1"),
+            base_url_override: Default::default(),
             egress_mode_override: "local_only".into(),
             inline_images: vec![harnix_protocol::AgentInlineImageProto {
                 filename: "clip.png".into(),
@@ -2660,6 +2682,7 @@ async fn inline_edit_rpc_strips_fences_and_returns_diff() {
         let _ = sock.shutdown().await;
     });
 
+    configure_mock(&rt_dir, "openai", &format!("http://{mock_addr}/v1"));
     let (_mux, mut client, end, server) = spawn_test_daemon(&rt_dir).await;
     let mut seq = 1u64;
     let payload = rpc(
@@ -2674,8 +2697,8 @@ async fn inline_edit_rpc_strips_fences_and_returns_diff() {
             instruction: "改为 checked_add 并 unwrap".into(),
             provider_override: "openai".into(),
             model_override: "gpt-4.1".into(),
-            base_url_override: format!("http://{mock_addr}/v1"),
-            api_key_override: String::new(),
+            base_url_override: Default::default(),
+            api_key_override: Default::default(),
             egress_mode_override: "local_only".into(),
         }),
     )
