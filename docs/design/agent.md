@@ -26,11 +26,17 @@
 
 错误按三分类处理——可重试（网络抖动、5xx）、限流（429，遵 Retry-After）、不可重试（4xx 语义错误）；可重试用指数退避+抖动并设总超时；结构化输出为协商能力位（不支持时显式降级纯文本并在 UI 提示，承接 FR-F3）；prompt caching 为能力位，缓存命中/失效语义按 provider 标注，不假设全厂商一致；并发上限按配置节流（不设任务级 Token 或调用次数熔断，D70）；用量对账以统一 usage 加原始字段（上文差异点）比对 provider 账单，差异超阈值告警。真实模型回归与录制 fixture 分开：fixture 进 PR 门禁，真实回归 nightly 手动触发、不进 PR 必需检查。
 
-### 多供应商实时模型目录与自动选型（v0.3.1 新增）
+### 多供应商连接、模型目录与自动选型（v0.33 修订）
 
-- `AgentConfig.provider_base_urls` 按供应商独立保存接口地址，配合 `credentials.json`（`0600`）按供应商独立保存与删除密钥。
-- `harnixd` 自动识别所有已配置供应商（有凭据的云端/自定义供应商，以及显式配置地址或作为默认的本机供应商），并发请求 OpenAI 兼容 `GET /models` 和 Anthropic `GET /v1/models`（严格走 D60 出境检查，8 秒超时，过滤非对话模型，失败回退预设列表），内存缓存 300 秒并在保存/清除/手动刷新时立即失效。
-- `auto` 模式通过 `select_auto_model` 按任务特征自动择优：带图片优先视觉模型；规划/审查/诊断优先推理模型；内联改写优先低延迟代码模型；自动从其他已配置供应商挑选备用模型组成跨供应商备用链。
+- 用户级配置保存 `agent.provider_connections`（连接列表）与递增编号 `provider_connection_seq`。每条连接包含 `id`、`kind`、`display_name`、可选 `base_url`、`credential_base_url`；同一种 `kind` 允许存在多条连接。项目和工区配置里的连接列表、默认模型、接口地址等用户级字段在加载时删除并给出诊断，不能被仓库覆盖。
+- 凭据仍保存在用户目录 `credentials.json`（`0600`）。连接密钥优先读取与当前有效接口地址匹配的已保存密钥，其次才是预置内置地址对应的环境变量；自定义连接非本机地址必须有密钥，本机回环地址可不填密钥。`credential_base_url` 用来把密钥绑定到保存时的地址，地址变化后旧密钥不再自动复用。
+- 旧配置（`default_provider`/`default_model`/`base_url` 与 `provider_base_urls`）在首次解析时迁移为连接列表，只保留可用的旧模型绑定，不改写磁盘上的旧字段，直到用户保存连接；`provider_connections = []` 表示用户主动删光连接，不再触发迁移。凭据文件损坏时阻止保存类操作并明确报错，但仍允许删除连接或清除密钥。
+- `harnixd` 按连接解析模型目录：并发请求 OpenAI 兼容 `GET /models` 和 Anthropic `GET /v1/models`（走 D60 出境检查，8 秒超时，过滤非对话模型，失败回退该连接的预设模型），缓存指纹包含连接与凭据状态，在连接保存/删除/清密钥/手动刷新时失效。自动选型通过 `select_auto_model` 按任务特征在两个适配器模型中选择：带图片优先视觉模型，规划/审查/诊断优先推理模型，内联改写优先低延迟代码模型；跨连接备用链也从已配置连接中产生。
+- 协议升为 v2：控制消息新增连接列表、连接保存/删除/清除密钥字段、配置提示与配置错误；连接测试请求支持按已保存连接（`saved_connection_id`）或按未保存草稿（`provider_kind` + 地址 + 可选新密钥）两种方式，已保存模式不接收草稿字段，草稿模式不读取已保存密钥。
+- 运行时只认连接列表：会话保存 `selected_provider`、`selected_model`、`reasoning_effort` 三个字段。浏览器/桌面显式传非空供应商和模型表示当前会话手动选择；两者都为空表示自动选型，只传一个直接拒绝并提示“模型选择不完整”。手动选择按会话记住，优先于项目覆盖与角色绑定；自动模式依次检查项目覆盖、角色绑定，最后自动选型。旧会话缺少这三个字段时回退自动，但旧的 `provider`/`model` 字段仍在且有效时作为手动选择迁移。请求里的旧地址/密钥覆盖字段不再作为配置源，实际调用一律使用所选连接的有效地址与密钥。
+- 推理等级随会话选择保存并只对当前会话发送；未选（`auto`）时不发送。OpenAI 兼容层只对支持该字段的模型发送并跳过明确不支持的厂商；Anthropic 映射为 `thinking.budget_tokens`（2048/6144/12288）并相应提高 `max_tokens`、省略 `temperature`。
+- 评审子代理只在 reviewer 自己没有角色绑定、且没有项目模型覆盖时继承父任务的手动连接与模型；父任务处于自动模式或 reviewer 有自己的绑定时，reviewer 按自己的规则选型。
+
 ## 命令权限模型十二点（原 F.2）
 
 （原标题：命令权限模型，v0.19 修订，替代 v0.2 黑名单制）
@@ -74,7 +80,7 @@ D16 修订为六层模型「默认沙箱+显式授予+不可逆硬阻断+分级�
 - **注入**：按当前文件路径由近及远叠加进 system prompt，层级越近权重越高；用户可在配置中覆盖或整体关闭。
 - **.harnix/ 目录**：项目内可放角色定义（.harnix/agents/*.md）、自定义斜杠命令（.harnix/commands/*.md）、长期项目记忆（.harnix/memory.md）、自动检查钩子（.harnix/hooks.json）、局部 MCP 配置（.harnix/mcp.json）、项目级设置（.harnix/settings.json）。
 - **自定义斜杠命令（`.harnix/commands/*.md`）**：同时扫描用户配置目录 `commands/*.md` 与项目 `.harnix/commands/*.md`（同名时项目覆盖用户）。命令名限定 `^[a-z0-9][a-z0-9_-]{0,31}$`，禁止覆盖内置命令（`clear`/`new`/`compact`/`mode`/`plan`/`effort`/`memory`/`role`/`diff`/`undo`/`mcp`/`help`），跳过符号链接、非普通文件和超过 32 KiB 的文件，最多加载 32 条。可选 YAML frontmatter `description:` 作为提示说明，正文支持 `$ARGUMENTS` 参数替换（未写占位符时将参数追加到末尾）。桌面端通过 `AgentStatusResp.custom_commands` 拉取并在输入框补全，不让桌面外壳直接依赖 `harnix-agent`。
-- **只读规划模式（Plan Mode）与思考深度控制**：`ExecutionMode` 新增 `Plan` 档位（`/plan` 或 `/mode plan`）。规划模式下工具目录只开放只读调研与规划工具（不含写文件、命令执行、`lsp_rename`、`lsp_code_actions` 和 MCP 工具），运行时也有硬拦截保证不改盘；完成后桌面端在计划卡片下方提供“按方案执行”和“生成待审补丁”一键切换按钮。思考深度（`reasoning_effort`：`auto`/`low`/`medium`/`high`）可通过设置项或 `/effort` 调整：Anthropic 映射为 `thinking.budget_tokens`（2048/6144/12288）并自动提高 `max_tokens`、省略 `temperature`；OpenAI 兼容层仅对支持该字段的模型发送（明确跳过 DeepSeek 与 Ollama）。
+- **只读规划模式（Plan Mode）与思考深度控制**：`ExecutionMode` 新增 `Plan` 档位（`/plan` 或 `/mode plan`）。规划模式下工具目录只开放只读调研与规划工具（不含写文件、命令执行、`lsp_rename`、`lsp_code_actions` 和 MCP 工具），运行时也有硬拦截保证不改盘；完成后桌面端在计划卡片下方提供“按方案执行”和“生成待审补丁”一键切换按钮。思考深度（`reasoning_effort`：`auto`/`low`/`medium`/`high`）随会话保存，在会话输入框模型菜单里按模型选择或用 `/effort` 调整，仅对当前会话生效：Anthropic 映射为 `thinking.budget_tokens`（2048/6144/12288）并自动提高 `max_tokens`、省略 `temperature`；OpenAI 兼容层仅对支持该字段的模型发送（明确跳过 DeepSeek 与 Ollama）。
 - **长期项目与用户记忆（`.harnix/memory.md` 与用户目录 `memory.md`）**：单项限 16 KiB，拒绝符号链接和非普通文件，读取时经 `sanitize_instruction_text` 消毒并明确标为“仅作参考、不携带授权”。内置 `memory_read`（规划/顾问/执行模式均可用）与 `memory_write`（仅顾问/执行模式可用，支持 `append`/`replace`/`clear` 原子落盘，拦截 `sk-`/`sk-ant-`/`ghp_`/`github_pat_`/`AKIA`/`-----BEGIN `/`xoxb-` 等疑似密钥）。每次开启新会话或新轮次自动注入系统提示词，并通过 `AgentStatusResp.memory_summary` 供桌面端 `/memory` 查看。
 - **自动检查钩子（`.harnix/hooks.json`）**：支持 `pre_tool_use`、`post_tool_use` 和 `stop` 三类钩子（跳过符号链接与超过 64 KiB 的文件，每类最多 16 条，`pre_tool_use` 单条超时限 `1..=30` 秒，其余 `1..=60` 秒）。受 `enable_project_hooks` 开关控制且**默认关闭**。开启后：
   - `pre_tool_use` 在写/改/删/语义重构/命令工具执行前触发（最多 3 条），非零退出直接拦截该工具调用并把输出回填给模型；
