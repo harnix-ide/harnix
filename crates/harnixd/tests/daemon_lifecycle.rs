@@ -103,7 +103,7 @@ async fn daemon_starts_checks_health_rejects_bad_token_and_cleans_up() {
 
     let health = run_health_check(&dir).await.expect("health check passes");
     assert_eq!(health.pid, std::process::id());
-    assert_eq!(health.protocol_version, 1);
+    assert_eq!(health.protocol_version, 2);
 
     let loaded = read_runtime_info(&dir.join(RUNTIME_INFO_FILENAME)).expect("read harnix.json");
     assert_eq!(loaded, info);

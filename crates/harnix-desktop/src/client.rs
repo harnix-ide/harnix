@@ -2660,12 +2660,27 @@ impl Drop for LockFileGuard {
     }
 }
 
+/// 把协议版本拒绝转成用户能直接照做的提示，其他连接错误原样返回。
+pub fn describe_connect_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("incompatible protocol version")
+        || lower.contains("unsupported chosen protocol version")
+        || lower.contains("protocol version")
+    {
+        "客户端和服务端版本不一致，请更新 harnixd".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 async fn connect_or_spawn(
     runtime_dir: &Path,
     server_bin: Option<&Path>,
 ) -> io::Result<(MuxClient, MuxStream, RuntimeInfo, HelloResp)> {
-    if let Ok(connected) = try_connect_existing(runtime_dir).await {
-        return Ok(connected);
+    if let Err(err) = try_connect_existing(runtime_dir).await
+        && err.to_string().contains("版本不一致")
+    {
+        return Err(err);
     }
 
     ensure_secure_dir(runtime_dir)?;
@@ -2765,7 +2780,8 @@ async fn try_connect_existing(
 
     let (ctrl, hello) = mux
         .open_control_and_hello("harnix-desktop", env!("CARGO_PKG_VERSION"), &token)
-        .await?;
+        .await
+        .map_err(|e| io::Error::new(e.kind(), describe_connect_error(&e.to_string())))?;
     Ok((mux, ctrl, info, hello))
 }
 
@@ -2794,4 +2810,18 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod connect_error_tests {
+    use super::describe_connect_error;
+
+    #[test]
+    fn protocol_version_rejection_becomes_update_hint() {
+        assert_eq!(
+            describe_connect_error("incompatible protocol version range [1..=1]"),
+            "客户端和服务端版本不一致，请更新 harnixd"
+        );
+        assert_eq!(describe_connect_error("connection refused"), "connection refused");
+    }
 }

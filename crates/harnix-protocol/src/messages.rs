@@ -1,11 +1,11 @@
-//! Harnix 协议 v1 protobuf 消息定义与版本协商辅助函数。
+//! Harnix 协议 v2 protobuf 消息定义与版本协商辅助函数。
 
 use prost::Message;
 
 /// 当前协议支持的最小主版本号。
-pub const PROTOCOL_VERSION_MIN: u32 = 1;
+pub const PROTOCOL_VERSION_MIN: u32 = 2;
 /// 当前协议支持的最大主版本号。
-pub const PROTOCOL_VERSION_MAX: u32 = 1;
+pub const PROTOCOL_VERSION_MAX: u32 = 2;
 
 /// `yamux` 逻辑流类型，由每条流首帧 `StreamHeader.kind` 标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1791,6 +1791,38 @@ pub struct AgentAvailableModelProto {
     pub context_window: u32,
     #[prost(string, tag = "8")]
     pub source: String,
+    #[prost(string, tag = "9")]
+    pub provider_kind: String,
+    #[prost(bool, tag = "10")]
+    pub supports_reasoning_effort: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AgentProviderConnectionProto {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub kind: String,
+    #[prost(string, tag = "3")]
+    pub display_name: String,
+    #[prost(string, tag = "4")]
+    pub base_url: String,
+    #[prost(string, tag = "5")]
+    pub default_base_url: String,
+    #[prost(string, tag = "6")]
+    pub api_key_env: String,
+    #[prost(bool, tag = "7")]
+    pub is_local: bool,
+    #[prost(bool, tag = "8")]
+    pub has_credential: bool,
+    #[prost(string, tag = "9")]
+    pub credential_source: String,
+    #[prost(string, repeated, tag = "10")]
+    pub fetched_models: Vec<String>,
+    #[prost(bool, tag = "11")]
+    pub models_fetched_live: bool,
+    #[prost(string, tag = "12")]
+    pub fetch_error: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1872,6 +1904,10 @@ pub struct ProviderCheckReq {
     pub egress_mode: String,
     #[prost(string, tag = "5")]
     pub api_key: String,
+    #[prost(string, tag = "6")]
+    pub saved_connection_id: String,
+    #[prost(string, tag = "7")]
+    pub provider_kind: String,
 }
 
 impl std::fmt::Debug for ProviderCheckReq {
@@ -1922,6 +1958,16 @@ pub struct AgentProviderConfigReq {
     pub clear_api_key: bool,
     #[prost(bool, tag = "18")]
     pub refresh_models: bool,
+    #[prost(bool, tag = "19")]
+    pub connection_save: bool,
+    #[prost(bool, tag = "20")]
+    pub connection_delete: bool,
+    #[prost(string, tag = "21")]
+    pub connection_id: String,
+    #[prost(string, tag = "22")]
+    pub connection_kind: String,
+    #[prost(string, tag = "23")]
+    pub connection_display_name: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1954,6 +2000,12 @@ pub struct AgentProviderConfigResp {
     pub available_models: Vec<AgentAvailableModelProto>,
     #[prost(string, tag = "16")]
     pub auto_resolved_label: String,
+    #[prost(message, repeated, tag = "17")]
+    pub connections: Vec<AgentProviderConnectionProto>,
+    #[prost(string, repeated, tag = "18")]
+    pub config_notices: Vec<String>,
+    #[prost(string, tag = "19")]
+    pub config_error: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -2607,4 +2659,74 @@ pub struct WorkspaceAccess {
     pub revision: u64,
     #[prost(string, tag = "9")]
     pub error: String,
+}
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    #[test]
+    fn protocol_v2_messages_roundtrip() {
+        assert_eq!(PROTOCOL_VERSION_MIN, 2);
+        assert_eq!(PROTOCOL_VERSION_MAX, 2);
+        let req = AgentProviderConfigReq {
+            connection_save: true,
+            connection_delete: true,
+            connection_id: "deepseek-1".into(),
+            connection_kind: "deepseek".into(),
+            connection_display_name: "DeepSeek A".into(),
+            ..Default::default()
+        };
+        let raw = req.encode_to_vec();
+        let back = AgentProviderConfigReq::decode(raw.as_slice()).unwrap();
+        assert!(back.connection_save && back.connection_delete);
+        assert_eq!(back.connection_id, "deepseek-1");
+        assert_eq!(back.connection_kind, "deepseek");
+        assert_eq!(back.connection_display_name, "DeepSeek A");
+
+        let conn = AgentProviderConnectionProto {
+            id: "deepseek-1".into(),
+            kind: "deepseek".into(),
+            display_name: "DeepSeek A".into(),
+            base_url: "https://api.deepseek.com".into(),
+            default_base_url: "https://api.deepseek.com".into(),
+            api_key_env: "DEEPSEEK_API_KEY".into(),
+            is_local: false,
+            has_credential: true,
+            credential_source: "credentials".into(),
+            fetched_models: vec!["deepseek-chat".into()],
+            models_fetched_live: true,
+            fetch_error: String::new(),
+        };
+        let resp = AgentProviderConfigResp {
+            connections: vec![conn],
+            config_notices: vec!["迁移提示".into()],
+            config_error: "凭据文件不可读".into(),
+            ..Default::default()
+        };
+        let back = AgentProviderConfigResp::decode(resp.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.connections[0].id, "deepseek-1");
+        assert_eq!(back.config_notices, vec!["迁移提示"]);
+        assert_eq!(back.config_error, "凭据文件不可读");
+
+        let model = AgentAvailableModelProto {
+            provider: "deepseek-1".into(),
+            provider_kind: "deepseek".into(),
+            supports_reasoning_effort: false,
+            ..Default::default()
+        };
+        let back = AgentAvailableModelProto::decode(model.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.provider_kind, "deepseek");
+        assert!(!back.supports_reasoning_effort);
+
+        let check = ProviderCheckReq {
+            saved_connection_id: "deepseek-1".into(),
+            provider_kind: "deepseek".into(),
+            ..Default::default()
+        };
+        let back = ProviderCheckReq::decode(check.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.saved_connection_id, "deepseek-1");
+        assert_eq!(back.provider_kind, "deepseek");
+        assert!(negotiate_version(1, 1, 2, 2).is_none());
+        assert_eq!(negotiate_version(2, 2, 2, 2), Some(2));
+    }
 }

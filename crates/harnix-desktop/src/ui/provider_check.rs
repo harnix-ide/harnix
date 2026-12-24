@@ -39,11 +39,13 @@ impl DesktopState {
             self.agent_provider.clone()
         };
         let req = ProviderCheckReq {
-            provider: target_provider,
+            provider: target_provider.clone(),
             model: self.agent_model_input.text.trim().into(),
             base_url: self.agent_base_url_input.text.trim().into(),
             api_key: self.agent_api_key_input.text.trim().into(),
             egress_mode: self.agent_egress_mode.clone(),
+            saved_connection_id: String::new(),
+            provider_kind: target_provider.clone(),
         };
         if let Some(client) = &self.client
             && client.check_provider(self.provider_check.id, req)

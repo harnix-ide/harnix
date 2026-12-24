@@ -322,7 +322,12 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-        }),
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
+}),
     )
     .await
     {

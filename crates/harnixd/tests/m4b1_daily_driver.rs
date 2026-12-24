@@ -530,7 +530,12 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-        }),
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
+}),
     )
     .await
     {
@@ -729,6 +734,8 @@ async fn provider_check_is_isolated_and_does_not_disclose_the_key() {
                 api_key: "private-test-key".into(),
                 base_url,
                 egress_mode: "local_only".into(),
+                saved_connection_id: String::new(),
+                provider_kind: "custom".into(),
             };
             write_frame(&mut stream, &req, &mut Vec::new())
                 .await

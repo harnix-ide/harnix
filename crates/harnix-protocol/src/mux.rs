@@ -322,3 +322,15 @@ where
     })
     .await
 }
+#[cfg(test)]
+mod v2_negotiate_tests {
+    use super::*;
+
+    #[test]
+    fn version_one_is_rejected() {
+        assert_eq!(PROTOCOL_VERSION_MIN, 2);
+        assert_eq!(PROTOCOL_VERSION_MAX, 2);
+        assert_eq!(crate::messages::negotiate_version(1, 1, 2, 2), None);
+        assert_eq!(crate::messages::negotiate_version(2, 2, 2, 2), Some(2));
+    }
+}

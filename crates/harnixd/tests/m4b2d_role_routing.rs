@@ -356,7 +356,12 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-        }),
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
+}),
     )
     .await
     {
@@ -478,7 +483,12 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-        }),
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
+}),
     )
     .await
     {
@@ -562,7 +572,12 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             save_provider_only: false,
             clear_api_key: false,
             refresh_models: false,
-        }),
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
+}),
     )
     .await;
 
@@ -760,7 +775,12 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             save_provider_only: true,
             clear_api_key: false,
             refresh_models: true,
-        }),
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
+}),
     )
     .await
     {
@@ -797,7 +817,12 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             save_provider_only: true,
             clear_api_key: false,
             refresh_models: true,
-        }),
+            connection_save: false,
+            connection_delete: false,
+            connection_id: String::new(),
+            connection_kind: String::new(),
+            connection_display_name: String::new(),
+}),
     )
     .await
     {

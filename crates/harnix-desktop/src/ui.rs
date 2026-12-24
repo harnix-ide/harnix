@@ -572,6 +572,23 @@ pub struct DesktopState {
     pub proc_start: Instant,
 }
 
+/// 与 harnix-agent 的推理等级能力规则保持一致，供无实时目录时的本地回退使用。
+pub(super) fn model_supports_reasoning_effort(kind: &str, model: &str) -> bool {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => true,
+        "deepseek" | "ollama" => false,
+        "openai" | "custom" => true,
+        _ => {
+            let m = model.to_ascii_lowercase();
+            m.starts_with("o1")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+                || m.starts_with("gpt-5")
+                || m.contains("codex")
+        }
+    }
+}
+
 impl DesktopState {
     /// 构造带工作区文件树与已打开标签的桌面状态。
     pub fn new(
@@ -2305,6 +2322,8 @@ impl DesktopState {
                 out.push(AgentAvailableModelProto {
                     provider: pr.id.clone(),
                     provider_name: pr.display_name.clone(),
+                    provider_kind: pr.id.clone(),
+                    supports_reasoning_effort: crate::ui::model_supports_reasoning_effort(&pr.id, &id),
                     id: id.clone(),
                     display_name: id.clone(),
                     supports_vision: vision,
@@ -2413,6 +2432,11 @@ impl DesktopState {
                 save_provider_only: true,
                 clear_api_key: false,
                 refresh_models: true,
+                connection_save: false,
+                connection_delete: false,
+                connection_id: String::new(),
+                connection_kind: String::new(),
+                connection_display_name: String::new(),
             });
         }
     }
@@ -2444,6 +2468,11 @@ impl DesktopState {
                 save_provider_only: false,
                 clear_api_key: true,
                 refresh_models: true,
+                connection_save: false,
+                connection_delete: false,
+                connection_id: String::new(),
+                connection_kind: String::new(),
+                connection_display_name: String::new(),
             });
         }
     }
@@ -2467,6 +2496,11 @@ impl DesktopState {
                 save_provider_only: false,
                 clear_api_key: false,
                 refresh_models: true,
+                connection_save: false,
+                connection_delete: false,
+                connection_id: String::new(),
+                connection_kind: String::new(),
+                connection_display_name: String::new(),
             });
             self.status_notice = "正在刷新所有已配置供应商的可用模型列表…".to_string();
         }
@@ -2516,6 +2550,11 @@ impl DesktopState {
                 save_provider_only: false,
                 clear_api_key: false,
                 refresh_models,
+                connection_save: false,
+                connection_delete: false,
+                connection_id: String::new(),
+                connection_kind: String::new(),
+                connection_display_name: String::new(),
             });
         }
     }
@@ -2566,6 +2605,11 @@ impl DesktopState {
                 save_provider_only: false,
                 clear_api_key: false,
                 refresh_models: false,
+                connection_save: false,
+                connection_delete: false,
+                connection_id: String::new(),
+                connection_kind: String::new(),
+                connection_display_name: String::new(),
             });
         }
     }

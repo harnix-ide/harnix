@@ -3094,7 +3094,9 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                     supports_vision: false,
                     supports_reasoning: false,
                     context_window: 128_000,
-                    source: "live".into(),
+                    provider_kind: String::new(),
+                    supports_reasoning_effort: false,
+                source: "live".into(),
                 },
                 harnix_protocol::AgentAvailableModelProto {
                     provider: "deepseek".into(),
@@ -3104,7 +3106,9 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                     supports_vision: false,
                     supports_reasoning: true,
                     context_window: 128_000,
-                    source: "live".into(),
+                    provider_kind: String::new(),
+                    supports_reasoning_effort: false,
+                source: "live".into(),
                 },
                 harnix_protocol::AgentAvailableModelProto {
                     provider: "openai".into(),
@@ -3114,10 +3118,15 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                     supports_vision: true,
                     supports_reasoning: false,
                     context_window: 128_000,
-                    source: "live".into(),
+                    provider_kind: String::new(),
+                    supports_reasoning_effort: false,
+                source: "live".into(),
                 },
             ],
             auto_resolved_label: "deepseek/deepseek-chat".into(),
+            connections: Vec::new(),
+            config_notices: Vec::new(),
+            config_error: String::new(),
         },
     ));
 
@@ -3257,6 +3266,8 @@ fn picker_popovers_anchor_to_triggers_and_clear_focus_when_dismissed() {
             supports_vision: false,
             supports_reasoning: false,
             context_window: 128_000,
+            provider_kind: String::new(),
+            supports_reasoning_effort: false,
             source: "live".into(),
         },
         harnix_protocol::AgentAvailableModelProto {
@@ -3267,6 +3278,8 @@ fn picker_popovers_anchor_to_triggers_and_clear_focus_when_dismissed() {
             supports_vision: true,
             supports_reasoning: false,
             context_window: 128_000,
+            provider_kind: String::new(),
+            supports_reasoning_effort: false,
             source: "live".into(),
         },
     ];
@@ -3705,6 +3718,8 @@ fn model_picker_fits_short_window_and_scrolls_long_list() {
             supports_vision: false,
             supports_reasoning: false,
             context_window: 128_000,
+            provider_kind: String::new(),
+            supports_reasoning_effort: false,
             source: "live".into(),
         })
         .collect();

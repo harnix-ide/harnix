@@ -226,7 +226,7 @@ async fn mux_duplex_hello_and_ping_round_trip() {
                 &mut stream,
                 &HelloResp {
                     accepted: true,
-                    chosen_version: 1,
+                    chosen_version: 2,
                     server_version: "0.1.0-test".to_string(),
                     server_pid: 100,
                     error_message: String::new(),

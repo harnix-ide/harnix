@@ -1565,6 +1565,8 @@ impl AgentManager {
             .map(|m| harnix_protocol::AgentAvailableModelProto {
                 provider: m.provider.clone(),
                 provider_name: m.provider_name.clone(),
+                provider_kind: m.provider_kind.clone(),
+                supports_reasoning_effort: m.supports_reasoning_effort,
                 id: m.id.clone(),
                 display_name: m.display_name.clone(),
                 supports_vision: m.supports_vision,
@@ -1699,6 +1701,9 @@ impl AgentManager {
             reasoning_effort: agent_cfg.reasoning_effort,
             available_models,
             auto_resolved_label,
+            connections: Vec::new(),
+            config_notices: Vec::new(),
+            config_error: String::new(),
         })
     }
 
