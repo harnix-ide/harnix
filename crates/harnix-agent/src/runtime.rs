@@ -17243,12 +17243,31 @@ mod tests {
         )
         .unwrap();
 
+        let (bg_program, bg_args1, bg_args2) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                vec![
+                    "/C".to_string(),
+                    "echo ready & ping -n 31 127.0.0.1 >nul".to_string(),
+                ],
+                vec![
+                    "/C".to_string(),
+                    "echo alive & ping -n 61 127.0.0.1 >nul".to_string(),
+                ],
+            )
+        } else {
+            (
+                "sh",
+                vec!["-c".to_string(), "echo ready; sleep 30".to_string()],
+                vec!["-c".to_string(), "echo alive; sleep 60".to_string()],
+            )
+        };
         let start1 = rt
             .tool_proc_start(
                 "t-bg",
                 "c1",
-                "sh",
-                &["-c".into(), "echo ready; sleep 30".into()],
+                bg_program,
+                &bg_args1,
                 "",
                 &cfg,
                 None,
@@ -17275,8 +17294,8 @@ mod tests {
             .tool_proc_start(
                 "t-bg",
                 "c4",
-                "sh",
-                &["-c".into(), "echo alive; sleep 60".into()],
+                bg_program,
+                &bg_args2,
                 "",
                 &cfg,
                 None,
@@ -17975,12 +17994,25 @@ mod tests {
         assert!(list_paths.is_empty());
 
         // 5. list_background_procs & stop_background_proc
+        #[cfg(windows)]
+        let (bg_program, bg_args) = (
+            "cmd.exe",
+            vec![
+                "/C".to_string(),
+                "echo ok & powershell.exe -NoProfile -Command Start-Sleep -Seconds 30".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (bg_program, bg_args) = (
+            "sh",
+            vec!["-c".to_string(), "echo ok; sleep 30".to_string()],
+        );
         let started = rt
             .tool_proc_start(
                 "t-ref",
                 "bg1",
-                "sh",
-                &["-c".into(), "echo ok; sleep 30".into()],
+                bg_program,
+                &bg_args,
                 "",
                 &cfg,
                 None,
@@ -18207,14 +18239,20 @@ mod tests {
         fs::create_dir_all(ws.join("src")).unwrap();
         fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
 
+        let post_program = if cfg!(windows) { "cmd.exe" } else { "echo" };
+        let post_args = if cfg!(windows) {
+            json!(["/C", "echo HOOK_OK:${file}"])
+        } else {
+            json!(["HOOK_OK:${file}"])
+        };
         let hooks_json = json!({
             "post_tool_use": [
                 {
                     "name": "echo-check",
                     "tools": ["fs_edit", "fs_write"],
                     "path_globs": ["src/**/*.rs"],
-                    "program": "echo",
-                    "args": ["HOOK_OK:${file}"],
+                    "program": post_program,
+                    "args": post_args,
                     "timeout_secs": 10
                 },
                 {
@@ -18707,6 +18745,22 @@ mod tests {
         fs::create_dir_all(ws.join(".harnix")).unwrap();
         fs::write(ws.join("a.rs"), "pub fn orig() {}\n").unwrap();
 
+        let block_program = if cfg!(windows) { "cmd.exe" } else { "sh" };
+        let block_args = if cfg!(windows) {
+            json!(["/C", "echo BLOCKED_BY_PRE & exit 2"])
+        } else {
+            json!(["-c", "echo BLOCKED_BY_PRE; exit 2"])
+        };
+        let allow_args = if cfg!(windows) {
+            json!(["/C", "exit 0"])
+        } else {
+            json!(["-c", "exit 0"])
+        };
+        let stop_args = if cfg!(windows) {
+            json!(["/C", "echo STOP_GATE_FAIL & exit 1"])
+        } else {
+            json!(["-c", "echo STOP_GATE_FAIL; exit 1"])
+        };
         // 1. PreToolUse: 非零拦截 + 危险 curl 跳过
         let hooks_block = json!({
             "pre_tool_use": [
@@ -18721,15 +18775,15 @@ mod tests {
                     "name": "block-write",
                     "tools": ["fs_write"],
                     "path_globs": ["*.rs"],
-                    "program": "sh",
-                    "args": ["-c", "echo BLOCKED_BY_PRE; exit 2"]
+                    "program": block_program,
+                    "args": block_args
                 }
             ],
             "stop": [
                 {
                     "name": "stop-gate",
-                    "program": "sh",
-                    "args": ["-c", "echo STOP_GATE_FAIL; exit 1"]
+                    "program": block_program,
+                    "args": stop_args
                 }
             ]
         });
@@ -18844,15 +18898,15 @@ mod tests {
                     "name": "allow-write",
                     "tools": ["fs_write"],
                     "path_globs": ["*.rs"],
-                    "program": "sh",
-                    "args": ["-c", "exit 0"]
+                    "program": block_program,
+                    "args": allow_args
                 }
             ],
             "stop": [
                 {
                     "name": "stop-gate",
-                    "program": "sh",
-                    "args": ["-c", "echo STOP_GATE_FAIL; exit 1"]
+                    "program": block_program,
+                    "args": stop_args
                 }
             ]
         });

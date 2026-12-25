@@ -140,10 +140,79 @@ struct BackgroundLogState {
     truncated: bool,
 }
 
+/// 跨平台子进程包装：Unix/macOS 使用标准库 Child，Windows 使用 AppContainer 子进程。
+pub(crate) enum SandboxChild {
+    Std(std::process::Child),
+    #[cfg(windows)]
+    Win(harnix_win_sandbox::WinChild),
+}
+
+impl SandboxChild {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Std(child) => child.id(),
+            #[cfg(windows)]
+            Self::Win(child) => child.id(),
+        }
+    }
+
+    fn try_wait_code(&mut self) -> io::Result<Option<i32>> {
+        match self {
+            Self::Std(child) => child
+                .try_wait()
+                .map(|status| status.map(|s| s.code().unwrap_or(-1))),
+            #[cfg(windows)]
+            Self::Win(child) => child.try_wait(),
+        }
+    }
+
+    fn wait_code(&mut self) -> io::Result<i32> {
+        match self {
+            Self::Std(child) => child.wait().map(|s| s.code().unwrap_or(-1)),
+            #[cfg(windows)]
+            Self::Win(child) => child.wait(),
+        }
+    }
+
+    fn kill_child(&mut self) -> io::Result<()> {
+        match self {
+            Self::Std(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Win(child) => child.kill(),
+        }
+    }
+
+    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+        match self {
+            Self::Std(child) => child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            #[cfg(windows)]
+            Self::Win(child) => child
+                .take_stdout()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        }
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
+        match self {
+            Self::Std(child) => child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            #[cfg(windows)]
+            Self::Win(child) => child
+                .take_stderr()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        }
+    }
+}
+
 /// 托管在 OS 沙箱内的后台长驻子进程（支持增量轮询、超时与进程树清理，Drop 自动回收）。
 pub struct BackgroundSandboxProcess {
     pid: u32,
-    child: Mutex<Option<std::process::Child>>,
+    child: Mutex<Option<SandboxChild>>,
     started_at: Instant,
     timeout: Duration,
     log_state: Arc<Mutex<BackgroundLogState>>,
@@ -166,10 +235,18 @@ impl BackgroundSandboxProcess {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
+        let child = cmd.spawn()?;
+        Self::from_child(SandboxChild::Std(child), timeout, keepalive_dirs)
+    }
+
+    pub(crate) fn from_child(
+        mut child: SandboxChild,
+        timeout: Duration,
+        keepalive_dirs: Vec<tempfile::TempDir>,
+    ) -> Result<Self, SandboxError> {
         let pid = child.id();
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
+        let stdout_pipe = child.take_stdout();
+        let stderr_pipe = child.take_stderr();
 
         let log_state = Arc::new(Mutex::new(BackgroundLogState {
             bytes: Vec::new(),
@@ -249,17 +326,17 @@ impl BackgroundSandboxProcess {
             self.finished.store(true, Ordering::SeqCst);
             return;
         };
-        if let Ok(Some(status)) = child.try_wait() {
-            *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = status.code();
+        if let Ok(Some(code)) = child.try_wait_code() {
+            *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
             self.finished.store(true, Ordering::SeqCst);
             let _ = child_guard.take();
             return;
         }
         if self.started_at.elapsed() >= self.timeout {
             self.timed_out.store(true, Ordering::SeqCst);
+            let _ = child.kill_child();
             kill_process_tree(self.pid);
-            let _ = child.kill();
-            let code = child.wait().ok().and_then(|s| s.code());
+            let code = child.wait_code().ok();
             *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = code;
             self.finished.store(true, Ordering::SeqCst);
             let _ = child_guard.take();
@@ -332,9 +409,9 @@ impl BackgroundSandboxProcess {
         if !self.finished.load(Ordering::SeqCst) {
             let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut child) = child_guard.take() {
+                let _ = child.kill_child();
                 kill_process_tree(self.pid);
-                let _ = child.kill();
-                let code = child.wait().ok().and_then(|s| s.code());
+                let code = child.wait_code().ok();
                 *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = code;
             }
             self.finished.store(true, Ordering::SeqCst);
@@ -471,9 +548,16 @@ pub fn spawn_and_wait_cancellable(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let child = cmd.spawn()?;
+    wait_sandbox_child(SandboxChild::Std(child), opts)
+}
+
+pub(crate) fn wait_sandbox_child(
+    mut child: SandboxChild,
+    opts: &CommandRunOptions,
+) -> Result<CommandOutput, SandboxError> {
+    let stdout_pipe = child.take_stdout();
+    let stderr_pipe = child.take_stderr();
 
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -517,14 +601,14 @@ pub fn spawn_and_wait_cancellable(
     };
 
     let stdout_thread = spawn_reader(
-        stdout_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+        stdout_pipe,
         Arc::clone(&stdout_buf),
         Arc::clone(&stdout_done),
         "stdout",
         opts.on_output.clone(),
     );
     let stderr_thread = spawn_reader(
-        stderr_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+        stderr_pipe,
         Arc::clone(&stderr_buf),
         Arc::clone(&stderr_done),
         "stderr",
@@ -534,25 +618,25 @@ pub fn spawn_and_wait_cancellable(
     let start = Instant::now();
     let mut timed_out = false;
     let mut cancelled = false;
-    let status = loop {
+    let exit_code = loop {
         if let Some(flag) = &opts.cancel_flag
             && flag.load(Ordering::SeqCst)
         {
             cancelled = true;
+            let _ = child.kill_child();
             kill_process_tree(child.id());
-            let _ = child.kill();
-            break child.wait()?;
+            break child.wait_code()?;
         }
         if let Some(limit) = opts.timeout
             && start.elapsed() >= limit
         {
             timed_out = true;
+            let _ = child.kill_child();
             kill_process_tree(child.id());
-            let _ = child.kill();
-            break child.wait()?;
+            break child.wait_code()?;
         }
-        match child.try_wait()? {
-            Some(st) => break st,
+        match child.try_wait_code()? {
+            Some(code) => break code,
             None => std::thread::sleep(WAIT_POLL_INTERVAL),
         }
     };
@@ -571,15 +655,39 @@ pub fn spawn_and_wait_cancellable(
             let _ = stderr_thread.join();
         }
     } else {
-        let _ = stdout_thread.join();
-        let _ = stderr_thread.join();
+        // 主进程退出后，若后代进程仍持有 stdout/stderr 管道句柄，直接 join 读取线程会永久阻塞
+        // （甚至绕过 timeout/cancel）。先短暂排空输出，再清理仍存活的进程树并关闭管道。
+        let drain_deadline = Instant::now() + Duration::from_millis(500);
+        while (!stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst))
+            && Instant::now() < drain_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst) {
+            let _ = child.kill_child();
+            kill_process_tree(child.id());
+            let grace_deadline = Instant::now() + Duration::from_millis(500);
+            while (!stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst))
+                && Instant::now() < grace_deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // 仅 join 已结束的线程；未结束时保留 detached，避免函数返回被孤立后代拖住。
+        if stdout_done.load(Ordering::SeqCst) {
+            let _ = stdout_thread.join();
+        }
+        if stderr_done.load(Ordering::SeqCst) {
+            let _ = stderr_thread.join();
+        }
+        drop(child);
     }
 
     let stdout_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let stderr_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
     Ok(CommandOutput {
-        exit_code: status.code().unwrap_or(-1),
+        exit_code,
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         timed_out,
@@ -661,6 +769,20 @@ const SENSITIVE_ENV_PREFIXES: &[&str] = &[
 ];
 
 /// 判断环境变量名是否属于禁止注入沙箱的敏感变量或外网代理变量。
+/// Windows 环境变量名大小写不敏感，必须按大写归一后匹配，避免混合大小写绕过脱敏。
+#[cfg(windows)]
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    SENSITIVE_ENV_EXACT
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(&upper))
+        || SENSITIVE_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+/// 判断环境变量名是否属于禁止注入沙箱的敏感变量或外网代理变量。
+#[cfg(not(windows))]
 pub fn is_sensitive_env_key(key: &str) -> bool {
     if SENSITIVE_ENV_EXACT.contains(&key) {
         return true;
@@ -668,6 +790,16 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
     SENSITIVE_ENV_PREFIXES
         .iter()
         .any(|prefix| key.starts_with(prefix))
+}
+
+#[cfg(windows)]
+fn env_key_matches(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(not(windows))]
+fn env_key_matches(left: &str, right: &str) -> bool {
+    left == right
 }
 
 /// 从基础系统环境构建干净的子进程环境变量列表：剥离密钥和外网代理变量。
@@ -678,11 +810,19 @@ pub fn build_scrubbed_env(policy: &SandboxPolicy) -> Vec<(String, String)> {
 
     let tmp_dir = policy.scratch_dir.join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
-    env_pairs.retain(|(k, _)| k != "TMPDIR" && k != "TMP" && k != "TEMP");
-    env_pairs.push(("TMPDIR".to_string(), tmp_dir.to_string_lossy().into_owned()));
+    env_pairs.retain(|(k, _)| {
+        !env_key_matches(k, "TMPDIR") && !env_key_matches(k, "TMP") && !env_key_matches(k, "TEMP")
+    });
+    let tmp_value = tmp_dir.to_string_lossy().into_owned();
+    env_pairs.push(("TMPDIR".to_string(), tmp_value.clone()));
+    #[cfg(windows)]
+    {
+        env_pairs.push(("TMP".to_string(), tmp_value.clone()));
+        env_pairs.push(("TEMP".to_string(), tmp_value));
+    }
 
     for (k, v) in &policy.extra_env {
-        env_pairs.retain(|(existing, _)| existing != k);
+        env_pairs.retain(|(existing, _)| !env_key_matches(existing, k));
         env_pairs.push((k.clone(), v.clone()));
     }
     env_pairs
@@ -1156,5 +1296,47 @@ mod tests {
             "timed out command hung for {:?}",
             t0.elapsed()
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_env_tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_env_key_matching_is_case_insensitive_on_windows() {
+        assert!(is_sensitive_env_key("openai_api_key"));
+        assert!(is_sensitive_env_key("Anthropic_Api_Key"));
+        assert!(is_sensitive_env_key("Http_Proxy"));
+        assert!(is_sensitive_env_key("github_token"));
+        assert!(!is_sensitive_env_key("PATH"));
+    }
+
+    #[test]
+    fn scrubbed_env_overrides_path_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut policy =
+            SandboxPolicy::default_for_workspace(root.join("repo"), root.join("scratch"));
+        std::fs::create_dir_all(&policy.scratch_dir).unwrap();
+        policy
+            .extra_env
+            .push(("PATH".into(), r"C:\custom-sandbox-path".into()));
+        let env = build_scrubbed_env(&policy);
+        let path_entries: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .collect();
+        assert_eq!(path_entries.len(), 1, "env={env:?}");
+        assert_eq!(path_entries[0].1, r"C:\custom-sandbox-path");
+        let temp_dir = policy.scratch_dir.join("tmp");
+        for key in ["TMP", "TEMP"] {
+            let entries: Vec<_> = env
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+                .collect();
+            assert_eq!(entries.len(), 1, "env={env:?}");
+            assert_eq!(PathBuf::from(&entries[0].1), temp_dir);
+        }
     }
 }

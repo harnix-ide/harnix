@@ -21,5 +21,8 @@ tree-sitter-go.workspace = true
 tree-sitter-rust.workspace = true
 url.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+harnix-win-sandbox = { path = "../harnix-win-sandbox" }
+
 [lints]
 workspace = true

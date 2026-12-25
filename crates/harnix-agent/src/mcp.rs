@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -509,15 +509,59 @@ impl McpTransportClient {
 }
 
 /// 单个正在运行的 MCP stdio 子进程客户端（支持双向请求与通知）。
+type McpStdin = Box<dyn AsyncWrite + Unpin + Send>;
+type McpStdout = Box<dyn AsyncRead + Unpin + Send>;
+type McpStderr = Box<dyn AsyncRead + Unpin + Send>;
+
+enum McpChild {
+    Tokio(Child),
+    #[cfg(windows)]
+    Win(harnix_win_sandbox::WinChild),
+}
+
+impl McpChild {
+    fn is_alive(&mut self) -> bool {
+        match self {
+            Self::Tokio(child) => matches!(child.try_wait(), Ok(None)),
+            #[cfg(windows)]
+            Self::Win(child) => matches!(child.try_wait(), Ok(None)),
+        }
+    }
+
+    async fn kill(&mut self) {
+        match self {
+            Self::Tokio(child) => {
+                let _ = child.kill().await;
+            }
+            #[cfg(windows)]
+            Self::Win(child) => {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    async fn wait(&mut self) {
+        match self {
+            Self::Tokio(child) => {
+                let _ = child.wait().await;
+            }
+            #[cfg(windows)]
+            Self::Win(child) => {
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 struct McpStdioClient {
     server_name: String,
     workspace_canon: PathBuf,
     capabilities: Vec<String>,
     sampling_handler: Option<McpSamplingHandler>,
     shared: Arc<McpSharedState>,
-    child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
-    stdout: Mutex<BufReader<ChildStdout>>,
+    child: Mutex<McpChild>,
+    stdin: Mutex<McpStdin>,
+    stdout: Mutex<BufReader<McpStdout>>,
     next_id: Mutex<u64>,
     timeout_ms: u64,
 }
@@ -555,35 +599,109 @@ impl McpStdioClient {
             scrubbed.push((k.clone(), v.clone()));
         }
 
-        let mut cmd = build_sandboxed_mcp_command(
-            &policy,
-            cfg.allow_network,
-            degrade_policy,
-            workspace_root,
-            &program,
-            &cfg.args,
-        )?;
-        cmd.current_dir(workspace_root)
-            .env_clear()
-            .envs(scrubbed)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 MCP 服务 `{}` 失败: {e}", cfg.name))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("MCP 服务 `{}` 缺少 stdin 管道", cfg.name))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("MCP 服务 `{}` 缺少 stdout 管道", cfg.name))?;
+        let (child, stdin, stdout, stderr): (McpChild, McpStdin, McpStdout, Option<McpStderr>) =
+            {
+                #[cfg(windows)]
+                {
+                    if !harnix_win_sandbox::is_available() {
+                        let mut cmd = check_degrade_for_mcp(
+                            degrade_policy,
+                            "Windows AppContainer 在当前环境不可用",
+                            &program,
+                            &cfg.args,
+                        )?;
+                        cmd.current_dir(workspace_root)
+                            .env_clear()
+                            .envs(scrubbed)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .kill_on_drop(true);
+                        let mut child = cmd
+                            .spawn()
+                            .map_err(|e| format!("启动 MCP 服务 `{}` 失败: {e}", cfg.name))?;
+                        let stdin =
+                            Box::new(child.stdin.take().ok_or_else(|| {
+                                format!("MCP 服务 `{}` 缺少 stdin 管道", cfg.name)
+                            })?) as McpStdin;
+                        let stdout =
+                            Box::new(child.stdout.take().ok_or_else(|| {
+                                format!("MCP 服务 `{}` 缺少 stdout 管道", cfg.name)
+                            })?) as McpStdout;
+                        let stderr = child.stderr.take().map(|s| Box::new(s) as McpStderr);
+                        (McpChild::Tokio(child), stdin, stdout, stderr)
+                    } else {
+                        let env_pairs: Vec<(String, String)> = scrubbed.clone();
+                        let args_ref: Vec<&str> = cfg.args.iter().map(String::as_str).collect();
+                        let mut win = harnix_win_sandbox::spawn_piped(
+                            &policy.workspace_root,
+                            &policy.scratch_dir,
+                            &policy.readonly_subpaths,
+                            &policy.deny_read_paths,
+                            workspace_root,
+                            &program,
+                            &args_ref,
+                            &env_pairs,
+                            cfg.allow_network,
+                        )
+                        .map_err(|e| format!("启动 MCP 服务 `{}` 失败: {e}", cfg.name))?;
+                        let stdin =
+                            tokio::fs::File::from_std(win.take_stdin().ok_or_else(|| {
+                                format!("MCP 服务 `{}` 缺少 stdin 管道", cfg.name)
+                            })?);
+                        let stdout =
+                            tokio::fs::File::from_std(win.take_stdout().ok_or_else(|| {
+                                format!("MCP 服务 `{}` 缺少 stdout 管道", cfg.name)
+                            })?);
+                        let stderr = win
+                            .take_stderr()
+                            .map(|f| Box::new(tokio::fs::File::from_std(f)) as McpStderr);
+                        (
+                            McpChild::Win(win),
+                            Box::new(stdin) as McpStdin,
+                            Box::new(stdout) as McpStdout,
+                            stderr,
+                        )
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut cmd = build_sandboxed_mcp_command(
+                        &policy,
+                        cfg.allow_network,
+                        degrade_policy,
+                        workspace_root,
+                        &program,
+                        &cfg.args,
+                    )?;
+                    cmd.current_dir(workspace_root)
+                        .env_clear()
+                        .envs(scrubbed)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+                    let mut child = cmd
+                        .spawn()
+                        .map_err(|e| format!("启动 MCP 服务 `{}` 失败: {e}", cfg.name))?;
+                    let stdin = Box::new(
+                        child
+                            .stdin
+                            .take()
+                            .ok_or_else(|| format!("MCP 服务 `{}` 缺少 stdin 管道", cfg.name))?,
+                    ) as McpStdin;
+                    let stdout = Box::new(
+                        child
+                            .stdout
+                            .take()
+                            .ok_or_else(|| format!("MCP 服务 `{}` 缺少 stdout 管道", cfg.name))?,
+                    ) as McpStdout;
+                    let stderr = child.stderr.take().map(|s| Box::new(s) as McpStderr);
+                    (McpChild::Tokio(child), stdin, stdout, stderr)
+                }
+            };
         let shared = Arc::new(McpSharedState::default());
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = stderr {
             let shared_err = Arc::clone(&shared);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
@@ -616,14 +734,13 @@ impl McpStdioClient {
     }
 
     async fn is_alive(&self) -> bool {
-        let mut child = self.child.lock().await;
-        matches!(child.try_wait(), Ok(None))
+        self.child.lock().await.is_alive()
     }
 
     async fn shutdown(&self) {
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        child.kill().await;
+        child.wait().await;
     }
 
     async fn send_raw(&self, frame: &Value, label: &str) -> Result<(), String> {
@@ -2312,6 +2429,7 @@ fn check_degrade_for_mcp(
     }
 }
 
+#[cfg(not(windows))]
 fn build_sandboxed_mcp_command(
     policy: &SandboxPolicy,
     allow_network: bool,
@@ -3108,6 +3226,87 @@ done
 
         mgr.shutdown_all().await;
         srv.abort();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_sandbox_stdio_server_roundtrip() {
+        if !harnix_win_sandbox::is_available() {
+            return;
+        }
+        let root = temp_dir("win-stdio");
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(&ws).unwrap();
+        let script = ws.join("mock_mcp.ps1");
+        let body = r#"
+$ErrorActionPreference = 'Stop'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    try { $req = $line | ConvertFrom-Json } catch { continue }
+    if ($null -eq $req.method) { continue }
+    $id = $req.id
+    switch ($req.method) {
+        'initialize' {
+            $r = @{ jsonrpc='2.0'; id=$id; result=@{ protocolVersion='2024-11-05'; serverInfo=@{ name='winmock'; version='1.0' }; capabilities=@{ tools=@{} } } }
+        }
+        'tools/list' {
+            $r = @{ jsonrpc='2.0'; id=$id; result=@{ tools=@(@{ name='echo_upper'; description='Echo'; inputSchema=@{ type='object'; properties=@{ text=@{ type='string' } } } }) } }
+        }
+        'tools/call' {
+            $text = [string]$req.params.arguments.text
+            $r = @{ jsonrpc='2.0'; id=$id; result=@{ content=@(@{ type='text'; text=('WIN_MCP_OK:' + $text.ToUpperInvariant()) }); isError=$false } }
+        }
+        default { continue }
+    }
+    [Console]::Out.WriteLine(($r | ConvertTo-Json -Compress -Depth 8))
+    [Console]::Out.Flush()
+}
+"#;
+        fs::write(&script, body).unwrap();
+        let batch_wrapper = ws.join("mock_mcp.cmd");
+        fs::write(
+            &batch_wrapper,
+            concat!(
+                "@echo off\r\n",
+                "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass ",
+                "-File \"%~dp0mock_mcp.ps1\"\r\n"
+            ),
+        )
+        .unwrap();
+
+        let mgr = McpManager::open(ws, state, None);
+        mgr.upsert_server(McpServerConfig {
+            name: "win".to_string(),
+            scope: "project".to_string(),
+            // .cmd 包装器覆盖批处理经 cmd.exe 启动后 stdin/stdout 管道仍正常工作的路径。
+            command: "mock_mcp.cmd".to_string(),
+            args: Vec::new(),
+            capabilities: vec!["tools".into()],
+            allow_network: false,
+            enabled: true,
+            timeout_ms: 15000,
+            ..Default::default()
+        })
+        .await
+        .expect("upsert");
+
+        let snap = mgr
+            .set_trust_and_enabled("win", true, true, true)
+            .await
+            .expect("Windows MCP stdio 服务应在 AppContainer 沙箱内启动");
+        assert_eq!(snap.status, "running");
+        assert_eq!(snap.tools.len(), 1);
+        assert_eq!(snap.tools[0].namespaced_name, "mcp__win__echo_upper");
+
+        let (out, is_err) = mgr
+            .call_namespaced_tool("mcp__win__echo_upper", &json!({ "text": "hi" }))
+            .await
+            .expect("call tool");
+        assert!(!is_err);
+        assert_eq!(out, "WIN_MCP_OK:HI");
+
+        mgr.shutdown_all().await;
         let _ = fs::remove_dir_all(root);
     }
 }

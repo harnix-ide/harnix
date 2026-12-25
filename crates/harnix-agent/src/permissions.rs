@@ -336,6 +336,8 @@ fn infer_required_grant_profile(
 }
 
 fn is_sandbox_default_safe(bin: &str, args: &[&str]) -> bool {
+    let bin = bin.to_ascii_lowercase();
+    let bin = bin.as_str();
     if SANDBOX_DEFAULT_SAFE_BINARIES.contains(&bin) {
         return true;
     }
@@ -351,6 +353,13 @@ fn is_sandbox_default_safe(bin: &str, args: &[&str]) -> bool {
     }
     // 允许直接调 python3/node/sh 执行不越界测试脚本时也必须经过 OS 沙箱（仅限显式本地脚本/单行命令测试验证场景，如 python3 -c）
     if matches!(bin, "python3" | "python" | "node" | "sh") {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        bin,
+        "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+    ) {
         return true;
     }
     false
@@ -698,6 +707,15 @@ mod tests {
                 matched_layer: "sandbox_default"
             }
         ));
+        #[cfg(windows)]
+        for shell in ["cmd.exe", "powershell.exe", "pwsh.exe"] {
+            assert!(matches!(
+                evaluate_command(shell, &["/C", "echo ok"], "/ws", &rules, &grants, 0, 5, now),
+                CommandDecision::AllowDefault {
+                    matched_layer: "sandbox_default"
+                }
+            ));
+        }
     }
 
     #[test]
