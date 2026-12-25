@@ -76,6 +76,9 @@ impl DesktopState {
         if self.locale == Locale::ZhCn { zh } else { en }
     }
     pub(super) fn project(&self) -> String {
+        if self.no_project {
+            return self.tr("无项目", "No project").to_owned();
+        }
         let path = self.workspace_root_str();
         Path::new(&path)
             .file_name()
@@ -144,24 +147,49 @@ impl DesktopState {
             self.trigger_search();
         }
     }
-    pub(super) fn show_tab(&mut self, tab: DrawerTab) {
+    fn workspace_tab_blocked(&mut self, tab: DrawerTab) -> bool {
+        if !self.no_project
+            || !matches!(
+                tab,
+                DrawerTab::Files
+                    | DrawerTab::Remote
+                    | DrawerTab::Transfer
+                    | DrawerTab::Git
+                    | DrawerTab::Terminal
+                    | DrawerTab::Lsp
+            )
+        {
+            return false;
+        }
+        self.status_notice = self
+            .tr(
+                "无项目状态下不可用，请先打开或新建项目。",
+                "Unavailable without a project. Open or create one first.",
+            )
+            .into();
+        true
+    }
+    pub(super) fn show_tab(&mut self, tab: DrawerTab) -> bool {
         if self.mode == AppMode::LiteSingleFile {
-            return;
+            return false;
         }
         match tab {
             DrawerTab::Launcher => {
                 self.open_launcher();
-                return;
+                return true;
             }
             DrawerTab::Search => {
                 self.open_global_search();
-                return;
+                return true;
             }
             DrawerTab::Settings => {
                 self.open_settings(self.settings_section);
-                return;
+                return true;
             }
             _ => {}
+        }
+        if self.workspace_tab_blocked(tab) {
+            return false;
         }
         self.close_picker(None);
         self.launcher_open = false;
@@ -176,6 +204,7 @@ impl DesktopState {
         if !self.drawer_tabs.contains(&tab) {
             self.drawer_tabs.push(tab)
         }
+        true
     }
     pub(super) fn leave_settings(&mut self) {
         self.close_picker(None);
@@ -185,24 +214,26 @@ impl DesktopState {
             self.drawer_tab = DrawerTab::Files
         }
     }
-    pub(super) fn activate_tab(&mut self, tab: DrawerTab) {
+    pub(super) fn activate_tab(&mut self, tab: DrawerTab) -> bool {
         match tab {
             DrawerTab::Launcher => {
                 self.open_launcher();
                 self.trigger_config_inspect(None);
-                return;
+                return true;
             }
             DrawerTab::Search => {
                 self.open_global_search();
-                return;
+                return true;
             }
             DrawerTab::Settings => {
                 self.open_settings(self.settings_section);
-                return;
+                return true;
             }
             _ => {}
         }
-        self.show_tab(tab);
+        if !self.show_tab(tab) {
+            return false;
+        }
         match tab {
             DrawerTab::Review => self.trigger_agent_refresh(),
             DrawerTab::Git => self.trigger_git_status(),
@@ -223,6 +254,7 @@ impl DesktopState {
             }
             DrawerTab::Launcher | DrawerTab::Files | DrawerTab::Search | DrawerTab::Settings => {}
         }
+        true
     }
     fn close_panel(&mut self) {
         self.drawer_open = false;
@@ -265,19 +297,22 @@ pub(super) fn hint(label: impl Into<String>, color: Color) -> El {
 pub(super) fn tool(p: &Palette, key: &str, label: &str, icon: &'static Icon) -> El {
     el().key(key.to_string())
         .label(label.to_string())
-        .size(26., 26.)
+        .help(label.to_string())
+        .size(30., 30.)
         .center()
-        .radius(8.)
+        .radius(9.)
         .hover_fill(p.hover)
+        .press_fill(p.press)
         .child(glyph(icon, p.fg_secondary))
 }
 pub(super) fn primary(p: &Palette, label: impl Into<String>) -> El {
-    el().h(30.)
-        .px(12.)
-        .radius(8.)
+    el().h(32.)
+        .px(14.)
+        .radius(9.)
         .center()
         .fill(p.blue)
         .hover_fill(c(p.tokens.colors.action.primary_hover))
+        .press_fill(c(p.tokens.colors.action.primary_hover))
         .child(small(label, Color::WHITE))
 }
 pub(super) fn badge(p: &Palette, label: impl Into<String>, color: Color) -> El {
@@ -362,6 +397,7 @@ pub(super) fn splitter(p: &Palette, which: Split) -> El {
             .key(key)
             .w(metrics.splitter_hit_width)
             .h_full()
+            .cursor(Cursor::ResizeEw)
             .hover_fill(p.accent.alpha(0.52))
             .on_drag(
                 move |s: &mut DesktopState, d: &mut Drag, _: &mut Tx| match d.phase {
@@ -579,6 +615,8 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                     .h_full()
                     .gap(5.)
                     .center()
+                    .hover_fill(p.hover)
+                    .press_fill(p.press)
                     .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                         s.blur_text_inputs(Some(tx));
                         s.terminal_max = false;
@@ -655,6 +693,8 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                 )
             },
         ));
+    } else if let Some(view) = workspaces::new_project_modal(s, p) {
+        root = root.child(view);
     }
     for layer in popover::layers(s, p) {
         root = root.child(layer);
@@ -710,6 +750,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
             .gap(10.)
             .radius(8.)
             .hover_fill(p.hover)
+            .press_fill(p.press)
             .child(glyph(ic, p.fg_secondary))
             .child(
                 text(label)
@@ -1034,6 +1075,7 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
             .center_y()
             .radius(8.)
             .hover_fill(p.hover)
+            .press_fill(p.press)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
                 s.activate_tab(tab);
@@ -1321,6 +1363,9 @@ fn launcher_body(s: &DesktopState, p: &Palette) -> El {
                 .radius(12.)
                 .fill(p.accent_soft)
                 .border(1., p.accent.alpha(0.30))
+                .hover_fill(p.hover)
+                .hover_border(p.accent)
+                .press_fill(p.press)
                 .center()
                 .child(rune::icon(&i::FOLDER_OPEN, 22.).color(p.accent)),
         )
@@ -1337,9 +1382,18 @@ fn launcher_body(s: &DesktopState, p: &Palette) -> El {
                 )
                 .child(
                     row()
+                        .key("launcher-git-branch")
+                        .px(7.)
+                        .py(2.)
                         .gap(6.)
+                        .radius(8.)
                         .center_y()
-                        .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Git))
+                        .hover_fill(p.hover)
+                        .press_fill(p.press)
+                        .help(s.tr("查看 Git 状态", "View Git status"))
+                        .on_press(|s: &mut DesktopState| {
+                            s.activate_tab(DrawerTab::Git);
+                        })
                         .child(glyph(&i::BRANCH, p.fg_secondary))
                         .child(
                             small(
@@ -1409,6 +1463,7 @@ fn launcher_body(s: &DesktopState, p: &Palette) -> El {
             .center_y()
             .radius(10.)
             .hover_fill(p.hover)
+            .press_fill(p.press)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 if tab == DrawerTab::Search {
                     s.open_global_search_with_focus(Some(tx), false);
@@ -1462,6 +1517,7 @@ fn launcher_body(s: &DesktopState, p: &Palette) -> El {
             .center_y()
             .radius(10.)
             .hover_fill(p.hover)
+            .press_fill(p.press)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
                 s.active_tab = idx;
@@ -1543,8 +1599,14 @@ fn statusbar(s: &DesktopState, p: &Palette) -> El {
         .child(
             row()
                 .key("connection-status")
+                .h(21.)
+                .px(8.)
                 .gap(5.)
                 .center_y()
+                .radius(6.)
+                .hover_fill(p.hover)
+                .press_fill(p.press)
+                .help(s.tr("查看远程主机与连接", "View remote hosts and connection"))
                 .on_press(|s: &mut DesktopState| {
                     if s.mode == AppMode::FullWorkspace {
                         s.activate_tab(DrawerTab::Remote);
@@ -1561,26 +1623,57 @@ fn statusbar(s: &DesktopState, p: &Palette) -> El {
     if !lite {
         if let Some(g) = &s.git_status {
             bar = bar.child(
-                hint(g.branch.clone(), p.fg_secondary)
+                row()
                     .key("status-git-branch")
-                    .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Git))
+                    .label(g.branch.clone())
+                    .h(21.)
+                    .px(8.)
+                    .center_y()
+                    .radius(6.)
+                    .hover_fill(p.hover)
+                    .press_fill(p.press)
                     .shrink()
-                    .truncate(),
+                    .on_press(|s: &mut DesktopState| {
+                        s.activate_tab(DrawerTab::Git);
+                    })
+                    .child(hint(g.branch.clone(), p.fg_secondary).shrink().truncate()),
             );
         }
         if s.pending_count() > 0 {
             bar = bar.child(
-                hint(
-                    format!("● {} {}", s.pending_count(), s.tr("个文件待审", "pending")),
-                    p.advisor,
-                )
-                .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Review)),
+                row()
+                    .key("status-pending")
+                    .h(21.)
+                    .px(8.)
+                    .center_y()
+                    .radius(6.)
+                    .hover_fill(p.hover)
+                    .press_fill(p.press)
+                    .shrink()
+                    .on_press(|s: &mut DesktopState| {
+                        s.activate_tab(DrawerTab::Review);
+                    })
+                    .child(hint(
+                        format!("● {} {}", s.pending_count(), s.tr("个文件待审", "pending")),
+                        p.advisor,
+                    )),
             );
         }
         if !s.lsp_diagnostics.is_empty() {
             bar = bar.child(
-                hint(format!("LSP {}", s.lsp_diagnostics.len()), p.advisor)
-                    .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Lsp)),
+                row()
+                    .key("status-lsp")
+                    .h(21.)
+                    .px(8.)
+                    .center_y()
+                    .radius(6.)
+                    .hover_fill(p.hover)
+                    .press_fill(p.press)
+                    .shrink()
+                    .on_press(|s: &mut DesktopState| {
+                        s.activate_tab(DrawerTab::Lsp);
+                    })
+                    .child(hint(format!("LSP {}", s.lsp_diagnostics.len()), p.advisor)),
             );
         }
     }
@@ -1651,6 +1744,11 @@ fn ssh_panel(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle) -> El
                 .gap(6.)
                 .shrink()
                 .h(30.)
+                .px(8.)
+                .radius(8.)
+                .hover_fill(p.hover)
+                .press_fill(p.press)
+                .help(s.tr("选择 SSH 主机", "Select SSH host"))
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| s.open_hosts(Some(tx)))
                 .child(
                     text(host)
@@ -1679,6 +1777,13 @@ fn ssh_panel(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle) -> El
                 p.fg_secondary,
             )
             .key("ssh-toggle")
+            .h(26.)
+            .px(8.)
+            .center_y()
+            .radius(8.)
+            .hover_fill(p.hover)
+            .press_fill(p.press)
+            .help(s.tr("连接或断开远程主机", "Connect or disconnect remote host"))
             .disabled(s.snapshot.connecting || s.snapshot.reconnecting)
             .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
@@ -1763,7 +1868,9 @@ fn ssh_panel(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle) -> El
                         row()
                             .gap(6.)
                             .center_y()
-                            .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Transfer))
+                            .on_press(|s: &mut DesktopState| {
+                                s.activate_tab(DrawerTab::Transfer);
+                            })
                             .child(glyph(&i::TRANSFER, p.fg_secondary))
                             .child(small(s.tr("文件传输", "Transfer"), p.fg_secondary)),
                     ),

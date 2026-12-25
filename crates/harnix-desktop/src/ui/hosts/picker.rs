@@ -3,11 +3,12 @@ use super::*;
 fn button(p: &Palette, key: impl Into<String>, label: &str) -> El {
     el().key(key.into())
         .label(label.to_owned())
-        .h(30.)
-        .px(10.)
+        .h(32.)
+        .px(12.)
         .center()
-        .radius(8.)
+        .radius(9.)
         .hover_fill(p.hover)
+        .press_fill(p.press)
         .child(small(label, p.fg_primary))
 }
 

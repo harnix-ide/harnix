@@ -32,7 +32,7 @@ use harnix_workspace::{
 };
 use rune::text::advance;
 use rune::{
-    Align, App, AppSpec, Color, Cx, Drag, El, GrowthSpec, Ime, Key, KeyEvent, Phase,
+    Align, App, AppSpec, Color, Cursor, Cx, Drag, El, GrowthSpec, Ime, Key, KeyEvent, Phase,
     PresentedOutcome, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, memo,
     rich, row, text, text_input,
 };
@@ -64,6 +64,7 @@ mod terminal;
 mod transfer;
 mod turn;
 mod workbench;
+mod workspaces;
 use workbench::*;
 
 const VISIBLE_COLS: usize = 160;
@@ -368,6 +369,7 @@ pub(super) struct AgentRoleOption {
 pub(super) enum PickerMenu {
     None,
     QuickActions,
+    Workspace,
     Mode,
     Role,
     Model,
@@ -414,6 +416,10 @@ pub struct DesktopState {
     pub locale: Locale,
     pub mode: AppMode,
     pub workspace_root: PathBuf,
+    // 最近一次本地项目根目录；无项目或远程状态借它在切回本机时找回原目录。
+    local_root_hint: PathBuf,
+    no_project: bool,
+    new_project: Option<workspaces::NewProjectDialog>,
     pub workspace_start: Option<(PathBuf, Option<PathBuf>)>,
     // 键盘事件没有窗口尺寸，沿用最近一帧的布局。
     last_layout: Cell<WorkbenchLayout>,
@@ -529,8 +535,11 @@ pub struct DesktopState {
     pub agent_presets: Vec<AgentProviderPresetProto>,
     pub agent_connections: Vec<AgentProviderConnectionProto>,
     pub agent_config_notices: Vec<String>,
+    pub agent_config_warnings: Vec<String>,
+    pub agent_config_errors: Vec<String>,
     pub agent_config_error: String,
     pub dismissed_config_notices: HashSet<String>,
+    pub dismissed_config_warnings: HashSet<String>,
     pub(super) connection_editor: Option<ConnectionEditor>,
     pending_config_action: Option<ConfigAction>,
     pub agent_available_models: Vec<AgentAvailableModelProto>,
@@ -740,7 +749,10 @@ impl DesktopState {
             theme_kind: ThemeKind::Dark,
             locale: Locale::ZhCn,
             mode,
-            workspace_root,
+            workspace_root: workspace_root.clone(),
+            local_root_hint: workspace_root,
+            no_project: false,
+            new_project: None,
             workspace_start: None,
             last_layout: Cell::default(),
             dialog: None,
@@ -866,8 +878,11 @@ impl DesktopState {
             agent_presets: Vec::new(),
             agent_connections: Vec::new(),
             agent_config_notices: Vec::new(),
+            agent_config_warnings: Vec::new(),
+            agent_config_errors: Vec::new(),
             agent_config_error: String::new(),
             dismissed_config_notices: HashSet::new(),
+            dismissed_config_warnings: HashSet::new(),
             connection_editor: None,
             pending_config_action: None,
             agent_available_models: Vec::new(),
@@ -1160,6 +1175,15 @@ impl DesktopState {
 
     /// 打开或切换到指定磁盘文件。
     pub fn open_file(&mut self, path: &Path) {
+        if self.no_project {
+            self.status_notice = self
+                .tr(
+                    "无项目状态下不打开工作区文件，请先打开或新建项目。",
+                    "No project open. Open or create a project first.",
+                )
+                .into();
+            return;
+        }
         if self.remote.is_some() {
             self.status_notice = self
                 .tr(
@@ -1528,8 +1552,12 @@ impl DesktopState {
                 self.mobile_panel = self.drawer_open;
                 self.terminal_max = false;
             }
-            "view.files" => self.activate_tab(DrawerTab::Files),
-            "view.ssh" => self.activate_tab(DrawerTab::Remote),
+            "view.files" => {
+                self.activate_tab(DrawerTab::Files);
+            }
+            "view.ssh" => {
+                self.activate_tab(DrawerTab::Remote);
+            }
             "view.toggle_theme" => self.theme_kind = self.theme_kind.toggle(),
             "view.toggle_locale" => {
                 self.locale = self.locale.toggle();
@@ -1541,9 +1569,10 @@ impl DesktopState {
                 self.open_global_search_with_focus(tx, true);
             }
             "search.workspace_symbol" => {
-                self.show_tab(DrawerTab::Lsp);
-                let query = self.search_input.text.clone();
-                self.trigger_lsp_query("workspace_symbol", query);
+                if self.show_tab(DrawerTab::Lsp) {
+                    let query = self.search_input.text.clone();
+                    self.trigger_lsp_query("workspace_symbol", query);
+                }
             }
             "lsp.rename" => self.open_rename(tx),
             "agent.inline_edit" => self.open_inline_edit(tx),
@@ -1562,37 +1591,41 @@ impl DesktopState {
             "agent.refresh_models" => self.trigger_agent_models_refresh(),
             "lsp.completion" | "lsp.signature" | "lsp.format" | "lsp.quick_fix" => {
                 self.blur_text_inputs(tx);
-                self.show_tab(DrawerTab::Files);
-                let kind = match cmd_id {
-                    "lsp.completion" => "completion",
-                    "lsp.signature" => "signature",
-                    "lsp.quick_fix" => "code_action",
-                    _ => "formatting",
-                };
-                self.start_assist(kind, false);
+                if self.show_tab(DrawerTab::Files) {
+                    let kind = match cmd_id {
+                        "lsp.completion" => "completion",
+                        "lsp.signature" => "signature",
+                        "lsp.quick_fix" => "code_action",
+                        _ => "formatting",
+                    };
+                    self.start_assist(kind, false);
+                }
             }
             "lsp.goto_definition" => {
                 self.trigger_lsp_query("definition", String::new());
             }
             "lsp.hover" => {
-                self.show_tab(DrawerTab::Lsp);
-                self.trigger_lsp_query("hover", String::new());
+                if self.show_tab(DrawerTab::Lsp) {
+                    self.trigger_lsp_query("hover", String::new());
+                }
             }
             "lsp.references" => {
-                self.show_tab(DrawerTab::Lsp);
-                self.trigger_lsp_query("references", String::new());
+                if self.show_tab(DrawerTab::Lsp) {
+                    self.trigger_lsp_query("references", String::new());
+                }
             }
             "lsp.diagnostics" => {
-                self.show_tab(DrawerTab::Lsp);
-                self.trigger_lsp_query("diagnostics", String::new());
+                if self.show_tab(DrawerTab::Lsp) {
+                    self.trigger_lsp_query("diagnostics", String::new());
+                }
             }
             "git.panel" => {
-                self.show_tab(DrawerTab::Git);
-                self.trigger_git_status();
+                if self.show_tab(DrawerTab::Git) {
+                    self.trigger_git_status();
+                }
             }
             "terminal.toggle" => {
-                self.show_tab(DrawerTab::Terminal);
-                if !self.pty_attached {
+                if self.show_tab(DrawerTab::Terminal) && !self.pty_attached {
                     self.trigger_pty_open_or_reattach(self.pty_session_id.unwrap_or(0));
                 }
             }
@@ -1609,9 +1642,10 @@ impl DesktopState {
                 self.activate_tab(DrawerTab::Transfer);
             }
             "remote.port_forward" => {
-                self.show_tab(DrawerTab::Remote);
-                self.ssh_details = true;
-                self.trigger_port_forward_list();
+                if self.show_tab(DrawerTab::Remote) {
+                    self.ssh_details = true;
+                    self.trigger_port_forward_list();
+                }
             }
             "agent.toggle_view" => {
                 if self.mode == AppMode::FullWorkspace {
@@ -1914,6 +1948,9 @@ impl DesktopState {
     }
 
     fn trigger_git_status(&self) {
+        if self.no_project {
+            return;
+        }
         if let Some(client) = &self.client {
             let root = self.workspace_root_str();
             client.request_git_status(root.clone());
@@ -2137,6 +2174,9 @@ impl DesktopState {
     }
 
     pub fn trigger_git_draft(&mut self) {
+        if self.no_project {
+            return;
+        }
         if !self.snapshot.connected || self.snapshot.sftp_only {
             self.status_notice = "请先连接工作区再生成提交草稿".to_string();
             return;
@@ -2172,6 +2212,15 @@ impl DesktopState {
     }
 
     fn trigger_lsp_query(&mut self, kind: &str, query: String) {
+        if self.no_project {
+            self.status_notice = self
+                .tr(
+                    "无项目状态下不可用，请先打开或新建项目。",
+                    "Unavailable without a project. Open or create one first.",
+                )
+                .into();
+            return;
+        }
         let Some(client) = &self.client else {
             return;
         };
@@ -2219,6 +2268,9 @@ impl DesktopState {
     }
 
     fn trigger_pty_open_or_reattach(&self, session_id: u64) {
+        if self.no_project {
+            return;
+        }
         if !self.whole_workspace() && session_id == 0 {
             if let Some(client) = &self.client {
                 client.pty_list(self.workspace_root_str());
@@ -2262,6 +2314,9 @@ impl DesktopState {
     }
 
     fn trigger_port_forward_list(&self) {
+        if self.no_project {
+            return;
+        }
         if let Some(client) = &self.client {
             client.request_port_forward(PortForwardReq {
                 action: "list".to_string(),
@@ -3320,12 +3375,14 @@ impl DesktopState {
                 }
             }
             "/commit" => {
-                self.show_tab(DrawerTab::Git);
-                self.trigger_git_draft();
+                if self.show_tab(DrawerTab::Git) {
+                    self.trigger_git_draft();
+                }
             }
             "/diff" => {
-                self.show_tab(DrawerTab::Review);
-                self.status_notice = "已打开待审补丁与 Diff 视图".to_string();
+                if self.show_tab(DrawerTab::Review) {
+                    self.status_notice = "已打开待审补丁与 Diff 视图".to_string();
+                }
             }
             "/undo" => {
                 if let Some(snapshot) = self
@@ -3504,6 +3561,7 @@ impl DesktopState {
             && !self.global_search_open
             && !self.command_palette_open
             && self.dialog.is_none()
+            && self.new_project.is_none()
             && self.files.pending.is_none()
     }
 
@@ -4811,6 +4869,8 @@ impl DesktopState {
                 self.agent_presets = resp.presets;
                 self.agent_connections = resp.connections;
                 self.agent_config_notices = resp.config_notices;
+                self.agent_config_warnings = resp.config_warnings;
+                self.agent_config_errors = resp.config_errors;
                 self.agent_config_error = resp.config_error;
                 self.agent_available_models = resp.available_models;
                 self.agent_auto_resolved_label = resp.auto_resolved_label;
@@ -5101,6 +5161,7 @@ impl DesktopState {
 struct Palette {
     layout: WorkbenchLayout,
     hover: Color,
+    press: Color,
     blue: Color,
     remote: Color,
     accent_soft: Color,
@@ -5126,10 +5187,15 @@ impl Palette {
             layout,
             blue: c(tokens.colors.action.primary),
             remote: c(tokens.colors.text.remote),
-            hover: c(tokens.colors.text.secondary).alpha(if tokens.kind == ThemeKind::Dark {
-                0.08
+            hover: c(tokens.colors.text.primary).alpha(if tokens.kind == ThemeKind::Dark {
+                0.11
             } else {
-                0.07
+                0.09
+            }),
+            press: c(tokens.colors.text.primary).alpha(if tokens.kind == ThemeKind::Dark {
+                0.17
+            } else {
+                0.14
             }),
             accent_soft: c(tokens.colors.signal.accent_primary).alpha(
                 if tokens.kind == ThemeKind::Dark {
@@ -5238,6 +5304,7 @@ fn ui_text(size: f32, weight: f32, lh: f32) -> TextStyle {
 }
 
 pub fn view_desktop(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
+    cx.press_cursor(Cursor::Pointer);
     workbench::view(s, cx)
 }
 
@@ -7018,11 +7085,13 @@ fn build_settings_page(
                         .radius(p.tokens.layout.radius_sm)
                         .fill(p.canvas)
                         .border(1.0, p.border_strong)
-                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                             s.leave_settings();
-                            s.drawer_open = true;
-                            s.activate_tab(DrawerTab::Remote);
-                            s.trigger_port_forward_list();
+                            if s.no_project {
+                                s.open_hosts(Some(tx));
+                            } else {
+                                s.activate_tab(DrawerTab::Remote);
+                            }
                         })
                         .child(text("管理远程主机").font(style_xs).color(p.fg_primary)),
                     true,
@@ -8850,9 +8919,11 @@ fn append_outline_and_module_cards(
                     .label(h.title.clone())
                     .w_full()
                     .pl(indent)
+                    .pr(8.0)
                     .py(5.0)
                     .radius(p.tokens.layout.radius_sm)
                     .hover_fill(p.hover)
+                    .press_fill(p.press)
                     .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                         s.jump_to_heading_line(line, Some(tx));
                     })
@@ -8896,6 +8967,32 @@ fn build_drawer_files(
     style_base: TextStyle,
     code_style: TextStyle,
 ) -> El {
+    if s.no_project {
+        return col()
+            .key("drawer-files-no-project")
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .px(20.)
+            .py(24.)
+            .gap(8.)
+            .child(glyph(&icons::CUBE, p.fg_muted))
+            .child(
+                text(s.tr("无项目", "No project"))
+                    .font(ui_text(14., 600., 20.))
+                    .color(p.fg_primary),
+            )
+            .child(
+                hint(
+                    s.tr(
+                        "当前没有打开工作区。点击输入区上方的工作区按钮，选择或新建项目后即可浏览文件和使用 Git、终端。",
+                        "No workspace is open. Use the workspace button above the prompt to open or create a project for files, Git and terminal.",
+                    ),
+                    p.fg_secondary,
+                )
+                .wrap(),
+            );
+    }
     let stacked = p.layout.drawer <= 550.;
     let mut split = (if stacked { col() } else { row() })
         .key("drawer-files-split")
@@ -8967,12 +9064,13 @@ fn build_drawer_files(
                         .center_y()
                         .gap(5.)
                         .hover_fill(p.hover)
+                        .press_fill(p.press)
                         .label(row_item.name.clone())
                         .w_full()
                         .pl(indent)
-                        .pr(6.)
-                        .h(25.)
-                        .radius(p.tokens.layout.radius_sm)
+                        .pr(8.)
+                        .h(28.)
+                        .radius(8.)
                         .fill(if is_active { p.elevated } else { p.panel })
                         .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                             s.blur_text_inputs(Some(tx));
@@ -10106,6 +10204,13 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if s.new_project.is_some() {
+        if matches!(ev.key, Key::Escape) {
+            s.new_project = None;
+            s.blur_text_inputs(Some(tx));
+        }
+        return true;
+    }
     if matches!(ev.key, Key::Escape)
         && !s.command_palette_open
         && (s.picker_menu != PickerMenu::None || s.terminal_max || s.overlay_open)
@@ -10658,6 +10763,17 @@ fn poll_connection(s: &mut DesktopState, mut focus: Option<&mut Tx>) -> bool {
     changed
 }
 
+fn desktop_needs_poll_wake(s: &DesktopState) -> bool {
+    s.snapshot.connecting
+        || s.snapshot.reconnecting
+        || s.pending_ping
+        || s.pty_attached
+        || s.terminal.split.is_some()
+        || s.agent_running
+        || s.active_tab_ref()
+            .is_some_and(|tab| !tab.doc.is_stream_done())
+}
+
 fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = s.transfer.poll() | files::poll(s, tx) | recovery::poll(s, tx);
     if let Some(tab) = s.active_tab_mut()
@@ -10668,8 +10784,14 @@ fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
     }
 
     for other in &mut s.hosts.parked {
-        other.transfer.poll();
-        poll_connection(other, None);
+        changed |= other.transfer.poll();
+        if let Some(tab) = other.active_tab_mut()
+            && tab.doc.pump_stream()
+        {
+            tab.sync_derived();
+            changed = true;
+        }
+        changed |= poll_connection(other, None);
     }
     changed |= poll_connection(s, Some(tx));
 
@@ -10684,7 +10806,13 @@ fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
     if s.client.is_some() && !pty_live && !s.agent_running {
         tx.wake_after(Duration::from_millis(150));
     }
-    if s.snapshot.connecting || s.pending_ping || pty_live || s.agent_running {
+    let active_live = s.snapshot.connecting
+        || s.snapshot.reconnecting
+        || s.pending_ping
+        || pty_live
+        || s.agent_running;
+    let parked_live = s.hosts.parked.iter().any(desktop_needs_poll_wake);
+    if active_live || parked_live {
         tx.wake_after(Duration::from_millis(25));
     }
     if s.active_tab_ref()
@@ -11378,7 +11506,10 @@ mod tests {
                 effective_provider: "anthropic".to_string(),
                 effective_model: "claude-sonnet-4-20250514".to_string(),
                 source_layer: "role_template(auditor)".to_string(),
-                warnings: vec!["提示（FR-F26）：测试告警渲染".to_string()],
+                warnings: vec![
+                    "审查角色（reviewer）和实现角色（implementer）当前使用同一模型（deepseek/deepseek-chat），交叉审查容易存在盲区，建议为两个角色绑定不同模型。"
+                        .to_string(),
+                ],
             },
         ];
         rt.state.agent_role = "implementer".to_string();

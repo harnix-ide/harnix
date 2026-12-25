@@ -207,6 +207,7 @@ async fn desktop_release_edit_review_test_commit_and_deploy_over_ssh() {
             remote_server_bin: Some(ssh.remote_harnixd.display().to_string()),
             ..Default::default()
         }))
+        .unwrap();
     });
     wait_for(&mut rt, DesktopState::writer).await;
     let remote_daemon = PidKillGuard(rt.state.snapshot.server_pid.unwrap());

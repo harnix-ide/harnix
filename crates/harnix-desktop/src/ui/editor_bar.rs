@@ -110,11 +110,12 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
         let mut item = row()
             .key(format!("tab-{idx}"))
             .center_y()
-            .h(27.)
-            .px(4.)
-            .radius(8.)
+            .h(30.)
+            .px(8.)
+            .radius(9.)
             .fill(if active { p.overlay } else { p.panel })
-            .hover_fill(p.hover);
+            .hover_fill(p.hover)
+            .press_fill(p.press);
         let mut main = row()
             .key(format!("tab-sel-{idx}"))
             .center_y()
@@ -186,6 +187,8 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
                 badge(p, s.tr("已修改", "Modified"), p.advisor)
                     .key("save-btn")
                     .label(t(s.locale, TextKey::SaveFile))
+                    .hover_fill(p.hover)
+                    .press_fill(p.press)
                     .on_press(|s: &mut DesktopState| s.save_active(false)),
             );
         }
@@ -209,7 +212,7 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
                 1
             };
             let mut options = row()
-                .h(26.)
+                .h(28.)
                 .center_y()
                 .radius(999.)
                 .fill(p.canvas)
@@ -228,8 +231,8 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
                 }
                 options = options.child(
                     el().key(format!("markdown-{index}"))
-                        .h(21.)
-                        .px(9.)
+                        .h(23.)
+                        .px(10.)
                         .radius(999.)
                         .center()
                         .fill(if current == index {
@@ -238,6 +241,7 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
                             p.canvas
                         })
                         .hover_fill(p.hover)
+                        .press_fill(p.press)
                         .on_press(move |s: &mut DesktopState| {
                             s.split_preview = index == 2;
                             if let Some(tab) = s.active_tab_mut() {
@@ -275,14 +279,16 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
             let mut open = row()
                 .key("enter-workspace")
                 .label(label)
-                .h(26.)
-                .px(10.)
+                .h(28.)
+                .px(12.)
                 .gap(5.)
                 .center_y()
                 .radius(999.)
                 .border(1., p.accent.alpha(0.4))
                 .fill(p.accent_soft)
+                .hover_fill(p.hover)
                 .hover_border(p.accent)
+                .press_fill(p.press)
                 .on_press(DesktopState::enter_workspace)
                 .child(glyph(&i::EXTERNAL, p.accent));
             if !p.layout.mobile {
@@ -307,11 +313,13 @@ pub(super) fn remote_tree(mut list: El, s: &DesktopState, p: &Palette, filter: &
             row()
                 .key("remote-parent")
                 .w_full()
-                .h(23.)
+                .h(28.)
                 .center_y()
-                .px(8.)
+                .px(10.)
                 .gap(6.)
+                .radius(8.)
                 .hover_fill(p.hover)
+                .press_fill(p.press)
                 .on_press(move |s: &mut DesktopState| s.trigger_remote_fs_list(parent.clone()))
                 .child(glyph(&i::CHEVRON_UP, p.fg_secondary))
                 .child(small(s.remote_cur_dir.clone(), p.fg_secondary).truncate()),
@@ -332,13 +340,14 @@ pub(super) fn remote_tree(mut list: El, s: &DesktopState, p: &Palette, filter: &
             row()
                 .key(format!("tree-remote-{rel}"))
                 .w_full()
-                .h(24.)
-                .px(9.)
+                .h(28.)
+                .px(10.)
                 .radius(8.)
                 .center_y()
                 .gap(5.)
                 .fill(if active { p.overlay } else { p.panel })
                 .hover_fill(p.hover)
+                .press_fill(p.press)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
                     if dir {
@@ -486,6 +495,7 @@ pub(super) fn conflict(s: &DesktopState, p: &Palette, prompt: &ConflictPrompt) -
             .fill(p.canvas)
             .border(1., p.border_subtle)
             .hover_fill(p.hover)
+            .press_fill(p.press)
             .child(hint(label, p.fg_primary))
     };
     let mut banner = col()

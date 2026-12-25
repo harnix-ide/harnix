@@ -433,7 +433,9 @@ async fn rust_diagnostic_live_to_agent_respects_unsaved_edits() {
         draft.contains("src/main.rs:2:") && draft.contains("u32"),
         "{draft}"
     );
-    rt.update(|s, _| s.show_tab(DrawerTab::Lsp));
+    rt.update(|s, _| {
+        s.show_tab(DrawerTab::Lsp);
+    });
     rt.state.tabs[0].conflicted = true;
     rt.frame(0.016);
     click(&mut rt, &key);

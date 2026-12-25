@@ -1,7 +1,7 @@
 //! 一个目标独占一份工作区状态和客户端。切走时仍接收该连接的事件。
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{io, mem};
+use std::io;
 
 mod picker;
 pub(super) use picker::view;
@@ -89,7 +89,7 @@ pub(super) struct Manager {
     editing: bool,
     index: Option<usize>,
     fields: [TextEdit; 7],
-    error: String,
+    pub(super) error: String,
 }
 
 fn read_profiles(path: &Path) -> io::Result<Vec<Profile>> {
@@ -162,6 +162,21 @@ impl Manager {
             .find(|p| p.target() == *target)
             .map_or_else(|| target.host.clone(), |p| p.alias.clone())
     }
+
+    pub(super) fn state_dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    pub(super) fn set_state_dir(&mut self, dir: &Path) {
+        self.dir = Some(dir.to_owned());
+    }
+
+    pub(super) fn saved_hosts(&self) -> Vec<(String, RemoteTarget)> {
+        self.profiles
+            .iter()
+            .map(|p| (p.alias.clone(), p.target()))
+            .collect()
+    }
 }
 
 impl DesktopState {
@@ -172,6 +187,9 @@ impl DesktopState {
 
     pub fn set_initial_remote(&mut self, target: RemoteTarget) {
         self.snapshot.is_remote = true;
+        self.snapshot.connected = false;
+        self.snapshot.connecting = true;
+        self.snapshot.reconnecting = false;
         self.snapshot.remote_host = target.host.clone();
         self.snapshot.status_label = self.tr("正在连接…", "Connecting…").into();
         self.snapshot.endpoint_label = format!("ssh:{}", target.host);
@@ -240,77 +258,29 @@ impl DesktopState {
         }
         if let Err(e) = self.hosts.persist(rows) {
             self.hosts.error = e.to_string();
+        } else if self.new_project.is_some() {
+            self.dialog = None;
+            tx.blur();
         } else {
             self.open_hosts(Some(tx));
         }
     }
 
-    fn new_workspace(&self, remote: Option<RemoteTarget>) -> DesktopState {
-        let client = self
-            .workspace_start
-            .clone()
-            .map(|(dir, bin)| match &remote {
-                Some(target) => DaemonClientHandle::start_remote(dir, bin, target.clone()),
-                None => DaemonClientHandle::start(dir, bin),
-            });
-        let tree = if remote.is_none() {
-            WorkspaceTree::open(self.workspace_root.clone()).ok()
-        } else {
-            None
-        };
-        let mut next = Self::new(AppMode::FullWorkspace, tree, client, false, self.proc_start);
-        next.workspace_start = self.workspace_start.clone();
-        next.workspace_root = self.workspace_root.clone();
-        if let Some(target) = remote {
-            next.set_initial_remote(target);
-        } else if let Some(dir) = &self.hosts.dir {
-            next.enable_recovery(dir);
-        }
-        next
-    }
-
-    pub(super) fn switch_workspace(&mut self, remote: Option<RemoteTarget>) {
-        self.blur_text_inputs(None);
-        self.dialog = None;
-        if self.remote == remote {
-            return;
-        }
-        self.checkpoint(false);
-        self.terminal.focus_on_open = None;
-        self.last_view = None;
-        let mut next = match self.hosts.parked.iter().position(|s| s.remote == remote) {
-            Some(index) => self.hosts.parked.swap_remove(index),
-            None => self.new_workspace(remote),
-        };
-        let mut hosts = mem::take(&mut self.hosts);
-        next.locale = self.locale;
-        next.theme_kind = self.theme_kind;
-        next.last_layout.set(self.last_layout.get());
-        next.left_rail_width = self.left_rail_width;
-        next.drawer_width = self.drawer_width;
-        next.drawer_manual = self.drawer_manual;
-        next.drawer_wide = self.drawer_wide;
-        next.left_rail_open = self.left_rail_open;
-        next.startup_exit_code = self.startup_exit_code.clone();
-        mem::swap(self, &mut next);
-        hosts.parked.push(next);
-        self.hosts = hosts;
-    }
-
     pub(super) fn choose_host(&mut self, remote: Option<RemoteTarget>, tx: &mut Tx) {
         tx.blur();
-        self.switch_workspace(remote);
+        self.hosts.error.clear();
+        let result = match remote {
+            Some(target) => self.open_remote_workspace(target, tx),
+            None => self.switch_workspace(None),
+        };
+        if let Err(err) = result {
+            self.hosts.error = err;
+            return;
+        }
         self.ssh_details = false;
         self.terminal.page = 0;
         self.show_tab(DrawerTab::Remote);
-        if self.snapshot.is_remote
-            && !self.snapshot.connected
-            && !self.snapshot.connecting
-            && !self.snapshot.reconnecting
-            && let Some(client) = &self.client
-        {
-            client.reconnect();
-        } else if self.snapshot.connected
+        if self.snapshot.connected
             && self.initial_sync_sent
             && !self.pty_attached
             && self.pty_session_id.is_none()

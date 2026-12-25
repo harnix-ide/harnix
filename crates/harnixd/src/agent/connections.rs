@@ -20,7 +20,12 @@ use super::{AgentManager, AgentRuntimeConfig, DataEgressMode, DegradePolicy};
 pub(super) struct LoadedAgentState {
     pub effective: AgentConfig,
     pub connections: Vec<ProviderConnectionConfig>,
+    /// 供应商迁移提示。
     pub notices: Vec<String>,
+    /// 普通配置诊断，和连接迁移提示分开展示。
+    pub config_warnings: Vec<String>,
+    /// 错误级配置诊断，会触发回退或越界，不能当成可关闭的普通提示。
+    pub config_errors: Vec<String>,
     pub credentials: CredentialSnapshot,
     pub config_error: String,
     pub user_dir: Option<PathBuf>,
@@ -61,12 +66,21 @@ impl AgentManager {
         let user_dir = self.runtime_dir.parent().map(Path::to_path_buf);
         let resolved = load_resolved_config(user_dir.as_deref(), ws_path);
         let effective = resolved.effective.agent.clone();
-        let mut notices: Vec<String> = resolved
+        let mut config_warnings = Vec::new();
+        let mut config_errors = Vec::new();
+        for diagnostic in resolved
             .diagnostics
             .iter()
             .filter(|d| d.path.starts_with("agent."))
-            .map(|d| format!("{}: {}", d.path, d.message))
-            .collect();
+        {
+            let line = format!("{}: {}", diagnostic.path, diagnostic.message);
+            if diagnostic.level == "error" {
+                config_errors.push(line);
+            } else {
+                config_warnings.push(line);
+            }
+        }
+        let mut notices = Vec::new();
         let cred_path = user_dir.as_ref().map(|d| d.join("credentials.json"));
         match CredentialSnapshot::load(cred_path.as_deref()) {
             Ok(credentials) => {
@@ -76,6 +90,8 @@ impl AgentManager {
                     effective,
                     connections: migration.connections,
                     notices,
+                    config_warnings,
+                    config_errors,
                     credentials,
                     config_error: String::new(),
                     user_dir,
@@ -87,6 +103,8 @@ impl AgentManager {
                     effective,
                     connections,
                     notices,
+                    config_warnings,
+                    config_errors,
                     credentials: CredentialSnapshot::default(),
                     config_error: err,
                     user_dir,
@@ -551,6 +569,8 @@ pub(super) fn make_blocked_config_response(
         connections: protos,
         config_notices: state.notices.clone(),
         config_error: state.config_error.clone(),
+        config_warnings: state.config_warnings.clone(),
+        config_errors: state.config_errors.clone(),
     }
 }
 #[cfg(test)]
@@ -1004,5 +1024,51 @@ mod tests {
         let state = mgr.load_agent_state(&tmp);
         assert!(state.connections.is_empty());
         assert!(state.config_error.is_empty());
+    }
+
+    #[test]
+    fn config_errors_are_split_from_warnings() {
+        let tmp = tempdir();
+        let runtime = tmp.join("rt");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(
+            tmp.join("config.toml"),
+            "[agent]\negress_mode = \"invalid\"\nmax_grants_per_task = 0\nunknown_agent_key = 1\n",
+        )
+        .unwrap();
+        let mgr = manager(&tmp);
+        let state = mgr.load_agent_state(&tmp);
+        assert!(
+            state
+                .config_errors
+                .iter()
+                .any(|line| line.contains("agent.egress_mode")),
+            "{:?}",
+            state.config_errors
+        );
+        assert!(
+            state
+                .config_errors
+                .iter()
+                .any(|line| line.contains("agent.max_grants_per_task")),
+            "{:?}",
+            state.config_errors
+        );
+        assert!(
+            state
+                .config_warnings
+                .iter()
+                .all(|line| !line.contains("egress_mode") && !line.contains("max_grants_per_task")),
+            "{:?}",
+            state.config_warnings
+        );
+        assert!(
+            state
+                .config_warnings
+                .iter()
+                .any(|line| line.contains("unknown_agent_key")),
+            "{:?}",
+            state.config_warnings
+        );
     }
 }

@@ -57,7 +57,7 @@ fn ssh_hosts_keep_shells_and_route_writes_to_the_original_workspace() {
         }
     }
     fn shell(s: &mut DesktopState, target: &RemoteTarget) -> PidKillGuard {
-        s.switch_workspace(Some(target.clone()));
+        s.switch_workspace(Some(target.clone())).unwrap();
         wait(s, |s| s.snapshot.connected);
         let guard = PidKillGuard(s.snapshot.server_pid.unwrap());
         s.client.as_ref().unwrap().pty_open(PtyOpenReq {
@@ -137,7 +137,7 @@ fn ssh_hosts_keep_shells_and_route_writes_to_the_original_workspace() {
     wait(&mut s, |s| has(s, 0, "two"));
     s.pty_cmd_input = TextEdit::new("draft B");
     assert!(!has(&s, 0, "background-one"));
-    s.switch_workspace(Some(a.clone()));
+    s.switch_workspace(Some(a.clone())).unwrap();
     wait(&mut s, |s| {
         !s.tabs[0].doc.is_dirty() && has(s, 0, "background-one")
     });
@@ -186,7 +186,7 @@ fn ssh_hosts_keep_shells_and_route_writes_to_the_original_workspace() {
     assert!(!second.dir.join("b/queued").exists());
     assert!(!server.dir.join("a/should-not-run").exists());
     assert!(!server.dir.join("a/split-should-not-run").exists());
-    s.switch_workspace(Some(b));
+    s.switch_workspace(Some(b)).unwrap();
     assert!(has(&s, 0, "two"));
     assert_eq!(s.pty_cmd_input.text, "draft B");
     assert!(s.transfer_history.is_empty());
@@ -298,7 +298,7 @@ fn ssh_hosts_same_address_isolates_scroll_drafts_and_quit_prompt() {
         remote_workspace: "/src/b".into(),
         ..a.clone()
     };
-    s.switch_workspace(Some(a.clone()));
+    s.switch_workspace(Some(a.clone())).unwrap();
     s.snapshot.connected = true;
     s.handle_client_event(ClientEvent::PtyOpened(PtyOpenResp {
         session_id: 1,
@@ -319,7 +319,7 @@ fn ssh_hosts_same_address_isolates_scroll_drafts_and_quit_prompt() {
     });
     let tab = &mut s.tabs[0];
     tab.doc.insert_at_cursors(&mut tab.cursors, "unsaved-");
-    s.switch_workspace(Some(b.clone()));
+    s.switch_workspace(Some(b.clone())).unwrap();
     assert!(s.pty_cmd_input.text.is_empty());
     assert!(s.agent_prompt_input.text.is_empty());
     assert!(s.transfer_history.is_empty());
@@ -343,7 +343,7 @@ fn ssh_hosts_same_address_isolates_scroll_drafts_and_quit_prompt() {
         rt.state.terminal.grids[0].screen().unwrap().contents(),
         "only b"
     );
-    rt.state.switch_workspace(Some(a));
+    rt.state.switch_workspace(Some(a)).unwrap();
     assert_eq!(
         rt.state.terminal.grids[0].screen().unwrap().scrollback(),
         10

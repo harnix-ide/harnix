@@ -739,6 +739,8 @@ fn collect_unknown_keys(
     prefix: &str,
     diags: &mut Vec<ConfigDiagnostic>,
 ) {
+    // D70 已取消单任务步数和 Token 上限；旧配置里残留这两个键时静默忽略。
+    const REMOVED_LEGACY_KEYS: [&str; 2] = ["agent.task_max_steps", "agent.task_token_budget"];
     let Value::Object(obj) = value else {
         if !value.is_object() && prefix.is_empty() {
             diags.push(ConfigDiagnostic {
@@ -764,7 +766,7 @@ fn collect_unknown_keys(
                 if child_val.is_object() {
                     collect_unknown_keys(child_val, child_schema, source, &child_path, diags);
                 }
-            } else {
+            } else if !REMOVED_LEGACY_KEYS.contains(&child_path.as_str()) {
                 diags.push(ConfigDiagnostic {
                     level: "warning".to_string(),
                     source: source.to_string(),
@@ -943,20 +945,35 @@ mod tests {
     #[test]
     fn legacy_task_budget_keys_are_ignored() {
         let root = temp_dir("legacy-budget");
+        let user_dir = root.join("user");
         let ws_dir = root.join("ws");
+        fs::create_dir_all(&user_dir).expect("user dir");
         fs::create_dir_all(ws_dir.join(".harnix")).expect("harnix dir");
         fs::write(
+            user_dir.join("config.toml"),
+            "[agent]\ntask_max_steps = 100\ntask_token_budget = 10000000\n",
+        )
+        .expect("write legacy user");
+        fs::write(
             ws_dir.join(".harnix/config.toml"),
-            "[agent]\ntask_max_steps = 2\ntask_token_budget = 250000\ndefault_provider = \"deepseek\"\n",
+            "[agent]\ntask_max_steps = 2\ntask_token_budget = 250000\ndefault_provider = \"deepseek\"\nunknown_agent_key = 1\n",
         )
         .expect("write legacy");
-        let resolved = load_resolved_config(None, &ws_dir);
+        let resolved = load_resolved_config(Some(&user_dir), &ws_dir);
+        assert!(
+            resolved.diagnostics.iter().all(|d| !matches!(
+                d.path.as_str(),
+                "agent.task_max_steps" | "agent.task_token_budget"
+            )),
+            "旧任务上限键不应产生诊断: {:?}",
+            resolved.diagnostics
+        );
         assert!(
             resolved
                 .diagnostics
                 .iter()
-                .all(|d| !(d.level == "error" && d.path.starts_with("agent."))),
-            "{:?}",
+                .any(|d| d.path == "agent.unknown_agent_key" && d.level == "warning"),
+            "其他未知键仍应提示: {:?}",
             resolved.diagnostics
         );
         assert_eq!(resolved.effective.agent.default_provider, "ollama");

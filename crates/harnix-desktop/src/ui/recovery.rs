@@ -111,6 +111,55 @@ pub(super) fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn canonical_project(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(super) fn recent_projects(dir: &Path) -> Vec<PathBuf> {
+    let recent: Recent = read(&dir.join("recent.json")).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    recent
+        .projects
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .map(|path| canonical_project(&path))
+        .filter(|path| seen.insert(path.clone()))
+        .take(8)
+        .collect()
+}
+
+pub(super) fn touch_recent(dir: &Path, current: Option<&Path>) -> Vec<PathBuf> {
+    let path = dir.join("recent.json");
+    let mut recent: Recent = read(&path).unwrap_or_default();
+    let current = current.map(canonical_project);
+    let mut seen = std::collections::HashSet::new();
+    if let Some(current) = &current {
+        seen.insert(current.clone());
+    }
+    let mut projects = Vec::new();
+    for project in recent.projects {
+        if !project.is_dir() {
+            continue;
+        }
+        let project = canonical_project(&project);
+        if seen.insert(project.clone()) {
+            projects.push(project);
+        }
+    }
+    if let Some(current) = &current {
+        projects.insert(0, current.clone());
+    }
+    projects.truncate(8);
+    recent.projects = projects;
+    let _ = private_dir(dir);
+    let _ = write(&path, &recent);
+    recent
+        .projects
+        .into_iter()
+        .filter(|project| Some(project) != current.as_ref())
+        .collect()
+}
+
 impl Drop for Recovery {
     fn drop(&mut self) {
         // 立即释放锁。启动子进程时，文件描述符的最后一份副本可能稍后才关闭。
@@ -175,6 +224,7 @@ impl Recovery {
 
 impl DesktopState {
     pub fn enable_recovery(&mut self, dir: &Path) {
+        self.hosts.set_state_dir(dir);
         if let Err(e) = self.begin_recovery(dir) {
             self.status_notice = format!("无法启用草稿恢复。{e}");
         }
@@ -191,6 +241,7 @@ impl DesktopState {
         } else {
             self.workspace_root.clone()
         };
+        let key = canonical_project(&key);
         let hash = compute_sha256_hex(key.as_os_str().as_encoded_bytes());
         let stem = format!("{}-{hash}", if lite { "file" } else { "project" });
         let (recovery, state) = Recovery::open(dir, &stem, lite)?;
@@ -201,9 +252,21 @@ impl DesktopState {
         let index = dir.join("recent.json");
         let mut recent: Recent = read(&index).unwrap_or_default();
         recent.lite = lite.then(|| key.clone());
-        recent
-            .projects
-            .retain(|p| p.is_dir() && (lite || p != &key));
+        let mut seen = std::collections::HashSet::new();
+        let mut projects = Vec::new();
+        for project in recent.projects {
+            if !project.is_dir() {
+                continue;
+            }
+            let project = canonical_project(&project);
+            if !lite && project == key {
+                continue;
+            }
+            if seen.insert(project.clone()) {
+                projects.push(project);
+            }
+        }
+        recent.projects = projects;
         recent.projects.truncate(8);
         self.files.recent = recent.projects.clone();
         if !lite {

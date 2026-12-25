@@ -73,6 +73,7 @@ fn rich_row(
         .radius(8.0)
         .fill(if selected { p.overlay } else { p.panel })
         .hover_fill(p.overlay)
+        .press_fill(p.press)
         .child(el().size(18.0, 18.0).center().shrink().child(glyph(
             icon,
             if selected {
@@ -105,6 +106,7 @@ fn compact_row(
         .center_y()
         .radius(8.0)
         .hover_fill(p.overlay)
+        .press_fill(p.press)
         .child(glyph(icon, p.fg_secondary))
         .child(
             text(label.into())
@@ -195,6 +197,7 @@ fn composer_visible(s: &DesktopState, p: &Palette) -> bool {
         && !s.global_search_open
         && !s.command_palette_open
         && s.dialog.is_none()
+        && s.new_project.is_none()
         && s.files.pending.is_none()
 }
 
@@ -204,6 +207,7 @@ fn inline_edit_visible(s: &DesktopState, p: &Palette) -> bool {
         || s.launcher_open
         || s.global_search_open
         || s.dialog.is_some()
+        || s.new_project.is_some()
         || s.files.pending.is_some()
     {
         return false;
@@ -229,6 +233,7 @@ pub(super) fn layers(s: &DesktopState, p: &Palette) -> Vec<El> {
     let mut out = Vec::new();
     if s.files.pending.is_some()
         || s.dialog.is_some()
+        || s.new_project.is_some()
         || s.command_palette_open
         || s.launcher_open
         || s.global_search_open
@@ -257,6 +262,13 @@ pub(super) fn layers(s: &DesktopState, p: &Palette) -> Vec<El> {
         PickerMenu::QuickActions => {
             if composer_visible(s, p)
                 && let Some(popup) = composer_quick_actions(s, p)
+            {
+                out.push(popup);
+            }
+        }
+        PickerMenu::Workspace => {
+            if composer_visible(s, p)
+                && let Some(popup) = workspaces::switcher(s, p)
             {
                 out.push(popup);
             }
@@ -376,6 +388,7 @@ fn composer_quick_actions(s: &DesktopState, p: &Palette) -> Option<El> {
         })
         .child(menu_header(s.tr("添加上下文", "Add context"), p));
     let can_edit_prompt = s.whole_workspace();
+    let has_project = !s.no_project;
     panel = panel
         .child(
             compact_row(
@@ -385,7 +398,7 @@ fn composer_quick_actions(s: &DesktopState, p: &Palette) -> Option<El> {
                 Some("@"),
                 p,
             )
-            .disabled(!can_edit_prompt)
+            .disabled(!can_edit_prompt || !has_project)
             .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 insert_prompt_trigger(s, tx, '@');
             }),
@@ -411,6 +424,7 @@ fn composer_quick_actions(s: &DesktopState, p: &Palette) -> Option<El> {
                 Some("⌘P"),
                 p,
             )
+            .disabled(!has_project)
             .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 open_drawer_from_menu(s, tx, DrawerTab::Files);
             }),

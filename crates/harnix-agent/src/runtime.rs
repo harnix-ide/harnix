@@ -2736,7 +2736,7 @@ impl AgentRuntime {
             && impl_model == format!("{}/{}", selection.provider, selection.model)
         {
             warnings.push(format!(
-                "提示（FR-F26）：当前 reviewer 与 implementer 使用了相同模型（{impl_model}），交叉审查盲区风险较高，建议绑定不同模型或调整温度。"
+                "审查角色（reviewer）和实现角色（implementer）当前使用同一模型（{impl_model}），交叉审查容易存在盲区，建议为两个角色绑定不同模型。"
             ));
         }
         if selection.provider.is_empty() || selection.model.is_empty() {
@@ -10944,7 +10944,7 @@ pub fn build_role_routing_snapshot(
                 && format!("{}/{}", binding.provider, binding.model) == impl_label
             {
                 binding.warnings.push(format!(
-                    "提示（FR-F26）：当前 reviewer 与 implementer 使用了相同模型（{impl_label}），交叉审查盲区风险较高，建议绑定不同模型或调整温度。"
+                    "审查角色（reviewer）和实现角色（implementer）当前使用同一模型（{impl_label}），交叉审查容易存在盲区，建议为两个角色绑定不同模型。"
                 ));
             }
             if let Some((conn, _)) = find_connection(&cfg.provider_connections, &binding.provider) {

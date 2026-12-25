@@ -379,9 +379,11 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
     if !s.transfer.collapsed {
         panes = panes.child(files(s, p, true)).child(
             divider(p).child(
-                el().w(5.)
+                el().key("xfer-pane-splitter")
+                    .w(5.)
                     .h_full()
                     .absolute(-2., 0.)
+                    .cursor(Cursor::ResizeEw)
                     .hover_fill(p.accent)
                     .on_drag(
                         move |s: &mut DesktopState, d: &mut Drag, _: &mut Tx| match d.phase {
@@ -566,9 +568,11 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
         .child(panes)
         .child(
             line(p).child(
-                el().h(5.)
+                el().key("xfer-queue-splitter")
+                    .h(5.)
                     .w_full()
                     .absolute(0., -2.)
+                    .cursor(Cursor::ResizeNs)
                     .hover_fill(p.accent)
                     .on_drag(
                         |s: &mut DesktopState, d: &mut Drag, _: &mut Tx| match d.phase {

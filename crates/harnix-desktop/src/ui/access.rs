@@ -326,6 +326,7 @@ pub(super) fn controls(s: &DesktopState, p: &Palette, prefix: &'static str) -> E
         pill = pill
             .label(s.tr("释放工作区控制权", "Release control"))
             .hover_fill(p.hover)
+            .press_fill(p.press)
             .on_press(|s: &mut DesktopState| s.access_action("release", 0));
     }
     let mut group = row().center_y().gap(6.).child(pill);
@@ -339,6 +340,7 @@ pub(super) fn controls(s: &DesktopState, p: &Palette, prefix: &'static str) -> E
             .center()
             .fill(p.blue)
             .hover_fill(c(p.tokens.colors.action.primary_hover))
+            .press_fill(p.press)
             .on_press(move |s: &mut DesktopState| {
                 if action == "retry" {
                     s.access.reset();

@@ -351,6 +351,7 @@ pub(super) fn view(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle)
                 .radius(8.)
                 .fill(if selected { p.overlay } else { p.panel })
                 .hover_fill(p.hover)
+                .press_fill(p.press)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
                     if Some(id) == s.terminal.split {
@@ -432,9 +433,12 @@ pub(super) fn view(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle)
             let action = |key: &str, label: &str| {
                 small(label, p.fg_secondary)
                     .key(key)
-                    .px(7.)
-                    .py(4.)
+                    .h(26.)
+                    .px(10.)
+                    .center_y()
+                    .radius(7.)
                     .hover_fill(p.hover)
+                    .press_fill(p.press)
             };
             panel = panel.child(
                 row()
@@ -537,12 +541,13 @@ pub(super) fn view(s: &DesktopState, p: &Palette, xs: TextStyle, med: TextStyle)
         let selected = page == s.terminal.page;
         nav = nav.child(
             el().key(format!("terminal-page-{page}"))
-                .px(10.)
-                .h(26.)
+                .px(12.)
+                .h(28.)
                 .radius(999.)
                 .center()
                 .fill(if selected { p.overlay } else { p.panel })
                 .hover_fill(p.hover)
+                .press_fill(p.press)
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.blur_text_inputs(Some(tx));
                     s.terminal.page = page;

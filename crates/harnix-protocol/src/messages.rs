@@ -2006,6 +2006,12 @@ pub struct AgentProviderConfigResp {
     pub config_notices: Vec<String>,
     #[prost(string, tag = "19")]
     pub config_error: String,
+    /// 普通配置诊断（如未知配置键），和连接迁移提示分开显示。
+    #[prost(string, repeated, tag = "20")]
+    pub config_warnings: Vec<String>,
+    /// 会导致配置回退或越界的错误诊断，不能当作可关闭的普通提示。
+    #[prost(string, repeated, tag = "21")]
+    pub config_errors: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -2701,12 +2707,16 @@ mod v2_tests {
             connections: vec![conn],
             config_notices: vec!["迁移提示".into()],
             config_error: "凭据文件不可读".into(),
+            config_warnings: vec!["agent.foo: 未知配置键".into()],
+            config_errors: vec!["agent.egress_mode: 未知值".into()],
             ..Default::default()
         };
         let back = AgentProviderConfigResp::decode(resp.encode_to_vec().as_slice()).unwrap();
         assert_eq!(back.connections[0].id, "deepseek-1");
         assert_eq!(back.config_notices, vec!["迁移提示"]);
         assert_eq!(back.config_error, "凭据文件不可读");
+        assert_eq!(back.config_warnings, vec!["agent.foo: 未知配置键"]);
+        assert_eq!(back.config_errors, vec!["agent.egress_mode: 未知值"]);
 
         let model = AgentAvailableModelProto {
             provider: "deepseek-1".into(),

@@ -419,8 +419,12 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
     assert_eq!(rev_entry.effective_provider, "deepseek");
     assert_eq!(rev_entry.effective_model, "ds-impl-v1");
     assert!(
-        !rev_entry.warnings.is_empty(),
-        "expected FR-F26 warning on same model"
+        rev_entry
+            .warnings
+            .iter()
+            .any(|w| w.contains("使用同一模型")),
+        "expected same-model warning, got {:?}",
+        rev_entry.warnings
     );
 
     // 3. 在同一会话先跑 implementer，再跑同模型 reviewer（触发 FR-F26 role_warning）
@@ -494,8 +498,8 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             .iter()
             .any(|e| e.task_id == t_rev1.task_id
                 && e.kind == "role_warning"
-                && e.delta.contains("FR-F26")),
-        "expected FR-F26 role_warning for same-model reviewer"
+                && e.delta.contains("使用同一模型")),
+        "expected same-model role_warning for reviewer"
     );
 
     // 4. 开启 ignore_same_model_review_warning=true，并把 reviewer 改绑回不同模型或验证提醒消失
@@ -538,8 +542,11 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
         .find(|r| r.name == "reviewer")
         .unwrap();
     assert!(
-        rev_entry2.warnings.iter().all(|w| !w.contains("FR-F26")),
-        "FR-F26 warning should be suppressed once ignored"
+        rev_entry2
+            .warnings
+            .iter()
+            .all(|w| !w.contains("使用同一模型")),
+        "same-model warning should be suppressed once ignored"
     );
 
     let t_rev2 = match rpc(

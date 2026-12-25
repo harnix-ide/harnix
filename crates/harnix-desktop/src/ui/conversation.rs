@@ -1,6 +1,15 @@
 use super::*;
 use icons as i;
 
+fn egress_mode_label(s: &DesktopState) -> &'static str {
+    match s.agent_egress_mode.as_str() {
+        "cloud_direct" => s.tr("云端直连", "Cloud direct"),
+        "client_proxy" => s.tr("经客户端代理", "Client proxy"),
+        "local_only" => s.tr("仅限本机", "Local only"),
+        _ => s.tr("未知策略", "Unknown"),
+    }
+}
+
 pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
     let l = p.layout;
     let mut row = row()
@@ -107,7 +116,9 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
                         },
                     )
                     .fill(p.panel)
+                    .hover_fill(p.hover)
                     .hover_border(p.border_strong)
+                    .press_fill(p.press)
                     .on_press(|s: &mut DesktopState| {
                         if s.agent_running {
                             s.status_notice = s
@@ -146,18 +157,21 @@ pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
     let mut toggle = rune::row()
         .key("drawer-toggle-btn")
         .label(label)
-        .h(24.)
-        .px(8.)
+        .help(label)
+        .h(28.)
+        .px(10.)
         .gap(5.)
         .center_y()
         .border(1., p.border_subtle)
-        .radius(8.)
+        .radius(9.)
         .fill(p.panel)
         .hover_fill(p.hover)
+        .press_fill(p.press)
+        .help(label)
         .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
             s.blur_text_inputs(Some(tx));
             if l.mobile {
-                s.show_tab(s.drawer_tab)
+                s.show_tab(s.drawer_tab);
             } else {
                 s.execute_command("view.toggle_drawer", None)
             }
@@ -186,6 +200,7 @@ pub(super) fn welcome(s: &DesktopState, p: &Palette) -> El {
             .border(1., p.border_subtle)
             .hover_fill(p.overlay)
             .hover_border(p.border_strong)
+            .press_fill(p.press)
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
                 s.agent_prompt_input = TextEdit::new(title);
@@ -302,9 +317,13 @@ pub(super) fn speaker(s: &DesktopState, p: &Palette, idx: usize, item: &AgentTim
         head = head.child(
             row()
                 .key(format!("steps-{idx}"))
-                .gap(3.)
+                .gap(4.)
                 .center_y()
+                .h(24.)
+                .px(8.)
+                .radius(8.)
                 .hover_fill(p.hover)
+                .press_fill(p.press)
                 .on_press(move |s: &mut DesktopState| {
                     if !s.expanded_steps.remove(&idx) {
                         s.expanded_steps.insert(idx);
@@ -354,11 +373,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
         .child(
             row()
                 .key("composer-host-pill")
-                .h(26.)
+                .h(28.)
+                .px(10.)
                 .gap(6.)
                 .center_y()
                 .radius(999.)
                 .hover_fill(p.hover)
+                .press_fill(p.press)
+                .help(s.tr("选择主机", "Select host"))
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| s.open_hosts(Some(tx)))
                 .child(dot(host_color))
                 .child(small(s.host(), host_color).max_w(145.).truncate())
@@ -379,11 +401,28 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
     controls = controls.child(
         row()
             .key("composer-project")
+            .h(28.)
+            .px(10.)
             .gap(6.)
             .center_y()
+            .radius(999.)
             .hover_fill(p.hover)
-            .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Files))
-            .child(glyph(&i::FOLDER, p.fg_secondary))
+            .press_fill(p.press)
+            .help(s.tr("选择项目", "Select project"))
+            .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                s.blur_text_inputs(Some(tx));
+                s.toggle_picker(PickerMenu::Workspace, tx);
+            })
+            .child(glyph(
+                if s.no_project {
+                    &i::CUBE
+                } else if s.remote.is_some() {
+                    &i::GLOBE
+                } else {
+                    &i::FOLDER
+                },
+                p.fg_secondary,
+            ))
             .child(small(s.project(), p.fg_secondary).max_w(106.).truncate())
             .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
     );
@@ -404,6 +443,11 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
         s.tr(
             "输入插话纠偏指令（Enter 发送插话），或加入下一轮队列…",
             "Send guidance (Enter) or queue for next turn…",
+        )
+    } else if s.no_project {
+        s.tr(
+            "输入问题，或输入 / 使用快捷命令…",
+            "Ask anything, or use / for commands…",
         )
     } else {
         s.tr(
@@ -510,11 +554,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
             row()
                 .key("agent-mode-toggle-btn")
                 .disabled(!can_send)
-                .h(26.)
+                .h(28.)
+                .px(10.)
                 .gap(2.)
                 .center_y()
                 .radius(999.)
                 .hover_fill(p.hover)
+                .press_fill(p.press)
+                .help(s.tr("切换执行模式", "Switch execution mode"))
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.toggle_picker(PickerMenu::Mode, tx);
                 })
@@ -525,11 +572,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
             row()
                 .key("agent-role-cycle-btn")
                 .disabled(!can_send)
-                .h(26.)
+                .h(28.)
+                .px(10.)
                 .center_y()
                 .gap(2.)
                 .radius(999.)
                 .hover_fill(p.hover)
+                .press_fill(p.press)
+                .help(s.tr("切换角色", "Switch role"))
                 .shrink()
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.toggle_picker(PickerMenu::Role, tx);
@@ -558,13 +608,15 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
         bottom = bottom.child(
             row()
                 .key("agent-model-picker-btn")
-                .label(full_label)
-                .h(26.)
-                .px(8.)
+                .label(full_label.clone())
+                .help(full_label)
+                .h(28.)
+                .px(10.)
                 .gap(5.)
                 .center_y()
                 .radius(999.)
                 .hover_fill(p.hover)
+                .press_fill(p.press)
                 .shrink()
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.toggle_picker(PickerMenu::Model, tx);
@@ -594,30 +646,39 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
     }
     let mut sandbox = row()
         .key("composer-security")
-        .h(26.)
+        .h(28.)
+        .px(10.)
         .gap(5.)
         .center_y()
+        .radius(999.)
         .hover_fill(p.hover)
+        .press_fill(p.press)
+        .help(s.tr("沙箱与网络出端设置", "Sandbox and network egress settings"))
         .on_press(|s: &mut DesktopState| s.open_settings(SettingsSection::Security))
         .child(glyph(&i::SHIELD, p.safe));
     if !compact {
         sandbox = sandbox.child(hint(s.tr("沙箱", "Sandbox"), p.safe));
     }
     if p.layout.stage > 590. {
-        sandbox = sandbox.child(hint(s.agent_egress_mode.clone(), p.fg_muted));
+        sandbox =
+            sandbox.child(hint(egress_mode_label(s), p.fg_muted).key("composer-egress-label"));
     }
     let send = if s.agent_running {
         el().key("agent-cancel-btn")
             .label(s.tr("停止", "Stop"))
+            .help(s.tr("停止当前任务", "Stop the current task"))
             .fill(c(p.tokens.colors.action.danger))
             .hover_fill(c(p.tokens.colors.action.danger_hover))
+            .press_fill(c(p.tokens.colors.action.danger_hover))
             .on_press(|s: &mut DesktopState| s.trigger_agent_cancel())
             .child(glyph(&i::STOP, Color::WHITE))
     } else {
         el().key("agent-send-btn")
             .label(s.tr("发送", "Send"))
+            .help(s.tr("发送消息", "Send message"))
             .fill(p.blue)
             .hover_fill(c(p.tokens.colors.action.primary_hover))
+            .press_fill(c(p.tokens.colors.action.primary_hover))
             .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                 s.blur_text_inputs(Some(tx));
                 s.trigger_agent_run();
@@ -632,13 +693,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .child(
                     el().key("agent-steer-btn")
                         .label(s.tr("插话", "Steer"))
-                        .h(30.)
-                        .px(10.)
+                        .h(32.)
+                        .px(12.)
                         .center()
                         .radius(999.)
                         .border(1., p.border_subtle)
                         .fill(p.panel)
                         .hover_fill(p.hover)
+                        .press_fill(p.press)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 })
                         .on_press(|s: &mut DesktopState, tx: &mut Tx| {
@@ -650,13 +712,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .child(
                     el().key("agent-queue-btn")
                         .label(s.tr("排队", "Queue"))
-                        .h(30.)
-                        .px(10.)
+                        .h(32.)
+                        .px(12.)
                         .center()
                         .radius(999.)
                         .border(1., p.border_subtle)
                         .fill(p.panel)
                         .hover_fill(p.hover)
+                        .press_fill(p.press)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 })
                         .on_press(|s: &mut DesktopState, tx: &mut Tx| {
@@ -668,13 +731,14 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .child(
                     el().key("agent-pause-btn")
                         .label(s.tr("暂停", "Pause"))
-                        .h(30.)
-                        .px(10.)
+                        .h(32.)
+                        .px(12.)
                         .center()
                         .radius(999.)
                         .border(1., p.border_subtle)
                         .fill(p.panel)
                         .hover_fill(p.hover)
+                        .press_fill(p.press)
                         .disabled(!can_send)
                         .opacity(if can_send { 1. } else { 0.45 })
                         .on_press(|s: &mut DesktopState| s.trigger_agent_pause())
@@ -740,11 +804,13 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .child(small(name, p.fg_primary).max_w(140.).truncate())
                 .child(
                     el().key(format!("composer-image-remove-{idx}"))
-                        .size(16., 16.)
+                        .size(20., 20.)
                         .center()
                         .radius(999.)
                         .hover_fill(p.hover)
+                        .press_fill(p.press)
                         .label(s.tr("移除图片", "Remove image"))
+                        .help(s.tr("移除图片", "Remove image"))
                         .on_press(move |s: &mut DesktopState| s.remove_attached_image(idx))
                         .child(glyph(&i::CLOSE, p.fg_muted)),
                 );

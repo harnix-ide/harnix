@@ -17,7 +17,6 @@ pub(super) enum Pending {
     Tab(usize),
     Window,
     Quit,
-    Switch(PathBuf),
     Menu,
     Edit(Op),
     Delete(PathBuf),
@@ -42,8 +41,10 @@ fn save_window(s: &mut DesktopState) -> bool {
     }
     for w in &mut s.hosts.parked {
         if !w.save_all() {
-            let target = w.remote.clone();
-            s.switch_workspace(target);
+            let target = w.workspace_key();
+            if let Err(err) = s.switch_workspace_to(target) {
+                s.status_notice = err;
+            }
             return false;
         }
     }
@@ -110,7 +111,6 @@ pub(super) fn finish(s: &mut DesktopState, save: bool, tx: &mut Tx) {
             finish_window(s);
             tx.quit()
         }
-        Pending::Switch(root) => s.switch_project(root),
         _ => {}
     }
 }
@@ -225,11 +225,12 @@ pub(super) fn modal(
 pub(super) fn button(p: &Palette, key: &str, name: &str) -> El {
     el().key(key.to_string())
         .label(name.to_string())
-        .h(30.)
-        .px(12.)
-        .radius(8.)
+        .h(32.)
+        .px(14.)
+        .radius(9.)
         .center()
         .hover_fill(p.hover)
+        .press_fill(p.press)
         .child(small(name, p.fg_primary))
 }
 
@@ -397,7 +398,7 @@ impl Op {
     }
 }
 pub(super) fn drop_files(s: &mut DesktopState, paths: &[PathBuf], tx: &mut Tx) {
-    if s.files.pending.is_some() || s.dialog.is_some() {
+    if s.files.pending.is_some() || s.dialog.is_some() || s.new_project.is_some() {
         return;
     }
     s.blur_text_inputs(Some(tx));
@@ -441,7 +442,7 @@ pub(super) fn command(s: &mut DesktopState, cmd: &str, tx: &mut Tx) {
     s.blur_text_inputs(Some(tx));
     s.files.error.clear();
     let options = FileDialogOptions {
-        directory: Some(s.workspace_root.clone()),
+        directory: s.dialog_directory(),
         ..Default::default()
     };
     match cmd {
@@ -525,68 +526,9 @@ fn submit(s: &mut DesktopState, tx: &mut Tx) {
 
 impl DesktopState {
     fn open_project(&mut self, path: PathBuf) {
-        if self.remote.is_some() {
-            self.switch_workspace(None);
+        if let Err(err) = self.open_local_project(path) {
+            self.status_notice = err;
         }
-        if self.agent_running {
-            self.status_notice = "请先停止当前任务再切换项目".into();
-            return;
-        }
-        let root = match path.canonicalize() {
-            Ok(p) if p.is_dir() => p,
-            _ => {
-                self.status_notice = format!("无法打开目录 {}", path.display());
-                return;
-            }
-        };
-        if !self.snapshot.is_remote && self.workspace_tree.is_some() && self.workspace_root == root
-        {
-            self.show_tab(DrawerTab::Files);
-            return;
-        }
-        if self.tabs.iter().any(|t| t.doc.is_dirty()) {
-            self.files.pending = Some(Pending::Switch(root));
-        } else {
-            self.switch_project(root);
-        }
-    }
-
-    fn switch_project(&mut self, root: PathBuf) {
-        let tree = match WorkspaceTree::open(root.clone()) {
-            Ok(tree) => tree,
-            Err(e) => {
-                self.status_notice = e.to_string();
-                return;
-            }
-        };
-        let client = self
-            .workspace_start
-            .clone()
-            .map(|(dir, bin)| DaemonClientHandle::start(dir, bin));
-        let mut next = Self::new(
-            AppMode::FullWorkspace,
-            Some(tree),
-            client,
-            false,
-            Instant::now(),
-        );
-        next.workspace_start = self.workspace_start.clone();
-        next.hosts = std::mem::take(&mut self.hosts);
-        next.locale = self.locale;
-        next.theme_kind = self.theme_kind;
-        next.files.recent = std::mem::take(&mut self.files.recent);
-        if self.workspace_tree.is_some() && !self.snapshot.is_remote {
-            next.files.recent.insert(0, self.workspace_root.clone());
-        }
-        next.files.recent.retain(|path| path != &root);
-        next.files.recent.truncate(8);
-        next.show_tab(DrawerTab::Files);
-        if let Some(dir) = self.recovery.as_ref().map(|r| r.dir.clone()) {
-            self.finish_recovery();
-            next.enable_recovery(&dir);
-            next.checkpoint(false);
-        }
-        *self = next;
     }
 
     fn checked_path(&self, relative: &Path) -> std::io::Result<PathBuf> {

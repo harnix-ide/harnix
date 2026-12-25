@@ -756,6 +756,7 @@ pub(super) fn view(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
                     p.panel
                 })
                 .hover_fill(p.overlay)
+                .press_fill(p.press)
                 .label(action.title.clone())
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                     s.accept_code_action(ticket, idx, tx)
@@ -805,6 +806,7 @@ pub(super) fn view(s: &DesktopState, tab: &TabDoc, p: &Palette) -> Option<El> {
                 p.panel
             })
             .hover_fill(p.overlay)
+            .press_fill(p.press)
             .label(item.label.clone())
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| s.accept_completion(ticket, idx, tx))
             .child(label);

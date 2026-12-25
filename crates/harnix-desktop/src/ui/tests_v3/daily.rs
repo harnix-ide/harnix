@@ -280,7 +280,7 @@ fn project_rejects_overwriting_other_files_or_leaving_root() {
 }
 
 #[test]
-fn open_folder_requires_a_dirty_decision_then_accepts_drops() {
+fn open_folder_switches_workspace_and_preserves_dirty_tabs_in_background() {
     let p = Project::new();
     let other = Project::new();
     let mut rt = p.desktop();
@@ -288,18 +288,25 @@ fn open_folder_requires_a_dirty_decision_then_accepts_drops() {
     run(&mut rt, "file.open_folder");
     rt.resolve_file_dialog(Some(other.0.clone())).unwrap();
     rt.frame(0.);
-    click(&mut rt, "dirty-cancel");
-    assert_eq!(rt.state.workspace_root, p.0);
-    assert_eq!(buffer(&rt), "editdisk");
-    rt.drop_files(vec![other.0.clone()], None);
-    rt.frame(0.);
-    click(&mut rt, "dirty-discard");
     assert_eq!(rt.state.workspace_root, other.0);
     assert!(rt.state.tabs.is_empty());
+    let parked = rt
+        .state
+        .hosts
+        .parked
+        .iter()
+        .find(|s| s.workspace_root == p.0)
+        .expect("原工作区应保留在后台");
+    assert_eq!(parked.tabs.len(), 1);
+    assert_eq!(parked.tabs[0].doc.export_string(), "editdisk");
+    assert!(parked.tabs[0].doc.is_dirty());
+    assert_eq!(fs::read_to_string(p.0.join("a.rs")).unwrap(), "disk");
     rt.drop_files(vec![other.file("one.rs"), other.file("two.rs")], None);
     rt.frame(0.);
     assert_eq!(rt.state.tabs.len(), 2);
-    assert_eq!(fs::read_to_string(p.0.join("a.rs")).unwrap(), "disk");
+    rt.state.open_local_project(p.0.clone()).unwrap();
+    assert_eq!(rt.state.workspace_root, p.0);
+    assert_eq!(buffer(&rt), "editdisk");
 }
 
 #[test]
@@ -457,6 +464,10 @@ fn recent_project_restores_closed_workspace_without_replaying_commands() {
     assert_eq!(rt.state.workspace_root, other.0);
     drop(rt);
     let mut rt = reopen(&other.0, &dir.0);
+    rt.update(|s, _| {
+        s.show_tab(DrawerTab::Files);
+    });
+    rt.frame(0.);
     click(&mut rt, "file-menu");
     click(&mut rt, "recent-0");
     assert_eq!(rt.state.workspace_root, p.0);

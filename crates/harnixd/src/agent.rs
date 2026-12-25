@@ -1661,6 +1661,8 @@ impl AgentManager {
             connections: connection_protos,
             config_notices: state.notices.clone(),
             config_error: String::new(),
+            config_warnings: state.config_warnings.clone(),
+            config_errors: state.config_errors.clone(),
         })
     }
 

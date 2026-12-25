@@ -175,12 +175,16 @@ fn buttons(s: &DesktopState, p: &Palette, patches: &[&Patch], dock: bool) -> El 
         result = result.child(
             el().key("strip-review-btn")
                 .h(30.)
-                .px(10.)
+                .px(12.)
                 .radius(999.)
                 .fill(p.elevated)
                 .border(1., p.border_subtle)
+                .hover_fill(p.hover)
+                .press_fill(p.press)
                 .center()
-                .on_press(|s: &mut DesktopState| s.activate_tab(DrawerTab::Review))
+                .on_press(|s: &mut DesktopState| {
+                    s.activate_tab(DrawerTab::Review);
+                })
                 .child(small(s.tr("查看差异", "View diff"), p.fg_primary)),
         );
     }
@@ -198,14 +202,20 @@ fn buttons(s: &DesktopState, p: &Palette, patches: &[&Patch], dock: bool) -> El 
                 ),
             )
         } else {
-            el().h(30.).px(6.).center().hover_fill(p.hover).child(small(
-                if dock {
-                    s.tr("拒绝", "Reject")
-                } else {
-                    s.tr("拒绝所选", "Reject selected")
-                },
-                p.fg_secondary,
-            ))
+            el().h(30.)
+                .px(12.)
+                .radius(9.)
+                .center()
+                .hover_fill(p.hover)
+                .press_fill(p.press)
+                .child(small(
+                    if dock {
+                        s.tr("拒绝", "Reject")
+                    } else {
+                        s.tr("拒绝所选", "Reject selected")
+                    },
+                    p.fg_secondary,
+                ))
         };
         button = button.key(format!(
             "{}-{}",
@@ -372,11 +382,13 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
         (s.tr("行内", "Inline"), false),
     ] {
         header = header.child(
-            el().px(8.)
-                .h(24.)
+            el().px(10.)
+                .h(26.)
                 .center()
                 .radius(999.)
                 .fill(if split == on { p.elevated } else { p.canvas })
+                .hover_fill(p.hover)
+                .press_fill(p.press)
                 .disabled(!wide && on)
                 .on_press(move |s: &mut DesktopState| s.diff_split = on)
                 .child(hint(
@@ -475,10 +487,12 @@ pub(super) fn review_panel(s: &DesktopState, p: &Palette, extras: El) -> El {
         .child(
             el().key("diff-wrap")
                 .center()
-                .px(7.)
-                .h(24.)
+                .px(10.)
+                .h(26.)
                 .radius(999.)
                 .fill(if s.diff_wrap { p.accent_soft } else { p.canvas })
+                .hover_fill(p.hover)
+                .press_fill(p.press)
                 .on_press(|s: &mut DesktopState| s.diff_wrap = !s.diff_wrap)
                 .child(hint(s.tr("自动换行", "Wrap"), p.fg_primary)),
         )
@@ -1034,6 +1048,8 @@ fn render_diff(
                         .center()
                         .gap(5.)
                         .fill(c(p.tokens.colors.surface.fold))
+                        .hover_fill(p.hover)
+                        .press_fill(p.press)
                         .on_press(move |s: &mut DesktopState| {
                             s.expanded_review_patches.insert(key.clone());
                         })

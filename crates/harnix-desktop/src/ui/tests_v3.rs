@@ -130,6 +130,112 @@ fn assert_attached_popup(
 }
 
 #[test]
+fn hover_highlight_is_generous_on_composer_controls() {
+    let mut rt = runtime(state(), 1280.);
+    let info = |rt: &Runtime<DesktopState>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("找不到 {key}"))
+    };
+
+    let before = info(&rt, "composer-project");
+    assert!(
+        before.rect[3] >= 28.0,
+        "工作区选择器高度太小: {:?}",
+        before.rect
+    );
+    assert!(
+        before.radius >= 12.0,
+        "工作区选择器圆角太小: {}",
+        before.radius
+    );
+    assert_eq!(before.help.as_deref(), Some("选择项目"));
+    rt.pointer_move(
+        before.rect[0] + before.rect[2] / 2.,
+        before.rect[1] + before.rect[3] / 2.,
+    );
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let hovered = info(&rt, "composer-project");
+    assert!(
+        hovered.effective_fill != before.effective_fill,
+        "悬停后工作区选择器应出现背景高亮"
+    );
+
+    let mode = info(&rt, "agent-mode-toggle-btn");
+    assert!(
+        mode.rect[3] >= 28.0,
+        "执行模式按钮高度太小: {:?}",
+        mode.rect
+    );
+    assert!(mode.radius >= 12.0, "执行模式按钮圆角太小: {}", mode.radius);
+
+    let plus = info(&rt, "composer-quick-plus");
+    assert!(
+        plus.rect[2] >= 30.0 && plus.rect[3] >= 30.0,
+        "快捷按钮点击区太小: {:?}",
+        plus.rect
+    );
+    assert_eq!(plus.help.as_deref(), Some("添加上下文"));
+
+    let mut s = state();
+    s.launcher_open = true;
+    let mut rt = runtime(s, 1280.);
+    for key in ["file-menu", "launcher-git-branch"] {
+        let before = info(&rt, key);
+        rt.pointer_move(
+            before.rect[0] + before.rect[2] / 2.,
+            before.rect[1] + before.rect[3] / 2.,
+        );
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let hovered = info(&rt, key);
+        assert!(
+            hovered.effective_fill != before.effective_fill,
+            "{key} 悬停后应出现背景高亮"
+        );
+    }
+}
+
+#[test]
+fn clickable_controls_show_pointer_cursor_and_inputs_keep_text_cursor() {
+    let mut rt = runtime(state(), 1280.);
+    let [x, y, w, h] = bounds(&rt, "composer-project");
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+
+    let [x, y, w, h] = bounds(&rt, "agent-prompt-input");
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    assert_eq!(rt.cursor(), Cursor::Text);
+
+    let [x, y, w, h] = bounds(&rt, "left-splitter");
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    assert_eq!(
+        rt.cursor(),
+        Cursor::ResizeEw,
+        "面板宽度分隔条应显示拖拽列宽光标，而不是手形"
+    );
+
+    click(&mut rt, "composer-project");
+    let [x, y, w, h] = bounds(&rt, "workspace-new-project");
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    assert_eq!(rt.cursor(), Cursor::Pointer);
+
+    let mut s = state();
+    s.activate_tab(DrawerTab::Transfer);
+    let mut rt = runtime(s, 1280.);
+    let [x, y, w, h] = bounds(&rt, "xfer-pane-splitter");
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    assert_eq!(rt.cursor(), Cursor::ResizeEw);
+    let [x, y, w, h] = bounds(&rt, "xfer-queue-splitter");
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    assert_eq!(rt.cursor(), Cursor::ResizeNs);
+}
+
+#[test]
 fn lsp_references_let_me_choose_the_second_file_and_utf16_column() {
     let root = tempfile::tempdir().unwrap();
     let mut s = state();
@@ -662,6 +768,98 @@ fn provider_check_button_is_available_on_both_settings_pages() {
     }
 }
 #[test]
+fn model_settings_separates_config_warnings_from_connection_notices() {
+    let warning = "agent.unknown: 未知配置键 'unknown'（按 Schema 忽略校验）";
+    let mut s = state();
+    s.open_settings(SettingsSection::Models);
+    s.agent_config_warnings = vec![warning.into()];
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "connection-notices").is_some());
+    assert!(rect(&rt, "connection-notice-add-btn").is_none());
+    click(&mut rt, "connection-warning-dismiss");
+    assert!(rt.state.dismissed_config_warnings.contains(warning));
+    assert!(rect(&rt, "connection-notices").is_none());
+
+    let error = "agent.egress_mode: 未知出境模式 'bad'";
+    let mut s = state();
+    s.open_settings(SettingsSection::Models);
+    s.agent_config_warnings = vec![warning.into()];
+    s.agent_config_errors = vec![error.into()];
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "connection-config-error-0").is_some());
+    click(&mut rt, "connection-warning-dismiss");
+    assert!(
+        rect(&rt, "connection-warning-dismiss").is_none(),
+        "普通警告关闭后应消失"
+    );
+    assert!(
+        rect(&rt, "connection-config-error-0").is_some(),
+        "错误级配置诊断不能被普通警告的关闭按钮隐藏"
+    );
+
+    let mut s = state();
+    s.open_settings(SettingsSection::Models);
+    s.agent_config_notices =
+        vec!["供应商 deepseek 只有环境变量密钥；请重新添加供应商连接并填写 API Key".into()];
+    let rt = runtime(s, 1280.);
+    assert!(rect(&rt, "connection-notice-add-btn").is_some());
+}
+
+#[test]
+fn composer_security_badge_shows_readable_egress_mode() {
+    for (mode, expected) in [
+        ("cloud_direct", "云端直连"),
+        ("client_proxy", "经客户端代理"),
+        ("local_only", "仅限本机"),
+    ] {
+        let mut s = state();
+        s.agent_egress_mode = mode.into();
+        let rt = runtime(s, 1280.);
+        let badge = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("composer-egress-label"))
+            .expect("应渲染输入区策略标签");
+        assert_eq!(
+            badge.text.as_deref(),
+            Some(expected),
+            "输入区不应直接显示内部策略枚举值：{mode}"
+        );
+    }
+}
+
+#[test]
+fn role_warning_wraps_inside_role_card() {
+    let warning = "审查角色（reviewer）和实现角色（implementer）当前使用同一模型（deepseek/deepseek-chat），交叉审查容易存在盲区，建议为两个角色绑定不同模型。";
+    let mut s = state();
+    s.open_settings(SettingsSection::Models);
+    s.agent_roles = vec![AgentRoleBindingProto {
+        name: "reviewer".into(),
+        title: "代码审查 (reviewer)".into(),
+        description: "审查改动".into(),
+        source: "builtin".into(),
+        template_model: String::new(),
+        configured_binding: "deepseek::deepseek-chat".into(),
+        configured_fallbacks: Vec::new(),
+        effective_provider: "deepseek".into(),
+        effective_model: "deepseek-chat".into(),
+        source_layer: "role_config(reviewer)".into(),
+        warnings: vec![warning.into()],
+    }];
+    let rt = runtime(s, 1280.);
+    let card = bounds(&rt, "settings-role-routing-card");
+    let warning_rect = bounds(&rt, "role-warning-reviewer");
+    assert!(
+        warning_rect[0] >= card[0] && warning_rect[0] + warning_rect[2] <= card[0] + card[2] + 0.5,
+        "角色警告不应超出卡片右边界：card={card:?} warning={warning_rect:?}"
+    );
+    assert!(
+        warning_rect[3] > 24.0,
+        "长角色警告应换行显示：warning={warning_rect:?}"
+    );
+}
+
+#[test]
 fn stop_before_ack_and_old_cancel_response_are_scoped_to_their_task() {
     let mut s = state();
     s.agent_running = true;
@@ -733,6 +931,7 @@ mod navigation;
 #[cfg(unix)]
 mod release;
 mod workspace;
+mod workspaces;
 
 #[test]
 fn git_diff_lines_have_unique_keys_across_files_and_hunks() {
@@ -1733,7 +1932,9 @@ fn workbench_opens_as_centered_modal_without_owning_drawer_tab() {
     assert!(rect(&rt, "launcher-modal").is_none());
 
     // 右侧抽屉的 + 也弹窗，关闭后抽屉仍停在原标签
-    rt.update(|s, _| s.show_tab(DrawerTab::Files));
+    rt.update(|s, _| {
+        s.show_tab(DrawerTab::Files);
+    });
     rt.frame(0.016);
     click(&mut rt, "drawer-add");
     assert!(rt.state.launcher_open);
@@ -3256,6 +3457,8 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
                 test_conn("openai", "openai", "OpenAI 主力", &["gpt-4.1"]),
             ],
             config_notices: Vec::new(),
+            config_warnings: Vec::new(),
+            config_errors: Vec::new(),
             config_error: String::new(),
         },
     ));
@@ -3854,11 +4057,15 @@ fn inline_model_popup_closes_with_card_or_hidden_editor() {
     rt.frame(0.016);
     click(&mut rt, "inline-edit-model-btn");
     assert!(rect(&rt, "inline-edit-model-picker").is_some());
-    rt.update(|st, _| st.show_tab(DrawerTab::Review));
+    rt.update(|st, _| {
+        st.show_tab(DrawerTab::Review);
+    });
     rt.frame(0.016);
     assert_eq!(rt.state.picker_menu, PickerMenu::None);
     assert!(rect(&rt, "inline-edit-model-picker").is_none());
-    rt.update(|st, _| st.show_tab(DrawerTab::Files));
+    rt.update(|st, _| {
+        st.show_tab(DrawerTab::Files);
+    });
     rt.frame(0.016);
     assert!(rect(&rt, "inline-edit-model-picker").is_none());
 

@@ -425,6 +425,72 @@ pub(crate) struct TestClientCommands(tokio_mpsc::UnboundedReceiver<ClientCommand
 
 #[cfg(test)]
 impl TestClientCommands {
+    pub(crate) fn next_session_list(&mut self) -> Option<AgentSessionListReq> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::AgentSessionList(req) = cmd {
+                return Some(req);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn next_session_get(&mut self) -> Option<(u64, AgentSessionGetReq)> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::AgentSessionGet(generation, req) = cmd {
+                return Some((generation, req));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn has_pty_command(&mut self) -> bool {
+        let mut found = false;
+        while let Ok(cmd) = self.0.try_recv() {
+            found |= matches!(
+                cmd,
+                ClientCommand::PtyOpen { .. }
+                    | ClientCommand::PtyList(_)
+                    | ClientCommand::CloseSplit
+            );
+        }
+        found
+    }
+
+    pub(crate) fn has_lsp_command(&mut self) -> bool {
+        let mut found = false;
+        while let Ok(cmd) = self.0.try_recv() {
+            found |= matches!(
+                cmd,
+                ClientCommand::LspEnsure(_)
+                    | ClientCommand::LspDocSync(_)
+                    | ClientCommand::LspQuery(..)
+            );
+        }
+        found
+    }
+
+    pub(crate) fn has_git_command(&mut self) -> bool {
+        let mut found = false;
+        while let Ok(cmd) = self.0.try_recv() {
+            found |= matches!(
+                cmd,
+                ClientCommand::GitStatus(_)
+                    | ClientCommand::GitDiff(_)
+                    | ClientCommand::GitAction(_)
+                    | ClientCommand::AgentGitDraft(_)
+            );
+        }
+        found
+    }
+
+    pub(crate) fn has_port_forward_command(&mut self) -> bool {
+        let mut found = false;
+        while let Ok(cmd) = self.0.try_recv() {
+            found |= matches!(cmd, ClientCommand::PortForward(_));
+        }
+        found
+    }
+
     pub(crate) fn next_search(&mut self) -> Option<SearchReq> {
         while let Ok(cmd) = self.0.try_recv() {
             if let ClientCommand::Search(req) = cmd {
@@ -1124,6 +1190,7 @@ async fn run_client_loop(
     let mut suspended = false;
     if let Some(ref tgt) = current_remote {
         snapshot.is_remote = true;
+        snapshot.connecting = true;
         snapshot.remote_host = tgt.host.clone();
         snapshot.status_label = format!("正在通过 SSH 连接 {}…", tgt.host);
         snapshot.endpoint_label = format!("ssh:{} · 引导中", tgt.host);

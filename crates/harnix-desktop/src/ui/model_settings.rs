@@ -17,7 +17,17 @@ pub(super) fn view(
         .filter(|n| !s.dismissed_config_notices.contains(*n))
         .cloned()
         .collect();
-    if !visible_notices.is_empty() || !s.agent_config_error.is_empty() {
+    let visible_warnings: Vec<String> = s
+        .agent_config_warnings
+        .iter()
+        .filter(|w| !s.dismissed_config_warnings.contains(*w))
+        .cloned()
+        .collect();
+    if !visible_notices.is_empty()
+        || !visible_warnings.is_empty()
+        || !s.agent_config_errors.is_empty()
+        || !s.agent_config_error.is_empty()
+    {
         let mut notices = col()
             .key("connection-notices")
             .w_full()
@@ -27,6 +37,34 @@ pub(super) fn view(
             .radius(12.)
             .fill(p.elevated)
             .border(1., p.border_subtle);
+        for warning in visible_warnings {
+            let w_copy = warning.clone();
+            notices = notices.child(
+                row()
+                    .w_full()
+                    .gap(8.)
+                    .center_y()
+                    .child(
+                        text(warning)
+                            .font(style_xs)
+                            .color(p.fg_secondary)
+                            .grow(1.)
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        el().key("connection-warning-dismiss")
+                            .h(24.)
+                            .w(24.)
+                            .center()
+                            .radius(6.)
+                            .hover_fill(p.hover)
+                            .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                s.dismissed_config_warnings.insert(w_copy.clone());
+                            })
+                            .child(glyph(&icons::CLOSE, p.fg_muted)),
+                    ),
+            );
+        }
         for notice in visible_notices {
             let n_copy = notice.clone();
             notices = notices.child(
@@ -65,6 +103,23 @@ pub(super) fn view(
                                 s.dismissed_config_notices.insert(n_copy.clone());
                             })
                             .child(glyph(&icons::CLOSE, p.fg_muted)),
+                    ),
+            );
+        }
+        for (index, error) in s.agent_config_errors.iter().enumerate() {
+            notices = notices.child(
+                row()
+                    .key(format!("connection-config-error-{index}"))
+                    .w_full()
+                    .gap(8.)
+                    .center_y()
+                    .child(glyph(&icons::ALERT, p.danger))
+                    .child(
+                        text(error.clone())
+                            .font(style_xs)
+                            .color(p.danger)
+                            .grow(1.)
+                            .wrap_anywhere(),
                     ),
             );
         }
@@ -802,8 +857,10 @@ fn roles_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm_med:
             if binding_missing {
                 role_block = role_block.child(
                     text("原模型不可用：绑定的供应商连接已删除，保存时会清掉这个绑定。")
+                        .w_full()
                         .font(style_xs)
-                        .color(p.advisor),
+                        .color(p.advisor)
+                        .wrap_anywhere(),
                 );
             }
             if fallback_open {
@@ -844,8 +901,11 @@ fn roles_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm_med:
             if !role.warnings.is_empty() {
                 role_block = role_block.child(
                     text(role.warnings.join("；"))
+                        .key(format!("role-warning-{r_name}"))
+                        .w_full()
                         .font(style_xs)
-                        .color(p.advisor),
+                        .color(p.advisor)
+                        .wrap_anywhere(),
                 );
             }
             role_block = role_block.child(el().w_full().h(1.).fill(p.border_subtle));

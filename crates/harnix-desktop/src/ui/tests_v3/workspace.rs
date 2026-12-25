@@ -112,7 +112,9 @@ async fn workspace_control_two_windows_exchange_and_recover_on_disconnect() {
     wait_for(&mut first, |s| !request_pending(s)).await;
     wait_for(&mut second, |s| !request_pending(s)).await;
     assert!(!second.state.writer());
-    second.update(|s, _| s.show_tab(DrawerTab::Remote));
+    second.update(|s, _| {
+        s.show_tab(DrawerTab::Remote);
+    });
     for _ in 0..32 {
         second.frame(0.016);
     }
@@ -128,7 +130,9 @@ async fn workspace_control_two_windows_exchange_and_recover_on_disconnect() {
     first.state.save_active(true);
     assert_eq!(fs::read_to_string(&path).unwrap(), "one-disk");
     wait_for(&mut first, |s| !s.writer()).await;
-    second.update(|s, _| s.show_tab(DrawerTab::Files));
+    second.update(|s, _| {
+        s.show_tab(DrawerTab::Files);
+    });
     second.frame(0.016);
     type_text(&mut second, "two-");
     second.state.save_active(false);
@@ -193,7 +197,8 @@ async fn workspace_control_ssh_refreshes_other_tabs_and_keeps_unsaved_edits() {
             remote_runtime_dir: Some(ssh.dir.join("rt").display().to_string()),
             remote_server_bin: Some(ssh.remote_harnixd.display().to_string()),
             ..Default::default()
-        }));
+        }))
+        .unwrap();
         runtime(s, 1280.)
     };
     let mut first = open();
