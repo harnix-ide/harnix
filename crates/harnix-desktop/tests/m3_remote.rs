@@ -1,5 +1,7 @@
 //! M3 远程工作区端到端验收测试：系统 SSH 单隧道（含 ProxyJump）、known_hosts 硬拒绝、4MiB 分片校验、双向端口转发、SIGKILL 断线保活与纯 SSH SFTP。
 
+#[path = "../../harnixd/tests/support/mock_connection.rs"]
+mod mock_connection;
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -518,6 +520,7 @@ async fn ssh_remote_agent_repair_reconnect_and_resume_e2e() {
     };
     let ws_str = ws_dir.to_string_lossy().into_owned();
     let mock_url = format!("http://{mock_addr}/v1");
+    mock_connection::configure_mock(&rt_dir, "custom", &mock_url);
 
     // Turn 1 经首条 SSH 隧道只读探索
     let (mux1, mut ctrl1, mut tunnel1, boot1, _hello1, _) =
@@ -538,7 +541,7 @@ async fn ssh_remote_agent_repair_reconnect_and_resume_e2e() {
             active_file: String::new(),
             provider_override: "custom".into(),
             model_override: "mock".into(),
-            base_url_override: mock_url.clone(),
+            base_url_override: String::new(),
             api_key_override: String::new(),
             egress_mode_override: "local_only".into(),
             dirty_files: Vec::new(),
@@ -619,7 +622,7 @@ async fn ssh_remote_agent_repair_reconnect_and_resume_e2e() {
             active_file: String::new(),
             provider_override: "custom".into(),
             model_override: "mock".into(),
-            base_url_override: mock_url,
+            base_url_override: String::new(),
             api_key_override: String::new(),
             egress_mode_override: "local_only".into(),
             dirty_files: Vec::new(),

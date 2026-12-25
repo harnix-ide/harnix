@@ -413,18 +413,19 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     drop(ev_list);
 
     // 第 2 步发给模型的工具结果应包含 FR-F32 清晰可读诊断；第 3 步应包含单任务授权申请上限提示
+    // 首次请求会读取模型列表。这里只按对话请求的顺序断言。
     let reqs = llm_reqs.lock().await;
+    let turns: Vec<_> = reqs.iter().filter(|req| req.starts_with("POST ")).collect();
+    assert_eq!(turns.len(), 3);
     assert!(
-        reqs[2].contains("FR-F32")
-            && reqs[2].contains("scratch_write")
-            && reqs[2].contains("test_scratch"),
-        "expected FR-F32 readable diagnosis in step 2 payload:\n{}",
-        reqs[2]
+        turns[1].contains("FR-F32")
+            && turns[1].contains("scratch_write")
+            && turns[1].contains("test_scratch"),
+        "第二步缺少沙箱诊断"
     );
     assert!(
-        reqs[2].contains("授权申请上限"),
-        "expected max_grants_per_task exhaustion notice in step 3 payload:\n{}",
-        reqs[2]
+        turns[2].contains("授权申请上限"),
+        "第三步缺少单任务授权申请上限提示"
     );
     drop(reqs);
 
@@ -522,17 +523,13 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     }
 
     let reqs = llm_reqs.lock().await;
-    assert_eq!(reqs.len(), 8);
+    let turns: Vec<_> = reqs.iter().filter(|req| req.starts_with("POST ")).collect();
+    assert_eq!(turns.len(), 7);
     assert!(
-        reqs[5].contains("profile=test_scratch"),
-        "expected HARNIX_GRANT_PROFILE=test_scratch in re-run tool output:\n{}",
-        reqs[4]
+        turns[4].contains("profile=test_scratch"),
+        "批准后未使用授权画像"
     );
-    assert!(
-        reqs[6].contains("ok2"),
-        "expected second command to execute directly:\n{}",
-        reqs[6]
-    );
+    assert!(turns[6].contains("ok2"), "后续命令未返回预期结果");
     drop(reqs);
 
     // 确认批准后无新增 pending_grants，且 active_grants 仅有一条生效中 test_scratch
