@@ -18,6 +18,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
     INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT,
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
@@ -187,6 +188,33 @@ fn plain_path(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     }
+}
+
+/// 把 Windows 子进程管道输出解码为文本。
+///
+/// 合法 UTF-8 原样保留；否则按系统 OEM 代码页解码。`cmd.exe` 等系统工具在中文
+/// Windows 上输出 GBK（OEM 936），直接按 UTF-8 有损解码会变成乱码。
+pub fn decode_console_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let len = bytes.len().min(i32::MAX as usize) as i32;
+    let cp = unsafe { GetOEMCP() };
+    let needed = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written =
+        unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed) };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide)
 }
 
 fn profile_name(workspace_root: &Path) -> String {
@@ -741,6 +769,7 @@ fn configure_acl(
     readonly_subpaths: &[PathBuf],
     deny_read_paths: &[PathBuf],
     shared_read_dirs: &[PathBuf],
+    workspace_shared_read_dirs: &[PathBuf],
     workspace_read_dirs: &[PathBuf],
     extra_read_files: &[PathBuf],
     sid: PSID,
@@ -778,15 +807,46 @@ fn configure_acl(
     grant_ancestor_traverse(workspace_root, read_sid);
     grant_ancestor_traverse(scratch_dir, read_sid);
     for dir in shared_read_dirs {
-        if dir.is_dir() && !is_system_dir(dir) {
-            // 工具目录的祖先只需要 traverse，不触发继承传播；对目录树本身的授权应先确认是否已存在，
-            // 避免重复 SetNamedSecurityInfoW 传播。
+        if dir.is_file()
+            && !is_system_dir(dir)
+            && !path_is_within(dir, workspace_root)
+            && !path_is_within(dir, scratch_dir)
+        {
+            // 单个共享文件（例如 rustup 的 settings.toml）只授权文件自身，不递归目录。
             grant_ancestor_traverse(dir, read_sid);
-            if !acl_grants(dir, read_sid, MASK_RO, true) && !acl_grants(dir, sid, MASK_RO, true) {
+            if !acl_grants(dir, read_sid, MASK_RO, false) {
+                let _ = apply_acl(dir, read_sid, &[(MASK_RO, GRANT_ACCESS, NO_INHERITANCE)]);
+            }
+        } else if dir.is_dir()
+            && !is_system_dir(dir)
+            && !path_is_within(dir, workspace_root)
+            && !path_is_within(dir, scratch_dir)
+        {
+            // 工具目录的祖先只需要 traverse，不触发继承传播；对目录树本身的授权应先确认是否已存在，
+            // 避免重复 SetNamedSecurityInfoW 传播。共享目录只做增量只读授权，不剥离任何既有 ACE。
+            grant_ancestor_traverse(dir, read_sid);
+            if !acl_grants(dir, read_sid, MASK_RO, true) {
                 let _ = apply_acl(
                     dir,
                     read_sid,
                     &[(MASK_RO, GRANT_ACCESS, inheritance_for(dir))],
+                );
+            }
+        }
+    }
+    for dir in workspace_shared_read_dirs {
+        if dir.is_dir()
+            && !is_system_dir(dir)
+            && !path_is_within(dir, workspace_root)
+            && !path_is_within(dir, scratch_dir)
+        {
+            // 依赖缓存副本只授权给当前工作区 SID，避免不同工作区的私有依赖互相可见。
+            grant_ancestor_traverse(dir, sid);
+            if !acl_grants(dir, sid, MASK_RO, true) {
+                let _ = apply_acl(
+                    dir,
+                    sid,
+                    &[(MASK_RO, GRANT_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT)],
                 );
             }
         }
@@ -814,6 +874,7 @@ fn configure_acl(
     let strip_sids = [sid, read_sid];
     for ro in readonly_subpaths {
         if ro.exists() {
+            grant_ancestor_traverse(ro, read_sid);
             rebuild_acl_without_sid(
                 ro,
                 sid,
@@ -899,6 +960,17 @@ fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+fn path_dir_on_env_path(dir: &Path, env: &[(String, String)]) -> bool {
+    let path_value = env_value(env, "PATH")
+        .map(str::to_string)
+        .or_else(|| std::env::var("PATH").ok());
+    path_value.is_some_and(|path| {
+        split_path_env(&path)
+            .iter()
+            .any(|candidate| paths_equal(candidate, dir))
+    })
+}
+
 fn batch_script_tool_dirs(
     script: &Path,
     workspace_root: &Path,
@@ -910,14 +982,7 @@ fn batch_script_tool_dirs(
     if path_is_within(parent, workspace_root) {
         return Vec::new();
     }
-    let path_value = env_value(env, "PATH")
-        .map(str::to_string)
-        .or_else(|| std::env::var("PATH").ok());
-    let in_path = path_value.is_some_and(|path| {
-        split_path_env(&path)
-            .iter()
-            .any(|dir| paths_equal(dir, parent))
-    });
+    let in_path = path_dir_on_env_path(parent, env);
     let has_node_runtime =
         parent.join("node_modules").is_dir() || parent.join("node.exe").is_file();
     let user_profile = env_value(env, "USERPROFILE")
@@ -932,36 +997,109 @@ fn batch_script_tool_dirs(
     }
 }
 
-/// 返回 `(全机器共享工具目录, 仅当前工作区可读的工具目录)`。
-/// Git 运行时和系统目录是跨工作区共享工具链；其余可执行文件所在目录只授予当前工作区 SID，
+/// 返回 `(全机器共享工具目录, 仅当前工作区可读的工具目录, 需单独只读授权的根级文件)`。
+/// Git、Go、Rust 工具链位于系统目录或 PATH 中的安装目录时才跨工作区共享；
+/// 工作区、scratch 或其他任意目录里的同名可执行文件只授予当前工作区 SID，
 /// 避免把 Downloads 或另一个工作区目录暴露给所有工作区的沙箱。
-fn tool_read_dirs(exe: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn tool_read_dirs(
+    exe: &Path,
+    workspace_root: &Path,
+    scratch_dir: &Path,
+    env: &[(String, String)],
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let mut shared = Vec::new();
     let mut workspace_only = Vec::new();
+    let mut extra_files = Vec::new();
     let Some(parent) = exe.parent() else {
-        return (shared, workspace_only);
+        return (shared, workspace_only, extra_files);
     };
+    let not_private =
+        |root: &Path| !path_is_within(root, workspace_root) && !path_is_within(root, scratch_dir);
     // Git for Windows 只对运行时子目录授权，不对整个安装根目录做继承传播
     // （安装根下的 doc/include/lib 等大目录不需要读权限）；根的 traverse 由祖先遍历授权补齐。
     if let Some(root) = git_root_for_exe(parent) {
-        let candidates = [
-            root.join("cmd"),
-            root.join("bin"),
-            root.join("etc"),
-            root.join("mingw64").join("bin"),
-            root.join("mingw64").join("lib"),
-            root.join("mingw64").join("libexec"),
-            root.join("mingw64").join("etc"),
-            root.join("mingw64").join("share").join("git-core"),
-            root.join("usr").join("bin"),
-            root.join("usr").join("lib"),
-            root.join("usr").join("libexec"),
-            root.join("usr").join("etc"),
-            root.join("usr").join("share").join("git-core"),
-        ];
-        for dir in candidates {
-            if dir.is_dir() {
-                shared.push(dir);
+        let on_path = path_dir_on_env_path(parent, env)
+            || path_dir_on_env_path(&root.join("cmd"), env)
+            || path_dir_on_env_path(&root.join("bin"), env)
+            || path_dir_on_env_path(&root.join("mingw64").join("bin"), env)
+            || path_dir_on_env_path(&root.join("usr").join("bin"), env);
+        if not_private(&root) && (is_system_dir(&root) || on_path) {
+            let candidates = [
+                root.join("cmd"),
+                root.join("bin"),
+                root.join("etc"),
+                root.join("mingw64").join("bin"),
+                root.join("mingw64").join("lib"),
+                root.join("mingw64").join("libexec"),
+                root.join("mingw64").join("etc"),
+                root.join("mingw64").join("share").join("git-core"),
+                root.join("usr").join("bin"),
+                root.join("usr").join("lib"),
+                root.join("usr").join("libexec"),
+                root.join("usr").join("etc"),
+                root.join("usr").join("share").join("git-core"),
+            ];
+            for dir in candidates {
+                if dir.is_dir() {
+                    shared.push(dir);
+                }
+            }
+        }
+        if shared.is_empty() {
+            workspace_only.push(parent.to_path_buf());
+        }
+    } else if parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+        && parent.join("cargo.exe").is_file()
+        && parent.join("rustc.exe").is_file()
+        && parent
+            .parent()
+            .is_some_and(|root| root.join("lib").join("rustlib").is_dir())
+    {
+        // Rust 工具链接口：bin 和 lib 都是运行时必需的只读目录；授权为共享工具只读，
+        // 不再放进按工作区重建受保护 DACL 的 readonly_subpaths。
+        let root = parent.parent().unwrap();
+        let trusted =
+            not_private(root) && (is_system_dir(root) || path_dir_on_env_path(parent, env));
+        if trusted {
+            for name in ["bin", "lib"] {
+                let dir = root.join(name);
+                if dir.is_dir() {
+                    shared.push(dir);
+                }
+            }
+        }
+        if shared.is_empty() {
+            workspace_only.push(parent.to_path_buf());
+        }
+    } else if parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+        && parent.join("go.exe").is_file()
+        && parent
+            .parent()
+            .is_some_and(|root| root.join("src").is_dir() && root.join("pkg").is_dir())
+    {
+        let root = parent.parent().unwrap();
+        let goroot_env = env_value(env, "GOROOT").map(Path::new);
+        let trusted = not_private(root)
+            && (is_system_dir(root)
+                || path_dir_on_env_path(parent, env)
+                || goroot_env.is_some_and(|goroot| paths_equal(goroot, root)));
+        if trusted {
+            for name in ["bin", "src", "pkg", "lib"] {
+                let dir = root.join(name);
+                if dir.is_dir() {
+                    shared.push(dir);
+                }
+            }
+            // Go 1.21+ 会读取 GOROOT 根目录的 go.env；VERSION 也被部分工具读取。
+            for name in ["go.env", "VERSION"] {
+                let file = root.join(name);
+                if file.is_file() {
+                    extra_files.push(file);
+                }
             }
         }
         if shared.is_empty() {
@@ -974,7 +1112,9 @@ fn tool_read_dirs(exe: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     shared.dedup();
     workspace_only.sort();
     workspace_only.dedup();
-    (shared, workspace_only)
+    extra_files.sort();
+    extra_files.dedup();
+    (shared, workspace_only, extra_files)
 }
 
 fn is_system_dir(dir: &Path) -> bool {
@@ -1184,11 +1324,30 @@ fn close_handle(handle: HANDLE) {
     }
 }
 
+/// 预先给空目录本身加上共享只读继承 ACE；之后宿主进程往里写入的文件会自动继承
+/// 这份只读权限，不需要对整棵缓存目录做事后递归传播。
+pub fn prepare_workspace_shared_read_dir(path: &Path, workspace_root: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("创建共享缓存目录 {} 失败: {e}", path.display()))?;
+    let sid = ensure_profile_sid(workspace_root)?;
+    grant_ancestor_traverse(path, sid.as_psid());
+    if !acl_grants(path, sid.as_psid(), MASK_RO, true) {
+        apply_acl(
+            path,
+            sid.as_psid(),
+            &[(MASK_RO, GRANT_ACCESS, inheritance_for(path))],
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     workspace_root: &Path,
     scratch_dir: &Path,
     readonly_subpaths: &[PathBuf],
+    shared_read_paths: &[PathBuf],
+    workspace_shared_read_paths: &[PathBuf],
     deny_read_paths: &[PathBuf],
     cwd: &Path,
     program: &str,
@@ -1199,6 +1358,8 @@ pub fn spawn(
         workspace_root,
         scratch_dir,
         readonly_subpaths,
+        shared_read_paths,
+        workspace_shared_read_paths,
         deny_read_paths,
         cwd,
         program,
@@ -1215,6 +1376,8 @@ pub fn spawn_piped(
     workspace_root: &Path,
     scratch_dir: &Path,
     readonly_subpaths: &[PathBuf],
+    shared_read_paths: &[PathBuf],
+    workspace_shared_read_paths: &[PathBuf],
     deny_read_paths: &[PathBuf],
     cwd: &Path,
     program: &str,
@@ -1226,6 +1389,8 @@ pub fn spawn_piped(
         workspace_root,
         scratch_dir,
         readonly_subpaths,
+        shared_read_paths,
+        workspace_shared_read_paths,
         deny_read_paths,
         cwd,
         program,
@@ -1241,6 +1406,8 @@ fn spawn_inner(
     workspace_root: &Path,
     scratch_dir: &Path,
     readonly_subpaths: &[PathBuf],
+    shared_read_paths: &[PathBuf],
+    workspace_shared_read_paths: &[PathBuf],
     deny_read_paths: &[PathBuf],
     cwd: &Path,
     program: &str,
@@ -1259,24 +1426,31 @@ fn spawn_inner(
         resolved_exe.clone()
     };
     let sid = ensure_profile_sid(workspace_root)?;
-    let (shared_read_dirs, workspace_read_dirs, extra_read_files) = if batch_script {
+    let (mut shared_read_dirs, workspace_read_dirs, extra_read_files) = if batch_script {
         // .cmd/.bat 是脚本而非可执行映像：默认只授权脚本文件本身；仅当脚本位于 PATH 工具目录
         // 或 Node/npm 运行时目录时授权整个目录，加载同目录的 runtime/依赖。
-        let (shared, mut workspace) = tool_read_dirs(&launch_exe);
+        let (shared, mut workspace, mut extra) =
+            tool_read_dirs(&launch_exe, workspace_root, scratch_dir, env);
         workspace.extend(batch_script_tool_dirs(&resolved_exe, workspace_root, env));
+        extra.push(resolved_exe.clone());
         workspace.sort();
         workspace.dedup();
-        (shared, workspace, vec![resolved_exe.clone()])
+        extra.sort();
+        extra.dedup();
+        (shared, workspace, extra)
     } else {
-        let (shared, workspace) = tool_read_dirs(&resolved_exe);
-        (shared, workspace, Vec::new())
+        tool_read_dirs(&resolved_exe, workspace_root, scratch_dir, env)
     };
+    shared_read_dirs.extend(shared_read_paths.iter().cloned());
+    shared_read_dirs.sort();
+    shared_read_dirs.dedup();
     configure_acl(
         workspace_root,
         scratch_dir,
         readonly_subpaths,
         deny_read_paths,
         &shared_read_dirs,
+        workspace_shared_read_paths,
         &workspace_read_dirs,
         &extra_read_files,
         sid.as_psid(),
@@ -1589,6 +1763,18 @@ pub fn is_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_console_bytes_keeps_utf8_and_decodes_oem_codepage() {
+        assert_eq!(decode_console_bytes("拒绝访问。".as_bytes()), "拒绝访问。");
+        let gbk = [0xbe, 0xdc, 0xbe, 0xf8, 0xb7, 0xc3, 0xce, 0xca, 0xa1, 0xa3];
+        let decoded = decode_console_bytes(&gbk);
+        assert!(!decoded.trim().is_empty());
+        // SAFETY: GetOEMCP 只读取当前进程的 OEM 代码页，没有指针参数。
+        if unsafe { GetOEMCP() } == 936 {
+            assert_eq!(decoded, "拒绝访问。");
+        }
+    }
 
     #[test]
     fn profile_name_normalizes_verbatim_prefix() {

@@ -58,6 +58,10 @@ pub struct SandboxPolicy {
     pub scratch_dir: PathBuf,
     pub deny_read_paths: Vec<PathBuf>,
     pub readonly_subpaths: Vec<PathBuf>,
+    /// 跨工作区共享的只读目录（普通工具链缓存等）：只做增量只读 ACE，不剥离已有权限。
+    pub shared_read_paths: Vec<PathBuf>,
+    /// 只授权给当前工作区 AppContainer SID 的只读目录（依赖缓存副本等），不暴露给其他工作区。
+    pub workspace_shared_read_paths: Vec<PathBuf>,
     pub proxy_port: Option<u16>,
     pub proxy_uds: Option<PathBuf>,
     pub extra_env: Vec<(String, String)>,
@@ -95,6 +99,8 @@ impl SandboxPolicy {
             scratch_dir,
             deny_read_paths,
             readonly_subpaths,
+            shared_read_paths: Vec::new(),
+            workspace_shared_read_paths: Vec::new(),
             proxy_port: None,
             proxy_uds: None,
             extra_env: Vec::new(),
@@ -552,6 +558,17 @@ pub fn spawn_and_wait_cancellable(
     wait_sandbox_child(SandboxChild::Std(child), opts)
 }
 
+fn decode_output_bytes(bytes: &[u8]) -> String {
+    #[cfg(windows)]
+    {
+        harnix_win_sandbox::decode_console_bytes(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 pub(crate) fn wait_sandbox_child(
     mut child: SandboxChild,
     opts: &CommandRunOptions,
@@ -588,7 +605,7 @@ pub(crate) fn wait_sandbox_child(
                             }
                         }
                         if let Some(callback) = &cb {
-                            let text = String::from_utf8_lossy(slice);
+                            let text = decode_output_bytes(slice);
                             callback(stream_name, &text);
                         }
                     }
@@ -688,8 +705,8 @@ pub(crate) fn wait_sandbox_child(
 
     Ok(CommandOutput {
         exit_code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout: decode_output_bytes(&stdout_bytes),
+        stderr: decode_output_bytes(&stderr_bytes),
         timed_out,
         cancelled,
     })
@@ -838,13 +855,53 @@ pub(crate) fn offline_cargo(program: &str, args: &[&str]) -> bool {
             .any(|a| matches!(*a, "--offline" | "--frozen"))
 }
 
+#[cfg(windows)]
+fn should_isolate_cargo(program: &str, args: &[&str], policy: &SandboxPolicy) -> bool {
+    if offline_cargo(program, args) {
+        return true;
+    }
+    let _ = policy;
+    windows_cargo_build_command(program, args)
+}
+
+#[cfg(not(windows))]
+fn should_isolate_cargo(program: &str, args: &[&str], policy: &SandboxPolicy) -> bool {
+    if offline_cargo(program, args) {
+        return true;
+    }
+    let _ = (program, args, policy);
+    false
+}
+
 /// 匹配沙箱内需要隔离缓存与断网的 Go 构建/测试/静态检查命令。
-#[cfg(unix)]
 pub(crate) fn isolated_go_command(program: &str, args: &[&str]) -> bool {
     program == "go" && matches!(args.first(), Some(&("test" | "build" | "vet" | "list")))
 }
 
-#[cfg(unix)]
+fn host_go_modcache() -> Option<PathBuf> {
+    std::env::var_os("GOMODCACHE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("GOPATH")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("pkg").join("mod"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .map(|h| h.join("go").join("pkg").join("mod"))
+        })
+        .and_then(|p| {
+            if !p.is_dir() || p.is_symlink() {
+                return None;
+            }
+            p.canonicalize().ok()
+        })
+}
+
 fn isolated_go_env(policy: &mut SandboxPolicy) -> io::Result<tempfile::TempDir> {
     let temp = tempfile::Builder::new()
         .prefix("go-")
@@ -858,32 +915,24 @@ fn isolated_go_env(policy: &mut SandboxPolicy) -> io::Result<tempfile::TempDir> 
     std::fs::create_dir_all(&fallback_modcache)?;
     std::fs::write(&goenv, "")?;
 
-    let host_modcache = std::env::var_os("GOMODCACHE")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("GOPATH")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join("pkg").join("mod"))
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|h| h.join("go").join("pkg").join("mod"))
-        })
-        .and_then(|p| {
-            if !p.is_dir() || p.is_symlink() {
-                return None;
-            }
-            let canon = p.canonicalize().ok()?;
-            if canon.starts_with(&policy.workspace_root) || canon.starts_with(&policy.scratch_dir) {
-                return None;
-            }
-            Some(canon)
-        });
-
+    #[cfg(unix)]
+    let host_modcache = host_go_modcache()
+        .filter(|p| !p.starts_with(&policy.workspace_root) && !p.starts_with(&policy.scratch_dir));
+    #[cfg(windows)]
+    let host_modcache = match host_go_modcache()
+        .filter(|p| !p.starts_with(&policy.workspace_root) && !p.starts_with(&policy.scratch_dir))
+    {
+        Some(cache) => {
+            let shared = prepare_windows_shared_cache(policy, "go-mod", |root| {
+                sync_go_modcache(&policy.workspace_root, &cache, root)
+            })?;
+            policy.workspace_shared_read_paths.push(shared.clone());
+            Some(shared)
+        }
+        None => None,
+    };
     let effective_modcache = if let Some(cache) = host_modcache {
+        #[cfg(unix)]
         policy.readonly_subpaths.push(cache.clone());
         cache
     } else {
@@ -894,7 +943,7 @@ fn isolated_go_env(policy: &mut SandboxPolicy) -> io::Result<tempfile::TempDir> 
     policy.proxy_uds = None;
     policy.extra_env.retain(|(k, _)| {
         !matches!(
-            k.as_str(),
+            k.to_ascii_uppercase().as_str(),
             "GOCACHE"
                 | "GOTMPDIR"
                 | "GOENV"
@@ -902,6 +951,7 @@ fn isolated_go_env(policy: &mut SandboxPolicy) -> io::Result<tempfile::TempDir> 
                 | "GOPROXY"
                 | "GOSUMDB"
                 | "GOTELEMETRY"
+                | "GOROOT"
                 | "HTTP_PROXY"
                 | "HARNIX_PROXY_URL"
         )
@@ -920,17 +970,748 @@ fn isolated_go_env(policy: &mut SandboxPolicy) -> io::Result<tempfile::TempDir> 
     ] {
         policy.extra_env.push((key.into(), value));
     }
+    #[cfg(windows)]
+    if let Some(root) = windows_go_root() {
+        policy
+            .extra_env
+            .push(("GOROOT".into(), root.to_string_lossy().into_owned()));
+    }
     Ok(temp)
 }
 
+#[cfg(windows)]
+fn windows_go_root() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("GOROOT")
+        .map(PathBuf::from)
+        .filter(|path| path.join("src").is_dir())
+    {
+        return Some(root);
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path).find_map(|dir| {
+            let root = dir.parent()?;
+            (dir.join("go.exe").is_file() && root.join("src").is_dir()).then(|| root.to_path_buf())
+        })
+    })
+}
+
 #[cfg(unix)]
+fn link_cargo_cache(source: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(source, link)
+}
+
+/// Windows 上没有管理员权限时无法创建符号链接，但普通用户可以创建目录 junction。
+/// 缓存目录只读授权给沙箱能力 SID，沙箱通过 junction 读取，不能改写宿主缓存。
+#[cfg(windows)]
+fn link_cargo_cache(source: &Path, link: &Path) -> io::Result<()> {
+    let status = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(link)
+        .arg(source)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() && link.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "创建目录 junction 失败：{} -> {}",
+            link.display(),
+            source.display()
+        )))
+    }
+}
+
+#[cfg(windows)]
+fn windows_env_dir(name: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or(fallback)
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct WindowsMsvcTools {
+    install: PathBuf,
+    msvc: PathBuf,
+    sdk_root: PathBuf,
+    sdk_bin: PathBuf,
+    sdk_version: String,
+}
+
+#[cfg(windows)]
+fn windows_msvc_tools() -> Option<WindowsMsvcTools> {
+    static CACHE: std::sync::OnceLock<Option<WindowsMsvcTools>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(discover_windows_msvc_tools).clone()
+}
+
+#[cfg(windows)]
+fn discover_windows_msvc_tools() -> Option<WindowsMsvcTools> {
+    let install = std::env::var_os("VSINSTALLDIR")
+        .or_else(|| std::env::var_os("VCINSTALLDIR"))
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            let vswhere = std::env::var_os("ProgramFiles(x86)")
+                .map(|root| {
+                    PathBuf::from(root).join(r"Microsoft Visual Studio\Installer\vswhere.exe")
+                })
+                .filter(|path| path.is_file())?;
+            let output = std::process::Command::new(vswhere)
+                .args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            path.is_dir().then_some(path)
+        })?;
+    let install = if install.join("VC").is_dir() {
+        install
+    } else {
+        // VCINSTALLDIR 指向 <安装目录>\VC
+        install.parent()?.to_path_buf()
+    };
+    let msvc_root = install.join(r"VC\Tools\MSVC");
+    let mut versions: Vec<_> = std::fs::read_dir(&msvc_root)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|dir| dir.join(r"bin\Hostx64\x64\link.exe").is_file() && dir.join("lib").is_dir())
+        .collect();
+    versions.sort();
+    let msvc = versions.pop()?;
+    let sdk_root = windows_env_dir(
+        "WindowsSdkDir",
+        std::env::var_os("ProgramFiles(x86)")
+            .map(PathBuf::from)
+            .map(|root| root.join(r"Windows Kits\10"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10")),
+    );
+    let mut sdk_versions: Vec<_> = std::fs::read_dir(sdk_root.join("Lib"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|dir| {
+            dir.join(r"um\x64\kernel32.lib").is_file() && dir.join(r"ucrt\x64\ucrt.lib").is_file()
+        })
+        .collect();
+    sdk_versions.sort();
+    let sdk_lib = sdk_versions.pop()?;
+    let sdk_version = sdk_lib.file_name()?.to_string_lossy().into_owned();
+    let sdk_bin = sdk_root.join(r"bin").join(&sdk_version).join("x64");
+    Some(WindowsMsvcTools {
+        install,
+        msvc,
+        sdk_root,
+        sdk_bin,
+        sdk_version,
+    })
+}
+
+#[cfg(windows)]
+fn configure_windows_msvc_env(policy: &mut SandboxPolicy) {
+    let Some(WindowsMsvcTools {
+        install,
+        msvc,
+        sdk_root,
+        sdk_bin,
+        sdk_version,
+    }) = windows_msvc_tools()
+    else {
+        return;
+    };
+    let link_dir = msvc.join(r"bin\Hostx64\x64");
+    let msvc_lib = msvc.join("lib").join("x64");
+    let sdk_lib = sdk_root.join("Lib").join(&sdk_version);
+    let sdk_lib_dirs = [sdk_lib.join(r"um\x64"), sdk_lib.join(r"ucrt\x64")];
+    let msvc_include = msvc.join("include");
+    let sdk_include = sdk_root.join("Include").join(&sdk_version);
+    let sdk_include_subdirs: Vec<PathBuf> = ["ucrt", "shared", "um", "winrt", "cppwinrt"]
+        .iter()
+        .map(|name| sdk_include.join(name))
+        .filter(|dir| dir.is_dir())
+        .collect();
+    // VS/SDK 装在非系统目录时，AppContainer 没有默认读权限；把实际使用的工具与库目录
+    // 交给共享只读授权（系统目录会由沙箱侧跳过，不重复改 ACL）。
+    for dir in [
+        &link_dir,
+        &msvc_lib,
+        &msvc_include,
+        &sdk_bin,
+        &sdk_lib_dirs[0],
+        &sdk_lib_dirs[1],
+        &sdk_include,
+    ] {
+        if dir.is_dir() {
+            policy.shared_read_paths.push(dir.clone());
+        }
+    }
+    let host_path = policy
+        .extra_env
+        .iter()
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| {
+            std::env::var_os("PATH")
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+    let mut path_dirs = vec![link_dir.to_string_lossy().into_owned()];
+    if sdk_bin.is_dir() {
+        path_dirs.push(sdk_bin.to_string_lossy().into_owned());
+    }
+    path_dirs.push(host_path);
+    let path = path_dirs.join(";");
+    let mut lib_dirs = vec![msvc_lib];
+    lib_dirs.extend(sdk_lib_dirs);
+    let lib = lib_dirs
+        .iter()
+        .map(|dir| dir.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(";");
+    let mut include_dirs = vec![msvc_include.clone()];
+    include_dirs.extend(sdk_include_subdirs);
+    let include = include_dirs
+        .iter()
+        .map(|dir| dir.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(";");
+    let trailing = |path: &Path| {
+        let text = path.to_string_lossy();
+        if text.ends_with(['\\', '/']) {
+            text.into_owned()
+        } else {
+            format!("{text}\\")
+        }
+    };
+    policy.extra_env.retain(|(key, _)| {
+        !matches!(
+            key.to_ascii_uppercase().as_str(),
+            "PATH"
+                | "LIB"
+                | "INCLUDE"
+                | "VSINSTALLDIR"
+                | "VCINSTALLDIR"
+                | "VCTOOLSINSTALLDIR"
+                | "WINDOWSSDKDIR"
+                | "WINDOWSSDKVERSION"
+                | "WINDOWSSDKBINPATH"
+                | "WINDOWSSDKVERBINPATH"
+        )
+    });
+    for (key, value) in [
+        ("PATH", path),
+        ("LIB", lib),
+        ("INCLUDE", include),
+        ("VSINSTALLDIR", trailing(&install)),
+        ("VCINSTALLDIR", trailing(&install.join("VC"))),
+        ("VCToolsInstallDir", trailing(&msvc)),
+        ("WindowsSdkDir", trailing(&sdk_root)),
+        ("WindowsSDKVersion", format!("{sdk_version}\\")),
+        ("WindowsSdkBinPath", trailing(&sdk_root.join("bin"))),
+        (
+            "WindowsSdkVerBinPath",
+            trailing(&sdk_root.join(r"bin").join(&sdk_version).join("x64")),
+        ),
+    ] {
+        policy.extra_env.push((key.into(), value));
+    }
+}
+
+fn default_cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|root| PathBuf::from(root).join(".cargo"))
+        })
+}
+
+#[cfg(windows)]
+fn configure_windows_rust_env(policy: &mut SandboxPolicy, home: &Path) {
+    // rustup 代理（.cargo/bin）需要读取 settings.toml；只授权这个文件，不把整个
+    // .rustup（通常有好几个 GB 的 toolchains）做递归 ACL 传播。工具链目录单独共享。
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|root| PathBuf::from(root).join(".rustup"))
+        })
+        .filter(|path| path.is_dir());
+    if let Some(settings) = rustup_home.map(|home| home.join("settings.toml"))
+        && settings.is_file()
+    {
+        policy.shared_read_paths.push(settings);
+    }
+    if let Some(bin) = windows_cargo_toolchain_bin(home) {
+        if let Some(root) = bin.parent() {
+            for name in ["bin", "lib"] {
+                let dir = root.join(name);
+                if dir.is_dir() {
+                    policy.shared_read_paths.push(dir);
+                }
+            }
+        }
+        let bin_text = bin.to_string_lossy().into_owned();
+        let host_path = policy
+            .extra_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| {
+                std::env::var_os("PATH")
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let path = format!("{bin_text};{host_path}");
+        policy.extra_env.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("PATH")
+                && !k.eq_ignore_ascii_case("RUSTC")
+                && !k.eq_ignore_ascii_case("RUSTDOC")
+        });
+        policy.extra_env.push(("PATH".into(), path));
+        for (key, name) in [("RUSTC", "rustc.exe"), ("RUSTDOC", "rustdoc.exe")] {
+            let exe = bin.join(name);
+            if exe.is_file() {
+                policy
+                    .extra_env
+                    .push((key.into(), exe.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    configure_windows_msvc_env(policy);
+}
+
+#[cfg(windows)]
+fn rust_tool_program(program: &str) -> bool {
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "cargo" | "rustc" | "rustup" | "rustdoc" | "clippy-driver" | "cargo-clippy"
+    )
+}
+
+/// Windows AppContainer 的环回隔离挡住了宿主 127.0.0.1 上的缓存代理，所以 cargo
+/// 校验命令一律走隔离离线缓存，复用宿主已下载的 crate；不授予通用联网能力。
+#[cfg(windows)]
+fn windows_cargo_build_command(program: &str, args: &[&str]) -> bool {
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    stem.eq_ignore_ascii_case("cargo")
+        && matches!(args.first(), Some(&("test" | "check" | "build" | "clippy")))
+}
+
+#[cfg(windows)]
+fn windows_cargo_toolchain_bin(home: &Path) -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| discover_windows_cargo_toolchain_bin(home))
+        .clone()
+}
+
+#[cfg(windows)]
+fn discover_windows_cargo_toolchain_bin(home: &Path) -> Option<PathBuf> {
+    // 桌面端从 GUI 启动时 PATH 可能没有 ~/.cargo/bin；先试 CARGO_HOME 下的绝对路径，
+    // 找不到再回退到 PATH 里的 rustup。
+    let local_rustup = home.join("bin").join("rustup.exe");
+    let rustup_candidates: Vec<PathBuf> = if local_rustup.is_file() {
+        vec![local_rustup, PathBuf::from("rustup")]
+    } else {
+        vec![PathBuf::from("rustup")]
+    };
+    for rustup in rustup_candidates {
+        let Ok(output) = std::process::Command::new(&rustup)
+            .args(["which", "cargo"])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let Ok(cargo) =
+            PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()).canonicalize()
+        else {
+            continue;
+        };
+        let Some(bin) = cargo.parent() else {
+            continue;
+        };
+        let is_toolchain = bin.join("rustc.exe").is_file()
+            && bin
+                .parent()
+                .is_some_and(|root| root.join("lib").join("rustlib").is_dir());
+        if is_toolchain {
+            return Some(bin.to_path_buf());
+        }
+    }
+    // 没有 rustup 的独立工具链：从 PATH 中找同时带 cargo.exe/rustc.exe 的执行目录。
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if dir.join("cargo.exe").is_file()
+            && dir.join("rustc.exe").is_file()
+            && dir
+                .parent()
+                .is_some_and(|root| root.join("lib").join("rustlib").is_dir())
+        {
+            return Some(dir.canonicalize().unwrap_or(dir));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn shared_cache_root(policy: &SandboxPolicy) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("harnix").join("sandbox-cache"))
+        .unwrap_or_else(|| policy.scratch_dir.join("sandbox-cache"));
+    // 缓存按工作区分目录，并只给当前工作区 SID 只读权限，避免一个工作区里的私有
+    // Git/Go 依赖被另一个工作区读到。哈希用固定 FNV-1a，避免 DefaultHasher
+    // 随 Rust 版本变化导致升级后整套缓存目录换名、旧目录被遗留。
+    let normalized = policy
+        .workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| policy.workspace_root.clone())
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase();
+    let normalized = normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&normalized)
+        .trim_end_matches(['\\', '/']);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    base.join(format!("ws-{hash:016x}"))
+}
+
+/// 共享缓存根目录先对空目录加只读继承 ACE，再由宿主进程写入副本；新写入的文件自动继承
+/// 只读权限，避免对宿主几万个缓存文件做递归 ACL 传播。
+#[cfg(windows)]
+fn prepare_windows_shared_cache<F>(
+    policy: &SandboxPolicy,
+    name: &str,
+    sync: F,
+) -> io::Result<PathBuf>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
+    use std::sync::OnceLock;
+    static CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = CACHE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = shared_cache_root(policy).join(name);
+    harnix_win_sandbox::prepare_workspace_shared_read_dir(&root, &policy.workspace_root)
+        .map_err(io::Error::other)?;
+    sync(&root)?;
+    Ok(root)
+}
+
+#[cfg(windows)]
+fn sync_dir_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            sync_dir_tree(&source_path, &destination_path)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let source_meta = match std::fs::metadata(&source_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let needs_copy = match std::fs::metadata(&destination_path) {
+            Ok(destination_meta) => {
+                if destination_meta.len() != source_meta.len() {
+                    true
+                } else {
+                    match (source_meta.modified(), destination_meta.modified()) {
+                        (Ok(source_time), Ok(destination_time)) => {
+                            source_time > destination_time + std::time::Duration::from_secs(1)
+                        }
+                        _ => true,
+                    }
+                }
+            }
+            Err(_) => true,
+        };
+        if !needs_copy {
+            continue;
+        }
+        match std::fs::copy(&source_path, &destination_path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cargo_workspace_uses_git_deps(workspace_root: &Path) -> bool {
+    std::fs::read_to_string(workspace_root.join("Cargo.lock"))
+        .is_ok_and(|text| text.contains("source = \"git+"))
+}
+
+#[cfg(windows)]
+fn copy_file_if_needed(source: &Path, destination: &Path) -> io::Result<()> {
+    let source_meta = match std::fs::metadata(source) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let needs_copy = match std::fs::metadata(destination) {
+        Ok(destination_meta) => {
+            if destination_meta.len() != source_meta.len() {
+                true
+            } else {
+                match (source_meta.modified(), destination_meta.modified()) {
+                    (Ok(source_time), Ok(destination_time)) => {
+                        source_time > destination_time + std::time::Duration::from_secs(1)
+                    }
+                    _ => true,
+                }
+            }
+        }
+        Err(_) => true,
+    };
+    if !needs_copy {
+        return Ok(());
+    }
+    match std::fs::copy(source, destination) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn escape_go_module_path(module: &str) -> String {
+    let mut escaped = String::with_capacity(module.len());
+    for ch in module.chars() {
+        if ch.is_ascii_uppercase() {
+            escaped.push('!');
+            escaped.push(ch.to_ascii_lowercase());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+#[cfg(windows)]
+fn go_workspace_modules(
+    workspace_root: &Path,
+) -> (std::collections::BTreeSet<(String, String)>, bool) {
+    let mut modules = std::collections::BTreeSet::new();
+    let mut has_requirements_without_sum = false;
+    let mut stack = vec![(workspace_root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut has_go_sum = false;
+        let mut has_requirements = false;
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if file_type.is_dir() && !file_type.is_symlink() {
+                if !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | "vendor"
+                        | ".harnix"
+                        | "dist"
+                        | "build"
+                        | "out"
+                ) {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if name != "go.sum" && name != "go.mod" {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if name == "go.sum" {
+                has_go_sum = true;
+                for line in text.lines() {
+                    let mut parts = line.split_whitespace();
+                    let (Some(module), Some(version)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let version = version.strip_suffix("/go.mod").unwrap_or(version);
+                    if !module.is_empty() && !version.is_empty() {
+                        modules.insert((module.to_string(), version.to_string()));
+                    }
+                }
+            } else if name == "go.mod" {
+                has_requirements = text.lines().any(|line| {
+                    let trimmed = line.trim();
+                    trimmed == "require ("
+                        || trimmed.starts_with("require ")
+                        || trimmed == "replace ("
+                        || trimmed.starts_with("replace ")
+                });
+            }
+        }
+        if has_requirements && !has_go_sum {
+            has_requirements_without_sum = true;
+        }
+    }
+    (modules, has_requirements_without_sum)
+}
+
+#[cfg(windows)]
+fn sync_go_modcache(workspace_root: &Path, source: &Path, destination: &Path) -> io::Result<()> {
+    let (modules, fallback_full) = go_workspace_modules(workspace_root);
+    if fallback_full {
+        return sync_dir_tree(source, destination);
+    }
+    for (module, version) in modules {
+        let escaped = escape_go_module_path(&module);
+        let extracted_name = format!("{escaped}@{version}");
+        let source_extracted = source.join(&extracted_name);
+        if source_extracted.is_dir() && !source_extracted.is_symlink() {
+            sync_dir_tree(&source_extracted, &destination.join(&extracted_name))?;
+        }
+        let source_version_dir = source
+            .join("cache")
+            .join("download")
+            .join(&escaped)
+            .join("@v");
+        if !source_version_dir.is_dir() || source_version_dir.is_symlink() {
+            continue;
+        }
+        let destination_version_dir = destination
+            .join("cache")
+            .join("download")
+            .join(&escaped)
+            .join("@v");
+        std::fs::create_dir_all(&destination_version_dir)?;
+        for suffix in ["mod", "info", "ziphash", "zip"] {
+            let source_file = source_version_dir.join(format!("{version}.{suffix}"));
+            if source_file.is_file() {
+                copy_file_if_needed(
+                    &source_file,
+                    &destination_version_dir.join(format!("{version}.{suffix}")),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn prepare_windows_cargo_cache(
+    policy: &mut SandboxPolicy,
+    home: &Path,
+    temp: &Path,
+) -> io::Result<()> {
+    let registry = home.join("registry");
+    if registry.is_dir()
+        && !registry.is_symlink()
+        && !registry.starts_with(&policy.workspace_root)
+        && !registry.starts_with(&policy.scratch_dir)
+    {
+        let shared = prepare_windows_shared_cache(policy, r"cargo\registry", |root| {
+            for sub in ["index", "cache"] {
+                let source = registry.join(sub);
+                if source.is_dir() && !source.is_symlink() {
+                    sync_dir_tree(&source, &root.join(sub))?;
+                }
+            }
+            Ok(())
+        })?;
+        let temp_registry = temp.join("registry");
+        std::fs::create_dir_all(temp_registry.join("src"))?;
+        for sub in ["index", "cache"] {
+            let source = shared.join(sub);
+            if source.is_dir() {
+                link_cargo_cache(&source, &temp_registry.join(sub))?;
+            }
+        }
+        policy.workspace_shared_read_paths.push(shared);
+    }
+    let git = home.join("git");
+    if git.is_dir()
+        && !git.is_symlink()
+        && !git.starts_with(&policy.workspace_root)
+        && !git.starts_with(&policy.scratch_dir)
+        && cargo_workspace_uses_git_deps(&policy.workspace_root)
+    {
+        let shared_git =
+            prepare_windows_shared_cache(policy, r"cargo\git", |root| sync_dir_tree(&git, root))?;
+        link_cargo_cache(&shared_git, &temp.join("git"))?;
+        policy.workspace_shared_read_paths.push(shared_git);
+    }
+    Ok(())
+}
+
 fn isolated_cargo_home(policy: &mut SandboxPolicy, home: &Path) -> io::Result<tempfile::TempDir> {
-    use std::os::unix::fs::symlink;
     let temp = tempfile::Builder::new()
         .prefix("cargo-")
         .tempdir_in(&policy.scratch_dir)?;
     // 只连接下载缓存。配置、凭据、安装的程序和锁文件都不共享。
     if let Ok(home) = home.canonicalize() {
+        #[cfg(unix)]
         for name in ["registry", "git"] {
             let cache = home.join(name);
             if !cache.is_dir()
@@ -941,12 +1722,16 @@ fn isolated_cargo_home(policy: &mut SandboxPolicy, home: &Path) -> io::Result<te
                 continue;
             }
             policy.readonly_subpaths.push(cache.clone());
-            symlink(cache, temp.path().join(name))?;
+            link_cargo_cache(&cache, &temp.path().join(name))?;
         }
+        #[cfg(windows)]
+        prepare_windows_cargo_cache(policy, &home, temp.path())?;
         for name in ["credentials", "credentials.toml"] {
             policy.deny_read_paths.push(home.join(name));
         }
     }
+    #[cfg(windows)]
+    configure_windows_rust_env(policy, home);
     policy.proxy_port = None;
     policy.proxy_uds = None;
     policy.extra_env.retain(|(k, _)| {
@@ -1007,18 +1792,21 @@ pub fn run_with_degrade_gate_with_options(
     opts: &CommandRunOptions,
 ) -> Result<CommandOutput, SandboxError> {
     if backend.is_available() {
-        #[cfg(unix)]
-        if offline_cargo(program, args)
-            && let Some(home) = std::env::var_os("CARGO_HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| std::env::var_os("HOME").map(|root| PathBuf::from(root).join(".cargo")))
+        if should_isolate_cargo(program, args, policy)
+            && let Some(home) = default_cargo_home()
         {
             let mut isolated = policy.clone();
             let _home = isolated_cargo_home(&mut isolated, &home)?;
             return backend.run_with_options(&isolated, cwd, program, args, opts);
         }
-        #[cfg(unix)]
+        #[cfg(windows)]
+        if rust_tool_program(program) {
+            // 非离线 cargo/rustc/rustup 也要拿到工具链与 MSVC 环境；否则会停在 rustup 代理上。
+            let mut env_policy = policy.clone();
+            let home = default_cargo_home().unwrap_or_default();
+            configure_windows_rust_env(&mut env_policy, &home);
+            return backend.run_with_options(&env_policy, cwd, program, args, opts);
+        }
         if isolated_go_command(program, args) {
             let mut isolated = policy.clone();
             let _go_dir = isolated_go_env(&mut isolated)?;
@@ -1065,18 +1853,20 @@ pub fn spawn_background_with_degrade_gate(
     timeout: Duration,
 ) -> Result<BackgroundSandboxProcess, SandboxError> {
     if backend.is_available() {
-        #[cfg(unix)]
-        if offline_cargo(program, args)
-            && let Some(home) = std::env::var_os("CARGO_HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| std::env::var_os("HOME").map(|root| PathBuf::from(root).join(".cargo")))
+        if should_isolate_cargo(program, args, policy)
+            && let Some(home) = default_cargo_home()
         {
             let mut isolated = policy.clone();
             let dir = isolated_cargo_home(&mut isolated, &home)?;
             return backend.spawn_background(&isolated, cwd, program, args, timeout, vec![dir]);
         }
-        #[cfg(unix)]
+        #[cfg(windows)]
+        if rust_tool_program(program) {
+            let mut env_policy = policy.clone();
+            let home = default_cargo_home().unwrap_or_default();
+            configure_windows_rust_env(&mut env_policy, &home);
+            return backend.spawn_background(&env_policy, cwd, program, args, timeout, Vec::new());
+        }
         if isolated_go_command(program, args) {
             let mut isolated = policy.clone();
             let dir = isolated_go_env(&mut isolated)?;
@@ -1303,6 +2093,10 @@ mod tests {
 mod windows_env_tests {
     use super::*;
 
+    fn cleanup_workspace_cache(policy: &SandboxPolicy) {
+        let _ = std::fs::remove_dir_all(shared_cache_root(policy));
+    }
+
     #[test]
     fn sensitive_env_key_matching_is_case_insensitive_on_windows() {
         assert!(is_sensitive_env_key("openai_api_key"));
@@ -1338,5 +2132,346 @@ mod windows_env_tests {
             assert_eq!(entries.len(), 1, "env={env:?}");
             assert_eq!(PathBuf::from(&entries[0].1), temp_dir);
         }
+    }
+
+    #[test]
+    fn shared_cache_root_is_scoped_per_workspace() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a_policy = SandboxPolicy::default_for_workspace(
+            a.path().canonicalize().unwrap(),
+            a.path().join("scratch"),
+        );
+        let b_policy = SandboxPolicy::default_for_workspace(
+            b.path().canonicalize().unwrap(),
+            b.path().join("scratch"),
+        );
+        assert_ne!(shared_cache_root(&a_policy), shared_cache_root(&b_policy));
+        let canonical = a.path().canonicalize().unwrap();
+        let canonical_text = canonical.to_string_lossy();
+        let plain_text = canonical_text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canonical_text);
+        let verbatim = PathBuf::from(format!(r"\\?\{}", plain_text));
+        let verbatim_policy =
+            SandboxPolicy::default_for_workspace(verbatim, a.path().join("scratch"));
+        assert_eq!(
+            shared_cache_root(&a_policy),
+            shared_cache_root(&verbatim_policy),
+            "带 \\\\?\\ 前缀的同一工作区必须命中同一个缓存目录"
+        );
+    }
+
+    #[test]
+    fn isolated_cargo_home_links_host_cache_and_uses_shared_read_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("cargo-home");
+        std::fs::create_dir_all(home.join("registry/index")).unwrap();
+        std::fs::create_dir_all(home.join("registry/cache")).unwrap();
+        std::fs::create_dir_all(home.join("git")).unwrap();
+        let probe = format!("harnix-test-probe-{}.txt", std::process::id());
+        std::fs::write(home.join("registry/index").join(&probe), "cached").unwrap();
+        std::fs::write(home.join("git").join(&probe), "git-cached").unwrap();
+        std::fs::write(home.join("config.toml"), "original").unwrap();
+        std::fs::write(home.join("credentials.toml"), "secret").unwrap();
+        let workspace = root.join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("Cargo.lock"),
+            "[[package]]\nname = \"demo\"\nsource = \"git+https://example.org/demo\"\n",
+        )
+        .unwrap();
+        let mut policy = SandboxPolicy::default_for_workspace(workspace, root.join("scratch"));
+        std::fs::create_dir_all(&policy.scratch_dir).unwrap();
+        let isolated = isolated_cargo_home(&mut policy, &home).unwrap();
+        let shared_root = shared_cache_root(&policy);
+        let shared_registry = shared_root.join(r"cargo\registry");
+        let shared_git = shared_root.join(r"cargo\git");
+        assert!(
+            policy
+                .workspace_shared_read_paths
+                .contains(&shared_registry),
+            "应只读共享缓存 registry: {:?}",
+            policy.workspace_shared_read_paths
+        );
+        assert!(
+            policy.workspace_shared_read_paths.contains(&shared_git),
+            "应只读共享缓存 git: {:?}",
+            policy.workspace_shared_read_paths
+        );
+        for name in ["registry", "git"] {
+            assert!(isolated.path().join(name).is_dir());
+        }
+        assert_eq!(
+            std::fs::read_to_string(isolated.path().join("registry/index").join(&probe)).unwrap(),
+            "cached"
+        );
+        assert_eq!(
+            std::fs::read_to_string(isolated.path().join("git").join(&probe)).unwrap(),
+            "git-cached"
+        );
+        assert!(!isolated.path().join("config.toml").exists());
+        assert!(!isolated.path().join("credentials.toml").exists());
+        assert!(
+            policy
+                .deny_read_paths
+                .contains(&home.join("credentials.toml"))
+        );
+        drop(isolated);
+        cleanup_workspace_cache(&policy);
+    }
+
+    #[test]
+    fn windows_cargo_build_commands_isolate_without_network_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut policy =
+            SandboxPolicy::default_for_workspace(root.join("repo"), root.join("scratch"));
+        assert!(should_isolate_cargo("cargo", &["test"], &policy));
+        assert!(should_isolate_cargo("cargo.exe", &["check"], &policy));
+        assert!(should_isolate_cargo(
+            "cargo",
+            &["test", "--offline"],
+            &policy
+        ));
+        assert!(!should_isolate_cargo("cargo", &["--version"], &policy));
+        policy.proxy_port = Some(8888);
+        // AppContainer 的环回隔离挡住了本机缓存代理，即使批准了 build_network 也走离线缓存。
+        assert!(should_isolate_cargo("cargo", &["test"], &policy));
+        assert!(should_isolate_cargo(
+            "cargo",
+            &["test", "--offline"],
+            &policy
+        ));
+        assert!(rust_tool_program("cargo"));
+        assert!(rust_tool_program(r"C:\Users\demo\.cargo\bin\rustc.exe"));
+        assert!(!rust_tool_program("python"));
+    }
+
+    #[test]
+    fn windows_msvc_tools_inject_used_dirs() {
+        let Some(tools) = windows_msvc_tools() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut policy =
+            SandboxPolicy::default_for_workspace(root.join("repo"), root.join("scratch"));
+        configure_windows_msvc_env(&mut policy);
+        let env: std::collections::HashMap<_, _> =
+            build_scrubbed_env(&policy).into_iter().collect();
+        let link_dir = tools.msvc.join(r"bin\Hostx64\x64");
+        let msvc_lib = tools.msvc.join("lib").join("x64");
+        let msvc_include = tools.msvc.join("include");
+        let sdk_lib = tools
+            .sdk_root
+            .join("Lib")
+            .join(&tools.sdk_version)
+            .join(r"um\x64");
+        let sdk_include = tools.sdk_root.join("Include").join(&tools.sdk_version);
+        assert!(env["LIB"].contains(&msvc_lib.to_string_lossy().into_owned()));
+        assert!(env["LIB"].contains(&sdk_lib.to_string_lossy().into_owned()));
+        assert!(
+            env["INCLUDE"].contains(&msvc_include.to_string_lossy().into_owned()),
+            "INCLUDE 应包含 MSVC 头文件目录: {}",
+            env["INCLUDE"]
+        );
+        for name in ["ucrt", "shared", "um"] {
+            let dir = sdk_include.join(name);
+            if dir.is_dir() {
+                assert!(
+                    env["INCLUDE"].contains(&dir.to_string_lossy().into_owned()),
+                    "INCLUDE 应包含 SDK {name} 头文件目录: {}",
+                    env["INCLUDE"]
+                );
+            }
+        }
+        assert!(
+            env["PATH"].contains(&link_dir.to_string_lossy().into_owned()),
+            "PATH 应包含 MSVC 链接工具目录: {}",
+            env["PATH"]
+        );
+        assert!(
+            env["PATH"].contains(&tools.sdk_bin.to_string_lossy().into_owned()),
+            "PATH 应包含 Windows SDK 工具目录: {}",
+            env["PATH"]
+        );
+        for dir in [
+            &link_dir,
+            &msvc_lib,
+            &msvc_include,
+            &tools.sdk_bin,
+            &sdk_lib,
+            &sdk_include,
+        ] {
+            if dir.is_dir() {
+                assert!(
+                    policy.shared_read_paths.contains(dir),
+                    "应只读共享 MSVC/SDK 目录 {}: {:?}",
+                    dir.display(),
+                    policy.shared_read_paths
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_go_env_copies_host_modcache_readonly() {
+        let Some(cache) = host_go_modcache() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut policy =
+            SandboxPolicy::default_for_workspace(root.join("repo"), root.join("scratch"));
+        std::fs::create_dir_all(&policy.scratch_dir).unwrap();
+        let isolated = isolated_go_env(&mut policy).unwrap();
+        let shared_root = shared_cache_root(&policy).join("go-mod");
+        assert!(
+            policy.workspace_shared_read_paths.contains(&shared_root),
+            "host_modcache={} workspace_shared={:?}",
+            cache.display(),
+            policy.workspace_shared_read_paths
+        );
+        assert_ne!(shared_root, cache);
+        let env: std::collections::HashMap<_, _> =
+            build_scrubbed_env(&policy).into_iter().collect();
+        assert_eq!(PathBuf::from(&env["GOMODCACHE"]), shared_root);
+        assert_eq!(env["GOPROXY"], "off");
+        assert!(isolated.path().join("gocache").is_dir());
+        drop(isolated);
+        cleanup_workspace_cache(&policy);
+    }
+
+    #[test]
+    fn go_modcache_selection_uses_go_sum_and_falls_back_without_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("go.mod"),
+            "module example.org/x\n\ngo 1.20\n\nrequire Example.com/Foo v1.2.0\n",
+        )
+        .unwrap();
+        let (modules, fallback) = go_workspace_modules(&ws);
+        assert!(modules.is_empty());
+        assert!(fallback, "有依赖但没有 go.sum 时应回退为整树复制");
+
+        std::fs::write(
+            ws.join("go.sum"),
+            "Example.com/Foo v1.2.0 h1:abc=\nExample.com/Foo v1.2.0/go.mod h1:def=\n",
+        )
+        .unwrap();
+        let (modules, fallback) = go_workspace_modules(&ws);
+        assert!(!fallback);
+        assert_eq!(modules.len(), 1);
+        assert!(modules.contains(&("Example.com/Foo".to_string(), "v1.2.0".to_string())));
+        assert_eq!(
+            escape_go_module_path("Example.com/Foo"),
+            "!example.com/!foo"
+        );
+
+        let stdlib = tmp.path().join("stdlib");
+        std::fs::create_dir_all(&stdlib).unwrap();
+        std::fs::write(stdlib.join("go.mod"), "module example.org/std\n\ngo 1.20\n").unwrap();
+        let (modules, fallback) = go_workspace_modules(&stdlib);
+        assert!(modules.is_empty());
+        assert!(!fallback, "只有标准库依赖的项目不需要复制模块缓存");
+    }
+
+    #[test]
+    fn windows_sandbox_offline_cargo_check_reuses_host_registry_cache() {
+        let backend = crate::sandbox::default_sandbox_backend();
+        assert!(backend.is_available(), "Windows 原生沙箱应可用");
+        let Some(home) = default_cargo_home() else {
+            return;
+        };
+        if !home.join("registry").is_dir() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        let scratch = base.join("scratch");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"cache_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nitoa = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn fmt(n: i32) -> String {\n    let mut buf = itoa::Buffer::new();\n    buf.format(n).to_string()\n}\n",
+        )
+        .unwrap();
+        let policy = SandboxPolicy::default_for_workspace(ws.clone(), scratch.clone());
+        let out = crate::sandbox::run_with_degrade_gate(
+            backend.as_ref(),
+            DegradePolicy::FailClosed,
+            &policy,
+            &ws,
+            "cargo",
+            &["check", "--offline"],
+        )
+        .expect("cargo check 应能启动");
+        assert!(
+            out.exit_code == 0,
+            "离线 cargo 应复用宿主 registry 缓存\nstdout:\n{}\nstderr:\n{}",
+            out.stdout,
+            out.stderr
+        );
+        cleanup_workspace_cache(&policy);
+    }
+
+    #[test]
+    fn windows_sandbox_go_test_reuses_host_modcache() {
+        let Some(cache) = host_go_modcache() else {
+            return;
+        };
+        if !cache.join("go.uber.org").join("multierr@v1.11.0").is_dir() {
+            return;
+        }
+        let backend = crate::sandbox::default_sandbox_backend();
+        assert!(backend.is_available(), "Windows 原生沙箱应可用");
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        let scratch = base.join("scratch");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(
+            ws.join("go.mod"),
+            "module example.org/cacheprobe\n\ngo 1.20\n\nrequire go.uber.org/multierr v1.11.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("go.sum"),
+            "go.uber.org/multierr v1.11.0 h1:blXXJkSxSSfBVBlC76pxqeO+LN3aDfLQo+309xJstO0=\ngo.uber.org/multierr v1.11.0/go.mod h1:20+QtiLqy0Nd6FdQB9TLXag12DsQkrbs3htMFfDN80Y=\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("cache_test.go"),
+            "package cacheprobe\n\nimport (\n\t\"testing\"\n\n\t\"go.uber.org/multierr\"\n)\n\nfunc TestCache(t *testing.T) {\n\tif multierr.Combine(nil, nil) != nil {\n\t\tt.Fatal(\"bad combine\")\n\t}\n}\n",
+        )
+        .unwrap();
+        let policy = SandboxPolicy::default_for_workspace(ws.clone(), scratch.clone());
+        let out = crate::sandbox::run_with_degrade_gate(
+            backend.as_ref(),
+            DegradePolicy::FailClosed,
+            &policy,
+            &ws,
+            "go",
+            &["test", "./..."],
+        )
+        .expect("go test 应能启动");
+        assert!(
+            out.exit_code == 0,
+            "go test 应复用宿主模块缓存\nstdout:\n{}\nstderr:\n{}",
+            out.stdout,
+            out.stderr
+        );
+        cleanup_workspace_cache(&policy);
     }
 }

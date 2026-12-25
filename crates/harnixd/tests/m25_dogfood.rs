@@ -332,6 +332,11 @@ async fn dogfood_pty_builds_and_tests_harnix_core() {
         .expect("pty stream");
     let mut wbuf = Vec::new();
     let mut rbuf = Vec::new();
+    let shell = if cfg!(windows) {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+    } else {
+        "/bin/sh".to_string()
+    };
     write_frame(
         &mut pty_stream,
         &PtyOpenReq {
@@ -339,7 +344,7 @@ async fn dogfood_pty_builds_and_tests_harnix_core() {
             workspace_root: repo_str.clone(),
             cols: 120,
             rows: 30,
-            shell: "/bin/sh".into(),
+            shell,
         },
         &mut wbuf,
     )
@@ -349,17 +354,28 @@ async fn dogfood_pty_builds_and_tests_harnix_core() {
         .await
         .expect("open resp")
         .expect("present");
-    assert!(open_resp.accepted);
+    assert!(
+        open_resp.accepted,
+        "PTY open rejected: {}",
+        open_resp.error_message
+    );
     assert!(!open_resp.allow_osc52);
     let sid = open_resp.session_id;
 
     // 通过 Harnix 托管 PTY 执行真实 cargo test 验证 harnix-core（拆字拼接避免匹配命令回显）
     let pty_target = unique_test_dir("pty-cargo-target");
     let _c2 = DirCleanup(pty_target.clone());
-    let cmd = format!(
-        "CARGO_TARGET_DIR='{}' cargo test --offline -p harnix-core && echo DOGFOOD_CARGO\"\"_OK\n",
-        pty_target.display()
-    );
+    let cmd = if cfg!(windows) {
+        format!(
+            "set \"CARGO_TARGET_DIR={}\" && cargo test --offline -p harnix-core && echo DOGFOOD_CARGO^_OK\r",
+            pty_target.display()
+        )
+    } else {
+        format!(
+            "CARGO_TARGET_DIR='{}' cargo test --offline -p harnix-core && echo DOGFOOD_CARGO\"\"_OK\n",
+            pty_target.display()
+        )
+    };
     write_frame(
         &mut pty_stream,
         &PtyFrame {
@@ -386,6 +402,10 @@ async fn dogfood_pty_builds_and_tests_harnix_core() {
     assert!(
         out.contains("6 passed; 0 failed") && out.contains("DOGFOOD_CARGO_OK"),
         "unexpected pty output: {out}"
+    );
+    assert!(
+        !out.contains("\x1b[6n"),
+        "初始化光标查询不应转发给客户端: {out:?}"
     );
 
     // Detach + 重附着检查 scrollback 保留
@@ -444,6 +464,10 @@ async fn dogfood_pty_builds_and_tests_harnix_core() {
     assert!(re_resp.reattached);
     let sb = String::from_utf8_lossy(&re_resp.scrollback);
     assert!(sb.contains("DOGFOOD_CARGO_OK"), "scrollback missing: {sb}");
+    assert!(
+        !sb.contains("\x1b[6n"),
+        "scrollback 不应包含初始化光标查询: {sb:?}"
+    );
     drop(re);
 
     let _ = rpc(

@@ -97,7 +97,7 @@ pub fn load_project_instructions(
                 .strip_prefix(&canon_root)
                 .unwrap_or(&canon_p)
                 .to_string_lossy()
-                .into_owned();
+                .replace('\\', "/");
             let (sanitized, truncated) =
                 sanitize_instruction_text(&raw, MAX_INSTRUCTION_BYTES_PER_FILE);
             if total_bytes + sanitized.len() > MAX_TOTAL_INSTRUCTION_BYTES {

@@ -98,6 +98,134 @@ impl Osc52Filter {
     }
 }
 
+/// 处理 ConPTY 会话开头的初始化光标查询。
+///
+/// `portable-pty` 在 Windows 上用 `PSEUDOCONSOLE_INHERIT_CURSOR` 打开伪控制台，
+/// ConPTY 会先输出 `ESC[6n`，等宿主在输入管上回复光标位置后才继续启动 shell；
+/// 不回复会一直卡住。这里只在会话开头截留这一次查询并代答 `1;1`，之后的查询照常透传。
+#[derive(Debug)]
+struct ConPtyCursorReply {
+    pending: Vec<u8>,
+    active: bool,
+}
+
+impl Default for ConPtyCursorReply {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            active: cfg!(windows),
+        }
+    }
+}
+
+impl ConPtyCursorReply {
+    const QUERY: &'static [u8] = b"\x1b[6n";
+    const REPLY: &'static [u8] = b"\x1b[1;1R";
+
+    /// 返回需要转发的字节；`None` 表示状态机未启用或已失活，调用方直接用原始输入，
+    /// 避免在 PTY 输出热路径上多复制一次。
+    fn process(&mut self, input: &[u8]) -> (Option<Vec<u8>>, Option<&'static [u8]>) {
+        if !self.active {
+            return (None, None);
+        }
+        self.pending.extend_from_slice(input);
+        if self.pending.starts_with(Self::QUERY) {
+            let rest = self.pending[Self::QUERY.len()..].to_vec();
+            self.pending.clear();
+            self.active = false;
+            return (Some(rest), Some(Self::REPLY));
+        }
+        if Self::QUERY.starts_with(&self.pending) {
+            return (Some(Vec::new()), None);
+        }
+        self.active = false;
+        (Some(std::mem::take(&mut self.pending)), None)
+    }
+
+    /// 读线程退出时取出还没凑成完整查询的前缀，避免把首段输出吞掉。
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        self.active = false;
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending))
+        }
+    }
+}
+
+/// 按当前会话配置过滤、存 scrollback 并广播一段 PTY 输出。
+fn emit_output(sess: &PtySession, filter: &mut Osc52Filter, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let chunk = if sess.allow_osc52 {
+        bytes.to_vec()
+    } else {
+        filter.push(bytes)
+    };
+    if chunk.is_empty() {
+        return;
+    }
+    if let Ok(mut sb) = sess.scrollback.lock() {
+        sb.extend_from_slice(&chunk);
+        if sb.len() > MAX_SCROLLBACK_BYTES {
+            let drop_len = sb.len() - MAX_SCROLLBACK_BYTES;
+            sb.drain(0..drop_len);
+        }
+    }
+    let _ = sess.tx.send(PtyEvent::Output(chunk));
+}
+
+/// PTY 读取线程的逐块输出处理，独立出来便于单测失败路径和退出冲刷。
+#[derive(Default)]
+struct PtyOutputPump {
+    filter: Osc52Filter,
+    cursor_reply: ConPtyCursorReply,
+}
+
+impl PtyOutputPump {
+    fn feed(&mut self, sess: &PtySession, input: &[u8]) -> Result<(), String> {
+        let (owned, reply) = self.cursor_reply.process(input);
+        if let Some(reply) = reply {
+            sess.write_input(reply)?;
+        }
+        emit_output(sess, &mut self.filter, owned.as_deref().unwrap_or(input));
+        Ok(())
+    }
+
+    fn finish(&mut self, sess: &PtySession) {
+        if let Some(rest) = self.cursor_reply.finish() {
+            emit_output(sess, &mut self.filter, &rest);
+        }
+    }
+}
+
+/// 读线程结束时的收尾：冲刷前缀、记录退出码并广播 Exited。
+fn finish_reader_session(
+    sess: &PtySession,
+    pump: &mut PtyOutputPump,
+    handshake_failed: bool,
+) -> i32 {
+    pump.finish(sess);
+    sess.alive.store(false, Ordering::SeqCst);
+    let code = if handshake_failed {
+        1
+    } else {
+        sess.child
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .and_then(|mut ch| ch.wait().ok())
+            .map(|st| st.exit_code() as i32)
+            .unwrap_or(0)
+    };
+    if let Ok(mut ec) = sess.exit_code.lock() {
+        *ec = Some(code);
+    }
+    let _ = sess.tx.send(PtyEvent::Exited(code));
+    code
+}
+
 /// 广播给所有附着客户端的 PTY 输出或退出事件。
 #[derive(Debug, Clone)]
 pub enum PtyEvent {
@@ -228,6 +356,22 @@ fn same_workspace(a: &str, b: &str) -> bool {
         || matches!((Path::new(a).canonicalize(),Path::new(b).canonicalize()),(Ok(x),Ok(y)) if x==y)
 }
 
+/// Windows 的 `canonicalize` 会带 `\\?\` 前缀，CMD 会把它当成 UNC 路径并退回
+/// `C:\Windows`。传给 shell 前还原成普通路径，会话记录仍保留规范路径。
+fn shell_working_dir(cwd: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let text = cwd.as_os_str().to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    cwd.to_path_buf()
+}
+
 impl PtyManager {
     pub fn new() -> Self {
         Self {
@@ -311,7 +455,7 @@ impl PtyManager {
             .map_err(|err| format!("创建 PTY 失败: {err}"))?;
 
         let mut cmd = CommandBuilder::new(&shell_bin);
-        cmd.cwd(cwd_path);
+        cmd.cwd(shell_working_dir(cwd_path));
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         for var in SENSITIVE_ENV_VARS {
@@ -358,8 +502,9 @@ impl PtyManager {
         thread::Builder::new()
             .name(format!("harnix-pty-{session_id}"))
             .spawn(move || {
-                let mut filter = Osc52Filter::default();
+                let mut pump = PtyOutputPump::default();
                 let mut buf = [0u8; 4096];
+                let mut handshake_failed = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
@@ -367,38 +512,20 @@ impl PtyManager {
                             let Some(sess) = weak_session.upgrade() else {
                                 break;
                             };
-                            let chunk = if sess.allow_osc52 {
-                                buf[..n].to_vec()
-                            } else {
-                                filter.push(&buf[..n])
-                            };
-                            if !chunk.is_empty() {
-                                if let Ok(mut sb) = sess.scrollback.lock() {
-                                    sb.extend_from_slice(&chunk);
-                                    if sb.len() > MAX_SCROLLBACK_BYTES {
-                                        let drop_len = sb.len() - MAX_SCROLLBACK_BYTES;
-                                        sb.drain(0..drop_len);
-                                    }
-                                }
-                                let _ = sess.tx.send(PtyEvent::Output(chunk));
+                            if let Err(err) = pump.feed(&sess, &buf[..n]) {
+                                handshake_failed = true;
+                                sess.terminate();
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "PTY 会话 #{session_id} 回复 ConPTY 光标查询失败: {err}"
+                                );
+                                break;
                             }
                         }
                     }
                 }
                 if let Some(sess) = weak_session.upgrade() {
-                    sess.alive.store(false, Ordering::SeqCst);
-                    let code = sess
-                        .child
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.take())
-                        .and_then(|mut ch| ch.wait().ok())
-                        .map(|st| st.exit_code() as i32)
-                        .unwrap_or(0);
-                    if let Ok(mut ec) = sess.exit_code.lock() {
-                        *ec = Some(code);
-                    }
-                    let _ = sess.tx.send(PtyEvent::Exited(code));
+                    finish_reader_session(&sess, &mut pump, handshake_failed);
                 }
             })
             .map_err(|err| format!("启动 PTY 读取线程失败: {err}"))?;
@@ -491,5 +618,203 @@ mod tests {
             String::from_utf8_lossy(&out),
             "hello  world\x1b]0;safe-title\x07!"
         );
+    }
+
+    #[test]
+    fn conpty_cursor_query_is_answered_once_and_not_forwarded() {
+        let mut reply = ConPtyCursorReply {
+            pending: Vec::new(),
+            active: true,
+        };
+        let (out, answer) = reply.process(b"\x1b[6n");
+        assert_eq!(out, Some(Vec::new()));
+        assert_eq!(answer, Some(&b"\x1b[1;1R"[..]));
+        assert!(!reply.active);
+        assert_eq!(reply.finish(), None);
+
+        // 后续应用自己发出的查询要原样透传；None 表示直接转发原始输入。
+        let (out, answer) = reply.process(b"\x1b[6nhello");
+        assert!(out.is_none());
+        assert!(answer.is_none());
+    }
+
+    #[test]
+    fn conpty_cursor_query_handles_split_reads_and_trailing_output() {
+        let mut reply = ConPtyCursorReply {
+            pending: Vec::new(),
+            active: true,
+        };
+        assert_eq!(reply.process(b"\x1b["), (Some(Vec::new()), None));
+        assert_eq!(reply.process(b"6"), (Some(Vec::new()), None));
+        let (out, answer) = reply.process(b"n\x1b[?25h");
+        assert_eq!(out, Some(b"\x1b[?25h".to_vec()));
+        assert_eq!(answer, Some(&b"\x1b[1;1R"[..]));
+        assert_eq!(reply.finish(), None);
+    }
+
+    #[test]
+    fn conpty_cursor_reply_leaves_plain_output_alone() {
+        let mut reply = ConPtyCursorReply {
+            pending: Vec::new(),
+            active: true,
+        };
+        let (out, answer) = reply.process(b"hello");
+        assert_eq!(out, Some(b"hello".to_vec()));
+        assert!(answer.is_none());
+        assert!(!reply.active);
+        let (out, answer) = reply.process(b"\x1b[6n");
+        assert!(out.is_none());
+        assert!(answer.is_none());
+    }
+
+    #[test]
+    fn conpty_cursor_reply_finish_flushes_partial_prefix() {
+        let mut reply = ConPtyCursorReply {
+            pending: Vec::new(),
+            active: true,
+        };
+        let (out, answer) = reply.process(b"\x1b[6");
+        assert_eq!(out, Some(Vec::new()));
+        assert!(answer.is_none());
+        assert_eq!(reply.finish(), Some(b"\x1b[6".to_vec()));
+        assert_eq!(reply.finish(), None);
+        let (out, answer) = reply.process(b"plain");
+        assert!(out.is_none());
+        assert!(answer.is_none());
+    }
+
+    #[test]
+    fn conpty_cursor_reply_is_inactive_off_windows() {
+        let mut reply = ConPtyCursorReply::default();
+        if cfg!(windows) {
+            assert!(reply.active);
+            let (out, answer) = reply.process(b"\x1b[6n");
+            assert_eq!(out, Some(Vec::new()));
+            assert_eq!(answer, Some(&b"\x1b[1;1R"[..]));
+        } else {
+            assert!(!reply.active);
+            let (out, answer) = reply.process(b"\x1b[6n");
+            assert!(out.is_none());
+            assert!(answer.is_none());
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_session(writer: Option<Box<dyn Write + Send>>) -> PtySession {
+        let (tx, _) = broadcast::channel::<PtyEvent>(16);
+        PtySession {
+            session_id: 1,
+            pid: 0,
+            cwd: String::new(),
+            allow_osc52: false,
+            writer: Mutex::new(writer),
+            master: Mutex::new(None),
+            child: Mutex::new(None),
+            scrollback: Mutex::new(Vec::new()),
+            tx,
+            alive: AtomicBool::new(true),
+            exit_code: Mutex::new(None),
+            clients_attached: AtomicUsize::new(0),
+        }
+    }
+
+    fn active_pump() -> PtyOutputPump {
+        PtyOutputPump {
+            filter: Osc52Filter::default(),
+            cursor_reply: ConPtyCursorReply {
+                pending: Vec::new(),
+                active: true,
+            },
+        }
+    }
+
+    #[test]
+    fn output_pump_replies_to_cursor_query_and_forwards_tail() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sess = test_session(Some(Box::new(SharedWriter(Arc::clone(&written)))));
+        let mut rx = sess.tx.subscribe();
+        let mut pump = active_pump();
+        pump.feed(&sess, b"\x1b[6nhello").unwrap();
+        assert_eq!(written.lock().unwrap().as_slice(), b"\x1b[1;1R");
+        assert_eq!(sess.scrollback.lock().unwrap().as_slice(), b"hello");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PtyEvent::Output(bytes)) if bytes.as_slice() == b"hello"
+        ));
+
+        // 失活之后应用自己的查询原样透传，不再重复代答。
+        written.lock().unwrap().clear();
+        pump.feed(&sess, b"\x1b[6n").unwrap();
+        assert!(written.lock().unwrap().is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PtyEvent::Output(bytes)) if bytes.as_slice() == b"\x1b[6n"
+        ));
+    }
+
+    #[test]
+    fn output_pump_finish_flushes_partial_prefix_before_exit() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sess = test_session(Some(Box::new(SharedWriter(Arc::clone(&written)))));
+        let mut rx = sess.tx.subscribe();
+        let mut pump = active_pump();
+        pump.feed(&sess, b"\x1b[6").unwrap();
+        assert!(sess.scrollback.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+
+        let code = finish_reader_session(&sess, &mut pump, false);
+        assert_eq!(code, 0);
+        assert!(!sess.alive.load(Ordering::SeqCst));
+        assert_eq!(*sess.exit_code.lock().unwrap(), Some(0));
+        assert_eq!(sess.scrollback.lock().unwrap().as_slice(), b"\x1b[6");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PtyEvent::Output(bytes)) if bytes.as_slice() == b"\x1b[6"
+        ));
+        assert!(matches!(rx.try_recv(), Ok(PtyEvent::Exited(0))));
+    }
+
+    #[test]
+    fn output_pump_reply_failure_marks_handshake_exit_code_one() {
+        let sess = test_session(None);
+        let mut rx = sess.tx.subscribe();
+        let mut pump = active_pump();
+        let err = pump.feed(&sess, b"\x1b[6n").unwrap_err();
+        assert!(err.contains("已关闭"), "unexpected error: {err}");
+        assert!(sess.scrollback.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+
+        let code = finish_reader_session(&sess, &mut pump, true);
+        assert_eq!(code, 1);
+        assert!(!sess.alive.load(Ordering::SeqCst));
+        assert_eq!(*sess.exit_code.lock().unwrap(), Some(1));
+        assert!(matches!(rx.try_recv(), Ok(PtyEvent::Exited(1))));
+    }
+
+    #[test]
+    fn shell_working_dir_strips_verbatim_prefix_on_windows() {
+        let path = Path::new(r"\\?\F:\ws\harnix");
+        if cfg!(windows) {
+            assert_eq!(shell_working_dir(path), Path::new(r"F:\ws\harnix"));
+            assert_eq!(
+                shell_working_dir(Path::new(r"\\?\UNC\server\share")),
+                Path::new(r"\\server\share")
+            );
+        } else {
+            assert_eq!(shell_working_dir(path), path);
+        }
     }
 }

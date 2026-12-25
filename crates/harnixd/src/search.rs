@@ -115,6 +115,7 @@ pub async fn run_ripgrep_search(req: &SearchReq) -> Result<SearchResp, String> {
             .pointer("/path/text")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
+            .replace('\\', "/")
             .trim_start_matches("./")
             .to_string();
         let line_1based = data

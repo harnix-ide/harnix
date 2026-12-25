@@ -33,6 +33,7 @@ impl ShadowSnapshotManager {
         let git_dir = shadow_root.join("git-shadow");
         let manifest_path = shadow_root.join("snapshots.json");
         init_external_git_dir(&git_dir)?;
+        ensure_shadow_excluded(&workspace_root, &git_dir)?;
         Ok(Self {
             workspace_root,
             git_dir,
@@ -97,12 +98,19 @@ impl ShadowSnapshotManager {
     }
 }
 
+/// 影子快照的 git 命令统一关闭自动换行转换，保证恢复时逐字节还原原文件。
+fn shadow_git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
+    cmd
+}
+
 fn init_external_git_dir(git_dir: &Path) -> io::Result<()> {
     if git_dir.join("HEAD").is_file() {
         return Ok(());
     }
     fs::create_dir_all(git_dir)?;
-    let out = Command::new("git")
+    let out = shadow_git_command()
         .args(["init", "--bare"])
         .arg(git_dir)
         .output()?;
@@ -119,9 +127,40 @@ fn init_external_git_dir(git_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 如果影子 git 目录落在工作区内，把它自己加入排除列表，避免快照把 index/lock 也收进仓库。
+fn ensure_shadow_excluded(repo: &Path, git_dir: &Path) -> io::Result<()> {
+    let Some(pattern) = shadow_exclude_pattern(repo, git_dir) else {
+        return Ok(());
+    };
+    fs::create_dir_all(git_dir.join("info"))?;
+    let exclude_path = git_dir.join("info").join("exclude");
+    let mut text = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if !text.lines().any(|line| line.trim() == pattern) {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&pattern);
+        text.push('\n');
+        fs::write(&exclude_path, text)?;
+    }
+    Ok(())
+}
+
+fn shadow_exclude_pattern(repo: &Path, git_dir: &Path) -> Option<String> {
+    let repo_canon = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let shadow_root = git_dir.parent()?;
+    let shadow_canon = fs::canonicalize(shadow_root).unwrap_or_else(|_| shadow_root.to_path_buf());
+    let rel = shadow_canon.strip_prefix(&repo_canon).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some(format!("/{}/", rel.to_string_lossy().replace('\\', "/")))
+}
+
 fn capture_git_shadow(repo: &Path, git_dir: &Path) -> io::Result<String> {
     let tree = write_git_shadow_tree(repo, git_dir)?;
-    let commit_out = Command::new("git")
+    let commit_out = shadow_git_command()
+        .current_dir(repo)
         .env("GIT_DIR", git_dir)
         .env("GIT_WORK_TREE", repo)
         .env("GIT_AUTHOR_NAME", "Harnix Snapshot")
@@ -141,7 +180,8 @@ fn capture_git_shadow(repo: &Path, git_dir: &Path) -> io::Result<String> {
 }
 
 fn write_git_shadow_tree(repo: &Path, git_dir: &Path) -> io::Result<String> {
-    let add = Command::new("git")
+    let add = shadow_git_command()
+        .current_dir(repo)
         .env("GIT_DIR", git_dir)
         .env("GIT_WORK_TREE", repo)
         .args(["add", "-A"])
@@ -151,7 +191,8 @@ fn write_git_shadow_tree(repo: &Path, git_dir: &Path) -> io::Result<String> {
             String::from_utf8_lossy(&add.stderr).into_owned(),
         ));
     }
-    let tree_out = Command::new("git")
+    let tree_out = shadow_git_command()
+        .current_dir(repo)
         .env("GIT_DIR", git_dir)
         .env("GIT_WORK_TREE", repo)
         .args(["write-tree"])
@@ -165,7 +206,7 @@ fn write_git_shadow_tree(repo: &Path, git_dir: &Path) -> io::Result<String> {
 }
 
 fn list_tree_paths(git_dir: &Path, tree_or_commit: &str) -> io::Result<Vec<String>> {
-    let out = Command::new("git")
+    let out = shadow_git_command()
         .env("GIT_DIR", git_dir)
         .args(["ls-tree", "-r", "-z", "--name-only", tree_or_commit])
         .output()?;
@@ -187,7 +228,8 @@ fn restore_git_shadow(repo: &Path, git_dir: &Path, commit_id: &str) -> io::Resul
     let cur_paths = list_tree_paths(git_dir, &cur_tree)?;
     let target_paths: HashSet<String> = list_tree_paths(git_dir, commit_id)?.into_iter().collect();
 
-    let out = Command::new("git")
+    let out = shadow_git_command()
+        .current_dir(repo)
         .env("GIT_DIR", git_dir)
         .env("GIT_WORK_TREE", repo)
         .args(["checkout", "-f", commit_id, "--", "."])

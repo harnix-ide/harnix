@@ -11,9 +11,11 @@ pub(super) struct Matches {
 }
 
 impl DesktopState {
-    fn diagnostic_path<'a>(&self, diagnostic: &'a LspDiagnostic) -> Option<&'a str> {
+    fn diagnostic_path(&self, diagnostic: &LspDiagnostic) -> Option<String> {
         let path = Path::new(&diagnostic.file_path);
-        let rel = if path.is_absolute() {
+        // 远端工作区路径是 POSIX 风格，在 Windows 上 Path::is_absolute 会把它当成相对路径。
+        let is_absolute = path.is_absolute() || diagnostic.file_path.starts_with('/');
+        let rel = if is_absolute {
             let root = self
                 .access
                 .state
@@ -32,8 +34,8 @@ impl DesktopState {
         {
             return None;
         }
-        rel.to_str()
-            .filter(|path| !path.contains(['@', '\n', '\r']))
+        let rel = rel.to_str()?.replace('\\', "/");
+        (!rel.contains(['@', '\n', '\r'])).then_some(rel)
     }
 
     fn draft_diagnostic(&mut self, d: &LspDiagnostic, tx: &mut Tx) {
@@ -59,8 +61,8 @@ impl DesktopState {
         }
         if self.tabs.iter().any(|t| {
             (t.path == Path::new(&d.file_path)
-                || t.path == Path::new(path)
-                || t.path == self.workspace_root.join(path))
+                || t.path == Path::new(&path)
+                || t.path == self.workspace_root.join(&path))
                 && (t.doc.is_dirty() || t.conflicted || t.saving.is_some())
         }) {
             self.status_notice = self
@@ -368,7 +370,7 @@ pub(super) fn build_drawer_lsp(
         let rel = s.diagnostic_path(d);
         let location = format!(
             "{}:{}:{}",
-            rel.unwrap_or(&file),
+            rel.as_deref().unwrap_or(&file),
             line.saturating_add(1),
             col_utf16.saturating_add(1)
         );

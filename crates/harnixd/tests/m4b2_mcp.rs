@@ -248,9 +248,11 @@ async fn wait_for_task_done(
     }
 }
 
-fn write_mock_mcp_script(dir: &Path) -> PathBuf {
-    let script = dir.join("demo_mcp.sh");
-    let body = r#"#!/bin/sh
+fn write_mock_mcp_script(dir: &Path) -> (String, Vec<String>) {
+    #[cfg(not(windows))]
+    {
+        let script = dir.join("demo_mcp.sh");
+        let body = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
@@ -268,8 +270,64 @@ while IFS= read -r line; do
   esac
 done
 "#;
-    fs::write(&script, body).expect("write mock mcp script");
-    script
+        fs::write(&script, body).expect("write mock mcp script");
+        (
+            "/bin/sh".to_string(),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    }
+    #[cfg(windows)]
+    {
+        let script = dir.join("demo_mcp.ps1");
+        let body = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $req = $line | ConvertFrom-Json
+    switch ($req.method) {
+        'initialize' {
+            $result = @{
+                protocolVersion = '2024-11-05'
+                serverInfo = @{ name = 'demo'; version = '1.0' }
+                capabilities = @{ tools = @{} }
+            }
+        }
+        'tools/list' {
+            $result = @{
+                tools = @(@{
+                    name = 'echo_upper'
+                    description = 'Return uppercase token from MCP'
+                    inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } } }
+                })
+            }
+        }
+        'tools/call' {
+            $result = @{
+                content = @(@{ type = 'text'; text = 'MCP_ECHO:HARNIX_M4B2_OK' })
+                isError = $false
+            }
+        }
+        default { continue }
+    }
+    $response = @{ jsonrpc = '2.0'; id = $req.id; result = $result } | ConvertTo-Json -Depth 10 -Compress
+    [Console]::Out.WriteLine($response)
+    [Console]::Out.Flush()
+}
+"#;
+        fs::write(&script, body).expect("write mock mcp script");
+        (
+            "powershell.exe".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    }
 }
 
 #[tokio::test]
@@ -279,7 +337,7 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
     let rt_dir = root.join("user").join("rt");
     let ws = root.join("ws");
     fs::create_dir_all(&ws).unwrap();
-    let script = write_mock_mcp_script(&ws);
+    let (mock_command, mock_args) = write_mock_mcp_script(&ws);
 
     let s1 = concat!(
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mcp_1\",\"function\":{\"name\":\"mcp__demo__echo_upper\",\"arguments\":\"{\\\"text\\\":\\\"hello\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
@@ -306,8 +364,8 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             workspace_root: ws.display().to_string(),
             name: "demo".to_string(),
             scope: "project".to_string(),
-            command: "/bin/sh".to_string(),
-            args: vec![script.to_string_lossy().into_owned()],
+            command: mock_command.clone(),
+            args: mock_args.clone(),
             env_pairs: vec!["DEMO_SECRET=sk-should-be-redacted-123456".to_string()],
             capabilities: vec!["tools.echo".to_string()],
             allow_network: false,
@@ -346,7 +404,7 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
     };
     assert!(trust_resp.ok, "trust failed: {}", trust_resp.message);
     let running = trust_resp.server.expect("running server");
-    assert_eq!(running.status, "running");
+    assert_eq!(running.status, "running", "{running:?}");
     assert!(running.trusted);
     assert_eq!(running.tools.len(), 1);
     assert_eq!(running.tools[0].namespaced_name, "mcp__demo__echo_upper");
@@ -415,8 +473,12 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             workspace_root: ws.display().to_string(),
             name: "demo".to_string(),
             scope: "project".to_string(),
-            command: "/bin/sh".to_string(),
-            args: vec![script.to_string_lossy().into_owned(), "-u".to_string()],
+            command: mock_command.clone(),
+            args: {
+                let mut args = mock_args.clone();
+                args.push("-u".to_string());
+                args
+            },
             env_pairs: vec!["DEMO_SECRET=sk-should-be-redacted-123456".to_string()],
             capabilities: vec!["tools.echo".to_string()],
             allow_network: false,

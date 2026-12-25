@@ -13,6 +13,15 @@ use harnix_protocol::{
 };
 use harnixd::{DaemonConfig, run_daemon_until};
 
+fn toml_path(path: &Path) -> String {
+    format!(
+        "\"{}\"",
+        path.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
+}
+
 fn unique_test_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -406,6 +415,11 @@ async fn pty_persists_across_detach_and_filters_osc52() {
         .expect("pty stream");
     let mut wbuf = Vec::new();
     let mut rbuf = Vec::new();
+    let shell = if cfg!(windows) {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+    } else {
+        "/bin/sh".into()
+    };
     write_frame(
         &mut pty_stream,
         &PtyOpenReq {
@@ -413,7 +427,7 @@ async fn pty_persists_across_detach_and_filters_osc52() {
             workspace_root: ws_dir.to_string_lossy().into_owned(),
             cols: 80,
             rows: 24,
-            shell: "/bin/sh".into(),
+            shell,
         },
         &mut wbuf,
     )
@@ -423,12 +437,22 @@ async fn pty_persists_across_detach_and_filters_osc52() {
         .await
         .expect("read open")
         .expect("open resp");
-    assert!(open_resp.accepted);
+    assert!(
+        open_resp.accepted,
+        "PTY 打开失败: {:?}",
+        open_resp.error_message
+    );
     assert!(!open_resp.allow_osc52);
     let sid = open_resp.session_id;
 
     // 发送包含 OSC 52 剪切板外带转义的命令（拆字拼接避免 PTY 行回显干扰检测）
-    let cmd = "printf 'SAFE_ONE%b%s%bSAFE_TWO\\n' '\\033]52;c;' \"c2VjcmV0\"'_exfil' '\\007'\n";
+    let cmd = if cfg!(windows) {
+        let ps = "[Console]::Write('SAFE_ONE'); [Console]::Write([char]27 + ']52;c;' + 'c2VjcmV0' + '_exfil' + [char]7); [Console]::Write('SAFE_TWO')";
+        format!("powershell -NoProfile -Command \"{ps}\"\r\n")
+    } else {
+        "printf 'SAFE_ONE%b%s%bSAFE_TWO\\n' '\\033]52;c;' \"c2VjcmV0\"'_exfil' '\\007'\n"
+            .to_string()
+    };
     write_frame(
         &mut pty_stream,
         &PtyFrame {
@@ -440,7 +464,7 @@ async fn pty_persists_across_detach_and_filters_osc52() {
     .expect("send input");
 
     let mut collected = String::new();
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 12 } else { 4 });
     while Instant::now() < deadline && !collected.contains("SAFE_ONESAFE_TWO") {
         if let Ok(Ok(Some(frame))) = tokio::time::timeout(
             Duration::from_millis(300),
@@ -453,6 +477,10 @@ async fn pty_persists_across_detach_and_filters_osc52() {
         }
     }
     assert!(collected.contains("SAFE_ONESAFE_TWO"), "got: {collected}");
+    assert!(
+        !collected.contains("\x1b[6n"),
+        "初始化光标查询不应转发给客户端: {collected:?}"
+    );
     assert!(
         !collected.contains("c2VjcmV0_exfil") && !collected.contains("\x1b]52;"),
         "OSC 52 leaked: {collected:?}"
@@ -517,11 +545,20 @@ async fn pty_persists_across_detach_and_filters_osc52() {
         sb.contains("SAFE_ONE") && sb.contains("SAFE_TWO"),
         "scrollback: {sb}"
     );
+    assert!(
+        !sb.contains("\x1b[6n"),
+        "scrollback 不应包含初始化光标查询: {sb:?}"
+    );
 
+    let echo_cmd = if cfg!(windows) {
+        "echo REATTACH_OK\r\n"
+    } else {
+        "echo REATTACH_OK\n"
+    };
     write_frame(
         &mut re_stream,
         &PtyFrame {
-            payload: Some(pty_frame::Payload::Input(b"echo REATTACH_OK\n".to_vec())),
+            payload: Some(pty_frame::Payload::Input(echo_cmd.as_bytes().to_vec())),
         },
         &mut wbuf,
     )
@@ -575,9 +612,9 @@ async fn lsp_workspace_isolation_d65_trust_and_crash_restart() {
     fs::create_dir_all(ws_b.join(".harnix")).expect("wsb");
     fs::create_dir_all(&bin_dir).expect("bin");
 
-    let mock_script = bin_dir.join("mock_lsp.py");
+    let mock_py = bin_dir.join("mock_lsp.py");
     fs::write(
-        &mock_script,
+        &mock_py,
         r#"#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -689,23 +726,31 @@ while True:
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&mock_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(&mock_py, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
+    let mock_script = if cfg!(windows) {
+        let cmd = bin_dir.join("mock_lsp.cmd");
+        fs::write(&cmd, "@echo off\r\npython \"%~dp0mock_lsp.py\" %*\r\n")
+            .expect("write mock lsp wrapper");
+        cmd
+    } else {
+        mock_py
+    };
 
     // ws_a 默认未信任（D65）；ws_b 显式信任且开放构建脚本/宏
     fs::write(
         ws_a.join(".harnix/config.toml"),
         format!(
-            "[editor]\ntab_size = 3\n[lsp]\nrust_analyzer_path = \"{}\"\n",
-            mock_script.display()
+            "[editor]\ntab_size = 3\n[lsp]\nrust_analyzer_path = {}\n",
+            toml_path(&mock_script)
         ),
     )
     .expect("cfg a");
     fs::write(
         ws_b.join(".harnix/workspace.toml"),
         format!(
-            "[lsp]\nrust_analyzer_path = \"{}\"\n[workspace]\ntrusted = true\nallow_build_scripts = true\nallow_proc_macros = true\n",
-            mock_script.display()
+            "[lsp]\nrust_analyzer_path = {}\n[workspace]\ntrusted = true\nallow_build_scripts = true\nallow_proc_macros = true\n",
+            toml_path(&mock_script)
         ),
     )
     .expect("cfg b");
@@ -883,14 +928,21 @@ while True:
     }
 
     // 强杀 ws_a 的 LSP 进程，验证崩溃自动重启并重放已打开文档 (FR-C9)
+    let pid = ensure_a.pid.to_string();
+    let killed = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .output()
+    } else {
+        Command::new("kill").args(["-9", &pid]).output()
+    }
+    .expect("kill");
     assert!(
-        Command::new("kill")
-            .args(["-9", &ensure_a.pid.to_string()])
-            .status()
-            .expect("kill")
-            .success()
+        killed.status.success(),
+        "kill failed: {}",
+        String::from_utf8_lossy(&killed.stderr)
     );
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(if cfg!(windows) { 200 } else { 80 })).await;
 
     let ensure_a2 = match rpc(
         &mut ctrl,
@@ -935,6 +987,22 @@ while True:
     let _ = server.await;
 }
 
+fn host_go_mod_version() -> &'static str {
+    let minor = Command::new("go")
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| {
+            let rest = text.split("go1.").nth(1)?;
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        })
+        .unwrap_or(20);
+    if minor >= 22 { "1.22" } else { "1.20" }
+}
+
 #[tokio::test]
 async fn lsp_real_gopls_cross_file_navigation() {
     if ![("go", "version"), ("gopls", "version")]
@@ -953,9 +1021,18 @@ async fn lsp_real_gopls_cross_file_navigation() {
     let ws = unique_test_dir("gopls");
     let _cleanup = DirCleanup(ws.clone());
     fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(ws.join(".harnix")).unwrap();
+    fs::write(
+        ws.join(".harnix/config.toml"),
+        "[lsp]\nrequest_timeout_ms = 15000\n",
+    )
+    .unwrap();
     fs::write(
         ws.join("go.mod"),
-        "module example.org/navigation\n\ngo 1.22\n",
+        format!(
+            "module example.org/navigation\n\ngo {}\n",
+            host_go_mod_version()
+        ),
     )
     .unwrap();
     let service = harnixd::lsp::LspManager::new();
@@ -1670,7 +1747,10 @@ async fn lsp_real_gopls_quick_fix() {
     fs::create_dir_all(&ws).unwrap();
     fs::write(
         ws.join("go.mod"),
-        "module example.org/quickfix\n\ngo 1.22\n",
+        format!(
+            "module example.org/quickfix\n\ngo {}\n",
+            host_go_mod_version()
+        ),
     )
     .unwrap();
     let main = ws.join("main.go");
@@ -1817,6 +1897,7 @@ async fn lsp_real_gopls_quick_fix() {
 
     let clear_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut cleared = false;
+    let mut last_diagnostics = Vec::new();
     while tokio::time::Instant::now() < clear_deadline {
         if let P::LspQueryResp(resp) = rpc(
             &mut client,
@@ -1832,14 +1913,19 @@ async fn lsp_real_gopls_quick_fix() {
             }),
         )
         .await
-            && resp.diagnostics.is_empty()
         {
-            cleared = true;
-            break;
+            last_diagnostics = resp.diagnostics.clone();
+            if resp.diagnostics.is_empty() {
+                cleared = true;
+                break;
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    assert!(cleared, "应用快速修复后诊断应归零");
+    assert!(
+        cleared,
+        "应用快速修复后诊断应归零，剩余诊断: {last_diagnostics:?}"
+    );
     let _ = end.send(());
     server.await.unwrap().unwrap();
 }

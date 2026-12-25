@@ -6287,7 +6287,10 @@ impl AgentRuntime {
         let cap = max_results.clamp(1, 300);
 
         let mut cmd = tokio::process::Command::new("rg");
-        cmd.arg("--no-heading").arg("--color=never");
+        cmd.arg("--no-heading")
+            .arg("--color=never")
+            .arg("--path-separator")
+            .arg("/");
         if files_only {
             cmd.arg("--count-matches");
         } else {
@@ -11988,7 +11991,8 @@ fn collect_search_hits_in_file(
         .strip_prefix(root)
         .unwrap_or(path)
         .display()
-        .to_string();
+        .to_string()
+        .replace('\\', "/");
     if !match_simple_glob(&rel, glob) {
         return;
     }
@@ -12086,7 +12090,8 @@ fn collect_search_hits_filtered(
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .display()
-                .to_string();
+                .to_string()
+                .replace('\\', "/");
             if !match_simple_glob(&rel, glob) {
                 continue;
             }

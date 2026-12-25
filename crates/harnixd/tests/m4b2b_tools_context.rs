@@ -30,6 +30,10 @@ fn unique_test_dir(label: &str) -> PathBuf {
     base.join(format!("hx-m4b2b-{label}-{}-{nanos}", std::process::id()))
 }
 
+fn python_executable() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
+}
+
 struct DirCleanup(PathBuf);
 impl Drop for DirCleanup {
     fn drop(&mut self) {
@@ -1453,6 +1457,22 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
     server.await.unwrap().unwrap();
 }
 
+fn host_go_mod_version() -> &'static str {
+    let minor = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| {
+            let rest = text.split("go1.").nth(1)?;
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        })
+        .unwrap_or(20);
+    if minor >= 22 { "1.22" } else { "1.20" }
+}
+
 #[tokio::test]
 async fn go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair() {
     if ![("go", "version"), ("gopls", "version")]
@@ -1472,12 +1492,25 @@ async fn go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair() {
     let _cleanup = DirCleanup(root.clone());
     let ws = root.join("ws");
     fs::create_dir_all(ws.join(".harnix")).unwrap();
+    let lsp_timeout = if cfg!(windows) {
+        // gopls 首次冷启动在 Windows 上可能超过默认 15 秒，只在 Windows 放宽。
+        "\n[lsp]\nrequest_timeout_ms = 30000\n"
+    } else {
+        ""
+    };
     fs::write(
         ws.join(".harnix/config.toml"),
-        "[workspace]\ntrusted = true\n",
+        format!("[workspace]\ntrusted = true\n{lsp_timeout}"),
     )
     .unwrap();
-    fs::write(ws.join("go.mod"), "module example.org/realgo\n\ngo 1.22\n").unwrap();
+    fs::write(
+        ws.join("go.mod"),
+        format!(
+            "module example.org/realgo\n\ngo {}\n",
+            host_go_mod_version()
+        ),
+    )
+    .unwrap();
     fs::write(
         ws.join("math.go"),
         "package realgo\n\nfunc Add(a, b int) int {\n\treturn \"bad\"\n}\n",
@@ -1596,7 +1629,7 @@ async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
         .arg("--version")
         .output()
         .is_ok()
-        && std::process::Command::new("python3")
+        && std::process::Command::new(python_executable())
             .arg("--version")
             .output()
             .is_ok_and(|out| out.status.success());
@@ -1765,7 +1798,7 @@ async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
             tool(
                 "t1",
                 "proc_exec",
-                json!({"program":"python3","args":["-m","unittest"],"timeout_secs":60}),
+                json!({"program":python_executable(),"args":["-m","unittest"],"timeout_secs":60}),
             ),
             sse(json!({"choices":[{"delta":{"content":"real py fixed and verified"},"finish_reason":"stop"}]})),
         ])
@@ -1987,7 +2020,7 @@ async fn long_session_over_30_steps_with_compaction_and_recovery() {
     ));
     // 步 29: 沙箱运行 unittest 验证
     steps.push((
-        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t29","type":"function","function":{"name":"proc_exec","arguments":json!({"program":"python3","args":["-m","unittest"],"timeout_secs":60}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t29","type":"function","function":{"name":"proc_exec","arguments":json!({"program":python_executable(),"args":["-m","unittest"],"timeout_secs":60}).to_string()}}]}}]}),
         Some(5800),
     ));
     // 步 30: 查看目录确认无残留
@@ -2387,11 +2420,19 @@ async fn lsp_rename_and_bg_proc_stop_rpc_e2e() {
                     serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"rn1","type":"function","function":{"name":"lsp_rename","arguments":args}}]}}]})
                 )
             } else if (step == 2 && has_ra) || (step == 1 && !has_ra) {
-                let args = serde_json::json!({
-                    "program": "sh",
-                    "args": ["-c", "echo bg_ready; sleep 30"],
-                    "timeout_secs": 30
-                })
+                let args = if cfg!(windows) {
+                    serde_json::json!({
+                        "program": "powershell.exe",
+                        "args": ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'bg_ready'; Start-Sleep -Seconds 30"],
+                        "timeout_secs": 30
+                    })
+                } else {
+                    serde_json::json!({
+                        "program": "sh",
+                        "args": ["-c", "echo bg_ready; sleep 30"],
+                        "timeout_secs": 30
+                    })
+                }
                 .to_string();
                 format!(
                     "data: {}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n",

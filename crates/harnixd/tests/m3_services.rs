@@ -15,6 +15,16 @@ use harnixd::{DaemonConfig, run_daemon_until};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+fn toml_path(path: &Path) -> String {
+    format!(
+        "\"{}\"",
+        path.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
+}
 
 fn unique_test_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -535,36 +545,76 @@ async fn stream_priority_prevents_control_head_of_line_blocking() {
         .await
         .expect("pty resp")
         .expect("pty resp");
-    assert!(pty_resp.accepted);
+    assert!(
+        pty_resp.accepted,
+        "PTY 打开失败: {:?}",
+        pty_resp.error_message
+    );
+    let flood_cmd = if cfg!(windows) {
+        b"for /L %i in (1,1,200) do @echo FLOOD_LINE_%i\r\n".to_vec()
+    } else {
+        b"for i in $(seq 1 200); do echo FLOOD_LINE_$i; done\n".to_vec()
+    };
     write_frame(
         &mut pty,
         &PtyFrame {
-            payload: Some(pty_frame::Payload::Input(
-                b"for i in $(seq 1 200); do echo FLOOD_LINE_$i; done\n".to_vec(),
-            )),
+            payload: Some(pty_frame::Payload::Input(flood_cmd)),
         },
         &mut pwbuf,
     )
     .await
     .expect("pty flood");
 
-    // 并发高压低优流期间测量 20 次高优控制面 Ping RTT
-    let mut samples = Vec::with_capacity(20);
-    let mut id = 0u64;
-    for seq in 1..=20u64 {
-        let t0 = Instant::now();
-        let reply = rpc(
-            &mut ctrl,
-            &mut id,
-            control_envelope::Payload::Ping(PingReq {
-                seq,
-                client_time_ms: seq,
-            }),
-        )
-        .await;
-        assert!(matches!(reply, control_envelope::Payload::Pong(_)));
-        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
-    }
+    // 并发高压低优流期间测量 20 次高优控制面 Ping RTT，并确认刷屏命令真的跑出输出。
+    let ping_fut = async {
+        let mut samples = Vec::with_capacity(20);
+        let mut id = 0u64;
+        for seq in 1..=20u64 {
+            let t0 = Instant::now();
+            let reply = rpc(
+                &mut ctrl,
+                &mut id,
+                control_envelope::Payload::Ping(PingReq {
+                    seq,
+                    client_time_ms: seq,
+                }),
+            )
+            .await;
+            assert!(matches!(reply, control_envelope::Payload::Pong(_)));
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples
+    };
+    let flood_fut = async {
+        let mut text = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !text.contains("FLOOD_LINE_200") {
+            match timeout(
+                Duration::from_millis(250),
+                read_frame::<_, PtyFrame>(&mut pty, &mut prbuf),
+            )
+            .await
+            {
+                Ok(Ok(Some(frame))) => {
+                    if let Some(pty_frame::Payload::Output(bytes)) = frame.payload {
+                        text.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => {}
+            }
+        }
+        (text.contains("FLOOD_LINE_200"), text)
+    };
+    let (mut samples, (saw_flood, flood_text)) = tokio::join!(ping_fut, flood_fut);
+    assert!(
+        saw_flood,
+        "PTY 刷屏命令没有产出 FLOOD_LINE_200，命令没有真正执行"
+    );
+    assert!(
+        !flood_text.contains("\x1b[6n"),
+        "初始化光标查询不应转发给客户端: {flood_text:?}"
+    );
     samples.sort_by(|a, b| a.total_cmp(b));
     let p95 = samples[(samples.len() as f64 * 0.95).floor() as usize];
     println!("M3_PRIORITY_CONTROL_UNDER_FLOOD p95_ms={p95:.2}");
@@ -800,10 +850,10 @@ async fn lsp_batch2_ts_and_python_isolation_and_d65() {
     fs::create_dir_all(ws_ts.join(".harnix")).expect("ts dir");
     fs::create_dir_all(ws_py.join(".harnix")).expect("py dir");
 
-    let mock_script = rt_dir.join("mock_lsp_batch2.py");
+    let mock_py = rt_dir.join("mock_lsp_batch2.py");
     fs::create_dir_all(&rt_dir).expect("rt dir");
     fs::write(
-        &mock_script,
+        &mock_py,
         r#"#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -860,20 +910,31 @@ while True:
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&mock_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::set_permissions(&mock_py, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
+    let mock_script = if cfg!(windows) {
+        let cmd = rt_dir.join("mock_lsp_batch2.cmd");
+        fs::write(
+            &cmd,
+            "@echo off\r\npython \"%~dp0mock_lsp_batch2.py\" %*\r\n",
+        )
+        .expect("write mock wrapper");
+        cmd
+    } else {
+        mock_py
+    };
 
     // TS 默认未信任（D65），Python 显式信任
     fs::write(
         ws_ts.join(".harnix/config.toml"),
-        format!("[lsp]\nts_server_path = \"{}\"\n", mock_script.display()),
+        format!("[lsp]\nts_server_path = {}\n", toml_path(&mock_script)),
     )
     .expect("cfg ts");
     fs::write(
         ws_py.join(".harnix/workspace.toml"),
         format!(
-            "[lsp]\npython_server_path = \"{}\"\n[workspace]\ntrusted = true\n",
-            mock_script.display()
+            "[lsp]\npython_server_path = {}\n[workspace]\ntrusted = true\n",
+            toml_path(&mock_script)
         ),
     )
     .expect("cfg py");

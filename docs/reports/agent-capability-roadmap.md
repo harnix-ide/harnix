@@ -4,7 +4,7 @@
 
 > 历史记录：以下内容描述当时版本；文中提到的任务步数/Token 上限、预算告警与 `harnix-resume` 入口已按 D70（2026-12-24）取消。
 
-更新时间：2026-12-24。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）、**`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`）、**第 3 轮日常工作流与扩展能力补齐**（运行中插话/排队与 `ask_user`、`lsp_rename`/`lsp_code_actions` 与后台进程面板、截图粘贴/拖拽/SSH 远端内联传图、自定义斜杠命令与沙箱化 `PostToolUse` 钩子）、**第 4 轮规划/思考深度/记忆/完整钩子与 `deepseek-flash` 视觉验收**，以及 **第 5 轮日常高频缺口收口**（受控联网 `web_fetch`/`web_search`、Git 提交与 PR 草案辅助、独立代码审查与 Worktree 隔离子代理、编辑器内联 AI 改写 `Cmd/Ctrl+I`）。
+更新时间：2026-12-25。已完成五批核心能力建设、四项 P0 边界加固、两项 P1 闭环（TS/JS 与 Python 真实 LSP + 沙箱测试闭环、桌面端原生跨文件快速修复）、两项 P2 收口（3-crate 多包基准 `workspace`、32 步单轮自动压缩压测、Linux `bwrap` 真机回归与 Windows 交叉编译校验）、**第 2 轮能力差距与性能实测修复**（Prompt Caching 全链路与缓存命中统计、连续只读工具并发执行、异步非阻塞快照、跨文件原子编辑 `fs_multi_edit`、只读探索子代理 `subagent_explore`、无头工作区符号查询 `lsp_symbols(query)`、`fs_search(path)` 与 `proc_exec(cwd)`）、**`v0.2.2` 三项 P2 收口**（原生 Rust HTTP/HTTPS 长连接池、多模态图片输入端到端接线、后台沙箱长运行进程 `proc_start`/`proc_poll`/`proc_stop`）、**第 3 轮日常工作流与扩展能力补齐**（运行中插话/排队与 `ask_user`、`lsp_rename`/`lsp_code_actions` 与后台进程面板、截图粘贴/拖拽/SSH 远端内联传图、自定义斜杠命令与沙箱化 `PostToolUse` 钩子）、**第 4 轮规划/思考深度/记忆/完整钩子与 `deepseek-flash` 视觉验收**，以及 **第 5 轮日常高频缺口收口**（受控联网 `web_fetch`/`web_search`、Git 提交与 PR 草案辅助、独立代码审查与 Worktree 隔离子代理、编辑器内联 AI 改写 `Cmd/Ctrl+I`），并补充 **Windows 真机沙箱回归补测**（原生 AppContainer 后端，见第 11 节）。
 
 本文按真实开发任务效果梳理 Harnix Agent 的现状、差距和改进顺序，目标是在日常开发 Harnix 自身时直接替代或接近主流编程 Agent（Codex CLI、Claude Code、Cursor Agent）的实际体验。
 
@@ -17,14 +17,14 @@
 | Advisor / Execute 双模式 | 已落地且实测 | 普通文件直改前拍外部快照；触发器和脏缓冲强制转待审；已新增专用 `fs_write`（保留 `fs_propose_patch` 兼容） |
 | 文件读取、查找、搜索、编辑、删除 | 已落地且实测 | `fs_find` 通配查找、`fs_search` 支持 `files_only`/`context_lines`、`fs_edit` 批量原子 `edits` 与候选行提示、CRLF 文件兼容 LF 多行替换并保留 `\r\n`、`fs_write` 创建/整文件写入 |
 | Git 状态、差异和历史查询 | 已落地且实测 | `tool_git_status` / `tool_git_diff` / `tool_git_log` 只读执行并清洗危险环境变量；非 Git 目录返回友好提示而非工具错误 |
-| 系统沙箱、命令权限和审批 | 已落地且实测 | macOS Seatbelt / Linux `bwrap` 隔离、六层权限、HMAC 审批隔离；支持 `timeout_secs`、取消信号、子进程树终止（`kill_process_tree`）、读取线程限时排空、实时 `tool_output_delta` 和 24 KiB 头尾截断 |
+| 系统沙箱、命令权限和审批 | 已落地且实测 | macOS Seatbelt / Linux `bwrap` / Windows AppContainer（`windows-appcontainer`）三平台原生隔离、六层权限、HMAC 审批隔离；支持 `timeout_secs`、取消信号、子进程树终止（`kill_process_tree`）、读取线程限时排空、实时 `tool_output_delta` 和 24 KiB 头尾截断；Windows 真机回归见第 11 节 |
 | 修改前快照、补丁审阅和回滚 | 已落地且实测 | 外部 `GIT_DIR` 快照、LCS 多 hunk unified diff、顾问模式同文件补丁叠放与 `reverted`、按 hunk 勾选部分应用、跨文件原子批量补丁、三方合并冲突刷新与一键撤销 |
 | MCP 工具管理 | 已落地且实测 | `crates/harnix-agent/src/mcp.rs`，来源指纹锁定、显式信任、熔断与沙箱 |
 | 项目指令加载 | 已落地且实测 | `instructions.rs` 分层加载 `AGENTS.md` 及额外文件名 |
 | 长对话压缩、历史检索和会话分叉 | 已落地且实测 | 两阶段压缩、索引检索、fork/rewind、Token 用量校准、旧 `fs_read` 无损折叠、`ContextTooLong` 紧急压缩与单轮超大 `ToolResult` 临时裁剪重试 |
 | 多角色及模型路由 | 已落地且实测 | 四层覆盖链、备用模型自动回退、`task_completed` 上报回退后的真实生效模型 |
 | LSP 诊断、导航、大纲与快速修复 | 已落地且实测 | 磁盘独立检查、`lsp_symbols(path)` 单文件大纲、`implementation`/`incoming_calls`/`outgoing_calls`、`project_context`（Rust/Go/TS/JS/Python）；Rust/Go/TS/Python 四类语言均已通过真实语言服务实测（含 `rust-analyzer`、`gopls`、`typescript-language-server` 快速修复与 `pyright-langserver` 类型诊断），桌面端支持跨文件未打开本地工作区快速修复（两阶段校验、不自动写盘、逐文件单步撤销） |
-| 离线构建与只读依赖缓存 | 已落地且实测 | `sandbox/policy.rs` `isolated_cargo_home` 与 `isolated_go_env`，macOS Seatbelt 下均实测跑通离线测试 |
+| 离线构建与只读依赖缓存 | 已落地且实测 | `sandbox/policy.rs` `isolated_cargo_home` 与 `isolated_go_env`，macOS Seatbelt 下均实测跑通离线测试；Windows AppContainer 下也已实测跑通隔离 Cargo/Go 构建（见第 11 节） |
 | 暂停、停止跳过未执行工具与恢复 | 已落地且实测 | 取消跳过同批未执行工具、`pause_after_step` 优雅暂停、`interrupted` 遗留状态自动修正、桌面端“继续未完成任务”仅填草稿 |
 | 任务规划、循环保护与验证护栏 | 已落地且实测 | `task_plan` 持久化（兼容 `title`/`content`/`description`/`name`）、重复失败与重复只读熔断、`require_verification_before_finish` 全链路设置开关 |
 | 桌面端实时状态展示 | 已落地且实测 | 实时 Token `usage`、实际生效模型（含回退）、`agent-plan-card`、`agent-live-tool-output`、`步骤 X/Y`、`ctx-window-pill` 一键压缩、`turn-interrupted` 恢复提示和 `turn-verify-summary` |
@@ -69,7 +69,7 @@
 | 优先级 | 编号 | 差距描述 | 状态与闭环说明 |
 | --- | --- | --- | --- |
 | P2 | GAP-9 | 更大规模多 crate 重构任务与长对话（>30 步）压测基准 | **已完成并实测**：`bench.py` 新增 3-crate 离线 Cargo 工作区基准题 `workspace`（`ws-core`/`ws-edit`/`ws-lsp`），`harnix-replay` **1/1 通过**（`8912 ms`，5 工具/0 错误，标为 `script_replay`），`deepseek/deepseek-reasoner` **1/1 通过**（`115257 ms`，23 步，36 工具/0 错误，`486126/18832` Token，0 人工干预，标为 `real_model`）。新增 `long_session_over_30_steps_with_compaction_and_recovery` 并修复单轮超长任务无法触发自动压缩的盲区（新增 `find_safe_mid_turn_tail_start` 在 `Assistant` 边界安全切分） |
-| P2 | GAP-10 | Windows / Linux 沙箱与 `kill_process_tree` 跨平台真机回归 | **Linux 真机已通过 / Windows 交叉检查已通过**：`kill_process_tree` 改为 Unix `ps -eo pid=,ppid=`（自动探测 `ps`/`kill` 路径）与 Windows 零 `unsafe` `taskkill /PID /T /F`，`default_for_workspace` 兼容 `USERPROFILE`；修复无 `rg` 环境下 `collect_search_hits_filtered` 缺失 `context_lines` 的问题。在 **Ubuntu 26.04.1 LTS x86_64 VM（`bwrap 0.11.1`）** 实测 `clippy -D warnings` 零警告、`harnix-agent` **37/37 通过**（含 `bwrap` 隔离/断网/杀进程树，仅跳过需预取 `bit-set v0.11.1` 的 1 项）；**Windows `x86_64-pc-windows-msvc`** 目标交叉编译与 `clippy -D warnings` 零代码警告通过（尚无 Windows 真机运行时验证） |
+| P2 | GAP-10 | Windows / Linux 沙箱与 `kill_process_tree` 跨平台真机回归 | **Linux 与 Windows 真机均已通过**：`kill_process_tree` 改为 Unix `ps -eo pid=,ppid=`（自动探测 `ps`/`kill` 路径）与 Windows 零 `unsafe` `taskkill /PID /T /F`，`default_for_workspace` 兼容 `USERPROFILE`；修复无 `rg` 环境下 `collect_search_hits_filtered` 缺失 `context_lines` 的问题。在 **Ubuntu 26.04.1 LTS x86_64 VM（`bwrap 0.11.1`）** 实测 `clippy -D warnings` 零警告、`harnix-agent` **37/37 通过**（含 `bwrap` 隔离/断网/杀进程树，仅跳过需预取 `bit-set v0.11.1` 的 1 项）；**Windows 11 真机（`x86_64-pc-windows-msvc`，Rust 1.100.1）** 默认沙箱后端为原生 AppContainer（`windows-appcontainer`），`cargo fmt`、`clippy -D warnings` 通过，全工作区 **396 通过、0 失败、0 忽略**（含 `harnix-win-sandbox` 7/7、`harnix-agent` 129/129 与 `harnixd` 全部单元/集成测试）；修复 ConPTY 初始化光标查询应答与 `\\?\` 工作目录规范化后，3 个 PTY 联动用例已恢复并通过，详见第 11 节 |
 
 ## 4. 分批交付计划
 
@@ -177,13 +177,14 @@
 2. **跨平台沙箱加固与 Linux `bwrap` 真机验证（GAP-10）**：
    - `crates/harnix-agent/src/sandbox/policy.rs`：`kill_process_tree` 改用 Unix `ps -eo pid=,ppid=`（自动选择 `/bin/ps` / `/usr/bin/ps` / `ps` 与 `kill`）和 Windows 零 `unsafe` `taskkill /PID /T /F`；`default_for_workspace` 兼容 `USERPROFILE`；`isolated_go_command` 等补齐 `#[cfg(unix)]`。
    - 在真实 **Ubuntu 26.04.1 LTS x86_64 VM（`bwrap 0.11.1`）** 发现无 `rg` 时 `collect_search_hits_filtered` 忽略 `context_lines`，修复后 `CARGO_BUILD_JOBS=1` 下 `clippy -D warnings` 零警告、`harnix-agent` **37/37 通过**（含新增 `bwrap_enforces_workspace_rw_deny_read_offline_and_kills_descendants`；仅跳过需额外预取 `bit-set v0.11.1` 缓存的 1 项）。
-   - **Windows `x86_64-pc-windows-msvc`**：`cargo clippy -p harnix-agent --target x86_64-pc-windows-msvc --all-targets -- -D warnings` 零代码警告通过（仅 manifest 提示 `tempfile` 在 Windows 下未用）；**尚无 Windows 真机运行时验证**。
+   - **Windows `x86_64-pc-windows-msvc`**：2026-12-22 仅完成 `cargo clippy -p harnix-agent --target x86_64-pc-windows-msvc --all-targets -- -D warnings` 零代码警告通过（仅 manifest 提示 `tempfile` 在 Windows 下未用）；**2026-12-25 已补做 Windows 11 真机运行时验证并改为原生 AppContainer 后端，见第 11 节**。
+   - **Windows 真机补记（2026-12-25）**：默认后端改为 `WindowsAppContainerBackend`（`windows-appcontainer`），AppContainer 隔离、离线 Cargo/Go 构建、MCP stdio、PostToolUse 钩子、后台进程、LSP、六层权限、沙箱拒绝诊断与授权画像升级等真机通过；详见第 11 节。
 
 ### 后续推进（按用户优先级）
 
 1. **本地模型支持按用户要求向后放，当前不做**；继续优先提升真实开发任务完成效果。
 2. P0、P1 及第 2 轮高优先级性能/能力修复已收口，详见下文第 5 节。
-3. 后续待条件具备时继续推进的 P2 项：原生 HTTPS 连接池（替代按次启动 `curl`）、多模态图片输入端到端接线、后台长驻命令与状态轮询/停止、Windows 真机沙箱运行时验证及更大规模多任务多次重复评测。
+3. 后续待条件具备时继续推进的 P2 项：原生 HTTPS 连接池（替代按次启动 `curl`）、多模态图片输入端到端接线、后台长驻命令与状态轮询/停止及更大规模多任务多次重复评测；Windows 真机沙箱运行时验证已于 2026-12-25 补测完成（见第 11 节）。
 
 ## 5. 第 2 轮能力差距与性能实测及修复（2026-12-23）
 
@@ -232,13 +233,13 @@
 | --- | --- | --- |
 | P2-1 | 原生 Rust HTTP/HTTPS 连接池 | `provider.rs` 用 `reqwest 0.12`（`rustls-tls-webpki-roots` + `http2` + `stream`）全局复用长连接池（`connect_timeout=20s`、`timeout=300s`、`pool_idle_timeout=90s`、`pool_max_idle_per_host=8`），移除按次启动的 `curl` 子进程和临时请求体文件。`native_http_pool_reuses_keepalive_connection_for_bytes_and_sse` 验证整包和 SSE 流式请求复用 1 条 TCP 连接，429 `Retry-After` 与 413 `ContextTooLong` 映射保持一致 |
 | P2-2 | 多模态图片输入端到端 | `provider.rs` 补齐 OpenAI（`image_url` data URL）与 Anthropic（`base64` image source）编码及 `supports_vision=false` 降级提示；`runtime.rs` 支持 `image_paths` 与 `@image.png` 引用（单张 ≤4 MiB、最多 4 张、总计 ≤10 MiB、工作区边界与 PNG/JPEG/GIF/WebP 魔数校验），`sessions/*.json` 与 `provenance/*.json` 落盘时剥离 base64（改为 `[附件图片: <mime>]`），`audit.jsonl` 不写图片原文；桌面端 `conversation.rs`/`ui.rs` 增加“添加图片”按钮、预览条与逐项移除 |
-| P2-3 | 后台沙箱长运行进程 | 新增 `proc_start` / `proc_poll` / `proc_stop`，复用 `prepare_sandbox_command_policy` 的 OS 沙箱、六层权限与离线构建缓存隔离（最多同时 4 个活跃进程，单进程输出上限 2 MiB，保留最多 16 条已退出记录，`shutdown()` 自动终止全部后台进程）；macOS Seatbelt 与 Linux `bwrap` 均已补齐 `spawn_background` 实现，桌面端 `turn.rs` 同步展示工具卡片标题 |
+| P2-3 | 后台沙箱长运行进程 | 新增 `proc_start` / `proc_poll` / `proc_stop`，复用 `prepare_sandbox_command_policy` 的 OS 沙箱、六层权限与离线构建缓存隔离（最多同时 4 个活跃进程，单进程输出上限 2 MiB，保留最多 16 条已退出记录，`shutdown()` 自动终止全部后台进程）；macOS Seatbelt、Linux `bwrap` 与 Windows AppContainer 均已补齐 `spawn_background` 实现，桌面端 `turn.rs` 同步展示工具卡片标题 |
 
 - **验证结果（2026-12-23，macOS x86_64，Rust `1.100.1`）**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 零警告通过；`cargo test --workspace --all-features -- --nocapture` **32 套、239 通过、0 失败、0 忽略**（新增 5 项 P2 测试全部通过）；Python 评测单测 **6/6 通过**。
 - **真实 HTTPS 冒烟（`utf16`，`deepseek/deepseek-reasoner`，`real_model`，原生 `reqwest` + `rustls` 连接池，无 `curl`）**：**1/1 通过**（`done`），耗时 **`20,525 ms`**，5 步，8 工具（1 失败，预期的复现测试），Token **`41,730 / 1,621`**，缓存命中 **`32,384`（`77.6%`）**，人工干预 `0`。
 - **仍待补测或暂缓项**：
   - **Linux 虚拟机 `bwrap::spawn_background` 复测**：已同步修改 `linux_bwrap.rs` 并成功拉取 `reqwest` 依赖，但 Lima VM 内 `CARGO_BUILD_JOBS=1` 编译 `harnix-agent` 时超 6 分钟无输出已中止，本轮未完成 VM 复测（先前 `bwrap 0.11.1` 37/37 回归仍为上一轮记录）。
-  - **Windows 真机沙箱回归**：仅完成 `x86_64-pc-windows-msvc` 交叉编译与 `clippy` 零代码警告检查，待 Windows 真机补测。
+  - **Windows 真机沙箱回归**：2026-12-23 时仅完成 `x86_64-pc-windows-msvc` 交叉编译与 `clippy` 零代码警告检查；**2026-12-25 已在 Windows 11 真机补测通过（见第 11 节）**。
   - **本地模型支持 / Ollama 专项调优**：按用户要求继续向后放，当前不做。
 
 ## 6. 第 3 轮日常工作流与扩展能力补齐（2026-12-23）
@@ -258,7 +259,7 @@
   - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
 - **诚实说明（仍待补测或暂缓）**：
   - 本机已保存的凭据只有 `deepseek`（纯文本模型，不支持视觉输入），因此**多模态图片/截图粘贴尚未跑过真实视觉模型的在线端到端实测**，目前仅通过协议/魔数/脱敏/模拟接口/桌面端单测验证。
-  - **本地模型支持 / Ollama 专项调优**与 **Windows 真机沙箱回归**仍按计划暂缓。
+  - **本地模型支持 / Ollama 专项调优**仍按计划暂缓；**Windows 真机沙箱回归**已于 2026-12-25 在 Windows 11 真机补测通过（见第 11 节）。
 
 ## 7. 第 4 轮规划模式、思考深度、长期记忆与完整钩子闭环（2026-12-23）
 
@@ -280,7 +281,7 @@
     - 纯视觉识别（`Plan` 模式 + `--image clue.png`）：通过，`2,316 ms`，`2,728 / 487` Token，`degradations: []`，准确读出 `4729`、黑字白底。
     - 看图改代码闭环（`Execute` 模式 + `@clue.png`）：通过，`3,783 ms`，5 步 6 工具（0 失败），`25,878 / 532` Token，缓存命中 **`20,352`（`78.6%`）**，`verification_status: verified`，把 `src/lib.rs` 的 `target_code()` 改为 `4729` 并通过 Seatbelt 沙箱 `cargo check --offline`（exit 0）；复核 `sessions/*.json`、`provenance/*.json` 与 `audit.jsonl` 均无 base64 图片残留。
     - 尚未实测 Anthropic/OpenAI/Gemini 真实视觉端点及桌面端真实剪贴板交互回传。
-  - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）与 Windows 真机沙箱回归待补测。
+  - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）待补测；Windows 真机沙箱回归已于 2026-12-25 补测通过（见第 11 节）。
   - 本地模型支持 / Ollama 专项调优继续按计划暂缓。
 
 ## 8. 第 5 轮日常高频缺口收口（2026-12-24）
@@ -300,7 +301,7 @@
   - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
 - **诚实说明（仍待补测或暂缓）**：
   - Anthropic / OpenAI / Gemini 真实视觉端点及桌面端真实剪贴板截图粘贴交互联调尚未实测。
-  - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）与 Windows 真机沙箱回归待补测。
+  - Linux `bwrap` 虚拟机复测（`reqwest` + `spawn_background`）待补测；Windows 真机沙箱回归已于 2026-12-25 补测通过（见第 11 节）。
   - 本地模型支持 / Ollama 专项调优继续按计划暂缓。
 
 ## 9. 大仓库持久化索引与 MCP 完整协议补全（2026-12-24）
@@ -319,7 +320,7 @@
 - **诚实说明（仍待补测或暂缓）**：
   - 大型真实外部仓库（万级文件）索引冷启动/热启动基准耗时尚未实测。
   - 真实公网 HTTPS Streamable HTTP MCP 端点尚未在线联调（目前由本机 loopback HTTP+SSE 服务与 daemon RPC E2E 验证）。
-  - Anthropic / OpenAI / Gemini 真实视觉端点、桌面真实剪贴板粘贴联调、Linux VM `bwrap` 复测与 Windows 真机沙箱回归待补测；本地 Ollama 暂缓。
+  - Anthropic / OpenAI / Gemini 真实视觉端点、桌面真实剪贴板粘贴联调、Linux VM `bwrap` 复测待补测；Windows 真机沙箱回归已于 2026-12-25 补测通过（见第 11 节）；本地 Ollama 暂缓。
 
 ## 10. 第 6 轮交互闭环与多任务并行补齐（2026-12-24）
 
@@ -336,4 +337,25 @@
   - `cargo test --workspace --all-features -- --nocapture`：**32 套、278 通过、0 失败、0 忽略**（新增测试均通过：`mcp_slash_prompt_and_at_resource_mentions_expand_in_turn`、`composer_suggests_and_inserts_mcp_resources_and_prompts`、`turn_quick_rewind_reloads_clean_tab_prefills_prompt_and_guards_dirty_tabs`、`parallel_sessions_track_active_tasks_and_serialize_snapshots`、`workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task`）。
   - `python3 -B -m unittest discover -s experiments/agent-self-development -v`：**6/6 通过**。
 - **诚实说明（仍待补测或暂缓）**：
-  - 万级文件真实大仓库索引耗时、真实公网 HTTP MCP 端点、Anthropic/OpenAI/Gemini 真实视觉端、桌面真机剪贴板粘贴联调、Linux VM `bwrap` 复测与 Windows 真机沙箱回归待补测；本地 Ollama 暂缓。
+  - 万级文件真实大仓库索引耗时、真实公网 HTTP MCP 端点、Anthropic/OpenAI/Gemini 真实视觉端、桌面真机剪贴板粘贴联调、Linux VM `bwrap` 复测待补测；Windows 真机沙箱回归已于 2026-12-25 补测通过（见第 11 节）；本地 Ollama 暂缓。
+
+## 11. Windows 真机沙箱回归补记（2026-12-25）
+
+在 Windows 11 专业版（`10.0.26300`，`x86_64-pc-windows-msvc`，Rust `1.100.1`）真机上补齐并验证了原生 AppContainer 沙箱：
+
+- **默认后端**：`default_sandbox_backend()` 在 Windows 下返回 `WindowsAppContainerBackend`（`windows-appcontainer`），不再落到 `windows-unsupported-tier1`；支持工作区读写、越界路径拒绝、只读 hooks、只读/禁读路径 ACL、离线 Cargo 与 Go 隔离构建（toolchain/MSVC/SDK 环境注入、临时 `CARGO_HOME`/`GOCACHE`）、后台进程、MCP stdio、PostToolUse 钩子、LSP 与六层权限。
+- **离线依赖缓存复用**：Windows 上不再直接把宿主 `~/.cargo` 或 `GOPATH/pkg/mod` 整树加入 ACL 授权（避免对几万个文件做递归 ACL 传播）。改为先在 `%LOCALAPPDATA%\Harnix\sandbox-cache\<工作区哈希>` 建立已带继承只读 ACE 的空共享根（只授权当前工作区 AppContainer SID，不同工作区的私有依赖互不可见），再由宿主进程按大小与修改时间增量复制：Cargo 只复制 `registry/index` 与 `registry/cache`（`Cargo.lock` 含 git 依赖时才复制 `git`），临时 `CARGO_HOME` 通过 junction 挂载只读索引与下载缓存、`src` 留可写目录供解压；Go 按工作区 `go.mod`/`go.sum` 选择性复制所需模块与下载元数据（有依赖但缺 `go.sum` 时回退整树复制，纯标准库项目不复制），缓存目录设为 `GOMODCACHE`。缓存目录名使用固定 FNV-1a 工作区路径哈希，`cargo check --offline` 与 `go test ./...` 的真实 AppContainer 端到端用例已跑通。
+- **输出解码与工具链权限**：子进程管道先按 UTF-8 解析，失败时按系统 OEM 代码页（中文 Windows 为 GBK）解码；Rust、Go、Git 工具链目录在系统目录、PATH 或 `GOROOT` 受信时只做增量只读共享授权，不再重建受保护 DACL 剥离其他工作区 SID；Rust 命令额外注入 `PATH`/`RUSTC`/`RUSTDOC`、只读共享的 `~/.rustup/settings.toml`、实际工具链 `bin`/`lib` 以及当前 MSVC/SDK 的 include/lib/bin 目录（注入 `PATH`/`LIB`/`INCLUDE` 与 VS/SDK 变量），MSVC 与 Rust 工具链发现结果按进程缓存。
+- **沙箱拒绝诊断与授权画像升级**：Windows 真机验证 `m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e`，覆盖真实 `cmd.exe` 写入被 AppContainer 拒绝、FR-F32 诊断、HMAC 审批、`test_scratch` 画像注入与同类命令复用、单任务授权预算上限；诊断同时识别英文与中文 Windows 拒绝文案。
+- **测试适配**：跨平台测试里的 shell/mock LSP/MCP/后台进程/重命名等改用 Windows 可用的 PowerShell、`.cmd` 包装与 `taskkill`；工作区相对路径统一 `/`；`go.mod` 版本按宿主 `go version` 选 `1.22` 或 `1.20`。
+- **Windows 真实 PTY 修复（2026-12-25）**：
+  - 根因一：`portable-pty 0.9.0` 在 Windows 上用 `PSEUDOCONSOLE_INHERIT_CURSOR` 打开 ConPTY，ConPTY 先发 `ESC[6n` 等宿主在输入管回复光标位置，`harnixd` 未应答导致 shell 卡在启动阶段、没有输出。现在 `crates/harnixd/src/pty.rs` 新增仅在 Windows 启用的初始化查询状态机：只截留会话开头这一次 `ESC[6n`，内部回复 `ESC[1;1R`，不转发给客户端；支持分片输入，握手完成或看到普通输出后停止拦截，后续应用自己的 `ESC[6n` 仍原样透传，非 Windows 行为不变。并补充 9 项 pty 单元测试。读线程的输出处理和收尾抽成 `PtyOutputPump` 与 `finish_reader_session`，单测通过故障注入覆盖退出时冲刷未完成前缀、握手应答写失败后记录退出码 1 并广播 `Exited(1)`；读线程退出时会把未凑完整查询的前缀冲刷到正常输出路径；自动应答写失败会终止会话并在 stderr 记错误；握手完成后直接借用原始读缓冲，避免输出热路径额外拷贝；三个集成测试也断言客户端输出与 scrollback 不含初始化查询。
+  - 根因二：Windows `canonicalize` 生成的 `\\?\F:\...` 路径传给 `CMD.EXE` 会被当成 UNC 路径而回退到 `C:\Windows`，导致 PTY 里的命令找不到工作区。现在传给 shell 前还原为普通路径（含 `\\?\UNC\` 转 `\\`），会话记录仍保留规范路径用于工作区归属校验。
+  - 之前记录的 `CreatePseudoConsole` 返回 `0x80070006` 是当前代理命令行被 Doubao Local 沙箱注入（`aiep_sbox.dll`）拦截所致；在未注入的普通 Windows 进程中 `CreatePseudoConsole` 正常成功，不是 Harnix 或 Windows 的缺陷，也没有绕过该沙箱。
+  - 三个 Windows PTY 联动用例已移除 `ignore` 并全部通过：`pty_persists_across_detach_and_filters_osc52`（`m2_services` 12/12）、`dogfood_pty_builds_and_tests_harnix_core`（`m25_dogfood` 3/3）、`stream_priority_prevents_control_head_of_line_blocking`（`m3_services` 5/5；Windows 刷屏命令改用 `cmd.exe` 的 `for /L`，并断言输出中确实出现 `FLOOD_LINE_200`）。
+- **验证结果（2026-12-25）**：
+  - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过（零警告）。
+  - 在未注入 Doubao Local 沙箱的普通 Windows 进程中执行 `cargo test --workspace --all-features -- --test-threads=1`：**396 通过、0 失败、0 忽略**（退出码 0）。其中 `harnix-win-sandbox` 7/7、`harnix-agent` 129/129、`harnix-desktop` 140/140、`harnixd` 单元测试 24/24，`harnixd` 集成测试全部通过（含 `m2_services` 12/12、`m25_dogfood` 3/3、`m3_services` 5/5、`m4a_agent` 5/5、`m4b2_mcp` 2/2、`m4b2b_tools_context` 13/13、`m4b2c_session_ops` 1/1、`m4b2d_role_routing` 2/2、`m4b2e_diff_and_grant_upgrade` 1/1）；`harnix-agent` 的 `windows_env_tests` 10 项覆盖 Cargo/Go 缓存复用、按工作区隔离、Go 模块选择、MSVC/SDK 环境注入与离线构建策略。
+- **边界说明**：
+  - 去掉 `\\?\` 前缀只解决 `CMD.EXE` 把规范路径当 UNC 路径的问题，不扩大工作区路径长度支持：实测工作目录长度 291 时，普通路径和 `\\?\` 路径在 Windows `CreateProcessW` 启动阶段都返回 267（目录名无效），因此不是本次规范化引入的回归。
+  - Windows AppContainer 默认禁止访问 127.0.0.1 环回地址，`windows-appcontainer` 后端不授予 `internetClient` 等通用联网能力（会绕过只读缓存代理白名单），因此 `build_network` 画像对应的本机只读缓存代理在当前 Windows 后端不可达；`cargo test/check/build/clippy` 仍统一走离线复用宿主缓存，`cargo fetch` 等需要代理联网的命令在 Windows 上暂不可用，未伪造联网通过。

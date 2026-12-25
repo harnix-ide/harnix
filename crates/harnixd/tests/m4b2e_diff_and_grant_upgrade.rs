@@ -288,11 +288,22 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     // 轮次 3（再跑另一条命令检查一次授权覆盖同类后续命令且不重复弹窗）：
     //   step 1: sh -c "echo second > \"$HARNIX_TEST_SCRATCH/second.txt\" && cat \"$HARNIX_TEST_SCRATCH/second.txt\""
     //   step 2: 输出总结
-    let r1_s1 = sse_tool_call(
-        "c_deny",
-        "proc_exec",
-        r#"{"program":"sh","args":["-c","touch /etc/hx_m4b2e_blocked_write"]}"#,
-    );
+    let r1_s1 = if cfg!(windows) {
+        // 真实 cmd.exe 写系统目录：中文 Windows 会按 OEM 代码页（GBK）输出拒绝文案，
+        // 用来验证输出解码和沙箱拒绝诊断都能读懂系统报错。
+        let args = serde_json::json!({
+            "program": "cmd.exe",
+            "args": ["/C", "echo blocked > C:\\Windows\\hx_m4b2e_blocked_write"]
+        })
+        .to_string();
+        sse_tool_call("c_deny", "proc_exec", &args)
+    } else {
+        sse_tool_call(
+            "c_deny",
+            "proc_exec",
+            r#"{"program":"sh","args":["-c","touch /etc/hx_m4b2e_blocked_write"]}"#,
+        )
+    };
     let r1_s2 = sse_tool_call(
         "c_net_over_budget",
         "proc_exec",
@@ -300,18 +311,48 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     );
     let r1_s3 = sse_reply("已停止并上报缺失授权画像与预算上限");
 
-    let r2_s1 = sse_tool_call(
-        "c_retry1",
-        "proc_exec",
-        r#"{"program":"sh","args":["-c","test -n \"$HARNIX_TEST_SCRATCH\" && echo ok1 > \"$HARNIX_TEST_SCRATCH/f1.txt\" && echo \"profile=$HARNIX_GRANT_PROFILE\""]}"#,
-    );
+    let r2_s1 = if cfg!(windows) {
+        // cmd.exe 的 /C 参数里嵌套双引号会被 Windows 命令行转义规则拆坏；改用 PowerShell，
+        // 命令文本只用单引号，避免引号歧义。
+        let args = serde_json::json!({
+            "program": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Set-Content -Path (Join-Path $env:HARNIX_TEST_SCRATCH 'f1.txt') -Value 'ok1'; Write-Output ('profile=' + $env:HARNIX_GRANT_PROFILE)"
+            ]
+        })
+        .to_string();
+        sse_tool_call("c_retry1", "proc_exec", &args)
+    } else {
+        sse_tool_call(
+            "c_retry1",
+            "proc_exec",
+            r#"{"program":"sh","args":["-c","test -n \"$HARNIX_TEST_SCRATCH\" && echo ok1 > \"$HARNIX_TEST_SCRATCH/f1.txt\" && echo \"profile=$HARNIX_GRANT_PROFILE\""]}"#,
+        )
+    };
     let r2_s2 = sse_reply("test_scratch 已放行并成功写入测试目录");
 
-    let r3_s1 = sse_tool_call(
-        "c_retry2",
-        "proc_exec",
-        r#"{"program":"sh","args":["-c","echo ok2 > \"$HARNIX_TEST_SCRATCH/f2.txt\" && cat \"$HARNIX_TEST_SCRATCH/f2.txt\""]}"#,
-    );
+    let r3_s1 = if cfg!(windows) {
+        let args = serde_json::json!({
+            "program": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$p = Join-Path $env:HARNIX_TEST_SCRATCH 'f2.txt'; Set-Content -Path $p -Value 'ok2'; Get-Content -Path $p"
+            ]
+        })
+        .to_string();
+        sse_tool_call("c_retry2", "proc_exec", &args)
+    } else {
+        sse_tool_call(
+            "c_retry2",
+            "proc_exec",
+            r#"{"program":"sh","args":["-c","echo ok2 > \"$HARNIX_TEST_SCRATCH/f2.txt\" && cat \"$HARNIX_TEST_SCRATCH/f2.txt\""]}"#,
+        )
+    };
     let r3_s2 = sse_reply("同类后续命令已复用授权画像完成");
 
     let hdr_json = "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string();
@@ -417,11 +458,24 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     let reqs = llm_reqs.lock().await;
     let turns: Vec<_> = reqs.iter().filter(|req| req.starts_with("POST ")).collect();
     assert_eq!(turns.len(), 3);
+    let snippet: String = turns[1]
+        .find("\"tool_call_id\":\"c_deny\"")
+        .map(|pos| {
+            turns[1][..pos]
+                .chars()
+                .rev()
+                .take(1200)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        })
+        .unwrap_or_else(|| turns[1].chars().take(1200).collect());
     assert!(
         turns[1].contains("FR-F32")
             && turns[1].contains("scratch_write")
             && turns[1].contains("test_scratch"),
-        "第二步缺少沙箱诊断"
+        "第二步缺少沙箱诊断: {snippet}"
     );
     assert!(
         turns[2].contains("授权申请上限"),
@@ -525,9 +579,22 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
     let reqs = llm_reqs.lock().await;
     let turns: Vec<_> = reqs.iter().filter(|req| req.starts_with("POST ")).collect();
     assert_eq!(turns.len(), 7);
+    let retry_snippet: String = turns[4]
+        .find("\"tool_call_id\":\"c_retry1\"")
+        .map(|pos| {
+            turns[4][..pos]
+                .chars()
+                .rev()
+                .take(1200)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        })
+        .unwrap_or_else(|| turns[4].chars().take(1200).collect());
     assert!(
         turns[4].contains("profile=test_scratch"),
-        "批准后未使用授权画像"
+        "批准后未使用授权画像: {retry_snippet}"
     );
     assert!(turns[6].contains("ok2"), "后续命令未返回预期结果");
     drop(reqs);

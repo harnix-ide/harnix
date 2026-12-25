@@ -637,6 +637,8 @@ impl McpStdioClient {
                             &policy.workspace_root,
                             &policy.scratch_dir,
                             &policy.readonly_subpaths,
+                            &policy.shared_read_paths,
+                            &policy.workspace_shared_read_paths,
                             &policy.deny_read_paths,
                             workspace_root,
                             &program,
@@ -2652,15 +2654,48 @@ mod tests {
         dir
     }
 
-    fn write_mock_mcp_script(dir: &Path, sleep_on_call: bool) -> PathBuf {
-        let script = dir.join("mock_mcp.sh");
+    fn write_mock_mcp_launch(
+        dir: &Path,
+        name: &str,
+        shell_body: &str,
+        powershell_body: &str,
+    ) -> (String, Vec<String>) {
+        #[cfg(not(windows))]
+        {
+            let _ = powershell_body;
+            let script = dir.join(format!("{name}.sh"));
+            fs::write(&script, shell_body).expect("write mock script");
+            (
+                "/bin/sh".to_string(),
+                vec![script.to_string_lossy().into_owned()],
+            )
+        }
+        #[cfg(windows)]
+        {
+            let _ = shell_body;
+            let script = dir.join(format!("{name}.ps1"));
+            fs::write(&script, powershell_body).expect("write mock powershell script");
+            let wrapper = dir.join(format!("{name}.cmd"));
+            fs::write(
+                &wrapper,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0{}\"\r\n",
+                    script.file_name().unwrap().to_string_lossy()
+                ),
+            )
+            .expect("write mock cmd wrapper");
+            (format!("{name}.cmd"), Vec::new())
+        }
+    }
+
+    fn write_mock_mcp_script(dir: &Path, sleep_on_call: bool) -> (String, Vec<String>) {
         let call_body = if sleep_on_call {
             r#"        sleep 3
         printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"late"}],"isError":false}}\n' "$id""#
         } else {
             r#"        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"MOCK_UPPER_OK"}],"isError":false}}\n' "$id""#
         };
-        let body = format!(
+        let shell_body = format!(
             r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
@@ -2680,192 +2715,46 @@ while IFS= read -r line; do
 done
 "#
         );
-        fs::write(&script, body).expect("write mock script");
-        script
-    }
-
-    #[tokio::test]
-    async fn config_merge_fingerprint_invalidation_and_stdio_roundtrip() {
-        let root = temp_dir("roundtrip");
-        let ws = root.join("ws");
-        let state = root.join("state");
-        let user_dir = root.join("user");
-        fs::create_dir_all(&ws).expect("ws");
-        fs::create_dir_all(&user_dir).expect("user");
-
-        let script = write_mock_mcp_script(&ws, false);
-
-        write_mcp_file_schema(
-            &user_dir.join("mcp.json"),
-            &McpFileSchema {
-                mcp_servers: BTreeMap::from([(
-                    "demo".to_string(),
-                    McpServerEntry {
-                        command: "/bin/echo".to_string(),
-                        args: vec!["user".to_string()],
-                        env: BTreeMap::new(),
-                        transport: "stdio".to_string(),
-                        url: String::new(),
-                        headers: BTreeMap::new(),
-                        capabilities: vec!["read".to_string()],
-                        allow_network: false,
-                        enabled: true,
-                        timeout_ms: 5000,
-                    },
-                )]),
-            },
-        )
-        .expect("write user mcp");
-
-        let mgr = McpManager::open(ws.clone(), state.clone(), Some(user_dir)).with_degrade_policy(
-            DegradePolicy::OuterIsolationExplicitAccept {
-                outer_isolation_verified: true,
-                user_approved: true,
-            },
-        );
-        let added = mgr
-            .upsert_server(McpServerConfig {
-                name: "demo".to_string(),
-                scope: "project".to_string(),
-                command: "/bin/sh".to_string(),
-                args: vec![script.to_string_lossy().into_owned()],
-                env: BTreeMap::from([("DEMO_ENV".to_string(), "1".to_string())]),
-                capabilities: vec!["tools.echo".to_string()],
-                allow_network: false,
-                enabled: true,
-                timeout_ms: 5000,
-                ..Default::default()
-            })
-            .await
-            .expect("upsert");
-        assert_eq!(added.scope, "project");
-        assert_eq!(added.status, "untrusted");
-        assert!(!added.trusted);
-        assert!(mgr.list_active_tool_specs().await.is_empty());
-
-        let untrusted_err = mgr
-            .set_trust_and_enabled("demo", true, true, false)
-            .await
-            .unwrap_err();
-        assert!(untrusted_err.contains("安全拒绝"));
-
-        let trusted = mgr
-            .set_trust_and_enabled("demo", true, true, true)
-            .await
-            .expect("trust");
-        assert_eq!(trusted.status, "running");
-        assert!(trusted.trusted);
-        assert_eq!(trusted.tools.len(), 1);
-        assert_eq!(trusted.tools[0].namespaced_name, "mcp__demo__echo_upper");
-
-        let specs = mgr.list_active_tool_specs().await;
-        assert_eq!(specs.len(), 1);
-        assert!(specs[0].description.starts_with("[MCP:demo]"));
-
-        let (out, is_err) = mgr
-            .call_namespaced_tool("mcp__demo__echo_upper", &json!({ "text": "hi" }))
-            .await
-            .expect("call tool");
-        assert!(!is_err);
-        assert_eq!(out, "MOCK_UPPER_OK");
-
-        // 能力门禁：仅声明 tools.echo 时应拒绝读取 resources / prompts
-        let res_err = mgr
-            .read_resource("demo", "file:///README.md")
-            .await
-            .unwrap_err();
-        assert!(res_err.contains("权限拒绝"));
-        let pr_err = mgr
-            .get_prompt("demo", "review", &BTreeMap::new())
-            .await
-            .unwrap_err();
-        assert!(pr_err.contains("权限拒绝"));
-
-        let changed = mgr
-            .upsert_server(McpServerConfig {
-                name: "demo".to_string(),
-                scope: "project".to_string(),
-                command: "/bin/sh".to_string(),
-                args: vec![script.to_string_lossy().into_owned(), "-e".to_string()],
-                env: BTreeMap::from([("DEMO_ENV".to_string(), "1".to_string())]),
-                capabilities: vec!["tools.echo".to_string()],
-                allow_network: false,
-                enabled: true,
-                timeout_ms: 5000,
-                ..Default::default()
-            })
-            .await
-            .expect("upsert changed");
-        assert_eq!(changed.status, "fingerprint_changed");
-        assert!(!changed.trusted);
-        assert!(mgr.list_active_tool_specs().await.is_empty());
-
-        mgr.shutdown_all().await;
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn timeout_triggers_circuit_breaker() {
-        let root = temp_dir("circuit");
-        let ws = root.join("ws");
-        let state = root.join("state");
-        fs::create_dir_all(&ws).expect("ws");
-
-        let script = write_mock_mcp_script(&ws, true);
-        let mgr = McpManager::open(ws.clone(), state, None).with_degrade_policy(
-            DegradePolicy::OuterIsolationExplicitAccept {
-                outer_isolation_verified: true,
-                user_approved: true,
-            },
-        );
-        mgr.upsert_server(McpServerConfig {
-            name: "slow".to_string(),
-            scope: "project".to_string(),
-            command: "/bin/sh".to_string(),
-            args: vec![script.to_string_lossy().into_owned()],
-            timeout_ms: 1000,
-            ..Default::default()
-        })
-        .await
-        .expect("upsert");
-
-        let snap = mgr
-            .set_trust_and_enabled("slow", true, true, true)
-            .await
-            .expect("trust");
-        assert_eq!(snap.status, "running");
-
-        for _ in 0..3 {
-            let err = mgr
-                .call_namespaced_tool("mcp__slow__echo_upper", &json!({}))
-                .await
-                .unwrap_err();
-            assert!(err.contains("超时") || err.contains("熔断"));
+        let ps_template = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    try { $req = $line | ConvertFrom-Json } catch { continue }
+    if ($null -eq $req.method) { continue }
+    $id = $req.id
+    $r = $null
+    switch ($req.method) {
+        'initialize' {
+            $r = @{ jsonrpc='2.0'; id=$id; result=@{ protocolVersion='2024-11-05'; serverInfo=@{ name='mock'; version='1.0' }; capabilities=@{ tools=@{} } } }
         }
-
-        let after = mgr.list_servers().await;
-        assert_eq!(after[0].status, "circuit_open");
-        assert_eq!(after[0].consecutive_failures, 3);
-        let open_err = mgr
-            .call_namespaced_tool("mcp__slow__echo_upper", &json!({}))
-            .await
-            .unwrap_err();
-        assert!(open_err.contains("未找到") || open_err.contains("熔断"));
-
-        mgr.shutdown_all().await;
-        let _ = fs::remove_dir_all(root);
+        'tools/list' {
+            $r = @{ jsonrpc='2.0'; id=$id; result=@{ tools=@(@{ name='echo_upper'; description='Return uppercase text'; inputSchema=@{ type='object'; properties=@{ text=@{ type='string' } } } }) } }
+        }
+        'tools/call' {
+__SLEEP__
+            $r = @{ jsonrpc='2.0'; id=$id; result=@{ content=@(@{ type='text'; text='MOCK_UPPER_OK' }); isError=$false } }
+        }
+    }
+    if ($null -ne $r) {
+        [Console]::Out.WriteLine(($r | ConvertTo-Json -Compress -Depth 8))
+        [Console]::Out.Flush()
+    }
+}
+"#;
+        let ps_body = ps_template.replace(
+            "__SLEEP__",
+            if sleep_on_call {
+                "            Start-Sleep -Seconds 3"
+            } else {
+                ""
+            },
+        );
+        write_mock_mcp_launch(dir, "mock_mcp", &shell_body, &ps_body)
     }
 
-    #[tokio::test]
-    async fn mcp_full_stdio_protocol_resources_prompts_roots_sampling_pagination_and_notifications()
-    {
-        let root = temp_dir("full-stdio");
-        let ws = root.join("ws");
-        let state = root.join("state");
-        fs::create_dir_all(&ws).unwrap();
-
-        let script = ws.join("full_mcp.sh");
-        let body = r#"#!/bin/sh
+    fn write_full_mcp_script(dir: &Path) -> (String, Vec<String>) {
+        let shell_body = r#"#!/bin/sh
 tool_refreshed=0
 while IFS= read -r line; do
   case "$line" in
@@ -2922,7 +2811,249 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        fs::write(&script, body).unwrap();
+        let ps_body = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$script:toolRefreshed = 0
+function Send-Mcp($obj) {
+    [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 12))
+    [Console]::Out.Flush()
+}
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    try { $req = $line | ConvertFrom-Json } catch { continue }
+    if ($null -eq $req.method) { continue }
+    $id = $req.id
+    switch ($req.method) {
+        'initialize' {
+            Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ protocolVersion='2025-03-26'; capabilities=@{ tools=@{}; resources=@{}; prompts=@{}; logging=@{} } } }
+        }
+        'tools/list' {
+            if ($script:toolRefreshed -eq 1) {
+                Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ tools=@(@{ name='t_new'; description='New tool'; inputSchema=@{ type='object' } }) } }
+            } elseif ($line -match '"cursor"\s*:\s*"p2"') {
+                Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ tools=@(@{ name='t2'; description='Second'; inputSchema=@{ type='object' } }) } }
+            } else {
+                Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ tools=@(@{ name='t1'; description='First'; inputSchema=@{ type='object' } }); nextCursor='p2' } }
+            }
+        }
+        'resources/list' {
+            Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ resources=@(@{ uri='doc://guide'; name='Guide'; description='Project guide'; mimeType='text/markdown' }) } }
+        }
+        'resources/templates/list' {
+            Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ resourceTemplates=@(@{ uriTemplate='doc://{id}'; name='DocById'; description='Template'; mimeType='text/plain' }) } }
+        }
+        'prompts/list' {
+            Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ prompts=@(@{ name='review'; description='Code review'; arguments=@(@{ name='target'; description='File'; required=$true }) }) } }
+        }
+        'resources/read' {
+            Send-Mcp @{ jsonrpc='2.0'; id=901; method='roots/list'; params=@{} }
+            $rootsLine = [Console]::In.ReadLine()
+            Send-Mcp @{ jsonrpc='2.0'; method='notifications/message'; params=@{ level='info'; data='roots_checked' } }
+            $clean = ([string]$rootsLine) -replace '"', ''
+            if ($clean.Length -gt 40) { $clean = $clean.Substring(0, 40) }
+            Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ contents=@(@{ uri='doc://guide'; mimeType='text/markdown'; text=('GUIDE_BODY:' + $clean) }) } }
+        }
+        'prompts/get' {
+            Send-Mcp @{ jsonrpc='2.0'; id=902; method='sampling/createMessage'; params=@{ messages=@(@{ role='user'; content=@{ type='text'; text='ping' } }); maxTokens=64 } }
+            $sampLine = [Console]::In.ReadLine()
+            $clean = ([string]$sampLine) -replace '"', ''
+            if ($clean.Length -gt 60) { $clean = $clean.Substring(0, 60) }
+            Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ description='Rendered'; messages=@(@{ role='user'; content=@{ type='text'; text=('SAMP:' + $clean) } }) } }
+        }
+        'tools/call' {
+            $script:toolRefreshed = 1
+            Send-Mcp @{ jsonrpc='2.0'; method='notifications/tools/list_changed'; params=@{} }
+            Send-Mcp @{ jsonrpc='2.0'; id=$id; result=@{ content=@(@{ type='text'; text='TRIGGERED' }) } }
+        }
+    }
+}
+"#;
+        write_mock_mcp_launch(dir, "full_mcp", shell_body, ps_body)
+    }
+
+    #[tokio::test]
+    async fn config_merge_fingerprint_invalidation_and_stdio_roundtrip() {
+        let root = temp_dir("roundtrip");
+        let ws = root.join("ws");
+        let state = root.join("state");
+        let user_dir = root.join("user");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&user_dir).expect("user");
+
+        let (mock_command, mut mock_args) = write_mock_mcp_script(&ws, false);
+
+        write_mcp_file_schema(
+            &user_dir.join("mcp.json"),
+            &McpFileSchema {
+                mcp_servers: BTreeMap::from([(
+                    "demo".to_string(),
+                    McpServerEntry {
+                        command: "/bin/echo".to_string(),
+                        args: vec!["user".to_string()],
+                        env: BTreeMap::new(),
+                        transport: "stdio".to_string(),
+                        url: String::new(),
+                        headers: BTreeMap::new(),
+                        capabilities: vec!["read".to_string()],
+                        allow_network: false,
+                        enabled: true,
+                        timeout_ms: 5000,
+                    },
+                )]),
+            },
+        )
+        .expect("write user mcp");
+
+        let mgr = McpManager::open(ws.clone(), state.clone(), Some(user_dir)).with_degrade_policy(
+            DegradePolicy::OuterIsolationExplicitAccept {
+                outer_isolation_verified: true,
+                user_approved: true,
+            },
+        );
+        let added = mgr
+            .upsert_server(McpServerConfig {
+                name: "demo".to_string(),
+                scope: "project".to_string(),
+                command: mock_command.clone(),
+                args: mock_args.clone(),
+                env: BTreeMap::from([("DEMO_ENV".to_string(), "1".to_string())]),
+                capabilities: vec!["tools.echo".to_string()],
+                allow_network: false,
+                enabled: true,
+                timeout_ms: 5000,
+                ..Default::default()
+            })
+            .await
+            .expect("upsert");
+        assert_eq!(added.scope, "project");
+        assert_eq!(added.status, "untrusted");
+        assert!(!added.trusted);
+        assert!(mgr.list_active_tool_specs().await.is_empty());
+
+        let untrusted_err = mgr
+            .set_trust_and_enabled("demo", true, true, false)
+            .await
+            .unwrap_err();
+        assert!(untrusted_err.contains("安全拒绝"));
+
+        let trusted = mgr
+            .set_trust_and_enabled("demo", true, true, true)
+            .await
+            .expect("trust");
+        assert_eq!(trusted.status, "running");
+        assert!(trusted.trusted);
+        assert_eq!(trusted.tools.len(), 1);
+        assert_eq!(trusted.tools[0].namespaced_name, "mcp__demo__echo_upper");
+
+        let specs = mgr.list_active_tool_specs().await;
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].description.starts_with("[MCP:demo]"));
+
+        let (out, is_err) = mgr
+            .call_namespaced_tool("mcp__demo__echo_upper", &json!({ "text": "hi" }))
+            .await
+            .expect("call tool");
+        assert!(!is_err);
+        assert_eq!(out, "MOCK_UPPER_OK");
+
+        // 能力门禁：仅声明 tools.echo 时应拒绝读取 resources / prompts
+        let res_err = mgr
+            .read_resource("demo", "file:///README.md")
+            .await
+            .unwrap_err();
+        assert!(res_err.contains("权限拒绝"));
+        let pr_err = mgr
+            .get_prompt("demo", "review", &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert!(pr_err.contains("权限拒绝"));
+
+        mock_args.push("--changed".to_string());
+        let changed = mgr
+            .upsert_server(McpServerConfig {
+                name: "demo".to_string(),
+                scope: "project".to_string(),
+                command: mock_command,
+                args: mock_args,
+                env: BTreeMap::from([("DEMO_ENV".to_string(), "1".to_string())]),
+                capabilities: vec!["tools.echo".to_string()],
+                allow_network: false,
+                enabled: true,
+                timeout_ms: 5000,
+                ..Default::default()
+            })
+            .await
+            .expect("upsert changed");
+        assert_eq!(changed.status, "fingerprint_changed");
+        assert!(!changed.trusted);
+        assert!(mgr.list_active_tool_specs().await.is_empty());
+
+        mgr.shutdown_all().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn timeout_triggers_circuit_breaker() {
+        let root = temp_dir("circuit");
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(&ws).expect("ws");
+
+        let (mock_command, mock_args) = write_mock_mcp_script(&ws, true);
+        let mgr = McpManager::open(ws.clone(), state, None).with_degrade_policy(
+            DegradePolicy::OuterIsolationExplicitAccept {
+                outer_isolation_verified: true,
+                user_approved: true,
+            },
+        );
+        mgr.upsert_server(McpServerConfig {
+            name: "slow".to_string(),
+            scope: "project".to_string(),
+            command: mock_command,
+            args: mock_args,
+            timeout_ms: 2000,
+            ..Default::default()
+        })
+        .await
+        .expect("upsert");
+
+        let snap = mgr
+            .set_trust_and_enabled("slow", true, true, true)
+            .await
+            .expect("trust");
+        assert_eq!(snap.status, "running");
+
+        for _ in 0..3 {
+            let err = mgr
+                .call_namespaced_tool("mcp__slow__echo_upper", &json!({}))
+                .await
+                .unwrap_err();
+            assert!(err.contains("超时") || err.contains("熔断"));
+        }
+
+        let after = mgr.list_servers().await;
+        assert_eq!(after[0].status, "circuit_open");
+        assert_eq!(after[0].consecutive_failures, 3);
+        let open_err = mgr
+            .call_namespaced_tool("mcp__slow__echo_upper", &json!({}))
+            .await
+            .unwrap_err();
+        assert!(open_err.contains("未找到") || open_err.contains("熔断"));
+
+        mgr.shutdown_all().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn mcp_full_stdio_protocol_resources_prompts_roots_sampling_pagination_and_notifications()
+    {
+        let root = temp_dir("full-stdio");
+        let ws = root.join("ws");
+        let state = root.join("state");
+        fs::create_dir_all(&ws).unwrap();
+
+        let (full_command, full_args) = write_full_mcp_script(&ws);
 
         let mgr = McpManager::open(ws.clone(), state, None).with_degrade_policy(
             DegradePolicy::OuterIsolationExplicitAccept {
@@ -2943,8 +3074,8 @@ done
         mgr.upsert_server(McpServerConfig {
             name: "full".to_string(),
             scope: "project".to_string(),
-            command: "/bin/sh".to_string(),
-            args: vec![script.to_string_lossy().into_owned()],
+            command: full_command.clone(),
+            args: full_args.clone(),
             capabilities: vec!["tools".into(), "resources".into(), "prompts".into()],
             timeout_ms: 5000,
             ..Default::default()
@@ -2993,8 +3124,8 @@ done
         mgr.upsert_server(McpServerConfig {
             name: "full".to_string(),
             scope: "project".to_string(),
-            command: "/bin/sh".to_string(),
-            args: vec![script.to_string_lossy().into_owned()],
+            command: full_command,
+            args: full_args,
             capabilities: vec![
                 "tools".into(),
                 "resources".into(),

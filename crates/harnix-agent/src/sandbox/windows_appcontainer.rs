@@ -28,6 +28,8 @@ fn spawn_win_child(
         &policy.workspace_root,
         &policy.scratch_dir,
         &policy.readonly_subpaths,
+        &policy.shared_read_paths,
+        &policy.workspace_shared_read_paths,
         &policy.deny_read_paths,
         cwd,
         program,

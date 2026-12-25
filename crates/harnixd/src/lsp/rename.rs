@@ -2,6 +2,7 @@ use super::{LspInstance, LspLanguage, Value, parse_text_edit, path_to_uri};
 use harnix_protocol::{FsReadReq, LspRenameFile, LspTextEdit};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Component;
 use url::Url;
 
@@ -13,7 +14,9 @@ pub(super) async fn parse(
     value: &Value,
     preview: bool,
 ) -> Result<(Vec<LspTextEdit>, Vec<LspRenameFile>), String> {
-    let root = &instance.workspace_root;
+    let root = fs::canonicalize(&instance.workspace_root)
+        .unwrap_or_else(|_| instance.workspace_root.clone());
+    let root = &root;
     let mut edits = Vec::new();
     let mut files = BTreeMap::new();
     let mut remaining = MAX_PREVIEW;
@@ -24,6 +27,7 @@ pub(super) async fn parse(
             .filter(|u| u.scheme() == "file" && u.query().is_none() && u.fragment().is_none())
             .and_then(|u| u.to_file_path().ok())
             .ok_or("重命名只支持工作区文件")?;
+        let path = fs::canonicalize(&path).unwrap_or(path);
         let rel = path
             .strip_prefix(root)
             .map_err(|_| "不能重命名工作区外的文件")?;
@@ -47,18 +51,21 @@ pub(super) async fn parse(
         if items.is_empty() {
             return Ok(());
         }
-        let name = if preview { rel } else { &path }
-            .to_str()
-            .ok_or("文件路径不是 UTF-8")?;
+        let rel_name = rel.to_string_lossy().replace('\\', "/");
+        let name = if preview {
+            rel_name
+        } else {
+            path.to_string_lossy().into_owned()
+        };
         if preview {
-            files.entry(name.to_owned()).or_insert_with(|| {
+            files.entry(name.clone()).or_insert_with(|| {
                 open.map_or_else(String::new, |doc| {
                     format!("{:x}", Sha256::digest(doc.text.as_bytes()))
                 })
             });
         }
         for item in items {
-            let edit = parse_text_edit(name, item).ok_or("重命名结果有无效的编辑区间")?;
+            let edit = parse_text_edit(&name, item).ok_or("重命名结果有无效的编辑区间")?;
             if edits.len() >= 10000 {
                 return Err("一次最多重命名 10000 处".into());
             }
@@ -110,7 +117,8 @@ pub(super) async fn parse(
     let snapshots = tokio::task::spawn_blocking(move || {
         let mut snapshots = Vec::new();
         for (rel_path, open_sha256) in files {
-            let path = root.join(&rel_path);
+            let rel_os = rel_path.replace('/', std::path::MAIN_SEPARATOR_STR);
+            let path = root.join(&rel_os);
             if path.canonicalize().as_ref().ok() != Some(&path) {
                 return Err(format!("文件不存在或路径含符号链接 {rel_path}"));
             }

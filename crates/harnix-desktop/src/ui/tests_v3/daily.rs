@@ -402,7 +402,15 @@ fn killed_process_restores_draft_layout_cursor_session_and_flags_external_change
     command(&mut rt, 's', false);
     assert_eq!(fs::read_to_string(a).unwrap(), "external");
     for entry in fs::read_dir(dir).unwrap() {
-        let contents = fs::read_to_string(entry.unwrap().path()).unwrap();
+        let path = entry.unwrap().path();
+        // 锁文件由当前进程持有，Windows 上不能当普通文本读取，里面也不存状态。
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        {
+            continue;
+        }
+        let contents = fs::read_to_string(&path).unwrap();
         assert!(!contents.contains("do-not-store") && !contents.contains("do-not-run"));
     }
 }

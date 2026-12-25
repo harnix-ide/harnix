@@ -401,6 +401,13 @@ pub fn diagnose_sandbox_denial(
         || lower_err.contains("name or service not known")
         || lower_err.contains("temporary failure in name resolution")
         || lower_err.contains("connection refused")
+        || lower_err.contains("failed to connect")
+        || lower_err.contains("couldn't connect")
+        || lower_err.contains("无法解析主机")
+        || lower_err.contains("无法连接到")
+        || lower_err.contains("连接被拒绝")
+        || lower_err.contains("网络不可达")
+        || lower_err.contains("连接超时")
         || (lower_err.contains("sandbox_apply") && lower_err.contains("network"))
         || (lower_err.contains("operation not permitted")
             && (matches!(
@@ -441,6 +448,14 @@ pub fn diagnose_sandbox_denial(
         || lower_err.contains("operation not permitted")
         || lower_err.contains("eacces")
         || lower_err.contains("eperm")
+        || lower_err.contains("access is denied")
+        || lower_err.contains("access to the path")
+        || lower_err.contains("unauthorizedaccessexception")
+        || lower_err.contains("拒绝访问")
+        || lower_err.contains("访问被拒绝")
+        || lower_err.contains("权限不够")
+        || lower_err.contains("没有权限")
+        || lower_err.contains("无法写入")
         || lower_err.contains("sandbox_apply");
     if is_fs_write_err {
         return Some(SandboxDenialDiagnosis {
