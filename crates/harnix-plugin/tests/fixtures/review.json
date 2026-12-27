@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "acme.review",
+  "name": "评审助手",
+  "version": "1.0.0",
+  "api_version": ">=1.0, <2.0",
+  "capabilities": [],
+  "contributions": {
+    "skills": ["skills/"],
+    "commands": ["commands/"],
+    "roles": "roles.json"
+  }
+}

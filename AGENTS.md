@@ -11,12 +11,13 @@
 ## 这个项目现在是什么样子
 
 - Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（`harnixd`），桌面端和移动网页端只是看和操作的界面。完整说法看索引页 `docs/requirements.md`（v0.33 起拆分结构：决策在 `docs/decisions.md`，需求在 `docs/requirements/`，技术机制在 `docs/design/`）。
-- 现在仓库工作区有 9 个 crate（版本 `0.3.2`）：
+- 现在仓库工作区有 10 个 crate（版本 `0.3.2`）：
   - `crates/harnix-core`：文本位置换算（字节偏移与行/UTF-16 列互转）。
   - `crates/harnix-theme`：界面色彩与布局令牌。
   - `crates/harnix-protocol`：`yamux` + protobuf v2 协议与运行信息文件。
   - `crates/harnix-editor`：编辑器内核、文件后端、Tree-sitter 高亮与 GFM Markdown 预览。
   - `crates/harnix-workspace`：多语言字典、命令面板、快捷键映射、文件树、三级配置体系与 L1 模块宿主。
+  - `crates/harnix-plugin`：插件系统纯数据契约（清单解析、依赖拓扑排序、锁文件编解码、WIT 校验与策略判断；无磁盘/网络/渲染依赖）。
   - `crates/harnix-agent`：单 Agent 内核（OpenAI 兼容 / Anthropic 原生多供应商连接、自动模型目录与 Auto 模式、OS 沙箱与只读包缓存代理、六层命令权限、外部 `GIT_DIR` 影子快照与防篡改加密审计）。
   - `crates/harnix-win-sandbox`：Windows AppContainer 原生沙箱的极薄平台封装（按 D57 补注单独允许 `unsafe`）。
   - `crates/harnixd`：无头服务端，托管 ripgrep 检索、Git、持久化 PTY、工作区隔离 LSP（Rust/Go/TS/JS/Python）与 Agent 运行时。

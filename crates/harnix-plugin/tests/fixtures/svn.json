@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "id": "acme.svn-tools",
+  "name": "SVN 状态面板",
+  "version": "1.2.0",
+  "api_version": ">=1.0, <2.0",
+  "publisher": "acme-dev",
+  "license": "Apache-2.0",
+  "activation_events": [
+    "onWorkspaceContains:.svn",
+    "onCommand:svn.status",
+    "onView:svn.panel",
+    "onTool:svn_status"
+  ],
+  "capabilities": [
+    { "resource": "vcs", "action": "read", "scope": ["workspace/**"] },
+    { "resource": "proc", "action": "exec", "scope": ["svn"], "args_allow": ["status"] },
+    { "resource": "agent", "action": "tool.register", "scope": ["svn_status"] },
+    { "resource": "ui", "action": "panel", "scope": ["drawer_tab:svn.panel"] },
+    { "resource": "ui", "action": "statusbar", "scope": ["statusbar_item:svn.branch"] }
+  ],
+  "contributions": {
+    "skills": ["skills/"],
+    "config_schema": "config.schema.json",
+    "palette_commands": [
+      { "id": "svn.status", "title": "刷新 SVN 状态", "handler": "process" }
+    ],
+    "tools": [
+      { "name": "svn_status", "summary": "查询工作副本状态", "read_only": true, "handler": "process", "input_schema": "schemas/status.json" }
+    ],
+    "views": [
+      { "id": "svn.panel", "slot": "drawer_tab", "title": "SVN", "handler": "process" },
+      { "id": "svn.branch", "slot": "statusbar_item", "title": "SVN 状态", "handler": "process" }
+    ]
+  },
+  "runtime": {
+    "process": {
+      "entry": "bin/harnix-svn-plugin",
+      "args": [],
+      "protocol": "protobuf-v1",
+      "transport": "stdio",
+      "sandbox_profile": "plugin"
+    }
+  },
+  "dependencies": [
+    { "id": "harnix.vcs-common", "version": "^1.0" }
+  ]
+}

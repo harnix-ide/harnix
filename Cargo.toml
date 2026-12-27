@@ -6,6 +6,7 @@ members = [
     "crates/harnix-protocol",
     "crates/harnix-editor",
     "crates/harnix-workspace",
+    "crates/harnix-plugin",
     "crates/harnix-agent",
     "crates/harnix-win-sandbox",
     "crates/harnixd",
@@ -48,6 +49,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958
     "x11",
 ] }
 serde = { version = "1", features = ["derive"] }
+semver = "1"
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal", "fs"] }

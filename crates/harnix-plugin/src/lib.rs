@@ -1,0 +1,17 @@
+//! Harnix V2 插件系统的纯数据契约、校验与规则判断（不读写磁盘、不引入网络与渲染）。
+
+pub mod lock;
+pub mod manifest;
+pub mod resolve;
+
+pub use lock::{
+    LOCK_FILE, LOCK_SCHEMA_VERSION, LockEntry, LockSource, PluginLock, decode_lock, encode_lock,
+};
+pub use manifest::{
+    ALT_MANIFEST_FILE, CapabilityDecl, Contributions, DependencyDecl, Diagnostic, FileFact,
+    FileKind, HandlerKind, KeyBinding, MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, MAX_WASM_MEMORY_MB,
+    MAX_WASM_TIMEOUT_MS, Manifest, PaletteCommandDecl, ProcessRuntimeConfig, RuntimeConfig,
+    ToolDecl, ViewDecl, WasmRuntimeConfig, World, check_exports, is_valid_local_name,
+    is_valid_plugin_id, normalize_rel_path, parse_manifest, validate_files,
+};
+pub use resolve::{LoadOrder, Package, PackageRef, ResolveError, resolve};

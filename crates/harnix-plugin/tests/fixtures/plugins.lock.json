@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "plugins": {
+    "acme.review": {
+      "version": "1.0.0",
+      "source": {
+        "kind": "git",
+        "url": "https://example.org/acme/review.git",
+        "ref": "v1.0.0",
+        "commit": "0123456789abcdef0123456789abcdef01234567"
+      },
+      "content_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "signature_status": "none",
+      "installed_ms": 1798270000000
+    }
+  }
+}
