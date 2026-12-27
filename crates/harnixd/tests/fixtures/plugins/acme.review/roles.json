@@ -1,0 +1,8 @@
+[
+  {
+    "name": "risk-review",
+    "title": "变更评审",
+    "description": "检查改动的影响范围",
+    "system_prompt": "按风险排序，给出文件位置和可复现的验证步骤。"
+  }
+]
