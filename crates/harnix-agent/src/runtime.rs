@@ -697,6 +697,9 @@ pub struct TaskProvenance {
     /// 本任务按模型费率表估算的累计费用（美元）。
     #[serde(default)]
     pub estimated_cost_usd: f64,
+    /// 通过插件命令或插件角色启动时的来源溯源（兼容旧记录，默认省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_source: Option<crate::contributions::PluginProvenanceRef>,
 }
 
 /// 流式推送到前端的 Agent 事件。
@@ -1966,6 +1969,9 @@ impl AgentRuntime {
         req: SessionTurnRequest,
         guard: impl Send + 'static,
     ) -> Result<(String, String), String> {
+        if req.role.contains(':') {
+            return Err("普通会话接口禁止凭角色字符串选中插件角色，请使用插件调用接口".to_string());
+        }
         self.start_session_turn_internal(req, None, guard).await
     }
 
@@ -2324,6 +2330,10 @@ impl AgentRuntime {
                     started_ms: now,
                 },
             );
+        let plugin_source_ref = plugin_input.as_ref().and_then(|pi| {
+            let key = pi.command.as_ref().or(pi.role.as_ref())?;
+            self.contribution_source().provenance_for(key)
+        });
         let active_task_guard = ActiveTaskGuard {
             active_tasks: Arc::clone(&self.active_tasks),
             task_id: task_id.clone(),
@@ -2367,6 +2377,7 @@ impl AgentRuntime {
                 session_id: Some(session_id.clone()),
                 structured_output: None,
                 estimated_cost_usd: 0.0,
+                plugin_source: plugin_source_ref,
             };
 
             let res = rt
@@ -2512,6 +2523,7 @@ impl AgentRuntime {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
         let res = self
             .run_turn_core(
@@ -10524,6 +10536,7 @@ mod tests {
                 session_id: None,
                 structured_output: None,
                 estimated_cost_usd: 0.0,
+                plugin_source: None,
             };
 
             // Execute 模式正常精确编辑：应创建快照并直接落盘。
@@ -10744,6 +10757,7 @@ mod tests {
                 session_id: None,
                 structured_output: None,
                 estimated_cost_usd: 0.0,
+                plugin_source: None,
             };
             let adv_del = runtime
                 .tool_fs_delete(
@@ -11173,6 +11187,7 @@ mod tests {
                 session_id: None,
                 structured_output: None,
                 estimated_cost_usd: 0.0,
+                plugin_source: None,
             };
             let plan_res = runtime
                 .execute_agent_tool(
@@ -11615,6 +11630,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         // 1. Advisor 模式连续编辑同一文件两处远离的行：应合并为 1 个待审补丁且有 2 个 hunk
@@ -12725,6 +12741,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
         rt.tool_task_plan(
             "t-alias",
@@ -12994,6 +13011,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
         let fail_res = rt
             .tool_fs_multi_edit(
@@ -14050,6 +14068,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         // 1. dry_run 不改盘也不生成补丁
@@ -14465,6 +14484,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         // 1. 默认关闭时，写入不执行钩子
@@ -14611,6 +14631,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         let edit_rec = rt
@@ -14760,6 +14781,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         // 写入项目记忆与用户记忆
@@ -14992,6 +15014,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         // 默认关闭时不拦截
@@ -15617,6 +15640,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         let rev = rt
@@ -15861,6 +15885,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
         let mut rx = rt.subscribe();
         let rec = rt
@@ -15970,6 +15995,7 @@ mod tests {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
         let ok = rt
             .execute_agent_tool_with_provider(
@@ -17418,6 +17444,7 @@ mod session_selection_tests {
             session_id: Some("sess-full-1".to_string()),
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
         let write_note = rt
             .apply_or_propose_write(
@@ -17751,6 +17778,7 @@ mod session_selection_tests {
             session_id: Some("sess-bg-1".into()),
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         // 1. 后台并行启动 2 个子代理
@@ -17966,6 +17994,7 @@ mod session_selection_tests {
             session_id: Some("sess-skill-1".into()),
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
         let mut written = Vec::new();
         let rec = rt
@@ -18314,6 +18343,7 @@ mod session_selection_tests {
             session_id: Some("sess-wt-1".into()),
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         let bg_a = rt

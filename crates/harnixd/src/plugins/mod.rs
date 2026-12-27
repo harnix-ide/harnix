@@ -11,11 +11,12 @@ use harnix_protocol::{
 use serde_json::json;
 
 use self::import::{Importer, Preview};
-use self::journal::AuditJournal;
+use self::journal::{AuditJournal, RequestLog};
 use self::scope::{ScopeManager, WorkspaceCatalog};
 use self::store::Store;
 use self::verify::VerifyError;
 
+pub mod agent;
 pub mod import;
 pub mod journal;
 pub mod rpc;
@@ -88,6 +89,7 @@ pub struct PluginHost {
     store: Arc<Store>,
     importer: Arc<Importer>,
     journal: Arc<AuditJournal>,
+    requests: Arc<RequestLog>,
     scopes: Arc<ScopeManager>,
     notify_catalog: RwLock<Option<NotifyCatalogFn>>,
     control_gen: RwLock<Option<ControlGenFn>>,
@@ -100,11 +102,13 @@ impl PluginHost {
         let store = Arc::new(Store::open(home)?);
         let importer = Arc::new(Importer::new(store.staging_dir()));
         let journal = Arc::new(AuditJournal::open(home)?);
+        let requests = Arc::new(RequestLog::new());
         let scopes = Arc::new(ScopeManager::new(Arc::clone(&store)));
         Ok(Self {
             store,
             importer,
             journal,
+            requests,
             scopes,
             notify_catalog: RwLock::new(None),
             control_gen: RwLock::new(None),
@@ -118,6 +122,10 @@ impl PluginHost {
 
     pub fn journal(&self) -> &Arc<AuditJournal> {
         &self.journal
+    }
+
+    pub fn requests(&self) -> &Arc<RequestLog> {
+        &self.requests
     }
 
     pub fn scopes(&self) -> &Arc<ScopeManager> {

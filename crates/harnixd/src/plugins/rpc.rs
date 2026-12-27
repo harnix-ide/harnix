@@ -3,10 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use harnix_protocol::{ErrorResp, PluginRequestStatusResp, control_envelope};
+use harnix_protocol::{
+    ErrorResp, PluginApplyReq, PluginInvokeReq, PluginInvokeResp, control_envelope,
+};
 
+use super::journal::{Admission, RequestKey, RequestLog, RequestState, sha256_bytes};
 use super::{PluginError, PluginHost, RequestContext, current_host_user};
 use crate::access::{Access, Write};
+use crate::agent::AgentManager;
+use crate::events::EventLog;
 
 /// 插件控制请求的访问级别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,8 +86,186 @@ pub(crate) fn check_plugin_access(
     Ok((kind, canon_root, permit))
 }
 
-/// 服务端已通过访问控制门控后的插件 RPC 分发（目录、预览、取消与应用）。
-/// 注意：预览和取消返回后立即释放写许可，等待确认期间允许正常控制权交接。
+/// 服务端已通过访问控制门控后的插件 RPC 分发（目录、预览、应用去重、状态查询与会话调用）。
+/// 注意：预览和取消返回后立即释放写许可，等待确认期间允许正常控制权交接；
+/// `PluginInvokeReq` 将写许可交给后台 Agent 任务，运行期间阻止控制权交接。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_plugin_payload_async(
+    plugins: Option<&Arc<PluginHost>>,
+    agent: &Arc<AgentManager>,
+    events: &EventLog,
+    access: &Arc<Access>,
+    conn_id: u64,
+    canon_root: &Path,
+    permit: Option<Write>,
+    payload: control_envelope::Payload,
+) -> control_envelope::Payload {
+    use control_envelope::Payload as P;
+    let Some(host) = plugins else {
+        return P::Error(ErrorResp {
+            code: "PLUGIN_HOST_UNAVAILABLE".into(),
+            message: "插件宿主初始化失败，当前处于降级模式（编辑器和内置功能不受影响）".into(),
+        });
+    };
+
+    let user_id = current_host_user();
+    let ctx = RequestContext {
+        user_id: user_id.clone(),
+        client_id: conn_id,
+        workspace_root: canon_root.to_path_buf(),
+        catalog_revision: host.snapshot(canon_root).revision,
+        control_generation: access.control_generation(canon_root),
+    };
+
+    match payload {
+        // 只读查询绝不创建业务请求记录，也不触发模型发现
+        P::PluginCatalogReq(req) => {
+            P::PluginCatalogResp(host.catalog_proto(canon_root, req.known_revision))
+        }
+        P::PluginRequestStatusReq(req) => {
+            let key = RequestKey {
+                user_id,
+                workspace_root: canon_root.to_path_buf(),
+                request_id: req.request_id,
+            };
+            let state = host.requests().status(&key);
+            P::PluginRequestStatusResp(RequestLog::to_status_proto(state))
+        }
+        P::PluginPreviewReq(req) => {
+            if let Err(err) = host.verify_local_proof(&req.local_proof) {
+                return plugin_err_payload(err);
+            }
+            match host.preview(&ctx, Path::new(&req.source_dir)) {
+                Ok(preview) => P::PluginPreviewResp(PluginHost::preview_to_proto(preview)),
+                Err(err) => plugin_err_payload(err),
+            }
+        }
+        P::PluginApplyReq(req) => {
+            if matches!(req.action.as_str(), "install" | "install_enable")
+                && let Err(err) = host.verify_local_proof(&req.local_proof)
+            {
+                return plugin_err_payload(err);
+            }
+            if req.action == "cancel" || req.request_id.trim().is_empty() {
+                return match host.apply(&ctx, &req) {
+                    Ok(resp) => P::PluginApplyResp(resp),
+                    Err(err) => plugin_err_payload(err),
+                };
+            }
+
+            // 消耗票据前先完成请求去重
+            let key = RequestKey {
+                user_id,
+                workspace_root: canon_root.to_path_buf(),
+                request_id: req.request_id.clone(),
+            };
+            let digest = apply_request_digest(canon_root, &req);
+            match host.requests().begin(key.clone(), digest) {
+                Ok(Admission::New) => match host.apply(&ctx, &req) {
+                    Ok(resp) => {
+                        let _ = host
+                            .requests()
+                            .finish(&key, RequestState::CompletedApply(resp.clone()));
+                        P::PluginApplyResp(resp)
+                    }
+                    Err(err) => {
+                        let _ = host.requests().finish(
+                            &key,
+                            RequestState::Failed {
+                                code: err.code.clone(),
+                                message: err.message.clone(),
+                            },
+                        );
+                        plugin_err_payload(err)
+                    }
+                },
+                Ok(Admission::Existing(existing)) => {
+                    let settled = if matches!(existing, RequestState::Pending) {
+                        host.requests().wait_until_settled(&key).await
+                    } else {
+                        existing
+                    };
+                    match settled {
+                        RequestState::CompletedApply(resp) => P::PluginApplyResp(resp),
+                        RequestState::Failed { code, message } => {
+                            P::Error(ErrorResp { code, message })
+                        }
+                        _ => P::Error(ErrorResp {
+                            code: "REQUEST_STATE_UNKNOWN".into(),
+                            message: "重复请求状态未知，请通过状态接口复查".into(),
+                        }),
+                    }
+                }
+                Err(err) => plugin_err_payload(err),
+            }
+        }
+        P::PluginInvokeReq(req) => {
+            let Some(write_permit) = permit else {
+                return P::Error(ErrorResp {
+                    code: "WORKSPACE_READ_ONLY".into(),
+                    message: "当前工作区只读，无法发起插件会话调用".into(),
+                });
+            };
+            let key = RequestKey {
+                user_id,
+                workspace_root: canon_root.to_path_buf(),
+                request_id: req.request_id.clone(),
+            };
+            let digest = invoke_request_digest(canon_root, &req);
+            match host.requests().begin(key.clone(), digest) {
+                Ok(Admission::New) => {
+                    match agent.handle_plugin_turn(&req, events, write_permit).await {
+                        Ok(turn_resp) => {
+                            let resp = PluginInvokeResp {
+                                turn: Some(turn_resp),
+                            };
+                            let _ = host
+                                .requests()
+                                .finish(&key, RequestState::CompletedInvoke(resp.clone()));
+                            P::PluginInvokeResp(resp)
+                        }
+                        Err(err) => {
+                            let _ = host.requests().finish(
+                                &key,
+                                RequestState::Failed {
+                                    code: err.code.clone(),
+                                    message: err.message.clone(),
+                                },
+                            );
+                            plugin_err_payload(err)
+                        }
+                    }
+                }
+                Ok(Admission::Existing(existing)) => {
+                    drop(write_permit);
+                    let settled = if matches!(existing, RequestState::Pending) {
+                        host.requests().wait_until_settled(&key).await
+                    } else {
+                        existing
+                    };
+                    match settled {
+                        RequestState::CompletedInvoke(resp) => P::PluginInvokeResp(resp),
+                        RequestState::Failed { code, message } => {
+                            P::Error(ErrorResp { code, message })
+                        }
+                        _ => P::Error(ErrorResp {
+                            code: "REQUEST_STATE_UNKNOWN".into(),
+                            message: "重复调用状态未知，请通过状态接口复查".into(),
+                        }),
+                    }
+                }
+                Err(err) => plugin_err_payload(err),
+            }
+        }
+        _ => P::Error(ErrorResp {
+            code: "UNSUPPORTED_CONTROL".into(),
+            message: "非插件控制消息".into(),
+        }),
+    }
+}
+
+/// 测试用的同步管理分发封装（仅用于不含 Agent 异步调用的单元测试）。
+#[cfg(test)]
 pub(crate) fn handle_plugin_payload(
     plugins: Option<&Arc<PluginHost>>,
     access: &Arc<Access>,
@@ -94,10 +277,9 @@ pub(crate) fn handle_plugin_payload(
     let Some(host) = plugins else {
         return P::Error(ErrorResp {
             code: "PLUGIN_HOST_UNAVAILABLE".into(),
-            message: "插件宿主初始化失败，当前处于降级模式（编辑器和内置功能不受影响）".into(),
+            message: "插件宿主不可用".into(),
         });
     };
-
     let ctx = RequestContext {
         user_id: current_host_user(),
         client_id: conn_id,
@@ -105,7 +287,6 @@ pub(crate) fn handle_plugin_payload(
         catalog_revision: host.snapshot(canon_root).revision,
         control_generation: access.control_generation(canon_root),
     };
-
     match payload {
         P::PluginCatalogReq(req) => {
             P::PluginCatalogResp(host.catalog_proto(canon_root, req.known_revision))
@@ -130,22 +311,95 @@ pub(crate) fn handle_plugin_payload(
                 Err(err) => plugin_err_payload(err),
             }
         }
-        P::PluginRequestStatusReq(_req) => P::PluginRequestStatusResp(PluginRequestStatusResp {
-            state: "unknown".into(),
-            apply: None,
-            invoke: None,
-            error_code: String::new(),
-            error_message: String::new(),
-        }),
-        P::PluginInvokeReq(_) => P::Error(ErrorResp {
-            code: "PLUGIN_INVOKE_UNAVAILABLE".into(),
-            message: "插件会话调用尚未接入".into(),
-        }),
-        _ => P::Error(ErrorResp {
-            code: "UNSUPPORTED_CONTROL".into(),
-            message: "非插件控制消息".into(),
+        other => P::Error(ErrorResp {
+            code: "UNSUPPORTED_SYNC_TEST_PAYLOAD".into(),
+            message: format!("同步测试入口不支持 {other:?}"),
         }),
     }
+}
+
+pub(crate) fn apply_request_digest(canon_root: &Path, req: &PluginApplyReq) -> [u8; 32] {
+    let pkg = req
+        .package
+        .as_ref()
+        .map(|p| {
+            format!(
+                "{}|{}|{}|{}",
+                p.plugin_id, p.source, p.version, p.content_sha256
+            )
+        })
+        .unwrap_or_default();
+    let expected = req
+        .expected_revision
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    // 绝不把 local_proof 或 ticket 原文写入持久化/日志，仅参与单向摘要区分参数
+    let ticket_hash = super::journal::sha256_hex(req.ticket.as_bytes());
+    let material = format!(
+        "apply|{}|{}|{}|{}|{}",
+        canon_root.display(),
+        req.action,
+        ticket_hash,
+        pkg,
+        expected
+    );
+    sha256_bytes(material.as_bytes())
+}
+
+pub(crate) fn invoke_request_digest(canon_root: &Path, req: &PluginInvokeReq) -> [u8; 32] {
+    let fmt_target = |t: Option<&harnix_protocol::PluginTarget>| -> String {
+        match t {
+            Some(target) => {
+                let inst = target
+                    .instance
+                    .as_ref()
+                    .map(|i| {
+                        format!(
+                            "{}|{}|{}|{}",
+                            i.workspace, i.plugin_id, i.instance_id, i.generation
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("{}@{inst}", target.full_name)
+            }
+            None => String::new(),
+        }
+    };
+    let turn_meta = req
+        .turn
+        .as_deref()
+        .map(|t| {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                t.session_id,
+                t.mode,
+                t.role,
+                t.active_file,
+                t.provider_override,
+                t.model_override,
+                t.egress_mode_override,
+                t.reasoning_effort,
+                t.prompt.len(),
+                t.image_paths.join(",")
+            )
+        })
+        .unwrap_or_default();
+    let args_hash = super::journal::sha256_hex(req.args.as_bytes());
+    let prompt_hash = req
+        .turn
+        .as_deref()
+        .map(|t| super::journal::sha256_hex(t.prompt.as_bytes()))
+        .unwrap_or_default();
+    let material = format!(
+        "invoke|{}|{}|{}|{}|{}|{}",
+        canon_root.display(),
+        fmt_target(req.command.as_ref()),
+        fmt_target(req.role.as_ref()),
+        args_hash,
+        prompt_hash,
+        turn_meta
+    );
+    sha256_bytes(material.as_bytes())
 }
 
 fn plugin_err_payload(err: PluginError) -> control_envelope::Payload {

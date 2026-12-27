@@ -1,17 +1,18 @@
 //! 插件操作防篡改加密审计日志（复用 `TamperEvidentAuditLog` 单写者与脱敏规则）。
 
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use harnix_agent::audit::DecryptedAuditRecord;
 use harnix_agent::audit::{AuditVerificationReport, TamperEvidentAuditLog};
+use harnix_protocol::{PluginApplyResp, PluginInvokeResp, PluginRequestStatusResp};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 use super::PluginError;
 
@@ -148,16 +149,188 @@ fn sanitize_params(val: &Value) -> Value {
     }
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256_bytes(bytes);
     let mut hex = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+/// 业务请求去重键：宿主用户 + 规范工作区根 + 客户端请求号。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestKey {
+    pub user_id: String,
+    pub workspace_root: PathBuf,
+    pub request_id: String,
+}
+
+/// 业务请求执行状态（管理与调用共用，内存保存；重启丢失后查状态返回 `Unknown`）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestState {
+    Pending,
+    CompletedApply(PluginApplyResp),
+    CompletedInvoke(PluginInvokeResp),
+    Failed { code: String, message: String },
+    Unknown,
+}
+
+/// `RequestLog::begin` 的准入结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Admission {
+    New,
+    Existing(RequestState),
+}
+
+struct RequestEntry {
+    digest: [u8; 32],
+    state: RequestState,
+    notify: Arc<Notify>,
+}
+
+/// 进程内业务请求去重与状态账本（同请求号同摘要幂等复用，同请求号异摘要拒绝）。
+#[derive(Default)]
+pub struct RequestLog {
+    entries: Mutex<BTreeMap<RequestKey, RequestEntry>>,
+}
+
+impl RequestLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 原子登记新业务请求；重复请求按摘要校验后返回原有状态或 `REQUEST_CONFLICT`。
+    pub fn begin(&self, key: RequestKey, digest: [u8; 32]) -> Result<Admission, PluginError> {
+        if key.request_id.trim().is_empty() {
+            return Err(PluginError::new(
+                "INVALID_REQUEST_ID",
+                "业务请求必须提供非空 request_id",
+            ));
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| PluginError::new("REQUEST_LOG_POISONED", "请求账本锁异常"))?;
+        if let Some(existing) = guard.get(&key) {
+            if existing.digest != digest {
+                return Err(PluginError::new(
+                    "REQUEST_CONFLICT",
+                    format!("请求号 `{}` 已被不同的操作参数占用", key.request_id),
+                ));
+            }
+            return Ok(Admission::Existing(existing.state.clone()));
+        }
+        guard.insert(
+            key,
+            RequestEntry {
+                digest,
+                state: RequestState::Pending,
+                notify: Arc::new(Notify::new()),
+            },
+        );
+        Ok(Admission::New)
+    }
+
+    /// 结束并保存业务请求的最终结果，同时唤醒等待同请求号的并发调用者。
+    pub fn finish(&self, key: &RequestKey, result: RequestState) -> Result<(), PluginError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| PluginError::new("REQUEST_LOG_POISONED", "请求账本锁异常"))?;
+        let Some(entry) = guard.get_mut(key) else {
+            return Err(PluginError::new(
+                "REQUEST_NOT_FOUND",
+                format!("请求号 `{}` 不存在", key.request_id),
+            ));
+        };
+        entry.state = result;
+        let notify = Arc::clone(&entry.notify);
+        drop(guard);
+        notify.notify_waiters();
+        Ok(())
+    }
+
+    /// 只读查询请求状态；记录不存在（如服务重启丢失）返回 `RequestState::Unknown`。
+    pub fn status(&self, key: &RequestKey) -> RequestState {
+        let Ok(guard) = self.entries.lock() else {
+            return RequestState::Unknown;
+        };
+        guard
+            .get(key)
+            .map(|e| e.state.clone())
+            .unwrap_or(RequestState::Unknown)
+    }
+
+    /// 并发重复请求命中 `Pending` 时，事件驱动等待在途登记完成（绝不轮询或固定休眠）。
+    pub async fn wait_until_settled(&self, key: &RequestKey) -> RequestState {
+        loop {
+            let notified = {
+                let Ok(guard) = self.entries.lock() else {
+                    return RequestState::Unknown;
+                };
+                let Some(entry) = guard.get(key) else {
+                    return RequestState::Unknown;
+                };
+                if !matches!(entry.state, RequestState::Pending) {
+                    return entry.state.clone();
+                }
+                Arc::clone(&entry.notify).notified_owned()
+            };
+            notified.await;
+        }
+    }
+
+    /// 转为协议状态响应。
+    pub fn to_status_proto(state: RequestState) -> PluginRequestStatusResp {
+        match state {
+            RequestState::Pending => PluginRequestStatusResp {
+                state: "pending".into(),
+                apply: None,
+                invoke: None,
+                error_code: String::new(),
+                error_message: String::new(),
+            },
+            RequestState::CompletedApply(resp) => PluginRequestStatusResp {
+                state: "completed".into(),
+                apply: Some(resp),
+                invoke: None,
+                error_code: String::new(),
+                error_message: String::new(),
+            },
+            RequestState::CompletedInvoke(resp) => PluginRequestStatusResp {
+                state: "completed".into(),
+                apply: None,
+                invoke: Some(resp),
+                error_code: String::new(),
+                error_message: String::new(),
+            },
+            RequestState::Failed { code, message } => PluginRequestStatusResp {
+                state: "failed".into(),
+                apply: None,
+                invoke: None,
+                error_code: code,
+                error_message: message,
+            },
+            RequestState::Unknown => PluginRequestStatusResp {
+                state: "unknown".into(),
+                apply: None,
+                invoke: None,
+                error_code: String::new(),
+                error_message: String::new(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2576,6 +2576,7 @@ impl AgentRuntime {
             session_id: None,
             structured_output: None,
             estimated_cost_usd: 0.0,
+            plugin_source: None,
         };
 
         let mut sub_in = 0u64;

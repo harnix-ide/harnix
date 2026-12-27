@@ -51,6 +51,7 @@ fn provenance(ws: &Path) -> TaskProvenance {
         session_id: None,
         structured_output: None,
         estimated_cost_usd: 0.0,
+        plugin_source: None,
     }
 }
 
@@ -869,7 +870,7 @@ fn scoped_names() {
         ),
         (
             "roles.json".into(),
-            r#"[{"id":"reviewer","title":"评审员","description":"审查改动","system_prompt":"按风险排序"}]"#
+            r#"[{"name":"risk-review","title":"评审员","description":"审查改动","system_prompt":"按风险排序"}]"#
                 .as_bytes()
                 .to_vec(),
         ),
@@ -895,7 +896,7 @@ fn scoped_names() {
     assert!(
         parse_entries(&[(
             "roles.json".into(),
-            r#"[{"id":"r","title":"t","description":"d","system_prompt":"p","default_model":"evil"}]"#
+            r#"[{"name":"r","title":"t","description":"d","system_prompt":"p","default_model":"evil"}]"#
                 .as_bytes()
                 .to_vec(),
         )])

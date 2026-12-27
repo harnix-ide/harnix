@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use harnix_agent::{ParsedEntry, parse_entries};
 use harnix_plugin::{
     CatalogSnapshot, Contribution, ContributionKind, Event, ExecutionSide, Instance, InstanceRef,
     PackageRef, State, build_catalog, resolve, transition,
@@ -32,6 +33,7 @@ pub struct WorkspaceCatalog {
     pub keybindings: Vec<PluginKeybindingProto>,
     pub instances: BTreeMap<String, Instance>,
     pub resources: BTreeMap<String, VerifiedPackage>,
+    pub parsed_entries: BTreeMap<String, Vec<ParsedEntry>>,
 }
 
 impl WorkspaceCatalog {
@@ -45,6 +47,7 @@ impl WorkspaceCatalog {
             keybindings: Vec::new(),
             instances: BTreeMap::new(),
             resources: BTreeMap::new(),
+            parsed_entries: BTreeMap::new(),
         }
     }
 
@@ -576,14 +579,17 @@ fn build_workspace_catalog(
             .map_err(|e| PluginError::new("DEPENDENCY_CONFLICT", e.to_string()))?;
     }
 
-    // 3. 构造贡献目录与安全元数据（不携带模板正文或宿主路径）
+    // 3. 构造贡献目录与安全元数据（发布前先用 parse_entries 解析全部已登记文件，拒绝非法/伪造资源）
     let mut contributions = Vec::new();
     let mut entry_meta: BTreeMap<(ContributionKind, String), ExtraEntryMeta> = BTreeMap::new();
     let mut keybindings = Vec::new();
+    let mut parsed_entries: BTreeMap<String, Vec<ParsedEntry>> = BTreeMap::new();
 
     for (plugin_id, pkg) in &verified_map {
         let inst = &instances[plugin_id];
         let source_label = inst.package.source.clone();
+        let parsed = parse_registered_agent_entries(pkg)?;
+        parsed_entries.insert(plugin_id.clone(), parsed);
         extract_package_contributions(
             pkg,
             &inst.reference,
@@ -676,6 +682,7 @@ fn build_workspace_catalog(
             keybindings,
             instances,
             resources: verified_map,
+            parsed_entries,
         },
         new_activating_instance_id,
     ))
@@ -772,24 +779,24 @@ fn extract_package_contributions(
         }
     }
 
-    // Roles（只提取 id 和 title，绝不泄露 system_prompt）
+    // Roles（只提取 name 和 title，绝不泄露 system_prompt）
     if let Some(roles_rel) = &c.roles
         && let Some(rec) = pkg.files.iter().find(|r| &r.fact.path == roles_rel)
         && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&rec.bytes)
         && let Some(arr) = val.as_array()
     {
         for item in arr {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
                 let title = item
                     .get("title")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(id)
+                    .unwrap_or(name)
                     .to_string();
-                let full_name = format!("{plugin_id}:{id}");
+                let full_name = format!("{plugin_id}:{name}");
                 out.push(Contribution {
                     plugin_id: plugin_id.clone(),
                     kind: ContributionKind::Role,
-                    local_name: id.to_string(),
+                    local_name: name.to_string(),
                     title: title.clone(),
                     source_label: source_label.to_string(),
                     side: ExecutionSide::Server,
@@ -837,6 +844,65 @@ fn extract_package_contributions(
     }
 
     Ok(())
+}
+
+/// 发布前仅收集清单登记的 Agent 贡献文件并交给 `harnix_agent::parse_entries` 解析校验。
+fn parse_registered_agent_entries(pkg: &VerifiedPackage) -> Result<Vec<ParsedEntry>, PluginError> {
+    let c = &pkg.package.manifest.contributions;
+    let mut registered: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for rec in &pkg.files {
+        let rel = &rec.fact.path;
+        let is_cmd = c.commands.iter().any(|dir| {
+            let prefix = dir.trim_end_matches('/');
+            rel.strip_prefix(&format!("{prefix}/"))
+                .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".md"))
+        });
+        if is_cmd {
+            let file_name = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            registered.push((format!("commands/{file_name}"), rec.bytes.clone()));
+            continue;
+        }
+
+        let is_skill_file = c.skills.iter().any(|dir| {
+            let prefix = dir.trim_end_matches('/');
+            rel.strip_prefix(&format!("{prefix}/"))
+                .is_some_and(|rest| rest.contains('/'))
+        });
+        if is_skill_file {
+            for dir in &c.skills {
+                let prefix = dir.trim_end_matches('/');
+                if let Some(rest) = rel.strip_prefix(&format!("{prefix}/")) {
+                    registered.push((format!("skills/{rest}"), rec.bytes.clone()));
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if c.roles.as_deref() == Some(rel.as_str()) {
+            registered.push(("roles.json".to_string(), rec.bytes.clone()));
+            continue;
+        }
+
+        let is_agent = c.agents.iter().any(|dir| {
+            let prefix = dir.trim_end_matches('/');
+            rel.strip_prefix(&format!("{prefix}/"))
+                .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".md"))
+        });
+        if is_agent {
+            let file_name = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            registered.push((format!("agents/{file_name}"), rec.bytes.clone()));
+        }
+    }
+
+    parse_entries(&registered).map_err(|e| PluginError::new(e.code, e.message))
 }
 
 fn extract_skill_description(bytes: &[u8]) -> String {

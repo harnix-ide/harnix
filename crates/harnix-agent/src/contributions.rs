@@ -113,6 +113,15 @@ impl ContributionSnapshot {
     }
 }
 
+/// 插件调用任务溯源元数据（可选，向后兼容旧版 `TaskProvenance` JSON 记录）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginProvenanceRef {
+    pub full_name: String,
+    pub source: String,
+    pub version: String,
+    pub content_sha256: String,
+}
+
 /// 插件声明式调用请求（命令与角色均按完整实例键指定，不回退普通字符串猜测）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginTurn {
@@ -144,6 +153,10 @@ pub trait ContributionSource: Send + Sync {
             "NOT_FOUND",
             format!("插件子代理 `{}` 不存在", key.full_name()),
         ))
+    }
+    /// 查询某个当前实例贡献对应的任务溯源信息（全名、来源、版本、摘要）。
+    fn provenance_for(&self, _key: &ContributionKey) -> Option<PluginProvenanceRef> {
+        None
     }
 }
 

@@ -201,7 +201,11 @@ pub async fn run_daemon_until(
         events: EventLog::new(),
         forwards: Arc::new(PortForwardManager::new()),
         priority_gate: PriorityGate::new(),
-        agent: Arc::new(AgentManager::new(config.runtime_dir.clone(), lsp)),
+        agent: Arc::new(AgentManager::with_plugins(
+            config.runtime_dir.clone(),
+            lsp,
+            plugins_host.clone(),
+        )),
         plugins: plugins_host,
     });
 
@@ -620,7 +624,7 @@ async fn dispatch_control_payload(
         )));
     };
     if crate::plugins::rpc::classify(&p).is_some() {
-        let (_kind, canon_root, _permit) = match crate::plugins::rpc::check_plugin_access(
+        let (_kind, canon_root, permit) = match crate::plugins::rpc::check_plugin_access(
             &st.access,
             conn_id,
             plugin_negotiated,
@@ -631,13 +635,17 @@ async fn dispatch_control_payload(
                 return DispatchReply::Send(Box::new(control_envelope::Payload::Error(err)));
             }
         };
-        let reply = crate::plugins::rpc::handle_plugin_payload(
+        let reply = crate::plugins::rpc::handle_plugin_payload_async(
             st.plugins.as_ref(),
+            &st.agent,
+            &st.events,
             &st.access,
             conn_id,
             &canon_root,
+            permit,
             p,
-        );
+        )
+        .await;
         return DispatchReply::Send(Box::new(reply));
     }
     let permit = match write_permission(st, conn_id, Some(&p)) {

@@ -487,10 +487,19 @@ pub struct AgentManager {
     lsp_bridge: Arc<DaemonLspBridge>,
     workspaces: Mutex<HashMap<PathBuf, Arc<AgentRuntime>>>,
     model_catalog_cache: Mutex<Option<CachedModelCatalog>>,
+    plugins: Option<Arc<crate::plugins::PluginHost>>,
 }
 
 impl AgentManager {
     pub fn new(runtime_dir: PathBuf, lsp: Arc<LspManager>) -> Self {
+        Self::with_plugins(runtime_dir, lsp, None)
+    }
+
+    pub fn with_plugins(
+        runtime_dir: PathBuf,
+        lsp: Arc<LspManager>,
+        plugins: Option<Arc<crate::plugins::PluginHost>>,
+    ) -> Self {
         Self {
             runtime_dir,
             lsp_bridge: Arc::new(DaemonLspBridge {
@@ -499,7 +508,35 @@ impl AgentManager {
             }),
             workspaces: Mutex::new(HashMap::new()),
             model_catalog_cache: Mutex::new(None),
+            plugins,
         }
+    }
+
+    /// 供 `get_or_open` 与 `get_or_open_fast` 共用的首次打开初始化：统一绑定 LSP 与工作区插件贡献来源。
+    async fn open_runtime_at(
+        &self,
+        canon: &Path,
+        runtime_cfg: AgentRuntimeConfig,
+    ) -> Result<Arc<AgentRuntime>, String> {
+        let ws_hash = &sha256_hex(canon.to_string_lossy().as_bytes())[..16];
+        let state_dir = self.runtime_dir.join("agent-state").join(ws_hash);
+        // 检查点独立存放在日志链之外目录，防尾部截断攻击（D67）
+        let ckpt_path = self
+            .runtime_dir
+            .join("agent-checkpoints")
+            .join(format!("{ws_hash}.ckpt.json"));
+
+        let rt = AgentRuntime::open(canon.to_path_buf(), state_dir, ckpt_path, runtime_cfg)
+            .map_err(|e| format!("初始化 Agent 运行时失败: {e}"))?;
+        rt.set_lsp_bridge(self.lsp_bridge.clone()).await;
+        if let Some(host) = &self.plugins {
+            let source = Arc::new(crate::plugins::agent::WorkspaceSource::new(
+                Arc::clone(host),
+                canon.to_path_buf(),
+            ));
+            let _ = rt.set_contribution_source(source);
+        }
+        Ok(rt)
     }
 
     async fn resolve_provider_catalog(
@@ -568,17 +605,7 @@ impl AgentManager {
             return Ok(Arc::clone(rt));
         }
 
-        let ws_hash = &sha256_hex(canon.to_string_lossy().as_bytes())[..16];
-        let state_dir = self.runtime_dir.join("agent-state").join(ws_hash);
-        // 检查点独立存放在日志链之外目录，防尾部截断攻击（D67）
-        let ckpt_path = self
-            .runtime_dir
-            .join("agent-checkpoints")
-            .join(format!("{ws_hash}.ckpt.json"));
-
-        let rt = AgentRuntime::open(canon.clone(), state_dir, ckpt_path, runtime_cfg)
-            .map_err(|e| format!("初始化 Agent 运行时失败: {e}"))?;
-        rt.set_lsp_bridge(self.lsp_bridge.clone()).await;
+        let rt = self.open_runtime_at(&canon, runtime_cfg).await?;
         guard.insert(canon, Arc::clone(&rt));
         Ok(rt)
     }
@@ -610,15 +637,7 @@ impl AgentManager {
         if let Some(rt) = guard.get(&canon) {
             return Ok(Arc::clone(rt));
         }
-        let ws_hash = &sha256_hex(canon.to_string_lossy().as_bytes())[..16];
-        let state_dir = self.runtime_dir.join("agent-state").join(ws_hash);
-        let ckpt_path = self
-            .runtime_dir
-            .join("agent-checkpoints")
-            .join(format!("{ws_hash}.ckpt.json"));
-        let rt = AgentRuntime::open(canon.clone(), state_dir, ckpt_path, runtime_cfg)
-            .map_err(|e| format!("初始化 Agent 运行时失败: {e}"))?;
-        rt.set_lsp_bridge(self.lsp_bridge.clone()).await;
+        let rt = self.open_runtime_at(&canon, runtime_cfg).await?;
         guard.insert(canon, Arc::clone(&rt));
         Ok(rt)
     }
@@ -1382,14 +1401,9 @@ impl AgentManager {
         }
     }
 
-    pub(crate) async fn handle_session_turn(
-        &self,
+    fn build_session_turn_request(
         req: &harnix_protocol::AgentSessionTurnReq,
-        events: &EventLog,
-        permit: Option<crate::access::Write>,
-    ) -> Result<harnix_protocol::AgentSessionTurnResp, String> {
-        let rt = self.get_or_open(&req.workspace_root).await?;
-
+    ) -> Result<harnix_agent::SessionTurnRequest, String> {
         let mode = harnix_agent::ExecutionMode::parse_str(&req.mode)
             .unwrap_or(harnix_agent::ExecutionMode::Advisor);
         let egress_mode_override = if req.egress_mode_override.trim().is_empty() {
@@ -1401,7 +1415,7 @@ impl AgentManager {
             )
         };
 
-        let turn_req = harnix_agent::SessionTurnRequest {
+        Ok(harnix_agent::SessionTurnRequest {
             workspace_root: std::path::PathBuf::from(&req.workspace_root),
             session_id: (!req.session_id.trim().is_empty()).then(|| req.session_id.clone()),
             prompt: req.prompt.clone(),
@@ -1439,7 +1453,20 @@ impl AgentManager {
                 harnix_agent::ReasoningEffort::parse_str(&req.reasoning_effort)
             },
             ide_context: (!req.ide_context.trim().is_empty()).then(|| req.ide_context.clone()),
-        };
+        })
+    }
+
+    pub(crate) async fn handle_session_turn(
+        &self,
+        req: &harnix_protocol::AgentSessionTurnReq,
+        events: &EventLog,
+        permit: Option<crate::access::Write>,
+    ) -> Result<harnix_protocol::AgentSessionTurnResp, String> {
+        if req.role.contains(':') {
+            return Err("普通会话接口禁止凭角色字符串选中插件角色，请改用插件调用接口".to_string());
+        }
+        let rt = self.get_or_open(&req.workspace_root).await?;
+        let turn_req = Self::build_session_turn_request(req)?;
 
         match rt.start_session_turn_with_guard(turn_req, permit).await {
             Ok((session_id, task_id)) => {
@@ -1464,6 +1491,120 @@ impl AgentManager {
                 message: err,
             }),
         }
+    }
+
+    /// 按当前活跃插件实例启动会话轮次，并将工作区写许可转交给后台任务。
+    pub(crate) async fn handle_plugin_turn(
+        &self,
+        req: &harnix_protocol::PluginInvokeReq,
+        events: &EventLog,
+        permit: crate::access::Write,
+    ) -> Result<harnix_protocol::AgentSessionTurnResp, crate::plugins::PluginError> {
+        use crate::plugins::{
+            PluginError,
+            agent::{WorkspaceSource, target_to_contribution_key},
+        };
+        use harnix_agent::{ContributionKind, ContributionSource, PluginTurn};
+
+        let host = self.plugins.as_ref().ok_or_else(|| {
+            PluginError::new(
+                "PLUGIN_HOST_UNAVAILABLE",
+                "插件宿主不可用，无法执行插件调用",
+            )
+        })?;
+        let canon = PathBuf::from(&req.workspace_root)
+            .canonicalize()
+            .map_err(|e| PluginError::new("INVALID_WORKSPACE", format!("工作区无效: {e}")))?;
+
+        let mut base_turn = req.turn.as_deref().cloned().unwrap_or_default();
+        if base_turn.workspace_root.trim().is_empty() {
+            base_turn.workspace_root = canon.display().to_string();
+        } else {
+            let inner_canon = PathBuf::from(&base_turn.workspace_root)
+                .canonicalize()
+                .map_err(|e| {
+                    PluginError::new("INVALID_WORKSPACE", format!("内部工作区路径无效: {e}"))
+                })?;
+            if inner_canon != canon {
+                return Err(PluginError::new(
+                    "WORKSPACE_MISMATCH",
+                    "插件调用外层工作区与会话请求工作区不一致",
+                ));
+            }
+        }
+
+        if req.command.is_none() && req.role.is_none() {
+            return Err(PluginError::new(
+                "INVALID_REQUEST",
+                "插件调用必须至少指定命令或角色之一",
+            ));
+        }
+        if req.command.is_some() && !base_turn.prompt.trim().is_empty() {
+            return Err(PluginError::new(
+                "PROMPT_FORBIDDEN",
+                "调用插件命令时禁止同时传入 prompt 正文，请使用 args",
+            ));
+        }
+
+        let source = WorkspaceSource::new(Arc::clone(host), canon.clone());
+        let cmd_key = match req.command.as_ref() {
+            Some(target) => {
+                let key = target_to_contribution_key(&canon, target, ContributionKind::Command)?;
+                source
+                    .check_current(&key)
+                    .map_err(|e| PluginError::new(e.code, e.message))?;
+                Some(key)
+            }
+            None => None,
+        };
+        let role_key = match req.role.as_ref() {
+            Some(target) => {
+                let key = target_to_contribution_key(&canon, target, ContributionKind::Role)?;
+                source
+                    .check_current(&key)
+                    .map_err(|e| PluginError::new(e.code, e.message))?;
+                Some(key)
+            }
+            None => None,
+        };
+
+        let turn_req = Self::build_session_turn_request(&base_turn)
+            .map_err(|m| PluginError::new("INVALID_TURN", m))?;
+        let rt = self
+            .get_or_open(&canon.display().to_string())
+            .await
+            .map_err(|m| PluginError::new("RUNTIME_OPEN_FAILED", m))?;
+
+        let plugin_turn = PluginTurn {
+            command: cmd_key,
+            args: req.args.clone(),
+            role: role_key,
+        };
+
+        let (session_id, task_id) = rt
+            .start_plugin_turn_with_guard(turn_req, plugin_turn, permit)
+            .await
+            .map_err(|m| {
+                let code = if m.contains("PLUGIN_STALE") || m.contains("重新选择角色") {
+                    "PLUGIN_STALE"
+                } else {
+                    "PLUGIN_INVOKE_FAILED"
+                };
+                PluginError::new(code, m)
+            })?;
+
+        events.record(
+            "plugin_session_turn",
+            &canon.display().to_string(),
+            format!("提交插件会话轮次 session={session_id} task={task_id}"),
+        );
+        Ok(harnix_protocol::AgentSessionTurnResp {
+            ok: true,
+            session_id,
+            task_id,
+            status: "running".to_string(),
+            message: "插件任务已在后台启动".to_string(),
+        })
     }
 
     pub async fn handle_provider_config(
@@ -2285,7 +2426,24 @@ pub async fn run_headless_agent_task(
     }
 
     let lsp = Arc::new(LspManager::new());
-    let mgr = AgentManager::new(opts.runtime_dir, Arc::clone(&lsp));
+    // 无头模式只读已明确启用且核验通过的记录，绝不安装或申请授权；状态不明时拒绝插件角色
+    let plugin_home = match harnix_protocol::default_runtime_dir() {
+        Ok(def_rt) if def_rt == opts.runtime_dir => {
+            crate::plugins::store::default_plugin_home().ok()
+        }
+        _ => Some(opts.runtime_dir.join("plugin-home")),
+    };
+    let plugins_host = plugin_home
+        .filter(|home| home.join(harnix_plugin::LOCK_FILE).is_file())
+        .and_then(|home| crate::plugins::PluginHost::open(&home).ok())
+        .filter(|host| !host.store().is_lock_corrupt())
+        .map(Arc::new);
+    if opts.role.contains(':') {
+        return Err(
+            "无头任务拒绝未经显式实例核对的插件角色调用（不自动安装、不自动授权）".to_string(),
+        );
+    }
+    let mgr = AgentManager::with_plugins(opts.runtime_dir, Arc::clone(&lsp), plugins_host);
     let ws_str = opts.workspace_root.display().to_string();
     let rt = mgr.get_or_open(&ws_str).await?;
     let headless_kind = if harnix_agent::find_preset(&opts.provider).is_some() {
