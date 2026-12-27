@@ -583,6 +583,46 @@ impl AgentManager {
         Ok(rt)
     }
 
+    /// 本地快路径：读会话列表/内容/状态时直接复用已打开实例，未打开时仅读本地配置初始化，
+    /// 不发远端 GET /models 网络请求，避免切换历史会话时被外网接口卡住。
+    pub async fn get_or_open_fast(
+        &self,
+        workspace_root: &str,
+    ) -> Result<Arc<AgentRuntime>, String> {
+        let root = PathBuf::from(workspace_root);
+        if !root.is_dir() {
+            return Err(format!("工作区目录不存在: {workspace_root}"));
+        }
+        let canon = root.canonicalize().unwrap_or(root);
+        {
+            let guard = self.workspaces.lock().await;
+            if let Some(rt) = guard.get(&canon) {
+                return Ok(Arc::clone(rt));
+            }
+        }
+        let state = self.load_agent_state(&canon);
+        let mut runtime_cfg =
+            connections::map_agent_config(&state.effective, &state.connections, &state.credentials);
+        runtime_cfg.user_config_dir = state.user_dir;
+        runtime_cfg.credential_error = state.config_error.clone();
+
+        let mut guard = self.workspaces.lock().await;
+        if let Some(rt) = guard.get(&canon) {
+            return Ok(Arc::clone(rt));
+        }
+        let ws_hash = &sha256_hex(canon.to_string_lossy().as_bytes())[..16];
+        let state_dir = self.runtime_dir.join("agent-state").join(ws_hash);
+        let ckpt_path = self
+            .runtime_dir
+            .join("agent-checkpoints")
+            .join(format!("{ws_hash}.ckpt.json"));
+        let rt = AgentRuntime::open(canon.clone(), state_dir, ckpt_path, runtime_cfg)
+            .map_err(|e| format!("初始化 Agent 运行时失败: {e}"))?;
+        rt.set_lsp_bridge(self.lsp_bridge.clone()).await;
+        guard.insert(canon, Arc::clone(&rt));
+        Ok(rt)
+    }
+
     pub async fn handle_run(
         &self,
         req: &AgentRunReq,
@@ -884,7 +924,7 @@ impl AgentManager {
     }
 
     pub async fn handle_status(&self, req: &AgentStatusReq) -> Result<AgentStatusResp, String> {
-        let rt = self.get_or_open(&req.workspace_root).await?;
+        let rt = self.get_or_open_fast(&req.workspace_root).await?;
         let snap = rt.status_snapshot().await;
         Ok(AgentStatusResp {
             active_task_id: snap.active_task_id.unwrap_or_default(),
@@ -1294,7 +1334,7 @@ impl AgentManager {
         &self,
         req: &harnix_protocol::AgentSessionListReq,
     ) -> Result<harnix_protocol::AgentSessionListResp, String> {
-        let rt = self.get_or_open(&req.workspace_root).await?;
+        let rt = self.get_or_open_fast(&req.workspace_root).await?;
         let sessions = rt
             .list_sessions()
             .map_err(|e| format!("读取会话列表失败: {e}"))?;
@@ -1320,11 +1360,18 @@ impl AgentManager {
         &self,
         req: &harnix_protocol::AgentSessionGetReq,
     ) -> Result<harnix_protocol::AgentSessionGetResp, String> {
-        let rt = self.get_or_open(&req.workspace_root).await?;
-        match rt.load_session(&req.session_id) {
-            Ok(session) => Ok(harnix_protocol::AgentSessionGetResp {
+        let rt = self.get_or_open_fast(&req.workspace_root).await?;
+        let sid = req.session_id.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            rt.load_session(&sid)
+                .map(|session| serde_json::to_string(&session).unwrap_or_default())
+        })
+        .await
+        .map_err(|e| format!("读取会话任务失败: {e}"))?;
+        match loaded {
+            Ok(session_json) => Ok(harnix_protocol::AgentSessionGetResp {
                 ok: true,
-                session_json: serde_json::to_string(&session).unwrap_or_default(),
+                session_json,
                 message: "已加载会话".to_string(),
             }),
             Err(err) => Ok(harnix_protocol::AgentSessionGetResp {
@@ -1391,6 +1438,7 @@ impl AgentManager {
             } else {
                 harnix_agent::ReasoningEffort::parse_str(&req.reasoning_effort)
             },
+            ide_context: (!req.ide_context.trim().is_empty()).then(|| req.ide_context.clone()),
         };
 
         match rt.start_session_turn_with_guard(turn_req, permit).await {
@@ -1663,6 +1711,8 @@ impl AgentManager {
             config_error: String::new(),
             config_warnings: state.config_warnings.clone(),
             config_errors: state.config_errors.clone(),
+            max_budget_cents: state.effective.max_budget_cents,
+            web_search_provider: state.effective.web_search_provider.clone(),
         })
     }
 
@@ -1670,7 +1720,7 @@ impl AgentManager {
         &self,
         req: &harnix_protocol::AgentSessionDeleteReq,
     ) -> Result<harnix_protocol::AgentSessionDeleteResp, String> {
-        let rt = self.get_or_open(&req.workspace_root).await?;
+        let rt = self.get_or_open_fast(&req.workspace_root).await?;
         match rt.delete_session(&req.session_id) {
             Ok(deleted) => Ok(harnix_protocol::AgentSessionDeleteResp {
                 ok: deleted,
@@ -1929,7 +1979,7 @@ impl AgentManager {
         &self,
         req: &harnix_protocol::AgentSessionSearchReq,
     ) -> Result<harnix_protocol::AgentSessionSearchResp, String> {
-        let rt = self.get_or_open(&req.workspace_root).await?;
+        let rt = self.get_or_open_fast(&req.workspace_root).await?;
         match rt.search_sessions(&req.query) {
             Ok(hits) => {
                 let proto_hits = hits
@@ -2205,6 +2255,9 @@ pub struct HeadlessAgentRunOptions {
     pub use_saved_credentials: bool,
     pub session_id: Option<String>,
     pub image_paths: Vec<String>,
+    pub output_schema: Option<serde_json::Value>,
+    pub max_budget_usd: Option<f64>,
+    pub max_total_tokens: Option<u64>,
 }
 
 /// 在无头进程中拉起真实 `LspManager` 与 `AgentManager` 执行一次完整任务并输出 `TaskProvenance`。
@@ -2268,6 +2321,15 @@ pub async fn run_headless_agent_task(
         cfg.provider_connections = vec![headless_conn];
         cfg.credentials = creds;
         cfg.egress_mode = opts.egress_mode;
+        if opts.output_schema.is_some() {
+            cfg.output_schema = opts.output_schema;
+        }
+        if opts.max_total_tokens.is_some() {
+            cfg.budget.max_total_tokens = opts.max_total_tokens;
+        }
+        if opts.max_budget_usd.is_some() {
+            cfg.budget.max_budget_usd = opts.max_budget_usd;
+        }
     }
 
     let (session_id, task_id) = rt
@@ -2295,6 +2357,7 @@ pub async fn run_headless_agent_task(
             image_paths: opts.image_paths,
             inline_images: Vec::new(),
             reasoning_effort_override: None,
+            ide_context: None,
         })
         .await?;
 

@@ -1,11 +1,11 @@
 //! 沙箱策略模型、环境变量清洗、两档降级门控与后端抽象（ADR 0002 转正）。
 
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,8 @@ pub struct SandboxPolicy {
     pub proxy_port: Option<u16>,
     pub proxy_uds: Option<PathBuf>,
     pub extra_env: Vec<(String, String)>,
+    /// 为 true 时后台沙箱进程开启可写 stdin 管道（配合 `proc_input`）；默认 false 绑定 `/dev/null` 防止命令挂起。
+    pub interactive_stdin: bool,
 }
 
 impl SandboxPolicy {
@@ -104,6 +106,7 @@ impl SandboxPolicy {
             proxy_port: None,
             proxy_uds: None,
             extra_env: Vec::new(),
+            interactive_stdin: false,
         }
     }
 }
@@ -188,6 +191,17 @@ impl SandboxChild {
         }
     }
 
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+        match self {
+            Self::Std(child) => child
+                .stdin
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Write + Send>),
+            #[cfg(windows)]
+            Self::Win(_) => None,
+        }
+    }
+
     fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
         match self {
             Self::Std(child) => child
@@ -215,13 +229,15 @@ impl SandboxChild {
     }
 }
 
-/// 托管在 OS 沙箱内的后台长驻子进程（支持增量轮询、超时与进程树清理，Drop 自动回收）。
+/// 托管在 OS 沙箱内的后台长驻子进程（支持增量轮询、Condvar 事件驱动等待、可选交互式 stdin、超时与进程树清理，Drop 自动回收）。
 pub struct BackgroundSandboxProcess {
     pid: u32,
     child: Mutex<Option<SandboxChild>>,
+    stdin: Mutex<Option<Box<dyn Write + Send>>>,
     started_at: Instant,
     timeout: Duration,
     log_state: Arc<Mutex<BackgroundLogState>>,
+    log_notify: Arc<Condvar>,
     exit_code: Mutex<Option<i32>>,
     timed_out: AtomicBool,
     finished: AtomicBool,
@@ -238,9 +254,22 @@ impl BackgroundSandboxProcess {
         timeout: Duration,
         keepalive_dirs: Vec<tempfile::TempDir>,
     ) -> Result<Self, SandboxError> {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        Self::spawn_with_stdin(cmd, timeout, keepalive_dirs, false)
+    }
+
+    pub fn spawn_with_stdin(
+        cmd: &mut Command,
+        timeout: Duration,
+        keepalive_dirs: Vec<tempfile::TempDir>,
+        interactive_stdin: bool,
+    ) -> Result<Self, SandboxError> {
+        cmd.stdin(if interactive_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let child = cmd.spawn()?;
         Self::from_child(SandboxChild::Std(child), timeout, keepalive_dirs)
     }
@@ -251,6 +280,7 @@ impl BackgroundSandboxProcess {
         keepalive_dirs: Vec<tempfile::TempDir>,
     ) -> Result<Self, SandboxError> {
         let pid = child.id();
+        let stdin_pipe = child.take_stdin();
         let stdout_pipe = child.take_stdout();
         let stderr_pipe = child.take_stderr();
 
@@ -259,15 +289,18 @@ impl BackgroundSandboxProcess {
             read_cursor: 0,
             truncated: false,
         }));
+        let log_notify = Arc::new(Condvar::new());
         let stdout_done = Arc::new(AtomicBool::new(false));
         let stderr_done = Arc::new(AtomicBool::new(false));
 
         let spawn_reader = |pipe: Option<Box<dyn Read + Send>>,
                             state: Arc<Mutex<BackgroundLogState>>,
+                            notify: Arc<Condvar>,
                             done: Arc<AtomicBool>| {
             std::thread::spawn(move || {
                 let Some(mut reader) = pipe else {
                     done.store(true, Ordering::SeqCst);
+                    notify.notify_all();
                     return;
                 };
                 let mut chunk = [0u8; 4096];
@@ -282,32 +315,38 @@ impl BackgroundSandboxProcess {
                             } else {
                                 guard.truncated = true;
                             }
+                            notify.notify_all();
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
                 done.store(true, Ordering::SeqCst);
+                notify.notify_all();
             })
         };
 
         let stdout_thread = spawn_reader(
-            stdout_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            stdout_pipe,
             Arc::clone(&log_state),
+            Arc::clone(&log_notify),
             Arc::clone(&stdout_done),
         );
         let stderr_thread = spawn_reader(
-            stderr_pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            stderr_pipe,
             Arc::clone(&log_state),
+            Arc::clone(&log_notify),
             Arc::clone(&stderr_done),
         );
 
         Ok(Self {
             pid,
             child: Mutex::new(Some(child)),
+            stdin: Mutex::new(stdin_pipe),
             started_at: Instant::now(),
             timeout,
             log_state,
+            log_notify,
             exit_code: Mutex::new(None),
             timed_out: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -317,6 +356,33 @@ impl BackgroundSandboxProcess {
             _stderr_thread: Mutex::new(Some(stderr_thread)),
             _keepalive_dirs: Mutex::new(keepalive_dirs),
         })
+    }
+
+    /// 向以 `interactive_stdin = true` 启动的后台进程写入标准输入，可选随后关闭管道发送 EOF。
+    pub fn write_stdin(&self, data: &[u8], close_eof: bool) -> Result<usize, String> {
+        self.refresh_status();
+        if self.finished.load(Ordering::SeqCst) {
+            return Err("后台进程已退出，无法写入标准输入".to_string());
+        }
+        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = guard.as_mut() else {
+            return Err(
+                "该后台进程未启用交互式标准输入（启动时需在 proc_start 传 interactive=true）"
+                    .to_string(),
+            );
+        };
+        if !data.is_empty() {
+            writer
+                .write_all(data)
+                .map_err(|e| format!("写入后台进程标准输入失败: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("刷新后台进程标准输入失败: {e}"))?;
+        }
+        if close_eof {
+            let _ = guard.take();
+        }
+        Ok(data.len())
     }
 
     pub fn pid(&self) -> u32 {
@@ -374,13 +440,111 @@ impl BackgroundSandboxProcess {
         if guard.read_cursor >= total {
             return (String::new(), total);
         }
-        let end = guard
+        let mut end = guard
             .read_cursor
             .saturating_add(max_bytes.max(1))
             .min(total);
+        // 避免在多字节 UTF-8 字符中间切分，导致中文输出边界出现乱码
+        if end < total {
+            let mut back = 0usize;
+            while end > guard.read_cursor
+                && back < 3
+                && (guard.bytes[end] & 0b1100_0000) == 0b1000_0000
+            {
+                end -= 1;
+                back += 1;
+            }
+            if end == guard.read_cursor {
+                end = guard
+                    .read_cursor
+                    .saturating_add(max_bytes.max(1))
+                    .min(total);
+            }
+        }
         let chunk = String::from_utf8_lossy(&guard.bytes[guard.read_cursor..end]).into_owned();
         guard.read_cursor = end;
         (chunk, total)
+    }
+
+    /// 一次性排空全部尚未读取的缓冲输出（受 `MAX_CAPTURE_BYTES` 上限约束），用于命令结束后保留完整头尾上下文。
+    pub fn drain_all_unread(&self) -> (String, usize) {
+        let mut guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
+        let total = guard.bytes.len();
+        if guard.read_cursor >= total {
+            return (String::new(), total);
+        }
+        let chunk = String::from_utf8_lossy(&guard.bytes[guard.read_cursor..total]).into_owned();
+        guard.read_cursor = total;
+        (chunk, total)
+    }
+
+    /// 当进程已退出且未读输出大于 `max_bytes` 时，按前 1/3 + 后 2/3 保留头尾并推进游标至末尾，
+    /// 避免长编译/测试的末尾报错摘要被截断在后续未读区间里。
+    fn drain_head_and_tail(&self, max_bytes: usize) -> (String, usize) {
+        let mut guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
+        let total = guard.bytes.len();
+        let unread = total.saturating_sub(guard.read_cursor);
+        if unread == 0 {
+            return (String::new(), total);
+        }
+        if unread <= max_bytes {
+            let chunk =
+                String::from_utf8_lossy(&guard.bytes[guard.read_cursor..total]).into_owned();
+            guard.read_cursor = total;
+            return (chunk, total);
+        }
+        let budget = max_bytes.max(128);
+        let head_budget = budget / 3;
+        let tail_budget = budget.saturating_sub(head_budget);
+        let mut head_end = guard.read_cursor.saturating_add(head_budget).min(total);
+        while head_end > guard.read_cursor
+            && head_end < total
+            && (guard.bytes[head_end] & 0b1100_0000) == 0b1000_0000
+        {
+            head_end -= 1;
+        }
+        let mut tail_start = total.saturating_sub(tail_budget).max(head_end);
+        while tail_start < total && (guard.bytes[tail_start] & 0b1100_0000) == 0b1000_0000 {
+            tail_start += 1;
+        }
+        let omitted = tail_start.saturating_sub(head_end);
+        let head = String::from_utf8_lossy(&guard.bytes[guard.read_cursor..head_end]);
+        let tail = String::from_utf8_lossy(&guard.bytes[tail_start..total]);
+        let combined = if omitted > 0 {
+            format!("{head}\n...[已省略中间 {omitted} 字节输出]...\n{tail}")
+        } else {
+            format!("{head}{tail}")
+        };
+        guard.read_cursor = total;
+        (combined, total)
+    }
+
+    /// 当未读输出超过 `max_bytes` 且 `needle` 命中在靠后位置时，将游标精准推进到以命中末尾为锚点的 `max_bytes` 窗口，
+    /// 即使命中之后又追加了大量日志也不会越过命中行。
+    fn advance_cursor_for_match(&self, needle: &str, max_bytes: usize) {
+        let mut guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
+        let total = guard.bytes.len();
+        let unread = total.saturating_sub(guard.read_cursor);
+        if unread <= max_bytes {
+            return;
+        }
+        let slice = String::from_utf8_lossy(&guard.bytes[guard.read_cursor..total]);
+        if let Some(pos) = slice.find(needle)
+            && pos + needle.len() > max_bytes
+        {
+            let match_end = guard
+                .read_cursor
+                .saturating_add(pos)
+                .saturating_add(needle.len())
+                .min(total);
+            let mut new_cursor = match_end.saturating_sub(max_bytes.max(1));
+            while new_cursor < total && (guard.bytes[new_cursor] & 0b1100_0000) == 0b1000_0000 {
+                new_cursor += 1;
+            }
+            if new_cursor > guard.read_cursor && new_cursor < match_end {
+                guard.read_cursor = new_cursor;
+            }
+        }
     }
 
     fn snapshot(&self, max_bytes: usize) -> BackgroundPollSnapshot {
@@ -396,22 +560,88 @@ impl BackgroundSandboxProcess {
     }
 
     pub fn poll(&self, wait_ms: u64, max_bytes: usize) -> BackgroundPollSnapshot {
-        let deadline = Instant::now() + Duration::from_millis(wait_ms.min(10_000));
+        self.wait_until(wait_ms.min(10_000), false, None, max_bytes, None)
+    }
+
+    /// 事件驱动等待后台进程：支持最长 120s 等待进程退出、输出命中指定关键字，或响应外部取消。
+    pub fn wait_until(
+        &self,
+        wait_ms: u64,
+        wait_for_exit: bool,
+        match_pattern: Option<&str>,
+        max_bytes: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> BackgroundPollSnapshot {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms.min(120_000));
+        let needle = match_pattern.map(str::trim).filter(|s| !s.is_empty());
+        let mut last_scanned_end = 0usize;
         loop {
             self.refresh_status();
-            let has_unread = {
-                let guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.read_cursor < guard.bytes.len()
-            };
-            if has_unread || self.finished.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            let finished = self.finished.load(Ordering::SeqCst);
+            if finished {
+                // 进程刚退出时最多等 150ms 让读线程把尾段 stdout/stderr 冲刷完毕
+                let flush_end = Instant::now() + Duration::from_millis(150);
+                while (!self.stdout_done.load(Ordering::SeqCst)
+                    || !self.stderr_done.load(Ordering::SeqCst))
+                    && Instant::now() < flush_end
+                {
+                    let guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let rem = flush_end.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let _ = self.log_notify.wait_timeout(guard, rem);
+                }
                 break;
             }
-            std::thread::sleep(WAIT_POLL_INTERVAL);
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) || Instant::now() >= deadline {
+                break;
+            }
+            let guard = self.log_state.lock().unwrap_or_else(|e| e.into_inner());
+            let total_len = guard.bytes.len();
+            let has_unread = guard.read_cursor < total_len;
+            if let Some(pat) = needle {
+                if has_unread && total_len > last_scanned_end {
+                    let scan_start = last_scanned_end
+                        .saturating_sub(pat.len())
+                        .max(guard.read_cursor);
+                    if String::from_utf8_lossy(&guard.bytes[scan_start..total_len]).contains(pat) {
+                        break;
+                    }
+                    last_scanned_end = total_len;
+                }
+            } else if !wait_for_exit && has_unread {
+                break;
+            }
+            let wait_slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(150));
+            if wait_slice.is_zero() {
+                break;
+            }
+            let _ = self.log_notify.wait_timeout(guard, wait_slice);
         }
-        self.snapshot(max_bytes)
+        if let Some(pat) = needle {
+            self.advance_cursor_for_match(pat, max_bytes);
+            self.snapshot(max_bytes)
+        } else if wait_for_exit && self.finished.load(Ordering::SeqCst) {
+            let (output_delta, total_bytes) = self.drain_head_and_tail(max_bytes);
+            BackgroundPollSnapshot {
+                running: false,
+                exit_code: *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()),
+                timed_out: self.timed_out.load(Ordering::SeqCst),
+                elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+                output_delta,
+                total_bytes,
+            }
+        } else {
+            self.snapshot(max_bytes)
+        }
     }
 
     pub fn stop(&self) -> BackgroundPollSnapshot {
+        // 先关闭可写 stdin，防止交互式子进程阻塞在读输入上
+        let _ = self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
         if !self.finished.load(Ordering::SeqCst) {
             let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut child) = child_guard.take() {
@@ -1897,7 +2127,12 @@ pub fn spawn_background_with_degrade_gate(
             for (k, v) in build_scrubbed_env(policy) {
                 cmd.env(k, v);
             }
-            BackgroundSandboxProcess::spawn(&mut cmd, timeout, Vec::new())
+            BackgroundSandboxProcess::spawn_with_stdin(
+                &mut cmd,
+                timeout,
+                Vec::new(),
+                policy.interactive_stdin,
+            )
         }
     }
 }

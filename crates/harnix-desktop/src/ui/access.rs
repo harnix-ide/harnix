@@ -6,7 +6,7 @@ pub(super) struct Access {
     pub managed: bool,
     epoch: u64,
     subscribed: bool,
-    failed: bool,
+    pub failed: bool,
     pub state: Option<WorkspaceAccess>,
 }
 
@@ -285,49 +285,208 @@ pub(super) fn applicant(s: &DesktopState, p: &Palette) -> Option<El> {
     )
 }
 
+/// 仅在只读旁观、同步失败或收到他端接管申请时，在输入框顶部展示琥珀色提醒条；单窗口可写时不渲染。
+pub(super) fn composer_readonly_strip(s: &DesktopState, p: &Palette) -> Option<El> {
+    if !s.access.managed {
+        return None;
+    }
+    let enabled = s.snapshot.connected && !s.snapshot.sftp_only;
+    if !enabled {
+        return None;
+    }
+    let state = s.access.state.as_ref();
+    let id = state.map_or(0, |v| v.ticket);
+    let writer = s.writer();
+    let has_incoming = writer && id != 0;
+    if writer && !has_incoming && !s.access.failed && s.whole_workspace() {
+        return None;
+    }
+
+    let action_btn = |action: &'static str, label: &'static str, primary_style: bool| {
+        el().key(format!("composer-lease-{action}"))
+            .label(label)
+            .h(22.)
+            .px(10.)
+            .radius(7.)
+            .center()
+            .fill(if primary_style { p.advisor } else { p.elevated })
+            .border(
+                1.,
+                if primary_style {
+                    p.advisor
+                } else {
+                    p.border_subtle
+                },
+            )
+            .hover_fill(if primary_style {
+                p.advisor.alpha(0.86)
+            } else {
+                p.hover
+            })
+            .press_fill(p.press)
+            .on_press(move |s: &mut DesktopState| {
+                if action == "retry" {
+                    s.access.reset();
+                    s.subscribe_access();
+                } else {
+                    s.access_action(action, id);
+                }
+            })
+            .child(hint(
+                label,
+                if primary_style {
+                    if p.tokens.kind == ThemeKind::Light {
+                        Color::WHITE
+                    } else {
+                        Color::BLACK
+                    }
+                } else {
+                    p.fg_primary
+                },
+            ))
+    };
+
+    let mut strip = row()
+        .key("composer-readonly-strip")
+        .w_full()
+        .px(12.)
+        .py(7.)
+        .gap(8.)
+        .center_y()
+        .fill(p.advisor.alpha(0.09))
+        .child(dot(p.advisor));
+
+    if s.access.failed {
+        strip = strip
+            .child(
+                hint(
+                    s.tr("工作区控制权同步失败", "Workspace access sync failed"),
+                    p.advisor,
+                )
+                .grow(1.)
+                .shrink()
+                .truncate(),
+            )
+            .child(action_btn("retry", s.tr("重试", "Retry"), true));
+    } else if has_incoming {
+        let who = state.map_or(0, |v| v.requester_id);
+        let root = state.map_or("", |v| v.requested_root.as_str());
+        let msg = if s.locale == Locale::EnUs {
+            format!("Client #{who} requests control of {root}")
+        } else {
+            format!("另一客户端 #{who} 申请接管 {root}")
+        };
+        strip = strip
+            .child(hint(msg, p.advisor).grow(1.).shrink().truncate())
+            .child(action_btn("accept", s.tr("同意交接", "Allow"), true))
+            .child(action_btn("deny", s.tr("拒绝", "Deny"), false));
+    } else {
+        let st = state?;
+        if !writer && st.requester_id == st.client_id {
+            strip = strip
+                .child(
+                    hint(
+                        s.tr(
+                            "已申请接管写入控制权，等待对方确认",
+                            "Control requested; waiting for approval",
+                        ),
+                        p.advisor,
+                    )
+                    .grow(1.)
+                    .shrink()
+                    .truncate(),
+                )
+                .child(action_btn("cancel", s.tr("取消申请", "Cancel"), false));
+        } else if !writer {
+            strip = strip
+                .child(
+                    hint(
+                        s.tr(
+                            "当前为只读旁观（另一客户端持有写入控制权）",
+                            "Read-only observer (another client holds write control)",
+                        ),
+                        p.advisor,
+                    )
+                    .grow(1.)
+                    .shrink()
+                    .truncate(),
+                )
+                .child(action_btn("request", s.tr("申请接管", "Take over"), true));
+        } else {
+            strip = strip.child(
+                hint(
+                    s.tr(
+                        "当前工作区部分子项目被其他窗口占用，为只读状态",
+                        "Some subprojects are controlled by another window",
+                    ),
+                    p.advisor,
+                )
+                .grow(1.)
+                .shrink()
+                .truncate(),
+            );
+        }
+    }
+
+    Some(col().w_full().child(strip).child(line(p)))
+}
+
 pub(super) fn controls(s: &DesktopState, p: &Palette, prefix: &'static str) -> El {
     let state = s.access.state.as_ref();
     let id = state.map_or(0, |v| v.ticket);
     let enabled = s.snapshot.connected && !s.snapshot.sftp_only;
     let writer = s.writer() && enabled;
-    let color = if writer { p.accent } else { p.advisor };
-    let label = if !enabled {
-        s.tr("不可写", "Read only")
-    } else if s.access.failed {
-        s.tr("同步失败，只读", "Sync failed")
-    } else if s.access.managed && state.is_none() {
-        s.tr("等待控制权", "Checking access")
-    } else if writer && !s.whole_workspace() {
-        s.tr("部分只读", "Limited access")
-    } else if writer && p.layout.mobile {
-        s.tr("可写", "Writer")
-    } else if writer {
-        s.tr("控制权: 可写", "Writer")
-    } else if p.layout.mobile {
-        s.tr("只读", "Read-only")
+    let menu_open = s.picker_is(&PickerMenu::WorkspaceAccess(prefix));
+    let color = if !enabled || !writer {
+        p.advisor
+    } else if menu_open {
+        p.fg_primary
     } else {
-        s.tr("只读旁观", "Read-only")
+        p.fg_secondary
+    };
+    let icon = if writer && s.whole_workspace() {
+        &icons::SHIELD_CHECK
+    } else {
+        &icons::SHIELD
+    };
+    let label = if !enabled {
+        s.tr("离线", "Offline")
+    } else if s.access.failed {
+        s.tr("同步失败", "Sync failed")
+    } else if s.access.managed && state.is_none() {
+        s.tr("连接中", "Connecting")
+    } else if writer && !s.whole_workspace() {
+        s.tr("部分只读", "Limited")
+    } else if writer {
+        s.tr("可写", "Writable")
+    } else {
+        s.tr("只读", "Read-only")
     };
     let mut pill = row()
         .key(format!("{prefix}-lease-pill"))
         .center_y()
-        .h(24.)
-        .px(9.)
+        .h(26.)
+        .px(8.)
         .gap(5.)
-        .radius(999.)
-        .fill(if writer {
-            p.accent_soft
-        } else {
+        .radius(8.)
+        .fill(if menu_open {
+            p.hover
+        } else if !writer && enabled {
             p.advisor.alpha(0.10)
+        } else {
+            Color::TRANSPARENT
         })
-        .child(dot(color))
+        .hover_fill(p.hover)
+        .press_fill(p.press)
+        .child(glyph(icon, color))
         .child(hint(label, color));
-    if writer && state.is_some() && id == 0 {
+    if enabled && id == 0 {
         pill = pill
-            .label(s.tr("释放工作区控制权", "Release control"))
-            .hover_fill(p.hover)
-            .press_fill(p.press)
-            .on_press(|s: &mut DesktopState| s.access_action("release", 0));
+            .label(s.tr("切换工作区写入权限", "Switch workspace access"))
+            .child(glyph(&icons::CHEVRON_DOWN, p.fg_muted))
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                s.toggle_picker(PickerMenu::WorkspaceAccess(prefix), tx);
+            });
     }
     let mut group = row().center_y().gap(6.).child(pill);
 

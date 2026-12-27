@@ -397,6 +397,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             connection_id: String::new(),
             connection_kind: String::new(),
             connection_display_name: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -449,6 +450,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -482,6 +484,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -528,6 +531,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             connection_id: String::new(),
             connection_kind: String::new(),
             connection_display_name: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -570,6 +574,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -618,6 +623,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             connection_id: String::new(),
             connection_kind: String::new(),
             connection_display_name: String::new(),
+            ..Default::default()
         }),
     )
     .await;
@@ -643,6 +649,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -676,6 +683,7 @@ async fn m4b2d_role_routing_fallback_and_warnings_e2e() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -822,6 +830,7 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             connection_id: String::new(),
             connection_kind: "deepseek".to_string(),
             connection_display_name: "DeepSeek".to_string(),
+            ..Default::default()
         }),
     )
     .await
@@ -864,6 +873,7 @@ async fn multi_provider_save_only_live_model_discovery_and_auto_routing_e2e() {
             connection_id: String::new(),
             connection_kind: "openai".to_string(),
             connection_display_name: "OpenAI".to_string(),
+            ..Default::default()
         }),
     )
     .await

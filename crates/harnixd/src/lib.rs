@@ -2,6 +2,7 @@
 
 mod access;
 pub mod agent;
+pub mod cron;
 pub mod events;
 pub mod forward;
 pub mod git;
@@ -215,6 +216,9 @@ pub async fn run_daemon_until(
         let _ = tx.send(info);
     }
 
+    let (cron_shutdown_tx, cron_shutdown_rx) = tokio::sync::watch::channel(false);
+    let cron_handle = cron::spawn_cron_scheduler(config.runtime_dir.clone(), cron_shutdown_rx);
+
     let mut ext_rx = external_shutdown;
     loop {
         let accept_fut = listener.accept();
@@ -248,6 +252,8 @@ pub async fn run_daemon_until(
         }
     }
 
+    let _ = cron_shutdown_tx.send(true);
+    cron_handle.abort();
     state.pty.shutdown_all();
     state.lsp.shutdown_all().await;
     state.forwards.shutdown_all();

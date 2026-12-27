@@ -27,7 +27,15 @@ fn menu_surface(key: impl Into<String> + rune::IntoMemoKey, width: f32, p: &Pale
         .fill(p.panel)
         .border(1.0, p.border_subtle)
         .radius(14.0)
-        .shadow(20.0, 48.0, Color::BLACK.alpha(0.48))
+        .shadow(
+            20.0,
+            48.0,
+            if p.tokens.kind == ThemeKind::Dark {
+                Color::BLACK.alpha(0.48)
+            } else {
+                p.fg_primary.alpha(0.12)
+            },
+        )
 }
 
 fn menu_header(label: impl Into<String>, p: &Palette) -> El {
@@ -39,6 +47,83 @@ fn menu_header(label: impl Into<String>, p: &Palette) -> El {
     )
 }
 
+struct ExecModeOpt {
+    value: &'static str,
+    icon: &'static rune::Icon,
+    icon_color: Option<Color>,
+    title: &'static str,
+    tag: Option<&'static str>,
+    description: &'static str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rich_row_tagged(
+    key: impl Into<String> + rune::IntoMemoKey,
+    icon: &'static rune::Icon,
+    icon_color_override: Option<Color>,
+    title: impl Into<String>,
+    tag: Option<&'static str>,
+    description: impl Into<String>,
+    selected: bool,
+    p: &Palette,
+) -> El {
+    let description = description.into();
+    let mut title_row = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+        text(title.into())
+            .font(ui_text(13.0, 600.0, 19.0))
+            .color(p.fg_primary)
+            .truncate(),
+    );
+    if let Some(tag_label) = tag {
+        title_row = title_row.child(
+            el().px(6.0)
+                .h(18.0)
+                .radius(999.0)
+                .center()
+                .fill(p.elevated)
+                .child(hint(tag_label, p.fg_secondary)),
+        );
+    }
+    let mut copy = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row);
+    if !description.is_empty() {
+        copy = copy.child(
+            text(description)
+                .font(ui_text(11.5, 400.0, 16.5))
+                .color(p.fg_muted)
+                .wrap(),
+        );
+    }
+    let ico_color = icon_color_override.unwrap_or(if selected {
+        p.fg_primary
+    } else {
+        p.fg_secondary
+    });
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .fill(if selected { p.overlay } else { p.panel })
+        .hover_fill(p.overlay)
+        .press_fill(p.press)
+        .child(
+            el().size(18.0, 18.0)
+                .center()
+                .shrink()
+                .child(glyph(icon, ico_color)),
+        )
+        .child(copy)
+        .child(el().w(16.0).center().shrink().child(if selected {
+            glyph(&icons::CHECK, p.fg_primary)
+        } else {
+            el().size(16.0, 16.0)
+        }))
+}
+
 fn rich_row(
     key: impl Into<String> + rune::IntoMemoKey,
     icon: &'static rune::Icon,
@@ -47,47 +132,7 @@ fn rich_row(
     selected: bool,
     p: &Palette,
 ) -> El {
-    let description = description.into();
-    let mut copy = col().grow(1.0).min_w(0.0).gap(1.0).child(
-        text(title.into())
-            .font(ui_text(13.5, 600.0, 19.0))
-            .color(p.fg_primary)
-            .truncate(),
-    );
-    if !description.is_empty() {
-        copy = copy.child(
-            text(description)
-                .font(ui_text(11.5, 400.0, 17.0))
-                .color(p.fg_secondary)
-                .truncate(),
-        );
-    }
-    row()
-        .key(key)
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(7.0)
-        .gap(10.0)
-        .center_y()
-        .radius(8.0)
-        .fill(if selected { p.overlay } else { p.panel })
-        .hover_fill(p.overlay)
-        .press_fill(p.press)
-        .child(el().size(18.0, 18.0).center().shrink().child(glyph(
-            icon,
-            if selected {
-                p.fg_primary
-            } else {
-                p.fg_secondary
-            },
-        )))
-        .child(copy)
-        .child(el().w(16.0).center().shrink().child(if selected {
-            glyph(&icons::CHECK, p.fg_primary)
-        } else {
-            el().size(16.0, 16.0)
-        }))
+    rich_row_tagged(key, icon, None, title, None, description, selected, p)
 }
 
 fn compact_row(
@@ -132,42 +177,41 @@ fn role_icon(role: &str) -> &'static rune::Icon {
     }
 }
 
-fn exec_mode_options(
-    s: &DesktopState,
-) -> [(
-    &'static str,
-    &'static rune::Icon,
-    &'static str,
-    &'static str,
-); 3] {
+fn exec_mode_options(s: &DesktopState, p: &Palette) -> [ExecModeOpt; 3] {
     [
-        (
-            "plan",
-            &icons::FILE_TEXT,
-            s.tr("规划模式", "Plan"),
-            s.tr(
-                "只读调研并先输出方案，确认后再动手。",
-                "Read-only research; propose a plan before editing.",
+        ExecModeOpt {
+            value: "advisor",
+            icon: &icons::LOCK,
+            icon_color: None,
+            title: s.tr("询问审核", "Request Review"),
+            tag: None,
+            description: s.tr(
+                "命令在沙箱中运行，涉及文件写入或敏感命令前先询问确认。",
+                "Run in sandbox; ask before file writes or sensitive commands.",
             ),
-        ),
-        (
-            "advisor",
-            &icons::SHIELD_CHECK,
-            s.tr("顾问模式", "Advisor"),
-            s.tr(
-                "代码改动先进入待审列表，由你确认后应用。",
-                "Route code edits to review before applying.",
+        },
+        ExecModeOpt {
+            value: "execute",
+            icon: &icons::SHIELD,
+            icon_color: None,
+            title: s.tr("自动判断", "Auto"),
+            tag: Some(s.tr("默认", "Default")),
+            description: s.tr(
+                "按安全策略自动放行常规操作，仅高风险或越界命令暂停确认。",
+                "Auto-allow safe actions; pause for risky or out-of-scope commands.",
             ),
-        ),
-        (
-            "execute",
-            &icons::ZAP,
-            s.tr("执行模式", "Execute"),
-            s.tr(
-                "常规改动自动备份后直接应用。",
-                "Apply routine edits directly with backups.",
+        },
+        ExecModeOpt {
+            value: "full",
+            icon: &icons::SHIELD_ALERT,
+            icon_color: Some(p.advisor),
+            title: s.tr("完全放行", "Full Auto"),
+            tag: None,
+            description: s.tr(
+                "不再逐条确认，直接放行全部命令与改动（仅建议用于可信项目）。",
+                "Run all commands and edits without prompts (trusted repos only).",
             ),
-        ),
+        },
     ]
 }
 
@@ -259,6 +303,11 @@ pub(super) fn layers(s: &DesktopState, p: &Palette) -> Vec<El> {
                 out.push(popup);
             }
         }
+        PickerMenu::TopMenu(kind) => {
+            if let Some(popup) = top_menu_popup(s, p, *kind) {
+                out.push(popup);
+            }
+        }
         PickerMenu::QuickActions => {
             if composer_visible(s, p)
                 && let Some(popup) = composer_quick_actions(s, p)
@@ -270,6 +319,11 @@ pub(super) fn layers(s: &DesktopState, p: &Palette) -> Vec<El> {
             if composer_visible(s, p)
                 && let Some(popup) = workspaces::switcher(s, p)
             {
+                out.push(popup);
+            }
+        }
+        PickerMenu::WorkspaceAccess(prefix) => {
+            if let Some(popup) = workspace_access_picker(s, p, prefix) {
                 out.push(popup);
             }
         }
@@ -475,13 +529,370 @@ fn composer_quick_actions(s: &DesktopState, p: &Palette) -> Option<El> {
     ))
 }
 
+fn workspace_access_picker(s: &DesktopState, p: &Palette, prefix: &'static str) -> Option<El> {
+    if !s.snapshot.connected || s.snapshot.sftp_only {
+        return None;
+    }
+    let anchor = format!("{prefix}-lease-pill");
+    let writer = s.writer();
+    let managed = s.access.managed && s.access.state.is_some();
+    let panel = menu_surface("workspace-access-picker-panel", 336.0, p)
+        .child(menu_header(s.tr("当前工作区", "This Workspace"), p))
+        .child(
+            rich_row(
+                "lease-opt-writable",
+                &icons::SHIELD_CHECK,
+                s.tr("可写模式", "Writable"),
+                s.tr(
+                    "允许编辑文件、运行命令并审批改动。",
+                    "Edit files, run commands, and approve changes.",
+                ),
+                writer,
+                p,
+            )
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                if !s.writer() && managed {
+                    s.access_action("request", 0);
+                }
+                s.close_picker(Some(tx));
+            }),
+        )
+        .child(
+            rich_row(
+                "lease-opt-readonly",
+                &icons::SHIELD,
+                s.tr("只读旁观", "Read-only"),
+                s.tr(
+                    "仅查看对话和代码，不改文件、不执行命令。",
+                    "View only; no edits or command execution.",
+                ),
+                !writer,
+                p,
+            )
+            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                if s.writer() && managed {
+                    s.access_action("release", 0);
+                }
+                s.close_picker(Some(tx));
+            }),
+        );
+    Some(anchor_click_popup(
+        panel,
+        &anchor,
+        if prefix == "composer" {
+            Side::Top
+        } else {
+            Side::Bottom
+        },
+        Align::End,
+        "menu",
+        s.tr("工作区写入权限", "Workspace access"),
+    ))
+}
+
+fn top_menu_item(key: &str, label: &str, shortcut: Option<&str>, p: &Palette) -> El {
+    let mut item = row()
+        .key(key.to_string())
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .gap(12.0)
+        .center_y()
+        .radius(7.0)
+        .hover_fill(p.hover)
+        .press_fill(p.press)
+        .child(small(label, p.fg_primary).grow(1.0).shrink().truncate());
+    if let Some(sc) = shortcut {
+        item = item.child(kbd(p, sc));
+    }
+    item
+}
+
+fn top_menu_sep(p: &Palette) -> El {
+    el().w_full().px(6.0).py(4.0).child(line(p))
+}
+
+fn top_menu_popup(s: &DesktopState, p: &Palette, kind: TopMenuKind) -> Option<El> {
+    let (anchor, panel_key, label) = match kind {
+        TopMenuKind::File => (
+            "top-menu-file",
+            "top-menu-file-panel",
+            s.tr("文件菜单", "File menu"),
+        ),
+        TopMenuKind::Edit => (
+            "top-menu-edit",
+            "top-menu-edit-panel",
+            s.tr("编辑菜单", "Edit menu"),
+        ),
+        TopMenuKind::View => (
+            "top-menu-view",
+            "top-menu-view-panel",
+            s.tr("视图菜单", "View menu"),
+        ),
+        TopMenuKind::Help => (
+            "top-menu-help",
+            "top-menu-help-panel",
+            s.tr("帮助菜单", "Help menu"),
+        ),
+    };
+    let mut panel = menu_surface(panel_key, 224.0, p);
+    let is_lite = s.mode == AppMode::LiteSingleFile;
+    let has_tab = !s.tabs.is_empty();
+    let can_edit_buf = has_tab && s.editor_visible();
+    match kind {
+        TopMenuKind::File => {
+            if !is_lite {
+                panel = panel.child(
+                    top_menu_item(
+                        "menu-act-new-session",
+                        s.tr("新建会话", "New session"),
+                        None,
+                        p,
+                    )
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.close_picker(Some(tx));
+                        s.blur_text_inputs(Some(tx));
+                        s.start_new_session();
+                        tx.focus("agent-prompt-input", false);
+                    }),
+                );
+            }
+            panel = panel
+                .child(
+                    top_menu_item(
+                        "menu-act-open-folder",
+                        s.tr("打开项目文件夹…", "Open folder…"),
+                        Some("⌘⌥O"),
+                        p,
+                    )
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.close_picker(Some(tx));
+                        s.execute_command("file.open_folder", Some(tx));
+                    }),
+                )
+                .child(
+                    top_menu_item(
+                        "menu-act-open-file",
+                        s.tr("打开文件…", "Open file…"),
+                        Some("⌘O"),
+                        p,
+                    )
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.close_picker(Some(tx));
+                        s.execute_command("file.open", Some(tx));
+                    }),
+                )
+                .child(top_menu_sep(p))
+                .child(
+                    top_menu_item(
+                        "menu-act-save",
+                        s.tr("保存当前文件", "Save file"),
+                        Some("⌘S"),
+                        p,
+                    )
+                    .disabled(!has_tab)
+                    .opacity(if has_tab { 1.0 } else { 0.45 })
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.close_picker(Some(tx));
+                        s.execute_command("file.save", Some(tx));
+                    }),
+                )
+                .child(
+                    top_menu_item(
+                        "menu-act-save-all",
+                        s.tr("保存全部", "Save all"),
+                        Some("⌘⌥S"),
+                        p,
+                    )
+                    .disabled(!has_tab)
+                    .opacity(if has_tab { 1.0 } else { 0.45 })
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.close_picker(Some(tx));
+                        s.execute_command("file.save_all", Some(tx));
+                    }),
+                );
+            if !is_lite {
+                panel = panel.child(top_menu_sep(p)).child(
+                    top_menu_item("menu-act-settings", s.tr("设置", "Settings"), Some("⌘,"), p)
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.close_picker(Some(tx));
+                            s.blur_text_inputs(Some(tx));
+                            s.open_settings(s.settings_section);
+                        }),
+                );
+            }
+        }
+        TopMenuKind::Edit => {
+            panel = panel
+                .child(
+                    top_menu_item("menu-act-undo", s.tr("撤销", "Undo"), Some("⌘Z"), p)
+                        .disabled(!can_edit_buf)
+                        .opacity(if can_edit_buf { 1.0 } else { 0.45 })
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.close_picker(Some(tx));
+                            s.execute_command("editor.undo", Some(tx));
+                        }),
+                )
+                .child(
+                    top_menu_item("menu-act-redo", s.tr("重做", "Redo"), Some("⌘⇧Z"), p)
+                        .disabled(!can_edit_buf)
+                        .opacity(if can_edit_buf { 1.0 } else { 0.45 })
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.close_picker(Some(tx));
+                            s.execute_command("editor.redo", Some(tx));
+                        }),
+                )
+                .child(top_menu_sep(p));
+            if !is_lite {
+                let can_search = !s.no_project;
+                panel = panel.child(
+                    top_menu_item(
+                        "menu-act-search",
+                        s.tr("全局全文搜索", "Search workspace"),
+                        Some("⌘⇧F"),
+                        p,
+                    )
+                    .disabled(!can_search)
+                    .opacity(if can_search { 1.0 } else { 0.45 })
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.close_picker(Some(tx));
+                        s.open_global_search_with_focus(Some(tx), false);
+                    }),
+                );
+            }
+            panel = panel.child(
+                top_menu_item(
+                    "menu-act-palette",
+                    s.tr("命令面板", "Command palette"),
+                    Some("⌘K"),
+                    p,
+                )
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.close_picker(Some(tx));
+                    s.execute_command("workbench.command_palette", Some(tx));
+                }),
+            );
+        }
+        TopMenuKind::View => {
+            if !is_lite {
+                panel = panel
+                    .child(
+                        top_menu_item(
+                            "menu-act-toggle-sidebar",
+                            s.tr("切换左侧会话栏", "Toggle sidebar"),
+                            Some("⌘B"),
+                            p,
+                        )
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.close_picker(Some(tx));
+                            s.execute_command("view.toggle_left_rail", Some(tx));
+                        }),
+                    )
+                    .child(
+                        top_menu_item(
+                            "menu-act-toggle-drawer",
+                            s.tr("切换右侧工作抽屉", "Toggle side drawer"),
+                            Some("⌘J"),
+                            p,
+                        )
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.close_picker(Some(tx));
+                            s.execute_command("view.toggle_drawer", Some(tx));
+                        }),
+                    )
+                    .child(
+                        top_menu_item(
+                            "menu-act-toggle-float",
+                            s.tr("切换右上角悬浮任务窗", "Toggle floating task panel"),
+                            None,
+                            p,
+                        )
+                        .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                            s.close_picker(Some(tx));
+                            s.toggle_corner_task_dock();
+                        }),
+                    )
+                    .child(top_menu_sep(p));
+            }
+            panel = panel.child(
+                top_menu_item(
+                    "menu-act-toggle-theme",
+                    s.tr("切换深色 / 浅色主题", "Toggle dark / light theme"),
+                    Some("⌘T"),
+                    p,
+                )
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.close_picker(Some(tx));
+                    s.execute_command("view.toggle_theme", Some(tx));
+                }),
+            );
+        }
+        TopMenuKind::Help => {
+            panel = panel.child(
+                top_menu_item(
+                    "menu-act-shortcuts",
+                    s.tr("快捷键速查", "Keyboard shortcuts"),
+                    Some("F1"),
+                    p,
+                )
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.close_picker(Some(tx));
+                    s.dialog = Some(conversation::Dialog::Help);
+                }),
+            );
+            if !is_lite {
+                panel = panel.child(
+                    top_menu_item(
+                        "menu-act-audit",
+                        s.tr("检查审计记录", "Verify audit log"),
+                        None,
+                        p,
+                    )
+                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                        s.close_picker(Some(tx));
+                        s.execute_command("agent.audit_verify", None);
+                        s.activate_tab(DrawerTab::Review);
+                    }),
+                );
+            }
+            panel = panel.child(top_menu_sep(p)).child(
+                top_menu_item(
+                    "menu-act-about",
+                    s.tr("关于 Harnix", "About Harnix"),
+                    None,
+                    p,
+                )
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.close_picker(Some(tx));
+                    s.status_notice = format!(
+                        "Harnix v{} · {}",
+                        env!("CARGO_PKG_VERSION"),
+                        s.tr("跨平台无边框工作台", "Cross-platform frameless IDE")
+                    );
+                }),
+            );
+        }
+    }
+    Some(anchor_click_popup(
+        panel,
+        anchor,
+        Side::Bottom,
+        Align::Start,
+        "menu",
+        label,
+    ))
+}
+
 fn composer_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     let mode = s.picker_is(&PickerMenu::Mode);
     let (anchor, label, header) = if mode {
         (
             "agent-mode-toggle-btn",
-            s.tr("选择协作模式", "Choose collaboration mode"),
-            s.tr("协作模式", "Collaboration mode"),
+            s.tr("选择执行权限", "Choose execution permissions"),
+            s.tr(
+                "执行权限 · 当前会话",
+                "Execution permissions · This session",
+            ),
         )
     } else {
         (
@@ -491,20 +902,23 @@ fn composer_picker(s: &DesktopState, p: &Palette) -> Option<El> {
         )
     };
     let mut panel = menu_surface("composer-picker-panel", COMPOSER_MENU_W, p)
-        .max_h(340.0)
+        .max_h(360.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
     panel = panel.child(menu_header(header, p));
     if mode {
-        for (value, icon, title, description) in exec_mode_options(s) {
-            let selected = s.agent_exec_mode == value;
+        for opt in exec_mode_options(s, p) {
+            let selected = s.agent_exec_mode == opt.value;
+            let value = opt.value;
             panel = panel.child(
-                rich_row(
+                rich_row_tagged(
                     format!("mode-opt-{value}"),
-                    icon,
-                    title,
-                    description,
+                    opt.icon,
+                    opt.icon_color,
+                    opt.title,
+                    opt.tag,
+                    opt.description,
                     selected,
                     p,
                 )
@@ -1213,19 +1627,22 @@ fn connection_kind_picker(s: &DesktopState, p: &Palette) -> Option<El> {
 }
 fn settings_exec_mode_picker(s: &DesktopState, p: &Palette) -> Option<El> {
     let mut panel = menu_surface("settings-exec-mode-picker-panel", SETTINGS_MENU_W, p)
-        .max_h(260.0)
+        .max_h(340.0)
         .child(menu_header(
-            s.tr("默认协作模式", "Default collaboration mode"),
+            s.tr("默认执行权限", "Default execution permissions"),
             p,
         ));
-    for (value, icon, title, description) in exec_mode_options(s) {
-        let selected = s.agent_exec_mode == value;
+    for opt in exec_mode_options(s, p) {
+        let selected = s.agent_exec_mode == opt.value;
+        let value = opt.value;
         panel = panel.child(
-            rich_row(
+            rich_row_tagged(
                 format!("settings-exec-mode-opt-{value}"),
-                icon,
-                title,
-                description,
+                opt.icon,
+                opt.icon_color,
+                opt.title,
+                opt.tag,
+                opt.description,
                 selected,
                 p,
             )
@@ -1241,7 +1658,7 @@ fn settings_exec_mode_picker(s: &DesktopState, p: &Palette) -> Option<El> {
         Side::Bottom,
         Align::Start,
         "menu",
-        s.tr("默认协作模式", "Default collaboration mode"),
+        s.tr("默认执行权限", "Default execution permissions"),
     ))
 }
 

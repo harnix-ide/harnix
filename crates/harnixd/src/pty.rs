@@ -109,6 +109,8 @@ struct ConPtyCursorReply {
     active: bool,
 }
 
+// Windows 下 active 默认为 true，非 Windows 下为 false，不能改成 #[derive(Default)]。
+#[allow(clippy::derivable_impls)]
 impl Default for ConPtyCursorReply {
     fn default() -> Self {
         Self {

@@ -147,7 +147,9 @@ async fn desktop_release_edit_review_test_commit_and_deploy_over_ssh() {
     assert_eq!(fs::read_to_string(&file).unwrap(), expected);
     shell_check(&mut rt).await;
 
-    rt.update(|s, _| s.activate_tab(DrawerTab::Git));
+    rt.update(|s, _| {
+        s.activate_tab(DrawerTab::Git);
+    });
     wait_for(&mut rt, |s| {
         s.git_status
             .as_ref()

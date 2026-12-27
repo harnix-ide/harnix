@@ -10,19 +10,29 @@
 
 ## 这个项目现在是什么样子
 
-- Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（harnixd），桌面端和移动网页端只是看和操作的界面。完整说法看索引页 `docs/requirements.md`（v0.33 起拆分结构：决策在 `docs/decisions.md`，需求在 `docs/requirements/`，技术机制在 `docs/design/`）。
-- 现在仓库工作区有 8 个 crate：`crates/harnix-core`（文本位置换算）、`crates/harnix-theme`（界面色彩与布局令牌）、`crates/harnix-protocol`（`yamux` + protobuf 协议与运行信息文件）、`crates/harnix-editor`（编辑器内核、文件后端、Tree-sitter 高亮与 GFM Markdown 预览）、`crates/harnix-workspace`（多语言字典、命令面板、快捷键映射、文件树、三级配置体系与 L1 模块宿主）、`crates/harnix-agent`（单 Agent 顾问模式内核：OpenAI 兼容/Anthropic 原生双类适配器、OS 沙箱与只读包缓存代理、六层命令权限、外部 `GIT_DIR` 影子快照与防篡改加密审计）、`crates/harnixd`（无头服务端，托管 ripgrep 检索、Git、持久化 PTY、工作区隔离 LSP 与 Agent 运行时）和 `crates/harnix-desktop`（`rune` 桌面外壳，含 Agent 顾问主视角、代码编辑器、审批审计抽屉与轻量单文件模式）。
+- Harnix 是一个跨平台 IDE：一个跑在远端或本机的服务端（`harnixd`），桌面端和移动网页端只是看和操作的界面。完整说法看索引页 `docs/requirements.md`（v0.33 起拆分结构：决策在 `docs/decisions.md`，需求在 `docs/requirements/`，技术机制在 `docs/design/`）。
+- 现在仓库工作区有 9 个 crate（版本 `0.3.2`）：
+  - `crates/harnix-core`：文本位置换算（字节偏移与行/UTF-16 列互转）。
+  - `crates/harnix-theme`：界面色彩与布局令牌。
+  - `crates/harnix-protocol`：`yamux` + protobuf v2 协议与运行信息文件。
+  - `crates/harnix-editor`：编辑器内核、文件后端、Tree-sitter 高亮与 GFM Markdown 预览。
+  - `crates/harnix-workspace`：多语言字典、命令面板、快捷键映射、文件树、三级配置体系与 L1 模块宿主。
+  - `crates/harnix-agent`：单 Agent 内核（OpenAI 兼容 / Anthropic 原生多供应商连接、自动模型目录与 Auto 模式、OS 沙箱与只读包缓存代理、六层命令权限、外部 `GIT_DIR` 影子快照与防篡改加密审计）。
+  - `crates/harnix-win-sandbox`：Windows AppContainer 原生沙箱的极薄平台封装（按 D57 补注单独允许 `unsafe`）。
+  - `crates/harnixd`：无头服务端，托管 ripgrep 检索、Git、持久化 PTY、工作区隔离 LSP（Rust/Go/TS/JS/Python）与 Agent 运行时。
+  - `crates/harnix-desktop`：`rune` 桌面外壳，含 Agent 主视角、代码编辑器、审批审计抽屉、工作区切换、无项目模式与轻量单文件模式。
 - GitHub 组织和仓库已建：`harnix-ide/harnix`（2026-12-13 创建并推送，细节见 `docs/design/security-and-ops.md`）。不要引用任何 lodestar 的地址，那些已经不存在（D68）。
 
 ## 动手之前先看什么
 
-- 总规格索引：`docs/requirements.md`。全部已确认的决策（D01-D69）在 `docs/decisions.md`，功能需求按模块在 `docs/requirements/`，技术机制在 `docs/design/`。改了哪条决策，就回头查对应模块有没有跟着改。
-- M-1a 裁决：`docs/adr/0001-d01-product-form.md`（已签批，保留自研 `rune` + `harnixd` 路线；预注册规范见 `docs/spikes/M-1a-preregistration.md` v1.1）。UI 骨架见 `docs/design/ui-architecture.md`。
+- 总规格索引：`docs/requirements.md`。全部已确认的决策（D01–D70）在 `docs/decisions.md`，功能需求按模块在 `docs/requirements/`，技术机制在 `docs/design/`。改了哪条决策，就回头查对应模块有没有跟着改。
+- 里程碑与当前排期：历史里程碑看 `docs/requirements/milestones.md`，桌面版现行发布计划看 `docs/requirements/desktop-release.md`。
+- 已签批裁决：M-1a 见 `docs/adr/0001-d01-product-form.md`（保留自研 `rune` + `harnixd` 路线），M-1b 见 `docs/adr/0002-m1b-sandbox-and-proxy.md`（沙箱与只读缓存代理）。UI 骨架见 `docs/design/ui-architecture.md`。
 - 做实验验证的代码放在 `experiments/` 目录，不要直接塞进 workspace 的 crate。经过裁决批准复用之后，才搬进正式代码。
 
 ## 怎么验证改动
 
-工具链锁在 Rust 1.100.1（见 `rust-toolchain.toml`）。下面三条命令和 CI 用的是同一套，提交前都要跑过：
+工具链锁在 Rust 1.100.1（见 `rust-toolchain.toml`）。下面三条命令和 CI（`.github/workflows/ci.yml`）用的是同一套，提交前都要跑过：
 
 ```sh
 cargo fmt --all -- --check
@@ -32,7 +42,10 @@ cargo test --workspace --all-features
 
 ## 几条硬规矩
 
-- 业务、核心与协议 crate 保持 `unsafe_code = forbid`，不要关，也不要想办法绕过它；后续 OS 沙箱/PTY 等底层系统调用若必须用 `unsafe`，单独收进极薄的平台封装 crate 并单列代码审查清单（D57 补注）。
+- 工作区默认 `unsafe_code = "forbid"`，业务、核心与协议 crate 不要关，也不要绕过；目前只有 `crates/harnix-win-sandbox` 按 D57 补注作为极薄平台封装 crate 单独允许 `unsafe_code`（并保持 `unsafe_op_in_unsafe_fn = "deny"`）。后续如再有必须用 `unsafe` 的底层系统调用，同样单独拆极薄平台 crate 并单列审查。
 - 所有 crate 都写了 `publish = false`，不往 crates.io 发东西（D64）。要改，先改规格。
 - 提交时带上签名：`git commit -s`。要求见 `CONTRIBUTING.md`。
-- 里程碑的顺序和每一关的通过标准在规格第 6 章，按顺序来，不跳步。M-1a（已签批 ADR 0001）、M0（工作区地基、协议握手、无头 `harnixd` 与桌面首帧联调）、M-1b（Codex 沙箱与只读缓存代理预研，已签批 ADR 0002）、M1（本地编辑器内核、完整工作台/轻量模式与 macOS 联调验收，Windows/Linux 与日韩输入法真机矩阵待跨平台补测）、M2（LSP 第一批 Rust/Go 与 D65 信任隔离、Git 状态差异与冲突引擎、持久化 PTY 与 OSC 52 过滤、ripgrep 全文检索、GFM 渲染与三级配置体系）、M2.5（内部 dogfood 与阻塞缺陷清零，验收报告见 `docs/dogfood/M2.5-dogfood-report.md`）、M3（系统 SSH 单隧道、统一分片传输与纯 SFTP 工具模式、双向端口转发、断线重连与 PTY 保活、LSP 第二批，验收报告见 `docs/reports/M3-remote-report.md`）、M4a（单 Agent 顾问模式首发线：双类 Provider、OS 沙箱与只读包缓存代理、待审补丁队列与 HMAC 审批、防篡改加密审计与外部检查点、任务溯源与分层指令加载，验收报告见 `docs/reports/M4a-agent-advisor-report.md`）、M4b-1（日常可用版：异步多轮 Session、`Advisor/Execute` 双模式、`fs_list`/`fs_edit`、优先云端 DeepSeek/Claude/OpenAI/兼容接口与 0600 凭据存储、桌面端会话管理与 Markdown/折叠卡片 UI，全量 83 项测试通过，验收报告见 `docs/reports/M4b1-daily-driver-report.md`）与 M4b-2（Agent 核心功能完备全线：M4b-2a MCP 托管见 `docs/reports/M4b2-mcp-report.md`、M4b-2b 工具链与 `@`/`/` 输入、M4b-2c 长对话压缩与检索回溯、M4b-2d 角色模型路由见 `docs/reports/M4b2d-role-routing-report.md`、M4b-2e Diff 高亮审阅与沙箱画像升级闭环见 `docs/reports/M4b2e-diff-grant-report.md`）已完成；当前待按需推进 M4b-3（Web/PWA 移动端、内置手动验签更新器及本机 Ollama 调优）。
+- 按里程碑和发布计划的顺序推进，不跳步：
+  - 已完成：M-1a、M0、M-1b、M1、M2、M2.5、M3、M4a、M4b-1、M4b-2（至 M4b-2e），以及桌面版第一阶段（`v0.2.0` / `v0.3.0` 真实开发任务验收通过，并已发 `v0.3.1`）。各阶段验收报告在 `docs/reports/`（M2.5 在 `docs/dogfood/M2.5-dogfood-report.md`）。
+  - 当前阶段：按 `docs/requirements/desktop-release.md` 推进桌面版第二阶段（`v0.4.0` 代码智能、Git、搜索与 Agent 任务管理，实测记录见 `docs/reports/desktop-v0.4.0.md`；之后推进 `v0.5.0`–`v1.0.0` 公开测试、打包签名与正式发布）。
+  - 后续扩展：第三阶段（M4b-3 的 Web/PWA 移动端、内置手动验签更新器、本机 Ollama 调优，以及 DAP 调试与内部插件文档）放到桌面版 `v1.0.0` 之后。

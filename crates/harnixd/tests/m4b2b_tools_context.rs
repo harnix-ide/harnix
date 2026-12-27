@@ -353,6 +353,7 @@ async fn m4b2b_tools_and_at_mention_e2e() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -667,6 +668,7 @@ async fn cancel_during_command_skips_queued_edit() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort_override: None,
+            ide_context: None,
         })
         .await
         .unwrap();
@@ -760,6 +762,9 @@ pub fn entry(b: &Bot) -> &'static str {
         use_saved_credentials: false,
         image_paths: Vec::new(),
         session_id: None,
+        output_schema: None,
+        max_budget_usd: None,
+        max_total_tokens: None,
     })
     .await
     .expect("headless run");
@@ -782,6 +787,9 @@ pub fn entry(b: &Bot) -> &'static str {
         use_saved_credentials: false,
         image_paths: Vec::new(),
         session_id: None,
+        output_schema: None,
+        max_budget_usd: None,
+        max_total_tokens: None,
     })
     .await
     .expect("returns provenance with error");
@@ -852,6 +860,9 @@ pub fn entry(b: &Bot) -> &'static str {
         use_saved_credentials: false,
         image_paths: Vec::new(),
         session_id: None,
+        output_schema: None,
+        max_budget_usd: None,
+        max_total_tokens: None,
     })
     .await
     .expect("lsp call hierarchy");
@@ -1073,6 +1084,9 @@ while True:
         use_saved_credentials: false,
         image_paths: Vec::new(),
         session_id: None,
+        output_schema: None,
+        max_budget_usd: None,
+        max_total_tokens: None,
     })
     .await
     .expect("go agent repair");
@@ -1342,6 +1356,9 @@ async fn graceful_pause_rpc_and_headless_verification_nudge_e2e() {
         use_saved_credentials: false,
         image_paths: Vec::new(),
         session_id: None,
+        output_schema: None,
+        max_budget_usd: None,
+        max_total_tokens: None,
     })
     .await
     .expect("headless verify");
@@ -1568,6 +1585,9 @@ async fn go_real_gopls_diagnostics_and_sandbox_go_test_agent_repair() {
         use_saved_credentials: false,
         image_paths: Vec::new(),
         session_id: None,
+        output_schema: None,
+        max_budget_usd: None,
+        max_total_tokens: None,
     })
     .await
     .expect("real gopls agent repair");
@@ -1718,6 +1738,9 @@ async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
                 use_saved_credentials: false,
                 image_paths: Vec::new(),
                 session_id: None,
+                output_schema: None,
+                max_budget_usd: None,
+                max_total_tokens: None,
             })
             .await
             .expect("real ts agent repair");
@@ -1821,6 +1844,9 @@ async fn ts_and_python_real_lsp_diagnostics_and_agent_repair() {
                 use_saved_credentials: false,
                 image_paths: Vec::new(),
                 session_id: None,
+                output_schema: None,
+                max_budget_usd: None,
+                max_total_tokens: None,
             })
             .await
             .expect("real py agent repair");
@@ -2112,6 +2138,9 @@ async fn long_session_over_30_steps_with_compaction_and_recovery() {
         use_saved_credentials: false,
         image_paths: Vec::new(),
         session_id: None,
+        output_schema: None,
+        max_budget_usd: None,
+        max_total_tokens: None,
     })
     .await
     .expect("long session over 30 steps");

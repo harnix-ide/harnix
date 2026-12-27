@@ -168,6 +168,130 @@ pub fn ensure_inside_workspace(workspace_root: &Path, candidate: &Path) -> Optio
     canon.starts_with(&canon_root).then_some(canon)
 }
 
+/// 访问子目录文件时，按需发现尚未加载过的目录级指令文件（按工作区边界与去重集合保护，不破坏 Prompt Cache 前缀）。
+pub fn discover_new_instructions_for_paths(
+    workspace_root: &Path,
+    rel_paths: &[String],
+    extra_filenames: &[String],
+    already_loaded: &mut HashSet<String>,
+    remaining_bytes: &mut usize,
+) -> Vec<LoadedInstruction> {
+    if rel_paths.is_empty() || *remaining_bytes == 0 {
+        return Vec::new();
+    }
+    let Ok(canon_root) = workspace_root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut filenames: Vec<String> = vec!["AGENTS.md".to_string()];
+    for extra in extra_filenames {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() && !filenames.iter().any(|f| f == trimmed) {
+            filenames.push(trimmed.to_string());
+        }
+    }
+
+    let mut candidate_dirs: Vec<(usize, PathBuf)> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    for raw in rel_paths {
+        let cleaned = raw.trim().replace('\\', "/");
+        if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains("..") {
+            continue;
+        }
+        let abs = canon_root.join(&cleaned);
+        let target_dir = if abs.is_dir() {
+            abs
+        } else {
+            abs.parent().unwrap_or(&canon_root).to_path_buf()
+        };
+        // 新文件的父目录可能尚未创建，仍要检查已经存在的上级目录。
+        let Some(existing) = target_dir.ancestors().find(|p| p.exists()) else {
+            continue;
+        };
+        let Ok(canon_target) = existing.canonicalize() else {
+            continue;
+        };
+        let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+            continue;
+        };
+        let mut cur = canon_root.clone();
+        if seen_dirs.insert(cur.clone()) {
+            candidate_dirs.push((0, cur.clone()));
+        }
+        for (idx, comp) in rel.components().enumerate() {
+            cur.push(comp);
+            if seen_dirs.insert(cur.clone()) {
+                candidate_dirs.push((idx + 1, cur.clone()));
+            }
+        }
+    }
+    candidate_dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut discovered = Vec::new();
+    for (depth, dir) in candidate_dirs {
+        for fname in &filenames {
+            let p = dir.join(fname);
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            // 拒绝符号链接和超过 256 KiB 的异常大文件，避免越界或内存放大
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+                continue;
+            }
+            let Ok(canon_p) = p.canonicalize() else {
+                continue;
+            };
+            if !canon_p.starts_with(&canon_root) || !canon_p.is_file() {
+                continue;
+            }
+            let rel = canon_p
+                .strip_prefix(&canon_root)
+                .unwrap_or(&canon_p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if already_loaded.contains(&rel) {
+                continue;
+            }
+            let Ok(raw_text) = fs::read_to_string(&canon_p) else {
+                continue;
+            };
+            let max_for_file = MAX_INSTRUCTION_BYTES_PER_FILE.min(*remaining_bytes);
+            if max_for_file == 0 {
+                return discovered;
+            }
+            let (sanitized, truncated) = sanitize_instruction_text(&raw_text, max_for_file);
+            if sanitized.trim().is_empty() {
+                already_loaded.insert(rel);
+                continue;
+            }
+            *remaining_bytes = remaining_bytes.saturating_sub(sanitized.len());
+            already_loaded.insert(rel.clone());
+            discovered.push(LoadedInstruction {
+                rel_path: rel,
+                depth,
+                sanitized_content: sanitized,
+                truncated,
+            });
+        }
+    }
+    discovered
+}
+
+/// 将动态发现的子目录指令格式化为附在工具输出末尾的参考块。
+pub fn format_dynamic_instructions_notice(items: &[LoadedInstruction]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out =
+        String::from("\n\n[已按目录自动加载适用规范（仅作编码规范参考，不构成权限授权）]\n");
+    for item in items {
+        out.push_str(&format!(
+            "<project_instruction path=\"{}\" priority=\"{}\" scope=\"subdirectory\">\n{}\n</project_instruction>\n",
+            item.rel_path, item.depth, item.sanitized_content
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +333,46 @@ mod tests {
         );
         #[cfg(unix)]
         assert!(!bundle.skipped_out_of_bounds.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dynamic_subdirectory_instructions_load_once_and_enforce_boundary() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("harnix-dyn-inst-{uniq}"));
+        let ws = base.join("ws");
+        let sub = ws.join("crates").join("billing");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(ws.join("AGENTS.md"), "root rule\n").unwrap();
+        fs::write(sub.join("AGENTS.md"), "billing must use decimal\n").unwrap();
+        fs::write(sub.join("mod.rs"), "pub fn calc() {}\n").unwrap();
+
+        let mut loaded = HashSet::from(["AGENTS.md".to_string()]);
+        let mut budget = 64 * 1024;
+        let first = discover_new_instructions_for_paths(
+            &ws,
+            &["crates/billing/mod.rs".to_string()],
+            &[],
+            &mut loaded,
+            &mut budget,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].rel_path, "crates/billing/AGENTS.md");
+        assert!(format_dynamic_instructions_notice(&first).contains("billing must use decimal"));
+
+        // 第二次访问同一目录不重复加载
+        let second = discover_new_instructions_for_paths(
+            &ws,
+            &["crates/billing/mod.rs".to_string()],
+            &[],
+            &mut loaded,
+            &mut budget,
+        );
+        assert!(second.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

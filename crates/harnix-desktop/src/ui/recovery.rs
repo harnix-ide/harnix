@@ -333,12 +333,15 @@ impl DesktopState {
         self.drawer_tabs.retain(|t| {
             !matches!(
                 t,
-                DrawerTab::Settings | DrawerTab::Launcher | DrawerTab::Search
+                DrawerTab::Settings
+                    | DrawerTab::Launcher
+                    | DrawerTab::Search
+                    | DrawerTab::Subagents
             )
         });
         let modal_panel = matches!(
             state.panel,
-            DrawerTab::Settings | DrawerTab::Launcher | DrawerTab::Search
+            DrawerTab::Settings | DrawerTab::Launcher | DrawerTab::Search | DrawerTab::Subagents
         );
         // 旧快照可能把弹窗当成抽屉标签存过；有有效抽屉标签就恢复并保持抽屉打开，
         // 只有确实没有可用标签时才回退到 Files 并收起抽屉。

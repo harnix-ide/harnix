@@ -21,7 +21,7 @@ pub(super) struct TerminalView {
 }
 
 impl DesktopState {
-    fn selected_pane(&self) -> bool {
+    pub(super) fn selected_pane(&self) -> bool {
         self.terminal.selected && self.terminal.split.is_some()
     }
 

@@ -57,6 +57,17 @@ pub(super) fn map_agent_config(
             .unwrap_or_default(),
         checkpoint_interval: cfg.checkpoint_interval,
         degrade_policy: DegradePolicy::FailClosed,
+        web_search_provider: harnix_agent::WebSearchProvider::from_str_lossy(
+            &cfg.web_search_provider,
+        ),
+        budget: harnix_agent::BudgetPolicy {
+            max_budget_usd: if cfg.max_budget_cents > 0 {
+                Some(f64::from(cfg.max_budget_cents) / 100.0)
+            } else {
+                None
+            },
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -445,6 +456,13 @@ impl AgentManager {
         cfg.ignore_same_model_review_warning = req.ignore_same_model_review_warning;
         cfg.require_verification_before_finish = req.require_verification_before_finish;
         cfg.enable_project_hooks = req.enable_project_hooks;
+        cfg.max_budget_cents = req.max_budget_cents;
+        if !req.web_search_provider.trim().is_empty() {
+            cfg.web_search_provider =
+                harnix_agent::WebSearchProvider::from_str_lossy(&req.web_search_provider)
+                    .as_str()
+                    .to_string();
+        }
         if !req.egress_mode.trim().is_empty() {
             let parsed = DataEgressMode::parse_str(&req.egress_mode)
                 .ok_or_else(|| format!("未知数据出境模式: {}", req.egress_mode))?;
@@ -571,6 +589,8 @@ pub(super) fn make_blocked_config_response(
         config_error: state.config_error.clone(),
         config_warnings: state.config_warnings.clone(),
         config_errors: state.config_errors.clone(),
+        max_budget_cents: state.effective.max_budget_cents,
+        web_search_provider: state.effective.web_search_provider.clone(),
     }
 }
 #[cfg(test)]

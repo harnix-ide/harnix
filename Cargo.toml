@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -29,6 +29,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 tempfile = "3"
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
     "accessibility",
+    "cpu-boot", # Intel Mac (macOS 13+) 等易触发 Metal 超时/故障的显卡需走 rune 自带软件渲染兜底，Apple Silicon / AMD 仍走 Metal。
     "dbus",
     "desktop-shell",
     "embedded-fonts",

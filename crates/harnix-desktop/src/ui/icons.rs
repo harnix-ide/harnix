@@ -93,6 +93,14 @@ glyph!(
     r#"<path d="M8 2 3 4v3.8c0 3.1 2.1 5.4 5 6.2 2.9-.8 5-3.1 5-6.2V4z"/><path d="m5.8 8 1.6 1.6 2.8-3"/>"#
 );
 glyph!(
+    SHIELD_ALERT,
+    r#"<path d="M8 2 3 4v3.8c0 3.1 2.1 5.4 5 6.2 2.9-.8 5-3.1 5-6.2V4z"/><line x1="8" y1="5.6" x2="8" y2="8.8"/><circle cx="8" cy="10.9" r=".6" fill="currentColor" stroke="none"/>"#
+);
+glyph!(
+    LOCK,
+    r#"<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/>"#
+);
+glyph!(
     ROLE_DESIGN,
     r#"<path d="M2.5 13.5 3.4 9.9 10.7 2.6a1.4 1.4 0 0 1 2 2L5.4 11.9z"/><path d="M9.5 3.8 12.2 6.5"/>"#
 );

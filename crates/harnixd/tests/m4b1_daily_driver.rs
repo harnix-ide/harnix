@@ -286,6 +286,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -323,6 +324,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -398,6 +400,7 @@ async fn m4b1_gate1_multi_turn_session_and_async_cancel() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -576,6 +579,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             connection_id: String::new(),
             connection_kind: "deepseek".to_string(),
             connection_display_name: "DeepSeek".to_string(),
+            ..Default::default()
         }),
     )
     .await
@@ -633,6 +637,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -717,6 +722,7 @@ async fn m4b1_gate2_execute_mode_and_provider_config_credentials() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await

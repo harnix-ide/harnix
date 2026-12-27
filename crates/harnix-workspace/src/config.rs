@@ -190,6 +190,10 @@ pub struct AgentConfig {
     pub enable_project_hooks: bool,
     pub reasoning_effort: String,
     pub checkpoint_interval: u64,
+    /// 单任务费用预算上限（美分，0 表示不限，例如 500 = $5.00）。
+    pub max_budget_cents: u32,
+    /// 结构化联网搜索供应商：`auto` / `tavily` / `brave` / `exa` / `searxng` / `duckduckgo_html`。
+    pub web_search_provider: String,
 }
 
 impl Default for AgentConfig {
@@ -213,6 +217,8 @@ impl Default for AgentConfig {
             enable_project_hooks: false,
             reasoning_effort: "auto".to_string(),
             checkpoint_interval: 1000,
+            max_budget_cents: 0,
+            web_search_provider: "auto".to_string(),
         }
     }
 }
@@ -237,6 +243,48 @@ pub struct ResolvedConfig {
 impl HarnixConfig {
     /// 导出标准 JSON Schema（Draft 2020-12），覆盖六个配置段及其取值约束。
     pub fn json_schema() -> Value {
+        let agent_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "default_provider": { "type": "string", "default": "ollama" },
+                "default_model": { "type": "string", "default": "qwen2.5-coder:7b" },
+                "provider_connections": {
+                    "type": ["array", "null"],
+                    "description": "用户级连接列表，空数组表示用户删光连接",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "kind": { "type": "string" },
+                            "display_name": { "type": "string" },
+                            "base_url": { "type": ["string", "null"] },
+                            "credential_base_url": { "type": ["string", "null"] }
+                        }
+                    }
+                },
+                "provider_connection_seq": { "type": "integer", "minimum": 0, "default": 0, "description": "连接编号序号，只由用户级配置维护" },
+                "default_role": { "type": "string", "default": "implementer" },
+                "egress_mode": { "type": "string", "enum": ["local_only", "client_proxy", "cloud_direct"], "default": "local_only" },
+                "base_url": { "type": ["string", "null"] },
+                "provider_base_urls": { "type": "object", "additionalProperties": { "type": "string" } },
+                "project_model_override": { "type": ["string", "null"] },
+                "role_bindings": { "type": "object", "additionalProperties": { "type": "string" } },
+                "role_fallbacks": {
+                    "type": "object",
+                    "additionalProperties": { "type": "array", "items": { "type": "string" } }
+                },
+                "extra_instruction_files": { "type": "array", "items": { "type": "string" } },
+                "max_grants_per_task": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
+                "ignore_same_model_review_warning": { "type": "boolean", "default": false },
+                "require_verification_before_finish": { "type": "boolean", "default": false },
+                "enable_project_hooks": { "type": "boolean", "default": false },
+                "reasoning_effort": { "type": "string", "enum": ["auto", "low", "medium", "high"], "default": "auto" },
+                "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 },
+                "max_budget_cents": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0 },
+                "web_search_provider": { "type": "string", "enum": ["auto", "tavily", "brave", "exa", "searxng", "duckduckgo_html"], "default": "auto" }
+            }
+        });
         json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "title": "HarnixConfig",
@@ -308,46 +356,7 @@ impl HarnixConfig {
                         "auto_reconnect": { "type": "boolean", "default": true }
                     }
                 },
-                "agent": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "default_provider": { "type": "string", "default": "ollama" },
-                        "default_model": { "type": "string", "default": "qwen2.5-coder:7b" },
-                        "provider_connections": {
-                            "type": ["array", "null"],
-                            "description": "用户级连接列表，空数组表示用户删光连接",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "id": { "type": "string" },
-                                    "kind": { "type": "string" },
-                                    "display_name": { "type": "string" },
-                                    "base_url": { "type": ["string", "null"] },
-                                    "credential_base_url": { "type": ["string", "null"] }
-                                }
-                            }
-                        },
-                        "provider_connection_seq": { "type": "integer", "minimum": 0, "default": 0, "description": "连接编号序号，只由用户级配置维护" },
-                        "default_role": { "type": "string", "default": "implementer" },
-                        "egress_mode": { "type": "string", "enum": ["local_only", "client_proxy", "cloud_direct"], "default": "local_only" },
-                        "base_url": { "type": ["string", "null"] },
-                        "provider_base_urls": { "type": "object", "additionalProperties": { "type": "string" } },
-                        "project_model_override": { "type": ["string", "null"] },
-                        "role_bindings": { "type": "object", "additionalProperties": { "type": "string" } },
-                        "role_fallbacks": {
-                            "type": "object",
-                            "additionalProperties": { "type": "array", "items": { "type": "string" } }
-                        },
-                        "extra_instruction_files": { "type": "array", "items": { "type": "string" } },
-                        "max_grants_per_task": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
-                        "ignore_same_model_review_warning": { "type": "boolean", "default": false },
-                        "require_verification_before_finish": { "type": "boolean", "default": false },
-                        "enable_project_hooks": { "type": "boolean", "default": false },
-                        "reasoning_effort": { "type": "string", "enum": ["auto", "low", "medium", "high"], "default": "auto" },
-                        "checkpoint_interval": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 }
-                    }
-                }
+                "agent": agent_schema
             }
         })
     }
@@ -456,6 +465,31 @@ impl HarnixConfig {
                 message: format!(
                     "max_grants_per_task={} 超出允许范围 1..=50",
                     self.agent.max_grants_per_task
+                ),
+            });
+        }
+        if self.agent.max_budget_cents > 100_000 {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "agent.max_budget_cents".to_string(),
+                message: format!(
+                    "max_budget_cents={} 超出允许范围 0..=100000",
+                    self.agent.max_budget_cents
+                ),
+            });
+        }
+        if !matches!(
+            self.agent.web_search_provider.as_str(),
+            "auto" | "tavily" | "brave" | "exa" | "searxng" | "duckduckgo_html"
+        ) {
+            diags.push(ConfigDiagnostic {
+                level: "error".to_string(),
+                source: source.to_string(),
+                path: "agent.web_search_provider".to_string(),
+                message: format!(
+                    "未知联网搜索源 '{}', 仅支持 auto/tavily/brave/exa/searxng/duckduckgo_html",
+                    self.agent.web_search_provider
                 ),
             });
         }

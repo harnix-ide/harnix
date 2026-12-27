@@ -49,7 +49,129 @@ fn provenance(ws: &Path) -> TaskProvenance {
         verification_status: "none".into(),
         last_verification_command: None,
         session_id: None,
+        structured_output: None,
+        estimated_cost_usd: 0.0,
     }
+}
+
+#[test]
+fn project_context_finds_transitive_dependents_and_renamed_dependencies() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let ws = &rt.workspace_canon;
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = ['base', 'middle', 'ui', 'other']\n",
+    )
+    .unwrap();
+    for (dir, dep) in [
+        ("base", ""),
+        ("middle", "alias = { path = '../base', package = 'base' }"),
+        ("ui", "middle = { path = '../middle' }"),
+        ("other", ""),
+    ] {
+        fs::create_dir_all(ws.join(dir).join("src")).unwrap();
+        fs::write(ws.join(dir).join("src/lib.rs"), "").unwrap();
+        fs::write(
+            ws.join(dir).join("Cargo.toml"),
+            format!("[package]\nname = '{dir}'\nversion = '0.1.0'\n[dependencies]\n{dep}\n"),
+        )
+        .unwrap();
+    }
+    let detail = rt.tool_project_context("base/src/lib.rs").unwrap();
+    assert!(
+        detail.contains("middle") && detail.contains("ui"),
+        "{detail}"
+    );
+    assert!(!detail.contains("other"));
+}
+
+#[tokio::test]
+async fn first_write_waits_for_unseen_directory_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let ws = &rt.workspace_canon;
+    fs::create_dir(ws.join("ui")).unwrap();
+    fs::write(ws.join("ui/AGENTS.md"), "Read the style guide first").unwrap();
+    let mut prov = provenance(ws);
+    let mut writes = vec![];
+    let rec = rt
+        .execute_tool_recording_writes(
+            "t-adv",
+            None,
+            ExecutionMode::Execute,
+            "w1",
+            "fs_write",
+            &json!({"path":"ui/new/component.rs", "content":"old choice"}),
+            &AgentRuntimeConfig::default(),
+            &[],
+            None,
+            None,
+            None,
+            &mut prov,
+            &mut writes,
+        )
+        .await;
+    assert!(!ws.join("ui/new/component.rs").exists());
+    assert!(rec.is_error && rec.output.contains("Read the style guide first"));
+    assert!(writes.is_empty() && prov.snapshot_ids.is_empty());
+}
+
+#[tokio::test]
+async fn undo_preserves_independent_edits_even_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let ws = rt.workspace_canon.clone();
+    fs::write(ws.join("a.rs"), "A\nB\nC\nD\n").unwrap();
+    fs::write(ws.join("other.rs"), "initial").unwrap();
+    let mut prov = provenance(&ws);
+    rt.apply_or_propose_write(
+        "t-adv",
+        None,
+        ExecutionMode::Execute,
+        "a.rs",
+        "changed\nB\nC\nD\n",
+        "",
+        &[],
+        &mut prov,
+    )
+    .await
+    .unwrap();
+    fs::write(ws.join("a.rs"), "changed\nB\nC\nuser\n").unwrap();
+    fs::write(ws.join("other.rs"), "user").unwrap();
+    fs::write(ws.join("new.rs"), "user").unwrap();
+    drop(rt);
+    let reopened = runtime(root.path());
+    reopened
+        .rollback_snapshot(&prov.snapshot_ids[0], true)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(ws.join("other.rs")).unwrap(), "user");
+    assert_eq!(fs::read_to_string(ws.join("new.rs")).unwrap(), "user");
+    assert_eq!(
+        fs::read_to_string(ws.join("a.rs")).unwrap(),
+        "A\nB\nC\nuser\n"
+    );
+}
+
+#[tokio::test]
+async fn undo_conflict_keeps_all_files_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let ws = &rt.workspace_canon;
+    let mut prov = provenance(ws);
+    let mut writes = vec![];
+    let rec = rt.execute_tool_recording_writes(
+        "t-adv", None, ExecutionMode::Execute, "w", "apply_patch",
+        &json!({"patch":"*** Begin Patch\n*** Add File: a.rs\n+one\n*** Add File: b.rs\n+two\n*** End Patch"}),
+        &AgentRuntimeConfig::default(), &[], None, None, None, &mut prov, &mut writes
+    ).await;
+    assert!(!rec.is_error, "{}", rec.output);
+    fs::write(ws.join("b.rs"), "user").unwrap();
+    let result = rt.rollback_snapshot(&prov.snapshot_ids[0], true).await;
+    assert!(result.unwrap_err().contains("b.rs"));
+    assert!(ws.join("a.rs").exists());
+    assert_eq!(fs::read_to_string(ws.join("b.rs")).unwrap(), "user");
 }
 
 #[test]
@@ -435,4 +557,82 @@ async fn missing_read_does_not_allow_overwrite_after_creation() {
         .await;
     assert!(result.is_err());
     assert_eq!(fs::read_to_string(ws.join("new")).unwrap(), "created");
+}
+
+#[test]
+fn lossy_summary_keeps_original_goal_and_latest_user_correction() {
+    let messages = vec![
+        ChatMessage::text(ChatRole::System, "sys"),
+        ChatMessage::text(
+            ChatRole::User,
+            "修复预览，不能改变快捷键\n\n<ide_live_context note=\"old\">PRIVATE_TERM</ide_live_context>",
+        ),
+        ChatMessage::text(ChatRole::Assistant, "开始"),
+        ChatMessage::text(ChatRole::User, "[用户运行中补充指令]\n只改桌面端"),
+        ChatMessage::text(ChatRole::Assistant, "继续"),
+        ChatMessage::text(ChatRole::User, "跑测试"),
+    ];
+    let state = CompactionState {
+        anchor_message_index: 5,
+        pruned_before_index: 5,
+        summary: "预览待修复".into(),
+        mode: "llm".into(),
+        compacted_at_ms: 42,
+        saved_chars: 0,
+    };
+    let active = build_active_context_messages(&messages, Some(&state));
+    let texts = active
+        .iter()
+        .map(|m| {
+            m.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert!(texts[1].contains("不能改变快捷键"));
+    assert!(texts[1].contains("只改桌面端"));
+    assert!(!texts.join("").contains("PRIVATE_TERM"));
+    assert_eq!(texts.last().unwrap(), "跑测试");
+}
+
+#[test]
+fn terminal_context_is_absent_from_session_and_task_logs() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let mut prov = provenance(&rt.workspace_canon);
+    prov.messages.push(ChatMessage::text(
+        ChatRole::User,
+        "检查构建\n\n<ide_live_context note=\"test\">PRIVATE_TERMINAL_LINE</ide_live_context>",
+    ));
+    rt.save_provenance(&prov).unwrap();
+    let persisted = rt.load_provenance("t-adv").unwrap();
+    let contents = serde_json::to_string(&persisted.messages).unwrap();
+    assert!(contents.contains("检查构建"));
+    assert!(!contents.contains("PRIVATE_TERMINAL_LINE"));
+    assert!(
+        serde_json::to_string(&prov.messages)
+            .unwrap()
+            .contains("PRIVATE_TERMINAL_LINE")
+    );
+}
+
+#[tokio::test]
+async fn unreadable_session_is_not_replaced_by_a_new_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = runtime(tmp.path());
+    let path = rt.sessions_dir.join("broken.json");
+    fs::write(&path, "{").unwrap();
+    let req = serde_json::from_value(json!({
+        "workspace_root": rt.workspace_root, "session_id":"broken", "prompt":"继续",
+        "mode": ExecutionMode::Execute, "role":"implementer","extra_instruction_files":[],
+        "dirty_files":[],"enable_package_proxy":false,"proxy_offline_only":true
+    }))
+    .unwrap();
+    let err = rt.start_session_turn(req).await.unwrap_err();
+    assert!(err.contains("broken"), "{err}");
+    assert_eq!(fs::read_to_string(path).unwrap(), "{");
 }

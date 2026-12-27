@@ -50,9 +50,6 @@ pub(super) fn header(s: &DesktopState, p: &Palette) -> El {
         .center_y()
         .fill(p.panel);
     if lite {
-        if p.layout.title_inset > 0. {
-            header = header.child(el().w(p.layout.title_inset));
-        }
         header = header
             .child(mark(p, 24.))
             .child(glyph(&i::FILE, p.fg_secondary));

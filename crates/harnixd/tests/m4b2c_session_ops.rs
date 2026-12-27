@@ -16,7 +16,7 @@ use harnix_protocol::{
     TOKEN_FILENAME, control_envelope, read_frame, write_frame,
 };
 use harnixd::{DaemonConfig, run_daemon_until};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -331,6 +331,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
             connection_id: String::new(),
             connection_kind: "deepseek".to_string(),
             connection_display_name: "DeepSeek".to_string(),
+            ..Default::default()
         }),
     )
     .await
@@ -368,6 +369,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
                 reasoning_effort: String::new(),
+                ide_context: "PRIVATE_TERMINAL_LINE".into(),
             }),
         )
         .await
@@ -430,6 +432,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
         other => panic!("unexpected: {other:?}"),
     };
     assert!(get_resp.ok);
+    assert!(!get_resp.session_json.contains("PRIVATE_TERMINAL_LINE"));
     let sess_val: Value = serde_json::from_str(&get_resp.session_json).unwrap();
     let checkpoints = sess_val["turn_checkpoints"].as_array().unwrap();
     assert_eq!(checkpoints.len(), 3);
@@ -481,6 +484,10 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
     assert_ne!(fork_resp.session_id, session_id);
     let fork_val: Value = serde_json::from_str(&fork_resp.session_json).unwrap();
     assert_eq!(fork_val["total_input_tokens"].as_u64().unwrap(), 0);
+    assert_eq!(fork_val["estimated_cost_usd"], 0.0);
+    assert_eq!(fork_val["snapshot_ids"], json!([]));
+    assert_eq!(fork_val["touched_files"], json!([]));
+    assert_eq!(fork_val["tool_records"], json!([]));
     assert_eq!(fork_val["forked_from"].as_str(), Some(session_id.as_str()));
 
     // 5a. 存在未保存脏缓冲时拒绝 rewind_both
@@ -505,6 +512,7 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
     assert!(dirty_rewind.message.contains("未保存"));
 
     // 5b. 在第 3 轮节点执行 rewind_both：回退对话、恢复 src/a.rs=2、清理第 3 轮新建的 src/b.rs
+    fs::write(ws.join("separate.txt"), "saved later").unwrap();
     let rewind_resp = match rpc(
         &mut ctrl,
         &mut id,
@@ -524,6 +532,12 @@ async fn m4b2c_compaction_search_fork_and_rewind_e2e() {
     };
     assert!(rewind_resp.ok, "rewind failed: {}", rewind_resp.message);
     assert!(!rewind_resp.restored_snapshot_id.is_empty());
+    assert_eq!(
+        fs::read_to_string(ws.join("separate.txt")).unwrap(),
+        "saved later"
+    );
+    let restored: Value = serde_json::from_str(&rewind_resp.session_json).unwrap();
+    assert_eq!(restored["touched_files"], json!(["src/a.rs"]));
     assert!(!ws.join("src/b.rs").exists());
     assert_eq!(
         fs::read_to_string(ws.join("src/a.rs")).unwrap(),

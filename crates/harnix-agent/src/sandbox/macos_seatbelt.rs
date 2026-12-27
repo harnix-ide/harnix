@@ -206,7 +206,12 @@ impl SandboxBackend for MacosSeatbeltBackend {
         keepalive_dirs: Vec<tempfile::TempDir>,
     ) -> Result<BackgroundSandboxProcess, SandboxError> {
         let mut cmd = build_seatbelt_command(policy, cwd, program, args)?;
-        BackgroundSandboxProcess::spawn(&mut cmd, timeout, keepalive_dirs)
+        BackgroundSandboxProcess::spawn_with_stdin(
+            &mut cmd,
+            timeout,
+            keepalive_dirs,
+            policy.interactive_stdin,
+        )
     }
 }
 

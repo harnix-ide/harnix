@@ -316,14 +316,24 @@ fn lsp_empty_results_distinguish_indexing_from_no_match() {
 #[test]
 fn prototype_layout_at_desktop_overlay_and_mobile_widths() {
     let mut rt = runtime(state(), 1280.);
-    assert_eq!(bounds(&rt, "left-rail"), [0., 0., 220., 776.]);
-    assert_eq!(bounds(&rt, "agent-stage"), [221., 0., 1059., 776.]);
+    assert_eq!(bounds(&rt, "custom-titlebar"), [0., 0., 1280., 40.]);
+    assert_eq!(bounds(&rt, "left-rail"), [0., 40., 220., 736.]);
+    assert_eq!(bounds(&rt, "agent-stage"), [221., 40., 1059., 736.]);
     assert!(rect(&rt, "right-drawer").is_none());
+    assert!(rect(&rt, "subagent-corner-dock").is_none());
     assert_eq!(bounds(&rt, "statusbar"), [0., 776., 1280., 24.]);
-    let composer = bounds(&rt, "composer-card");
+    let composer_without_float = bounds(&rt, "composer-card");
     assert!(
-        composer[2] > 700. && composer[2] <= 720.5,
-        "无抽屉时输入框应占满居中栏宽：{composer:?}"
+        composer_without_float[2] > 700. && composer_without_float[2] <= 720.5,
+        "无抽屉时输入框应占满居中栏宽：{composer_without_float:?}"
+    );
+    // 展开右上角悬浮任务窗时纯悬浮在表层，主对话区与输入框位置和宽度完全不变（不挤压）
+    click(&mut rt, "subagent-dock-toggle");
+    assert!(rect(&rt, "subagent-corner-dock").is_some());
+    let composer_with_float = bounds(&rt, "composer-card");
+    assert_eq!(
+        composer_without_float, composer_with_float,
+        "展开右上角悬浮窗前后输入框位置和宽度应完全一致，不被挤压"
     );
     assert!(rect(&rt, "agent-welcome").is_some());
 
@@ -340,7 +350,8 @@ fn prototype_layout_at_desktop_overlay_and_mobile_widths() {
     assert!(!rt.state.launcher_open);
     assert!(rect(&rt, "launcher-modal").is_none());
     assert_eq!(rt.state.drawer_tab, DrawerTab::Files);
-    assert_eq!(bounds(&rt, "right-drawer"), [768., 0., 512., 776.]);
+    assert_eq!(bounds(&rt, "right-drawer"), [768., 40., 512., 736.]);
+    assert!(rect(&rt, "subagent-corner-dock").is_none());
     assert_eq!(bounds(&rt, "embedded-tree")[2..], [512., 199.]);
     click(&mut rt, "drawer-wide");
     assert!(rt.state.drawer_wide);
@@ -351,10 +362,11 @@ fn prototype_layout_at_desktop_overlay_and_mobile_widths() {
         bounds(&rt, "right-drawer")
     );
     assert_eq!(bounds(&rt, "embedded-tree")[2].round(), 210.);
-    click(&mut rt, "stage-show-left-btn");
+    click(&mut rt, "toggle-left-btn");
     assert!(rect(&rt, "left-rail").is_some());
 
     let mut s = state();
+    s.subagent_dock_open = false;
     s.show_tab(DrawerTab::Files);
     let mut rt = runtime(s, 950.);
     assert!(rect(&rt, "left-rail").is_none());
@@ -814,16 +826,28 @@ fn composer_security_badge_shows_readable_egress_mode() {
     ] {
         let mut s = state();
         s.agent_egress_mode = mode.into();
-        let rt = runtime(s, 1280.);
+        let mut rt = runtime(s, 1280.);
+        let sec = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("composer-security"))
+            .expect("应渲染输入区沙箱入口");
+        assert!(
+            sec.help.as_deref().is_some_and(|h| h.contains(expected)),
+            "输入区沙箱悬停说明应包含可读策略：{expected}，实际={:?}",
+            sec.help
+        );
+        click(&mut rt, "subagent-dock-toggle");
+        click(&mut rt, "corner-sec-env");
         let badge = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some("composer-egress-label"))
-            .expect("应渲染输入区策略标签");
-        assert_eq!(
-            badge.text.as_deref(),
-            Some(expected),
-            "输入区不应直接显示内部策略枚举值：{mode}"
+            .find(|e| e.key.as_deref() == Some("corner-egress-label"))
+            .expect("右上角环境信息应展示可读策略标签");
+        assert!(
+            badge.text.as_deref().is_some_and(|t| t.contains(expected)),
+            "环境信息不应直接显示内部策略枚举值：{mode}，实际={:?}",
+            badge.text
         );
     }
 }
@@ -2704,6 +2728,19 @@ fn bg_procs_bar_renders_and_stops_running_process() {
     click(&mut rt, "agent-bg-proc-stop-bg-1");
     let stop = rx.next_bg_proc_stop().expect("expected AgentBgProcStopReq");
     assert_eq!(stop.bg_id, "bg-1");
+
+    // 已退出的后台命令不再显示在底部或流式运行区
+    rt.update(|st, _| {
+        if let Some(status) = st.agent_status.as_mut() {
+            for proc_info in &mut status.background_procs {
+                proc_info.running = false;
+                proc_info.has_exit_code = true;
+                proc_info.exit_code = 0;
+            }
+        }
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "agent-bg-procs-bar").is_none());
 }
 
 #[test]
@@ -2783,11 +2820,11 @@ fn plan_mode_picker_slash_plan_and_approve_execute_button() {
     s.open_picker(PickerMenu::Mode, None);
 
     let mut rt = runtime(s, 1280.);
-    assert!(rect(&rt, "mode-opt-plan").is_some());
     assert!(rect(&rt, "mode-opt-advisor").is_some());
     assert!(rect(&rt, "mode-opt-execute").is_some());
-    click(&mut rt, "mode-opt-plan");
-    assert_eq!(rt.state.agent_exec_mode, "plan");
+    assert!(rect(&rt, "mode-opt-full").is_some());
+    click(&mut rt, "mode-opt-full");
+    assert_eq!(rt.state.agent_exec_mode, "full");
 
     rt.update(|st, _| {
         st.agent_prompt_input = TextEdit::new("/plan 设计缓存层");
@@ -2806,8 +2843,10 @@ fn plan_mode_picker_slash_plan_and_approve_execute_button() {
             note: String::new(),
         }];
     });
-    rt.frame(0.016);
-    assert!(rect(&rt, "agent-plan-approve-bar").is_some());
+    for _ in 0..32 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rect(&rt, "plan-approve-execute-btn").is_some());
     click(&mut rt, "plan-approve-execute-btn");
     assert_eq!(rt.state.agent_exec_mode, "execute");
     let exec_turn = rx.next_session_turn().expect("expected execute turn");
@@ -3209,7 +3248,7 @@ fn turn_quick_rewind_reloads_clean_tab_prefills_prompt_and_guards_dirty_tabs() {
         st.apply_loaded_session_json(
             r#"{
             "session_id":"s-qw",
-            "turn_checkpoints":[{"message_index":0,"pre_edit_snapshot_id":"snap-0"}],
+            "turn_checkpoints":[{"message_index":0,"pre_edit_snapshot_id":"snap-0","written_files":["lib.rs"]}],
             "messages":[{"role":"user","content":[{"type":"text","text":"再改"}]},
                         {"role":"assistant","content":[{"type":"text","text":"好的"}]}]
         }"#,
@@ -3225,6 +3264,7 @@ fn turn_quick_rewind_reloads_clean_tab_prefills_prompt_and_guards_dirty_tabs() {
         rt.state.dialog,
         Some(conversation::Dialog::Rewind { .. })
     ));
+    assert!(rect(&rt, "rewind-files").is_some());
     assert!(rect(&rt, "rewind-dirty-warning").is_some());
     assert!(rect(&rt, "rewind-save-all-btn").is_some());
 }
@@ -3279,7 +3319,7 @@ fn workspace_parallel_tasks_bar_switches_starts_new_and_stops_specific_task() {
         detail
             .text
             .as_deref()
-            .is_some_and(|t| t.contains("执行 · 第 2 步 · fs_read")),
+            .is_some_and(|t| t.contains("自动判断 · 第 2 步 · fs_read")),
         "{:?}",
         detail.text
     );
@@ -3460,6 +3500,7 @@ fn multi_provider_model_picker_auto_mode_inline_edit_and_role_dropdown() {
             config_warnings: Vec::new(),
             config_errors: Vec::new(),
             config_error: String::new(),
+            ..Default::default()
         },
     ));
 
@@ -3680,17 +3721,17 @@ fn picker_popovers_anchor_to_triggers_and_clear_focus_when_dismissed() {
     assert_eq!(rt.state.picker_menu, PickerMenu::None);
     assert!(rect(&rt, "composer-picker-panel").is_none());
 
-    // 3. 协作模式也贴着按钮向上弹出，选中后直接写入并关闭。
+    // 3. 执行权限三档贴着按钮向上弹出，选中后直接写入并关闭。
     click(&mut rt, "agent-mode-toggle-btn");
     let mode_trig = bounds(&rt, "agent-mode-toggle-btn");
     let mode_panel = bounds(&rt, "composer-picker-panel");
     assert!((mode_panel[0] - mode_trig[0]).abs() <= 2.0);
     assert!((mode_trig[1] - (mode_panel[1] + mode_panel[3]) - 6.0).abs() <= 2.0);
-    assert!(rect(&rt, "mode-opt-plan").is_some());
     assert!(rect(&rt, "mode-opt-advisor").is_some());
     assert!(rect(&rt, "mode-opt-execute").is_some());
-    click(&mut rt, "mode-opt-plan");
-    assert_eq!(rt.state.agent_exec_mode, "plan");
+    assert!(rect(&rt, "mode-opt-full").is_some());
+    click(&mut rt, "mode-opt-advisor");
+    assert_eq!(rt.state.agent_exec_mode, "advisor");
     assert_eq!(rt.state.picker_menu, PickerMenu::None);
 
     // 4. 模型浮层贴着按钮向上弹出，打开后直接键入就能过滤。
@@ -3923,7 +3964,7 @@ fn settings_pills_open_anchored_menus_with_full_options() {
     assert!(rect(&rt, "settings-modal").is_some());
     assert!(rect(&rt, "settings-exec-mode-picker-panel").is_none());
 
-    // 1. 默认协作模式：三档都在，选中后写回并收起。
+    // 1. 默认执行权限：三档都在，选中后写回并收起。
     click(&mut rt, "settings-exec-mode-pill");
     assert_attached_popup(
         &rt,
@@ -3932,11 +3973,11 @@ fn settings_pills_open_anchored_menus_with_full_options() {
         320.0,
         360.0,
     );
-    assert!(rect(&rt, "settings-exec-mode-opt-plan").is_some());
     assert!(rect(&rt, "settings-exec-mode-opt-advisor").is_some());
     assert!(rect(&rt, "settings-exec-mode-opt-execute").is_some());
-    click(&mut rt, "settings-exec-mode-opt-plan");
-    assert_eq!(rt.state.agent_exec_mode, "plan");
+    assert!(rect(&rt, "settings-exec-mode-opt-full").is_some());
+    click(&mut rt, "settings-exec-mode-opt-full");
+    assert_eq!(rt.state.agent_exec_mode, "full");
     assert_eq!(rt.state.picker_menu, PickerMenu::None);
     assert!(rect(&rt, "settings-exec-mode-picker-panel").is_none());
 
@@ -4154,4 +4195,587 @@ fn normalized_url_matches_backend_path_case_rules() {
         normalize("https://api.example/v1"),
         normalize("https://api.example/V1")
     );
+}
+
+#[test]
+fn agent_preview_groups_readonly_tools_surfaces_errors_and_toggles_plan_and_files() {
+    let mut s = state();
+    s.agent_active_session_id = "s-preview".into();
+    s.agent_timeline.push(AgentTimelineEntry {
+        role_tag: "implementer".into(),
+        body: "已完成排查并定位失败原因。".into(),
+        reasoning: "先读两个文件，再跑一次测试。".into(),
+        meta: String::new(),
+        tool_cards: vec![
+            AgentToolCard {
+                title: "fs_read src/a.rs · 完成".into(),
+                detail: "fs_read src/a.rs\nseatbelt 完成\n\nfn a() {}".into(),
+                expanded: false,
+            },
+            AgentToolCard {
+                title: "fs_search needle · 完成".into(),
+                detail: "fs_search needle\nseatbelt 完成\n\nsrc/a.rs:1".into(),
+                expanded: false,
+            },
+            AgentToolCard {
+                title: "独立代码审查 · 完成".into(),
+                detail: "subagent_review\n\n审查通过".into(),
+                expanded: false,
+            },
+            AgentToolCard {
+                title: "cargo test · exit 101".into(),
+                detail: "cargo test\nseatbelt exit 101\n\ntest failed".into(),
+                expanded: false,
+            },
+        ],
+        modified_files: vec![
+            "src/a.rs".into(),
+            "src/b.rs".into(),
+            "src/c.rs".into(),
+            "src/d.rs".into(),
+            "src/e.rs".into(),
+        ],
+        verification_status: "verified".into(),
+        last_verification_command: "cargo test".into(),
+        ..Default::default()
+    });
+    s.agent_plan = vec![
+        AgentPlanStep {
+            id: "1".into(),
+            title: "梳理入口".into(),
+            status: "completed".into(),
+            note: String::new(),
+        },
+        AgentPlanStep {
+            id: "2".into(),
+            title: "改造预览区".into(),
+            status: "in_progress".into(),
+            note: String::new(),
+        },
+    ];
+    // 仅有 1 个当前会话任务时，顶部并行任务条不占空间
+    s.active_tasks = vec![harnix_protocol::AgentActiveTaskProto {
+        task_id: "t-only".into(),
+        session_id: "s-preview".into(),
+        title: "当前任务".into(),
+        mode: "execute".into(),
+        role: "implementer".into(),
+        status: "running".into(),
+        current_step: 1,
+        active_tool: "fs_read".into(),
+        started_ms: 100,
+    }];
+
+    let mut rt = runtime(s, 1280.);
+    // 1. 单任务隐藏并行条
+    assert!(rect(&rt, "agent-parallel-tasks-bar").is_none());
+
+    // 2. 过程块默认折叠，但失败工具直接露出不隐藏
+    assert!(rect(&rt, "turn-activity-0").is_some());
+    assert!(rect(&rt, "agent-explore-0-0").is_none());
+    assert!(rect(&rt, "agent-tool-0-3").is_some());
+
+    // 3. 展开过程块：连续只读工具合并成探索组，子代理与命令独立成行
+    click(&mut rt, "turn-activity-0");
+    assert!(rect(&rt, "agent-explore-0-0").is_some());
+    assert!(rect(&rt, "agent-tool-0-0").is_none());
+    assert!(rect(&rt, "agent-tool-0-2").is_some());
+    click(&mut rt, "agent-explore-0-0");
+    assert!(rect(&rt, "agent-tool-0-0").is_some());
+    assert!(rect(&rt, "agent-tool-0-1").is_some());
+
+    // 4. 任务计划吸顶条：进行中默认展开，点击可收起
+    assert!(rect(&rt, "agent-plan-card").is_some());
+    assert!(rect(&rt, "agent-plan-step-0").is_some());
+    click(&mut rt, "agent-plan-toggle");
+    assert!(rect(&rt, "agent-plan-step-0").is_none());
+
+    // 5. 改动文件超 3 个时可展开查看全部
+    assert!(rect(&rt, "turn-file-0-2").is_some());
+    assert!(rect(&rt, "turn-file-0-3").is_none());
+    click(&mut rt, "turn-files-more-0");
+    assert!(rect(&rt, "turn-file-0-3").is_some());
+    assert!(rect(&rt, "turn-file-0-4").is_some());
+}
+
+#[test]
+fn streaming_subagent_card_tracks_live_progress_and_completion() {
+    use serde_json::json;
+    let mut s = state();
+    s.agent_running = true;
+    s.agent_active_task_id = "task-sub".into();
+    s.agent_current_step = 51;
+    s.agent_active_tool_label = "调用工具 proc_poll".into();
+    s.agent_streaming_reasoning = "正在核对最新编译输出…".into();
+    s.agent_streaming_text = "正在等待编译完成…".into();
+    s.agent_pending_tool_cards = vec![
+        AgentToolCard {
+            title: "proc_poll bg-1 · 完成".into(),
+            detail: "proc_poll bg-1\n\nrunning".into(),
+            expanded: false,
+        },
+        AgentToolCard {
+            title: "proc_poll bg-1 · 完成".into(),
+            detail: "proc_poll bg-1\n\nrunning".into(),
+            expanded: false,
+        },
+    ];
+    s.handle_client_event(ClientEvent::AgentStream(
+        harnix_protocol::AgentStreamEvent {
+            task_id: "task-sub".into(),
+            kind: "subagent_started".into(),
+            delta: "启动隔离工作树子任务".into(),
+            detail_json: json!({
+                "subagent_id": "sub-wt-1",
+                "kind": "worktree",
+                "goal": "重构配置解析",
+                "scope": "crates/harnix-agent",
+                "model": "deepseek/deepseek-chat",
+            })
+            .to_string(),
+            ..Default::default()
+        },
+    ));
+    s.handle_client_event(ClientEvent::AgentStream(
+        harnix_protocol::AgentStreamEvent {
+            task_id: "task-sub".into(),
+            kind: "subagent_progress".into(),
+            delta: "第 2 步 · fs_read, fs_search".into(),
+            detail_json: json!({
+                "subagent_id": "sub-wt-1",
+                "kind": "worktree",
+                "step": 2,
+                "tool_calls": 3,
+                "active_tool": "fs_read, fs_search",
+                "input_tokens": 1800,
+                "output_tokens": 420,
+                "elapsed_ms": 2400,
+            })
+            .to_string(),
+            ..Default::default()
+        },
+    ));
+
+    let mut rt = runtime(s, 1280.);
+    // 1. 对齐原型 v4：去掉每轮重复 Harnix 头像头；顺着时间线「工具步骤 → Markdown 正文 → 沉底思考区 → 沉底状态行」
+    assert!(rect(&rt, "agent-streaming-speaker").is_none());
+    assert!(rect(&rt, "stream-activity-toggle").is_some());
+    assert!(rect(&rt, "ag-md-stream-p-0").is_some());
+    assert!(rect(&rt, "stream-poll-0").is_some());
+    let tools_rect = bounds(&rt, "agent-streaming-tools");
+    let thinking_rect = bounds(&rt, "agent-streaming-thinking");
+    let md_rect = bounds(&rt, "ag-md-stream-p-0");
+    let status_rect = bounds(&rt, "agent-live-status-row");
+    assert!(
+        md_rect[1] > tools_rect[1]
+            && thinking_rect[1] > md_rect[1]
+            && status_rect[1] > thinking_rect[1],
+        "应保持「工具步骤 → Markdown 正文 → 沉底滚动思考 → 沉底状态行」顺序：tools={tools_rect:?} md={md_rect:?} thinking={thinking_rect:?} status={status_rect:?}"
+    );
+    click(&mut rt, "stream-activity-toggle");
+    assert!(rect(&rt, "agent-streaming-tools").is_none());
+    click(&mut rt, "stream-activity-toggle");
+    assert!(rect(&rt, "agent-streaming-tools").is_some());
+
+    // 2. 右上角独立悬浮任务窗默认贴边显示，点击顶栏胶囊可隐藏与重新显示
+    assert!(rect(&rt, "subagent-dock-toggle").is_some());
+    assert!(rect(&rt, "subagent-corner-dock").is_some());
+    assert!(rect(&rt, "subagent-dock-list").is_some());
+    click(&mut rt, "subagent-dock-toggle");
+    assert!(rect(&rt, "subagent-corner-dock").is_none());
+    click(&mut rt, "subagent-dock-toggle");
+    assert!(rect(&rt, "subagent-corner-dock").is_some());
+
+    // 3. 点击悬浮窗里的子任务条目，直接打开右侧工作抽屉详情，并自动收起右上角悬浮窗避免遮挡
+    assert!(rect(&rt, "subagent-dock-item-sub-wt-1").is_some());
+    click(&mut rt, "subagent-dock-item-sub-wt-1");
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Subagents);
+    assert!(rt.state.drawer_open);
+    assert!(rect(&rt, "subagent-corner-dock").is_none());
+    assert!(rect(&rt, "subagent-drawer-detail-sub-wt-1").is_some());
+    assert!(rect(&rt, "subagent-live-sub-wt-1").is_some());
+    assert!(rect(&rt, "subagent-meta-sub-wt-1").is_some());
+
+    // 4. 子任务完成后，同会话刷新历史不会清掉子任务，右侧详情实时展示结论与审阅入口
+    rt.update(|st, _| {
+        st.agent_active_session_id = "sess-sub-keep".into();
+        st.handle_client_event(ClientEvent::AgentStream(
+            harnix_protocol::AgentStreamEvent {
+                task_id: "task-sub".into(),
+                kind: "subagent_completed".into(),
+                delta: "隔离工作树子任务结束（2 个待审补丁）".into(),
+                detail_json: json!({
+                    "subagent_id": "sub-wt-1",
+                    "kind": "worktree",
+                    "status": "completed",
+                    "steps": 3,
+                    "tool_calls": 5,
+                    "staged_patches": 2,
+                    "input_tokens": 2400,
+                    "output_tokens": 600,
+                    "elapsed_ms": 4800,
+                    "summary": "已完成配置解析重构并通过单元测试。",
+                })
+                .to_string(),
+                ..Default::default()
+            },
+        ));
+        st.apply_loaded_session_json(
+            &json!({
+                "session_id": "sess-sub-keep",
+                "status": "completed",
+                "messages": []
+            })
+            .to_string(),
+        );
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "subagent-dock-toggle").is_some());
+    assert!(rect(&rt, "subagent-summary-sub-wt-1").is_some());
+    assert!(rect(&rt, "subagent-review-sub-wt-1").is_some());
+}
+
+#[test]
+fn tool_detail_shows_inline_diff_actions_and_failed_command_tail_and_terminal_fill() {
+    let mut s = state();
+    let long_err = (1..=25)
+        .map(|n| format!("line-{n}: compiler error"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.agent_timeline.push(AgentTimelineEntry {
+        role_tag: "implementer".into(),
+        body: "测试失败且存在待审改动。".into(),
+        tool_cards: vec![
+            AgentToolCard {
+                title: "fs_edit src/lib.rs · 待审批".into(),
+                detail: "fs_edit src/lib.rs\nseatbelt 待审批\n\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-let old = 1;\n+let new = 2;".into(),
+                expanded: false,
+            },
+            AgentToolCard {
+                title: "cargo test -p demo · exit 101".into(),
+                detail: format!("cargo test -p demo\nseatbelt exit 101\n\n{long_err}"),
+                expanded: false,
+            },
+        ],
+        ..Default::default()
+    });
+
+    let mut rt = runtime(s, 1280.);
+    // 1. 失败命令未展开时自动露出尾部最多 15 行报错与填入终端按钮
+    assert!(rect(&rt, "agent-tool-tail-0-1").is_some());
+    assert!(rect(&rt, "agent-tool-0-1-rerun").is_some());
+    assert!(rect(&rt, "agent-tool-0-1-copy").is_some());
+    click(&mut rt, "agent-tool-0-1-rerun");
+    assert_eq!(rt.state.terminal.input.text, "cargo test -p demo");
+    assert_eq!(rt.state.drawer_tab, DrawerTab::Terminal);
+
+    // 2. 待审批编辑卡展开后显示彩色内联 Diff 与「去审阅」快捷按钮
+    click(&mut rt, "agent-tool-0-0");
+    assert!(rect(&rt, "agent-tool-detail-0-0").is_some());
+    assert!(rect(&rt, "agent-tool-0-0-review").is_some());
+    assert!(rect(&rt, "agent-tool-0-0-copy").is_some());
+}
+
+#[test]
+fn long_history_paginates_and_grant_wait_is_not_shown_as_exit_126_failure() {
+    use serde_json::json;
+    let record = json!({
+        "tool_name": "proc_exec",
+        "arguments": {"program": "bash", "args": ["-lc", "wc -l README.md"]},
+        "output": "命令暂停等待授权 [grant_req_id=grantreq-1]: 命令不在白名单内",
+        "is_error": true,
+        "exit_code": 126
+    });
+    let card = AgentToolCard::from_record(&record, "fallback", "");
+    assert!(card.title.ends_with(" · 等待允许"), "{}", card.title);
+    assert!(!card.title.contains("exit 126"), "{}", card.title);
+    assert!(!card.detail.contains("grant_req_id"), "{}", card.detail);
+
+    let mut s = state();
+    for i in 0..24 {
+        s.agent_timeline.push(AgentTimelineEntry {
+            role_tag: if i % 2 == 0 { "user" } else { "implementer" }.into(),
+            body: format!("message {i}"),
+            ..Default::default()
+        });
+    }
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "timeline-load-earlier").is_some());
+    assert!(rect(&rt, "agent-msg-0").is_none());
+    assert!(rect(&rt, "agent-msg-23").is_some());
+
+    rt.update(|st, _| {
+        st.timeline_visible_limit = st.timeline_visible_limit.saturating_add(16);
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "agent-msg-0").is_some());
+    assert!(rect(&rt, "timeline-load-earlier").is_none());
+}
+
+#[test]
+fn loaded_session_merges_same_turn_assistant_steps_and_lease_opens_rich_popover() {
+    use serde_json::json;
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.sftp_only = false;
+    s.apply_loaded_session_json(
+        &json!({
+            "session_id": "sess-merge",
+            "status": "completed",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "分析代码"}]},
+                {"role": "assistant", "content": [{"type": "reasoning", "text": "第一步思考"}]},
+                {"role": "tool", "content": [{"type": "tool_result", "tool_call_id": "c1", "content": "ok"}]},
+                {"role": "assistant", "content": [{"type": "reasoning", "text": "第二步思考"}]},
+                {"role": "tool", "content": [{"type": "tool_result", "tool_call_id": "c2", "content": "ok"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "最终结论。"}]}
+            ],
+            "tool_records": [
+                {"call_id": "c1", "tool_name": "fs_read", "arguments": {"path": "src/a.rs"}, "output": "ok", "is_error": false},
+                {"call_id": "c2", "tool_name": "fs_read", "arguments": {"path": "src/b.rs"}, "output": "ok", "is_error": false}
+            ]
+        })
+        .to_string(),
+    );
+    // 1 条 user + 1 条合并后的 assistant，绝不裂成 3 条空 Harnix
+    assert_eq!(s.agent_timeline.len(), 2);
+    assert_eq!(s.agent_timeline[1].tool_cards.len(), 2);
+    assert_eq!(s.agent_timeline[1].body, "最终结论。");
+    assert!(s.agent_timeline[1].reasoning.contains("第一步思考"));
+    assert!(s.agent_timeline[1].reasoning.contains("第二步思考"));
+
+    // 单窗口可写态输入区不再展示冗余的「可写 ▾」，低频控制权切换收纳在右上角悬浮窗「环境信息」内
+    let mut rt = runtime(s, 1280.);
+    assert!(rect(&rt, "composer-lease-pill").is_none());
+    assert!(rect(&rt, "composer-readonly-strip").is_none());
+    click(&mut rt, "subagent-dock-toggle");
+    click(&mut rt, "corner-sec-env");
+    assert!(rect(&rt, "corner-env-toggle-access").is_some());
+}
+
+#[test]
+fn custom_frameless_titlebar_menubar_and_no_redundant_chrome() {
+    let mut s = state();
+    s.snapshot.connected = true;
+    let mut rt = runtime(s, 1280.);
+
+    // 1. 自定义无边框顶栏 + 4 项自定义菜单栏（取代系统菜单栏）
+    assert!(rect(&rt, "custom-titlebar").is_some());
+    for key in [
+        "top-menu-file",
+        "top-menu-edit",
+        "top-menu-view",
+        "top-menu-help",
+    ] {
+        assert!(rect(&rt, key).is_some(), "缺少自定义菜单项 {key}");
+    }
+
+    // 2. 去掉了左上角 Harnix 品牌字样和右上角「抽屉」文字
+    let all_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        !all_texts.iter().any(|t| t == "Harnix"),
+        "左侧栏顶栏不应再显示冗余 Harnix 文字：{all_texts:?}"
+    );
+    assert!(
+        !all_texts
+            .iter()
+            .any(|t| t == "抽屉" || t == "展开抽屉" || t == "收起抽屉"),
+        "右上角抽屉按钮应为纯图标，不应再显示抽屉文字：{all_texts:?}"
+    );
+
+    // 3. 点击「视图」自定义菜单可切换主题与侧边栏，且不留残留菜单
+    click(&mut rt, "top-menu-view");
+    assert!(rect(&rt, "top-menu-view-panel").is_some());
+    assert_eq!(rt.state.theme_kind, ThemeKind::Dark);
+    click(&mut rt, "menu-act-toggle-theme");
+    assert_eq!(rt.state.theme_kind, ThemeKind::Light);
+    assert!(rect(&rt, "top-menu-view-panel").is_none());
+
+    // 4. 点击「帮助」自定义菜单打开快捷键弹窗，并验证 F1 快捷键与 /mode full
+    click(&mut rt, "top-menu-help");
+    assert!(rect(&rt, "top-menu-help-panel").is_some());
+    click(&mut rt, "menu-act-shortcuts");
+    assert!(matches!(rt.state.dialog, Some(conversation::Dialog::Help)));
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(rt.state.dialog.is_none());
+    rt.key(KeyEvent {
+        key: Key::Function(1),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(matches!(rt.state.dialog, Some(conversation::Dialog::Help)));
+    rt.key(KeyEvent {
+        key: Key::Function(1),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(rt.state.dialog.is_none());
+
+    rt.update(|st, _| {
+        assert!(st.try_handle_slash_command("/mode full"));
+    });
+    assert_eq!(rt.state.agent_exec_mode, "full");
+
+    // 5. 待审补丁与待允许命令同时存在时，两者都应渲染，不互相遮蔽；多轮消息显示可点跳转轨道
+    rt.update(|st, _| {
+        st.agent_active_task_id = "task-both".into();
+        st.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "user".into(),
+            body: "第一轮问题".into(),
+            ..Default::default()
+        });
+        st.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "implementer".into(),
+            body: "第一轮回答".into(),
+            ..Default::default()
+        });
+        st.agent_timeline.push(AgentTimelineEntry {
+            role_tag: "user".into(),
+            body: "第二轮问题".into(),
+            ..Default::default()
+        });
+        st.agent_status = Some(AgentStatusResp {
+            pending_patches: vec![harnix_protocol::AgentPendingPatch {
+                patch_id: "p-coexist".into(),
+                task_id: "task-both".into(),
+                rel_path: "src/lib.rs".into(),
+                summary: "edit".into(),
+                unified_diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n".into(),
+                status: "pending".into(),
+                ..Default::default()
+            }],
+            pending_grants: vec![harnix_protocol::AgentPendingGrant {
+                request_id: "g-coexist".into(),
+                task_id: "task-both".into(),
+                profile: "test_scratch".into(),
+                reason: "run shell check".into(),
+                command_preview: "bash -lc echo ok".into(),
+                approval_token: "tok".into(),
+                status: "pending".into(),
+            }],
+            ..Default::default()
+        });
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "agent-grant-strip").is_some());
+    assert!(rect(&rt, "strip-grant-approve-btn").is_some());
+    assert!(rect(&rt, "turn-jump-rail").is_some());
+    click(&mut rt, "turn-jump-dot-0");
+
+    // 6. 窄窗下（stage < 700）点顶栏任务面板胶囊直接打开右侧子任务抽屉，不出现无响应死点击
+    let mut narrow = runtime(state(), 660.);
+    click(&mut narrow, "subagent-dock-toggle");
+    assert!(narrow.state.drawer_open);
+    assert_eq!(narrow.state.drawer_tab, DrawerTab::Subagents);
+
+    // 7. Escape 关闭右上角悬浮任务窗，且不抢占弹窗的 Escape
+    rt.update(|st, _| {
+        st.drawer_open = false;
+        st.subagent_dock_open = true;
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "subagent-corner-dock").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.subagent_dock_open);
+    assert!(rect(&rt, "subagent-corner-dock").is_none());
+
+    // 8. 顶栏可用宽度需扣除 Windows/macOS 系统按钮占位（chrome_insets），防止窄窗下顶栏重叠
+    let mut layout = WorkbenchLayout {
+        width: 740.,
+        height: 800.,
+        ..WorkbenchLayout::default()
+    };
+    layout.chrome_insets.trailing = 138.;
+    assert!((layout.titlebar_usable_width() - 602.).abs() < 0.1);
+
+    // 9. 右侧抽屉开启且此前悬浮窗为展开态时，从「视图」菜单点切换悬浮窗应直接收起抽屉并呼出悬浮窗
+    rt.update(|st, _| {
+        st.subagent_dock_open = true;
+        st.drawer_open = true;
+    });
+    rt.frame(0.016);
+    assert!(rect(&rt, "subagent-corner-dock").is_none());
+    click(&mut rt, "top-menu-view");
+    click(&mut rt, "menu-act-toggle-float");
+    assert!(!rt.state.drawer_open);
+    assert!(rt.state.subagent_dock_open);
+    assert!(rect(&rt, "subagent-corner-dock").is_some());
+}
+
+#[test]
+fn ide_live_context_captures_selection_dirty_buffer_diagnostics_and_terminal() {
+    let mut s = state();
+    let file_path = s.workspace_root.join("src/demo.rs");
+    std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+    std::fs::write(&file_path, "fn main() {\n    let x = 1;\n}\n").unwrap();
+    s.open_file(&file_path);
+
+    // 1. 选中一段代码并制造未保存改动
+    if let Some(tab) = s.active_tab_mut() {
+        let len = tab.doc.byte_len();
+        tab.cursors.set_single(len);
+        tab.doc
+            .insert_at_cursors(&mut tab.cursors, "// unsaved edit\n");
+        tab.cursors.select(0, 11);
+    }
+    // 2. 注入语言服务诊断与终端输出
+    s.lsp_diagnostics.push(harnix_protocol::LspDiagnostic {
+        file_path: "src/demo.rs".into(),
+        line: 1,
+        col_utf16: 4,
+        end_line: 1,
+        end_col_utf16: 5,
+        severity: "error".into(),
+        message: "unused variable: `x`".into(),
+        source: "rustc".into(),
+    });
+    s.attach_terminal(false, b"error[E0425]: cannot find value `missing_fn`\r\n");
+
+    let ctx = s.collect_ide_live_context();
+    assert!(ctx.contains("src/demo.rs"), "ctx={ctx}");
+    assert!(ctx.contains("fn main() {"), "应采集当前选中代码: {ctx}");
+    assert!(
+        ctx.contains("未保存文件列表：src/demo.rs"),
+        "应列出脏文件: {ctx}"
+    );
+    assert!(
+        ctx.contains("unused variable: `x`"),
+        "应包含当前诊断: {ctx}"
+    );
+    assert!(
+        ctx.contains("cannot find value `missing_fn`"),
+        "应包含终端近期报错: {ctx}"
+    );
+
+    // 历史会话回显必须剥离 <ide_live_context>，只展示用户的真实提问
+    let fake_session = serde_json::json!({
+        "session_id": "sess-ide-clean",
+        "messages": [
+            {
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "帮我修一下这个报错\n\n<ide_live_context note=\"x\">\n当前编辑文件：src/demo.rs\n</ide_live_context>"
+                }]
+            }
+        ],
+        "tool_records": [],
+        "turn_checkpoints": []
+    })
+    .to_string();
+    s.apply_loaded_session_json(&fake_session);
+    assert_eq!(s.agent_timeline.len(), 1);
+    assert_eq!(s.agent_timeline[0].body, "帮我修一下这个报错");
+
+    // 无项目模式下不应注入工作区上下文
+    s.no_project = true;
+    assert!(s.collect_ide_live_context().is_empty());
 }

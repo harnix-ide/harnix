@@ -935,7 +935,7 @@ fn roles_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm_med:
         .child(setting_row(
             "mod-require-verification",
             "修改代码后要求通过检查",
-            "执行模式下会先提醒补跑检查。仍未通过时任务标为失败，保留改动",
+            "自动判断或完全放行模式下会先提醒补跑检查。仍未通过时任务标为失败，保留改动",
             setting_toggle(
                 "settings-require-verification-toggle",
                 s.agent_require_verification_before_finish,
@@ -962,6 +962,104 @@ fn roles_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle, style_sm_med:
                     s.agent_enable_project_hooks = !s.agent_enable_project_hooks;
                 },
             ),
+            false,
+            p,
+            style_xs,
+            style_sm_med,
+        ));
+
+    // 单任务费用上限（美分）
+    let budget_choices: &[(u32, &str)] = &[
+        (0, "不限"),
+        (50, "$0.5"),
+        (200, "$2"),
+        (500, "$5"),
+        (2000, "$20"),
+    ];
+    let mut budget_row = row()
+        .gap(2.)
+        .center_y()
+        .px(3.)
+        .py(3.)
+        .radius(999.)
+        .fill(p.elevated)
+        .border(1., p.border_subtle);
+    for &(cents, label) in budget_choices {
+        let active = s.agent_max_budget_cents == cents;
+        budget_row = budget_row.child(
+            el().key(format!("settings-budget-{cents}"))
+                .h(26.)
+                .px(9.)
+                .center_y()
+                .radius(999.)
+                .fill(if active { p.accent_soft } else { p.elevated })
+                .border(1., if active { p.accent } else { p.elevated })
+                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                    s.agent_max_budget_cents = cents;
+                })
+                .child(text(label).font(style_xs).color(if active {
+                    p.fg_primary
+                } else {
+                    p.fg_secondary
+                })),
+        );
+    }
+
+    // 结构化联网搜索供应商
+    let search_choices: &[(&str, &str)] = &[
+        ("auto", "自动"),
+        ("tavily", "Tavily"),
+        ("brave", "Brave"),
+        ("exa", "Exa"),
+        ("searxng", "SearXNG"),
+        ("duckduckgo_html", "DDG"),
+    ];
+    let mut search_row = row()
+        .gap(2.)
+        .center_y()
+        .px(3.)
+        .py(3.)
+        .radius(999.)
+        .fill(p.elevated)
+        .border(1., p.border_subtle);
+    for &(sp_id, sp_label) in search_choices {
+        let active = s.agent_web_search_provider == sp_id
+            || (s.agent_web_search_provider.is_empty() && sp_id == "auto");
+        search_row = search_row.child(
+            el().key(format!("settings-web-search-{sp_id}"))
+                .h(26.)
+                .px(8.)
+                .center_y()
+                .radius(999.)
+                .fill(if active { p.accent_soft } else { p.elevated })
+                .border(1., if active { p.accent } else { p.elevated })
+                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                    s.agent_web_search_provider = sp_id.to_string();
+                })
+                .child(text(sp_label).font(style_xs).color(if active {
+                    p.fg_primary
+                } else {
+                    p.fg_secondary
+                })),
+        );
+    }
+
+    role_card = role_card
+        .child(setting_row(
+            "mod-budget-limit",
+            "单任务费用预算上限",
+            "达到 80% 时提醒模型收敛，达到 100% 时安全熔断并保留进度",
+            budget_row,
+            false,
+            p,
+            style_xs,
+            style_sm_med,
+        ))
+        .child(setting_row(
+            "mod-web-search-provider",
+            "联网搜索数据源",
+            "自动模式会按环境变量 TAVILY_API_KEY / BRAVE_API_KEY / EXA_API_KEY / HARNIX_SEARXNG_URL 择优，否则降级 DuckDuckGo",
+            search_row,
             false,
             p,
             style_xs,

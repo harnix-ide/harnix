@@ -29,6 +29,7 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | `docs/design/architecture.md` | 系统分层、进程、选型清单 |
 | `docs/design/protocol.md` | 客户端与 Server 协议 |
 | `docs/design/plugins.md` | 插件运行时机制、SVN 插件实现定案 |
+| `docs/design/plugin-system-v2.md` | V2 全量插件系统架构总规格（L0–L3 统一宿主、WIT/L3 协议、声明式 UI、多源分发与 P1–P4 路线） |
 | `docs/design/editor.md` | 编辑器内核机制（输入状态、IME 对接、接口边界） |
 | `docs/design/agent.md` | provider 差异处理、命令权限十二点、沙箱与构建通路、MCP 托管 |
 | `docs/design/remote.md` | SSH 传输底座与通道映射 |

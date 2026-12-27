@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harnix_core::TextPosition;
@@ -32,9 +33,9 @@ use harnix_workspace::{
 };
 use rune::text::advance;
 use rune::{
-    Align, App, AppSpec, Color, Cursor, Cx, Drag, El, GrowthSpec, Ime, Key, KeyEvent, Phase,
-    PresentedOutcome, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Tx, col, el, memo,
-    rich, row, text, text_input,
+    Align, App, AppSpec, ChromeInsets, Color, Cursor, Cx, Drag, El, GrowthSpec, Ime, Key, KeyEvent,
+    Phase, PresentedOutcome, ScrollSpec, Span, TextEdit, TextHighlight, TextStyle, Titlebar, Tx,
+    col, el, memo, rich, row, text, text_input,
 };
 
 use crate::client::{ClientEvent, ConnectionSnapshot, DaemonClientHandle};
@@ -279,11 +280,32 @@ pub struct AgentToolCard {
     pub expanded: bool,
 }
 
+/// 当前轮次运行中/刚完成的子代理（Subagent）实时状态卡片。
+#[derive(Debug, Clone, Default)]
+pub struct ActiveSubagentUi {
+    pub subagent_id: String,
+    pub kind: String,
+    pub goal: String,
+    pub scope: String,
+    pub model: String,
+    pub status: String,
+    pub step: u32,
+    pub tool_calls: usize,
+    pub active_tool: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub elapsed_ms: u64,
+    pub staged_patches: usize,
+    pub summary: String,
+    pub recent_steps: Vec<String>,
+}
+
 /// Agent 会话时间线单条消息卡片。
 #[derive(Debug, Clone, Default)]
 pub struct AgentTimelineEntry {
     pub role_tag: String,
     pub body: String,
+    pub parsed_md: Option<Arc<MarkdownDocument>>,
     pub reasoning: String,
     pub meta: String,
     pub tool_cards: Vec<AgentToolCard>,
@@ -304,6 +326,7 @@ pub enum DrawerTab {
     #[default]
     Files,
     Review,
+    Subagents,
     Remote,
     Transfer,
     /// 旧版右侧抽屉标签，仅用于读取旧恢复快照；现在由 `open_global_search` 打开独立弹窗。
@@ -364,12 +387,23 @@ pub(super) struct AgentRoleOption {
     pub description: String,
 }
 
+/// 顶部自定义菜单栏分类（文件 / 编辑 / 视图 / 帮助）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TopMenuKind {
+    File,
+    Edit,
+    View,
+    Help,
+}
+
 /// 当前打开的点击类浮层。同一时刻最多一个。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PickerMenu {
     None,
+    TopMenu(TopMenuKind),
     QuickActions,
     Workspace,
+    WorkspaceAccess(&'static str),
     Mode,
     Role,
     Model,
@@ -443,12 +477,22 @@ pub struct DesktopState {
     ssh_details: bool,
     terminal_max: bool,
     session_patch_ids: HashSet<String>,
+    turn_files: std::collections::BTreeMap<usize, Vec<String>>,
     unchecked_patches: HashSet<String>,
     unchecked_hunks: HashMap<String, HashSet<usize>>,
     collapsed_patches: HashSet<String>,
     diff_wrap: bool,
     diff_split: bool,
     expanded_steps: HashSet<usize>,
+    expanded_explore_groups: HashSet<(Option<usize>, usize)>,
+    expanded_modified_files: HashSet<usize>,
+    agent_plan_collapsed: Option<bool>,
+    streaming_early_tools_expanded: bool,
+    streaming_activity_collapsed: bool,
+    timeline_visible_limit: usize,
+    subagent_dock_open: bool,
+    corner_float_sections: HashSet<&'static str>,
+    selected_subagent_id: Option<String>,
     context_tokens: u64,
     picker_menu: PickerMenu,
     pub model_search_input: TextEdit,
@@ -552,6 +596,9 @@ pub struct DesktopState {
     pub agent_ignore_same_model_warning: bool,
     pub agent_require_verification_before_finish: bool,
     pub agent_enable_project_hooks: bool,
+    pub agent_max_budget_cents: u32,
+    pub agent_web_search_provider: String,
+    pub agent_estimated_cost_usd: f64,
     pub selected_reasoning_effort: String,
     pub agent_sessions: Vec<AgentSessionSummaryProto>,
     pub session_search_input: TextEdit,
@@ -571,6 +618,7 @@ pub struct DesktopState {
     pub agent_active_task_id: String,
     pub agent_timeline: Vec<AgentTimelineEntry>,
     pub agent_pending_tool_cards: Vec<AgentToolCard>,
+    pub agent_active_subagents: Vec<ActiveSubagentUi>,
     pub agent_streaming_text: String,
     pub agent_streaming_reasoning: String,
     pub agent_plan: Vec<AgentPlanStep>,
@@ -775,12 +823,22 @@ impl DesktopState {
             ssh_details: false,
             terminal_max: false,
             session_patch_ids: HashSet::new(),
+            turn_files: Default::default(),
             unchecked_patches: HashSet::new(),
             unchecked_hunks: HashMap::new(),
             collapsed_patches: HashSet::new(),
             diff_wrap: true,
             diff_split: true,
             expanded_steps: HashSet::new(),
+            expanded_explore_groups: HashSet::new(),
+            expanded_modified_files: HashSet::new(),
+            agent_plan_collapsed: None,
+            streaming_early_tools_expanded: false,
+            streaming_activity_collapsed: false,
+            timeline_visible_limit: 16,
+            subagent_dock_open: false,
+            corner_float_sections: HashSet::from(["subagents"]),
+            selected_subagent_id: None,
             context_tokens: 0,
             picker_menu: PickerMenu::None,
             model_search_input: TextEdit::new(""),
@@ -873,7 +931,7 @@ impl DesktopState {
             agent_role: "implementer".to_string(),
             selected_connection_id: "auto".to_string(),
             selected_model: "auto".to_string(),
-            agent_exec_mode: "advisor".to_string(),
+            agent_exec_mode: "execute".to_string(),
             agent_egress_mode: "cloud_direct".to_string(),
             agent_presets: Vec::new(),
             agent_connections: Vec::new(),
@@ -895,6 +953,9 @@ impl DesktopState {
             agent_ignore_same_model_warning: false,
             agent_require_verification_before_finish: false,
             agent_enable_project_hooks: false,
+            agent_max_budget_cents: 0,
+            agent_web_search_provider: "auto".to_string(),
+            agent_estimated_cost_usd: 0.0,
             selected_reasoning_effort: "auto".to_string(),
             agent_sessions: Vec::new(),
             session_search_input: TextEdit::new(""),
@@ -913,6 +974,7 @@ impl DesktopState {
             agent_active_task_id: String::new(),
             agent_timeline: Vec::new(),
             agent_pending_tool_cards: Vec::new(),
+            agent_active_subagents: Vec::new(),
             agent_streaming_text: String::new(),
             agent_streaming_reasoning: String::new(),
             agent_plan: Vec::new(),
@@ -1171,6 +1233,45 @@ impl DesktopState {
         if let Some(tx) = tx {
             tx.blur();
         }
+    }
+
+    /// 按工作区相对路径打开文件：本机工作区直接读盘，远端工作区自动走远端文件读取。
+    pub(super) fn open_workspace_rel(&mut self, rel: &str) {
+        let rel = rel.trim().trim_start_matches("./");
+        if rel.is_empty() {
+            return;
+        }
+        if self.no_project {
+            self.status_notice = self
+                .tr(
+                    "无项目状态下不打开工作区文件，请先打开或新建项目。",
+                    "No project open. Open or create a project first.",
+                )
+                .into();
+            return;
+        }
+        if self.remote.is_some() {
+            if let Some(idx) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.remote_rel_path.as_deref() == Some(rel))
+            {
+                self.active_tab = idx;
+                self.show_tab(DrawerTab::Files);
+                self.sync_active_tab_to_lsp("open");
+                return;
+            }
+            if let Some(client) = &self.client {
+                client.request_fs_read(FsReadReq {
+                    workspace_root: self.workspace_root_str(),
+                    rel_path: rel.to_string(),
+                    max_bytes: 0,
+                });
+            }
+            return;
+        }
+        let target = self.workspace_root.join(rel);
+        self.open_file(&target);
     }
 
     /// 打开或切换到指定磁盘文件。
@@ -2357,20 +2458,33 @@ impl DesktopState {
     fn start_new_session(&mut self) {
         self.turn = turn::Turn::default();
         self.dialog = None;
+        self.settings_open = false;
+        self.launcher_open = false;
+        self.global_search_open = false;
+        self.command_palette_open = false;
         self.session_generation += 1;
         self.center_mode = CenterMode::Agent;
         self.agent_active_session_id.clear();
         self.agent_active_task_id.clear();
         self.session_patch_ids.clear();
+        self.turn_files.clear();
         self.unchecked_hunks.clear();
         self.context_tokens = 0;
         self.expanded_steps.clear();
+        self.expanded_explore_groups.clear();
+        self.expanded_modified_files.clear();
+        self.agent_plan_collapsed = None;
+        self.streaming_early_tools_expanded = false;
+        self.streaming_activity_collapsed = false;
+        self.timeline_visible_limit = 16;
+        self.selected_subagent_id = None;
         self.overlay_open = false;
         self.mobile_panel = false;
         self.agent_timeline.clear();
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
         self.agent_pending_tool_cards.clear();
+        self.agent_active_subagents.clear();
         self.agent_plan.clear();
         self.agent_active_tool_label.clear();
         self.agent_active_tool_output.clear();
@@ -2382,6 +2496,7 @@ impl DesktopState {
         self.agent_current_step = 0;
         self.agent_active_context_tokens = 0;
         self.agent_context_window_tokens = 0;
+        self.agent_estimated_cost_usd = 0.0;
         self.agent_last_warnings.clear();
         self.agent_prompt_input = TextEdit::new("");
         self.agent_attached_images.clear();
@@ -2397,15 +2512,19 @@ impl DesktopState {
                 self.agent_exec_mode = "plan".to_string();
                 self.status_notice = "已切换为规划模式（只读调研并输出方案）".to_string();
             }
-            "execute" | "exec" => {
+            "full" | "turbo" => {
+                self.agent_exec_mode = "full".to_string();
+                self.status_notice =
+                    "已切换为完全放行：命令与改动自动放行，仅保留快照与灾难性硬拒绝".to_string();
+            }
+            "execute" | "exec" | "auto" => {
                 self.agent_exec_mode = "execute".to_string();
                 self.status_notice =
-                    "已切换为执行模式：普通源码写前自动拍照并直写，高危配置与脏文件仍入待审"
-                        .to_string();
+                    "已切换为自动判断：常规操作自动放行，高风险或越界命令暂停确认".to_string();
             }
             _ => {
                 self.agent_exec_mode = "advisor".to_string();
-                self.status_notice = "已切换为顾问模式：所有写入均进待审补丁队列".to_string();
+                self.status_notice = "已切换为询问审核：文件写入与敏感命令前先询问确认".to_string();
             }
         }
     }
@@ -2691,6 +2810,8 @@ impl DesktopState {
             connection_id: String::new(),
             connection_kind: String::new(),
             connection_display_name: String::new(),
+            max_budget_cents: self.agent_max_budget_cents,
+            web_search_provider: self.agent_web_search_provider.clone(),
         }
     }
 
@@ -2940,6 +3061,12 @@ impl DesktopState {
         }
     }
 
+    fn toggle_pending_tool_card(&mut self, card_idx: usize) {
+        if let Some(card) = self.agent_pending_tool_cards.get_mut(card_idx) {
+            card.expanded = !card.expanded;
+        }
+    }
+
     pub fn trigger_cancel_specific_task(&mut self, task_id: String) {
         if !self.whole_workspace() {
             self.readonly_notice();
@@ -3065,12 +3192,24 @@ impl DesktopState {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(session_json) else {
             return;
         };
-        self.agent_active_session_id = val["session_id"].as_str().unwrap_or_default().to_string();
+        let new_sid = val["session_id"].as_str().unwrap_or_default().to_string();
+        let same_session = !new_sid.is_empty() && new_sid == self.agent_active_session_id;
+        self.agent_active_session_id = new_sid;
         self.agent_active_task_id.clear();
         self.agent_current_step = 0;
         self.agent_active_context_tokens = 0;
         self.agent_context_window_tokens = 0;
+        self.agent_estimated_cost_usd = val["estimated_cost_usd"].as_f64().unwrap_or(0.0);
         self.expanded_steps.clear();
+        self.expanded_explore_groups.clear();
+        self.expanded_modified_files.clear();
+        self.agent_plan_collapsed = None;
+        self.streaming_early_tools_expanded = false;
+        self.streaming_activity_collapsed = false;
+        if !same_session {
+            self.timeline_visible_limit = 16;
+            self.selected_subagent_id = None;
+        }
         self.unchecked_hunks.clear();
         self.session_patch_ids = val["patch_ids"]
             .as_array()
@@ -3124,6 +3263,7 @@ impl DesktopState {
             self.status_notice = "原会话选择的连接已不存在，已回退自动选型".to_string();
         }
         let mut cp_map: HashMap<usize, Option<String>> = HashMap::new();
+        self.turn_files.clear();
         if let Some(cps) = val["turn_checkpoints"].as_array() {
             for cp in cps {
                 if let Some(msg_idx) = cp["message_index"].as_u64() {
@@ -3131,6 +3271,13 @@ impl DesktopState {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let files = cp["written_files"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(str::to_owned))
+                        .collect();
+                    self.turn_files.insert(msg_idx as usize, files);
                     cp_map.insert(msg_idx as usize, snap);
                 }
             }
@@ -3157,16 +3304,23 @@ impl DesktopState {
         let flush_tools = |cards: &mut Vec<AgentToolCard>,
                            entries: &mut Vec<AgentTimelineEntry>| {
             if !cards.is_empty() {
-                entries.push(AgentTimelineEntry {
-                    role_tag: self.agent_role.clone(),
-                    body: self.tr("本轮工具记录", "Tool results").into(),
-                    reasoning: String::new(),
-                    meta: self.agent_exec_mode.clone(),
-                    tool_cards: std::mem::take(cards),
-                    message_index: None,
-                    checkpoint_snapshot_id: None,
-                    ..Default::default()
-                });
+                if let Some(last) = entries
+                    .last_mut()
+                    .filter(|e| e.role_tag != "user" && e.role_tag != "system")
+                {
+                    last.tool_cards.append(cards);
+                } else {
+                    entries.push(AgentTimelineEntry {
+                        role_tag: self.agent_role.clone(),
+                        body: self.tr("本轮工具记录", "Tool results").into(),
+                        reasoning: String::new(),
+                        meta: self.agent_exec_mode.clone(),
+                        tool_cards: std::mem::take(cards),
+                        message_index: None,
+                        checkpoint_snapshot_id: None,
+                        ..Default::default()
+                    });
+                }
             }
         };
         if let Some(msgs) = val["messages"].as_array() {
@@ -3235,13 +3389,15 @@ impl DesktopState {
                 }
                 if role == "user" && !text_parts.is_empty() {
                     flush_tools(&mut pending_cards, &mut rebuilt);
+                    let display_user = strip_ide_live_context_display(&text_parts.join("\n"));
                     rebuilt.push(AgentTimelineEntry {
                         role_tag: "user".to_string(),
-                        body: text_parts.join("\n"),
+                        body: display_user,
                         reasoning: String::new(),
                         meta: format!("{}/{}", self.selected_connection_id, self.selected_model),
                         tool_cards: Vec::new(),
-                        message_index: Some(raw_idx),
+                        message_index: (cp_map.is_empty() || cp_map.contains_key(&raw_idx))
+                            .then_some(raw_idx),
                         checkpoint_snapshot_id: cp_map.get(&raw_idx).cloned().flatten(),
                         ..Default::default()
                     });
@@ -3250,24 +3406,56 @@ impl DesktopState {
                         || !reason_parts.is_empty()
                         || !pending_cards.is_empty())
                 {
-                    let cards = std::mem::take(&mut pending_cards);
-                    rebuilt.push(AgentTimelineEntry {
-                        role_tag: self.agent_role.clone(),
-                        body: text_parts.join("\n"),
-                        reasoning: reason_parts.join("\n"),
-                        meta: format!(
-                            "{} · {}/{}",
-                            self.agent_exec_mode, self.selected_connection_id, self.selected_model
-                        ),
-                        tool_cards: cards,
-                        message_index: None,
-                        checkpoint_snapshot_id: None,
-                        ..Default::default()
-                    });
+                    let mut cards = std::mem::take(&mut pending_cards);
+                    let body_chunk = text_parts.join("\n");
+                    let reason_chunk = reason_parts.join("\n");
+                    if let Some(last) = rebuilt
+                        .last_mut()
+                        .filter(|e| e.role_tag != "user" && e.role_tag != "system")
+                    {
+                        last.tool_cards.append(&mut cards);
+                        if !reason_chunk.is_empty() {
+                            if !last.reasoning.is_empty() {
+                                last.reasoning.push_str("\n\n");
+                            }
+                            last.reasoning.push_str(&reason_chunk);
+                        }
+                        if !body_chunk.is_empty() {
+                            if !last.body.is_empty() {
+                                last.body.push_str("\n\n");
+                            }
+                            last.body.push_str(&body_chunk);
+                        }
+                    } else {
+                        rebuilt.push(AgentTimelineEntry {
+                            role_tag: self.agent_role.clone(),
+                            body: body_chunk,
+                            reasoning: reason_chunk,
+                            meta: format!(
+                                "{} · {}/{}",
+                                self.agent_exec_mode,
+                                self.selected_connection_id,
+                                self.selected_model
+                            ),
+                            tool_cards: cards,
+                            message_index: None,
+                            checkpoint_snapshot_id: None,
+                            ..Default::default()
+                        });
+                    }
                 }
             }
         }
         flush_tools(&mut pending_cards, &mut rebuilt);
+        // 仅对初始可见窗口内的最后 N 条预解析 Markdown，更早历史按需懒解析，消除切会话卡顿。
+        let parse_from = rebuilt
+            .len()
+            .saturating_sub(self.timeline_visible_limit.max(1));
+        for entry in rebuilt.iter_mut().skip(parse_from) {
+            if entry.role_tag != "user" && !entry.body.is_empty() {
+                entry.parsed_md = Some(Arc::new(parse_markdown(&entry.body)));
+            }
+        }
         self.agent_timeline = rebuilt;
         self.agent_plan = val["task_plan"]
             .as_array()
@@ -3289,6 +3477,9 @@ impl DesktopState {
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
         self.agent_pending_tool_cards.clear();
+        if !same_session {
+            self.agent_active_subagents.clear();
+        }
         if let Some(active) = self
             .active_tasks
             .iter()
@@ -3322,10 +3513,15 @@ impl DesktopState {
             "/mode" => {
                 if arg.eq_ignore_ascii_case("plan") {
                     self.set_exec_mode("plan");
-                } else if arg.eq_ignore_ascii_case("advisor") {
+                } else if arg.eq_ignore_ascii_case("advisor") || arg.eq_ignore_ascii_case("ask") {
                     self.set_exec_mode("advisor");
-                } else if arg.eq_ignore_ascii_case("execute") || arg.eq_ignore_ascii_case("exec") {
+                } else if arg.eq_ignore_ascii_case("execute")
+                    || arg.eq_ignore_ascii_case("exec")
+                    || arg.eq_ignore_ascii_case("auto")
+                {
                     self.set_exec_mode("execute");
+                } else if arg.eq_ignore_ascii_case("full") || arg.eq_ignore_ascii_case("turbo") {
+                    self.set_exec_mode("full");
                 } else {
                     self.toggle_exec_mode();
                 }
@@ -3550,9 +3746,187 @@ impl DesktopState {
             image_paths,
             inline_images,
             reasoning_effort: self.selected_reasoning_effort.clone(),
+            ide_context: self.collect_ide_live_context(),
         }
     }
 
+    /// 采集桌面 IDE 当前实时上下文（活动文件光标与选区、未保存脏缓冲片段、当前诊断与终端尾部输出），
+    /// 自动附带到本轮用户请求中，免去手工复制报错与选中代码；无相关状态时返回空串不占 Token。
+    pub(super) fn collect_ide_live_context(&self) -> String {
+        if self.no_project || self.mode == AppMode::LiteSingleFile {
+            return String::new();
+        }
+        let mut sections = Vec::new();
+        let ws_root = self.workspace_root_str();
+        let rel_of = |p: &Path| -> String {
+            p.strip_prefix(&self.workspace_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"))
+        };
+
+        // 1. 当前活动编辑器标签的光标位置、选区原文，以及未保存脏缓冲局部上下文
+        if let Some(tab) = self.active_tab_ref() {
+            let rel = tab
+                .remote_rel_path
+                .clone()
+                .unwrap_or_else(|| rel_of(&tab.path));
+            let pos = tab.caret_pos();
+            let mut active_sec = format!(
+                "当前编辑文件：`{rel}`（光标 L{}:{}，{}）",
+                pos.line + 1,
+                pos.column_utf16 + 1,
+                if tab.doc.is_dirty() {
+                    "有未保存修改"
+                } else {
+                    "与磁盘一致"
+                }
+            );
+            if let Some(sel) = tab.cursors.selection() {
+                let raw = tab.doc.slice_string(sel.start..sel.end);
+                if !raw.trim().is_empty() {
+                    let truncated = raw.chars().count() > 2_400;
+                    let mut clipped: String = raw.chars().take(2_400).collect();
+                    if truncated {
+                        clipped.push_str("\n...[已按 2400 字符截断]");
+                    }
+                    let start_l = tab.doc.byte_to_pos(sel.start).line + 1;
+                    let end_l = tab.doc.byte_to_pos(sel.end).line + 1;
+                    active_sec.push_str(&format!(
+                        "\n当前选中代码（L{start_l}-L{end_l}）：\n```\n{clipped}\n```"
+                    ));
+                }
+            } else if tab.doc.is_dirty() {
+                let center_line = pos.line as usize;
+                let from_line = center_line.saturating_sub(15);
+                let to_line = (center_line + 16).min(tab.doc.line_count());
+                let mut excerpt = String::new();
+                for ln in from_line..to_line {
+                    let s_b = tab.doc.line_start_byte(ln);
+                    let e_b = tab.doc.line_content_end_byte(ln);
+                    excerpt.push_str(&format!(
+                        "{:>4} | {}\n",
+                        ln + 1,
+                        tab.doc.slice_string(s_b..e_b)
+                    ));
+                    if excerpt.len() > 1_500 {
+                        break;
+                    }
+                }
+                if !excerpt.trim().is_empty() {
+                    active_sec.push_str(&format!(
+                        "\n未保存缓冲光标附近内容（尚未落盘）：\n```\n{excerpt}```"
+                    ));
+                }
+            }
+            sections.push(active_sec);
+        }
+
+        // 2. 其他未保存标签列表
+        let dirty_rels: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.doc.is_dirty())
+            .map(|t| t.remote_rel_path.clone().unwrap_or_else(|| rel_of(&t.path)))
+            .collect();
+        if !dirty_rels.is_empty() {
+            sections.push(format!("未保存文件列表：{}", dirty_rels.join(", ")));
+        }
+
+        // 3. 当前工作区 LSP 错误与警告（最多 12 条）
+        let ws_norm = ws_root.replace('\\', "/");
+        let ws_prefix = ws_norm.trim_end_matches('/');
+        let diag_lines: Vec<String> = self
+            .lsp_diagnostics
+            .iter()
+            .filter(|d| {
+                let sev = d.severity.trim().to_ascii_lowercase();
+                matches!(sev.as_str(), "error" | "warning" | "warn" | "1" | "2")
+            })
+            .take(12)
+            .map(|d| {
+                let sev = d.severity.trim();
+                let norm_path = d.file_path.replace('\\', "/");
+                let path_str = norm_path
+                    .strip_prefix(ws_prefix)
+                    .unwrap_or(&norm_path)
+                    .trim_start_matches('/')
+                    .to_string();
+                let msg: String = d.message.replace('\n', " ").chars().take(160).collect();
+                format!("- {}:L{} [{sev}] {msg}", path_str, d.line + 1)
+            })
+            .collect();
+        if !diag_lines.is_empty() {
+            sections.push(format!("当前语言服务诊断：\n{}", diag_lines.join("\n")));
+        }
+
+        // 4. 交互式终端最近输出尾部（优先采集当前聚焦的分屏终端，最多 20 行 / 1.4 KiB）
+        let active_pane = usize::from(self.selected_pane());
+        let term_screen = self.terminal.grids[active_pane]
+            .screen()
+            .or_else(|| self.terminal.grids[0].screen());
+        if let Some(screen) = term_screen {
+            let contents = screen.contents();
+            let non_empty: Vec<&str> = contents
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if !non_empty.is_empty() {
+                let tail_lines: Vec<&str> = non_empty
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let tail = tail_lines.join("\n");
+                let clipped: String = tail
+                    .chars()
+                    .rev()
+                    .take(1_400)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                sections.push(format!("交互终端近期输出：\n```\n{clipped}\n```"));
+            }
+        }
+
+        sections.join("\n\n")
+    }
+}
+
+/// 剥离历史会话用户消息里自动注入的完整 `<ide_live_context note="...">...</ide_live_context>`，
+/// 保持界面只显示用户真实发言，不误伤用户在正文里提及的未闭合 `<ide_live_context>` 标签名。
+fn strip_ide_live_context_display(text: &str) -> String {
+    const OPEN: &str = "<ide_live_context note=";
+    const CLOSE: &str = "</ide_live_context>";
+    let Some(mut search_from) = text.find(OPEN) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    loop {
+        if let Some(rel_end) = text[search_from..].find(CLOSE) {
+            out.push_str(&text[cursor..search_from]);
+            cursor = search_from + rel_end + CLOSE.len();
+        } else {
+            out.push_str(&text[cursor..]);
+            break;
+        }
+        if let Some(next_rel) = text[cursor..].find(OPEN) {
+            search_from = cursor + next_rel;
+        } else {
+            out.push_str(&text[cursor..]);
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+impl DesktopState {
     fn composer_input_visible(&self) -> bool {
         self.mode != AppMode::LiteSingleFile
             && !(self.last_layout.get().mobile && self.mobile_panel)
@@ -3611,6 +3985,9 @@ impl DesktopState {
         self.agent_streaming_text.clear();
         self.agent_streaming_reasoning.clear();
         self.agent_pending_tool_cards.clear();
+        self.agent_active_subagents.clear();
+        self.streaming_activity_collapsed = false;
+        self.streaming_early_tools_expanded = false;
         self.agent_active_task_id.clear();
         self.agent_running = true;
 
@@ -4319,7 +4696,7 @@ impl DesktopState {
                                         title,
                                         mode: detail["mode"]
                                             .as_str()
-                                            .unwrap_or("advisor")
+                                            .unwrap_or(self.agent_exec_mode.as_str())
                                             .to_string(),
                                         role: detail["role"]
                                             .as_str()
@@ -4466,6 +4843,11 @@ impl DesktopState {
                         }
                     }
                     "step_progress" => {
+                        if !self.agent_streaming_reasoning.is_empty()
+                            && !self.agent_streaming_reasoning.ends_with('\n')
+                        {
+                            self.agent_streaming_reasoning.push_str("\n\n");
+                        }
                         if let Ok(detail) =
                             serde_json::from_str::<serde_json::Value>(&ev.detail_json)
                         {
@@ -4479,6 +4861,12 @@ impl DesktopState {
                                 && win > 0
                             {
                                 self.agent_context_window_tokens = win;
+                            }
+                            if let Some(cost) = detail["estimated_cost_usd"].as_f64()
+                                && cost.is_finite()
+                                && cost >= 0.0
+                            {
+                                self.agent_estimated_cost_usd = cost;
                             }
                         }
                     }
@@ -4593,6 +4981,179 @@ impl DesktopState {
                     "grant_decided" | "grant_budget_exhausted" => {
                         self.status_notice = ev.delta;
                         self.trigger_agent_refresh();
+                    }
+                    "subagent_started" => {
+                        let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            .unwrap_or_default();
+                        let sub_id = detail["subagent_id"]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                format!("sub-{}", self.agent_active_subagents.len())
+                            });
+                        let kind = detail["kind"]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or("explore")
+                            .to_string();
+                        let goal = detail["goal"]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| ev.delta.clone());
+                        let scope = detail["scope"].as_str().unwrap_or_default().to_string();
+                        let model = detail["model"].as_str().unwrap_or_default().to_string();
+                        let entry = ActiveSubagentUi {
+                            subagent_id: sub_id.clone(),
+                            kind,
+                            goal,
+                            scope,
+                            model,
+                            status: "running".to_string(),
+                            step: 0,
+                            tool_calls: 0,
+                            active_tool: String::new(),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            elapsed_ms: 0,
+                            staged_patches: 0,
+                            summary: String::new(),
+                            recent_steps: Vec::new(),
+                        };
+                        let resumed = detail["resumed"].as_bool().unwrap_or(false);
+                        if let Some(existing) = self
+                            .agent_active_subagents
+                            .iter_mut()
+                            .find(|x| x.subagent_id == sub_id)
+                        {
+                            if resumed {
+                                existing.status = "running".to_string();
+                                if !entry.goal.is_empty() {
+                                    existing.goal = entry.goal;
+                                }
+                                if !entry.model.is_empty() {
+                                    existing.model = entry.model;
+                                }
+                                existing.active_tool.clear();
+                                let note = if self.locale == Locale::ZhCn {
+                                    "续跑 · 继续上下文分析".to_string()
+                                } else {
+                                    "Resumed · continuing context".to_string()
+                                };
+                                existing.recent_steps.push(note);
+                            } else {
+                                *existing = entry;
+                            }
+                        } else {
+                            self.agent_active_subagents.push(entry);
+                        }
+                        self.subagent_dock_open = true;
+                        self.status_notice = ev.delta;
+                    }
+                    "subagent_progress" => {
+                        let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            .unwrap_or_default();
+                        let sub_id = detail["subagent_id"].as_str().unwrap_or_default();
+                        if !sub_id.is_empty() {
+                            let entry = if let Some(existing) = self
+                                .agent_active_subagents
+                                .iter_mut()
+                                .find(|x| x.subagent_id == sub_id)
+                            {
+                                existing
+                            } else {
+                                self.agent_active_subagents.push(ActiveSubagentUi {
+                                    subagent_id: sub_id.to_string(),
+                                    kind: detail["kind"].as_str().unwrap_or("explore").to_string(),
+                                    status: "running".to_string(),
+                                    ..Default::default()
+                                });
+                                self.agent_active_subagents.last_mut().expect("pushed")
+                            };
+                            if let Some(step) = detail["step"].as_u64() {
+                                entry.step = step as u32;
+                            }
+                            if let Some(tc) = detail["tool_calls"].as_u64() {
+                                entry.tool_calls = tc as usize;
+                            }
+                            if let Some(in_tok) = detail["input_tokens"].as_u64() {
+                                entry.input_tokens = in_tok;
+                            }
+                            if let Some(out_tok) = detail["output_tokens"].as_u64() {
+                                entry.output_tokens = out_tok;
+                            }
+                            if let Some(ms) = detail["elapsed_ms"].as_u64() {
+                                entry.elapsed_ms = ms;
+                            }
+                            let active = detail["active_tool"].as_str().unwrap_or_default().trim();
+                            entry.active_tool = active.to_string();
+                            if !active.is_empty() {
+                                let step_n = entry.step.max(1);
+                                let line = if self.locale == Locale::ZhCn {
+                                    format!("第 {step_n} 步 · {active}")
+                                } else {
+                                    format!("Step {step_n} · {active}")
+                                };
+                                if entry.recent_steps.last().map(String::as_str)
+                                    != Some(line.as_str())
+                                {
+                                    entry.recent_steps.push(line);
+                                    if entry.recent_steps.len() > 50 {
+                                        let drop_n = entry.recent_steps.len() - 50;
+                                        entry.recent_steps.drain(0..drop_n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "subagent_completed" => {
+                        let detail = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                            .unwrap_or_default();
+                        let sub_id = detail["subagent_id"].as_str().unwrap_or_default();
+                        if !sub_id.is_empty() {
+                            let entry = if let Some(existing) = self
+                                .agent_active_subagents
+                                .iter_mut()
+                                .find(|x| x.subagent_id == sub_id)
+                            {
+                                existing
+                            } else {
+                                self.agent_active_subagents.push(ActiveSubagentUi {
+                                    subagent_id: sub_id.to_string(),
+                                    kind: detail["kind"].as_str().unwrap_or("explore").to_string(),
+                                    ..Default::default()
+                                });
+                                self.agent_active_subagents.last_mut().expect("pushed")
+                            };
+                            entry.status =
+                                detail["status"].as_str().unwrap_or("completed").to_string();
+                            if let Some(steps) = detail["steps"].as_u64() {
+                                entry.step = steps as u32;
+                            }
+                            if let Some(tc) = detail["tool_calls"].as_u64() {
+                                entry.tool_calls = tc as usize;
+                            }
+                            if let Some(in_tok) = detail["input_tokens"].as_u64() {
+                                entry.input_tokens = in_tok;
+                            }
+                            if let Some(out_tok) = detail["output_tokens"].as_u64() {
+                                entry.output_tokens = out_tok;
+                            }
+                            if let Some(ms) = detail["elapsed_ms"].as_u64() {
+                                entry.elapsed_ms = ms;
+                            }
+                            if let Some(patches) = detail["staged_patches"].as_u64() {
+                                entry.staged_patches = patches as usize;
+                            }
+                            entry.active_tool.clear();
+                            if let Some(summary) = detail["summary"].as_str()
+                                && !summary.trim().is_empty()
+                            {
+                                entry.summary = summary.trim().to_string();
+                            }
+                        }
+                        self.status_notice = ev.delta;
                     }
                     "tool_call" => {
                         self.agent_active_tool_label = ev.delta.clone();
@@ -4761,9 +5322,15 @@ impl DesktopState {
                             } else {
                                 self.agent_actual_model.as_str()
                             };
+                            let parsed_md = if body.is_empty() {
+                                None
+                            } else {
+                                Some(Arc::new(parse_markdown(&body)))
+                            };
                             self.agent_timeline.push(AgentTimelineEntry {
                                 role_tag: self.agent_role.clone(),
                                 body,
+                                parsed_md,
                                 reasoning,
                                 meta: format!("{} · {pv}/{md}", self.agent_exec_mode),
                                 tool_cards,
@@ -4881,6 +5448,10 @@ impl DesktopState {
                 self.agent_require_verification_before_finish =
                     resp.require_verification_before_finish;
                 self.agent_enable_project_hooks = resp.enable_project_hooks;
+                self.agent_max_budget_cents = resp.max_budget_cents;
+                if !resp.web_search_provider.trim().is_empty() {
+                    self.agent_web_search_provider = resp.web_search_provider;
+                }
                 for role in &resp.roles {
                     self.agent_role_binding_inputs
                         .entry(role.name.clone())
@@ -5971,9 +6542,10 @@ fn build_settings_page(
     match s.settings_section {
         SettingsSection::Preferences => {
             let mode_label = match s.agent_exec_mode.as_str() {
-                "plan" => "规划模式",
-                "execute" => "执行模式",
-                _ => "顾问模式",
+                "plan" => "规划",
+                "advisor" => "询问审核",
+                "full" => "完全放行",
+                _ => "自动判断",
             };
             let card = col()
                 .key("settings-pref-card")
@@ -5985,8 +6557,8 @@ fn build_settings_page(
                 .border(1.0, p.border_subtle)
                 .child(setting_row(
                     "pref-exec-mode",
-                    "默认协作模式",
-                    "规划模式：只读调研并先输出方案；顾问模式：所有代码改动先进入审阅列表；执行模式：常规改动自动备份后直接应用",
+                    "默认执行权限",
+                    "询问审核：写入与敏感命令先确认；自动判断（默认）：常规操作自动放行、高危操作确认；完全放行：直接放行全部命令与改动",
                     setting_dropdown_pill(
                         "settings-exec-mode-pill",
                         mode_label.to_string(),
@@ -7188,6 +7760,7 @@ fn with_backdrop_blur(el: El, p: &Palette, sigma: f32) -> El {
 fn render_agent_markdown(
     key_prefix: &str,
     body: &str,
+    cached: Option<&MarkdownDocument>,
     p: &Palette,
     style_xs: TextStyle,
     style_sm: TextStyle,
@@ -7195,9 +7768,15 @@ fn render_agent_markdown(
     style_base: TextStyle,
     code_style: TextStyle,
 ) -> El {
-    let md = parse_markdown(body);
+    let owned_md;
+    let md = if let Some(c) = cached {
+        c
+    } else {
+        owned_md = parse_markdown(body);
+        &owned_md
+    };
     let sel_color = p.accent.alpha(0.30);
-    let mut box_col = col().w_full().gap(6.0).selection_group(true);
+    let mut box_col = col().w_full().gap(8.0).selection_group(true);
     for (b_idx, block) in md.blocks.iter().take(120).enumerate() {
         let block_el = match block {
             MarkdownBlock::Heading {
@@ -7218,11 +7797,11 @@ fn render_agent_markdown(
             MarkdownBlock::CodeBlock { lang, code } => col()
                 .key(format!("{key_prefix}-c-{b_idx}"))
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(4.0)
-                .radius(p.tokens.layout.radius_sm)
-                .fill(p.canvas)
+                .px(12.0)
+                .py(10.0)
+                .gap(5.0)
+                .radius(10.0)
+                .fill(p.panel)
                 .border(1.0, p.border_subtle)
                 .child(
                     text(if lang.is_empty() {
@@ -7352,25 +7931,73 @@ fn build_center_agent(
             .cloned()
     });
 
-    let header = conversation::stage_header(s, p);
+    let (pad_l, pad_r) = p.layout.thread_margins();
     let mut timeline = col()
         .key("agent-timeline-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(p.layout.thread_margin())
-        .pt(18.)
-        .pb(8.)
-        .gap(16.0)
+        .pl(pad_l)
+        .pr(pad_r)
+        .pt(20.)
+        .pb(12.)
+        .gap(20.0)
         .scroll(ScrollSpec { stick_bottom: true });
 
     let interruption = turn::notice(s, p);
     if s.agent_timeline.is_empty() && !s.agent_running && interruption.is_none() {
         timeline = timeline.child(conversation::welcome(s, p));
     }
+    let total_msgs = s.agent_timeline.len();
+    let visible_start = total_msgs.saturating_sub(s.timeline_visible_limit.max(1));
+    if visible_start > 0 {
+        let hidden = visible_start;
+        timeline = timeline.child(
+            row().w_full().center().child(
+                el().key("timeline-load-earlier")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(999.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_subtle)
+                    .hover_fill(p.hover)
+                    .on_press(|s: &mut DesktopState| {
+                        s.timeline_visible_limit = s.timeline_visible_limit.saturating_add(16);
+                        let start = s
+                            .agent_timeline
+                            .len()
+                            .saturating_sub(s.timeline_visible_limit);
+                        for entry in s.agent_timeline.iter_mut().skip(start) {
+                            if entry.role_tag != "user"
+                                && !entry.body.is_empty()
+                                && entry.parsed_md.is_none()
+                            {
+                                entry.parsed_md = Some(Arc::new(parse_markdown(&entry.body)));
+                            }
+                        }
+                    })
+                    .child(hint(
+                        if s.locale == Locale::ZhCn {
+                            format!("查看更早的消息（还有 {hidden} 条）")
+                        } else {
+                            format!("Show earlier messages ({hidden} more)")
+                        },
+                        p.fg_secondary,
+                    )),
+            ),
+        );
+    }
     let mut checkpoint = None;
     for (idx, item) in s.agent_timeline.iter().enumerate() {
         let is_user = item.role_tag == "user";
+        if idx < visible_start {
+            if is_user {
+                checkpoint = item
+                    .message_index
+                    .map(|index| (index, item.checkpoint_snapshot_id.clone()));
+            }
+            continue;
+        }
         if is_user {
             let bubble_col = col()
                 .key(format!("agent-msg-{idx}"))
@@ -7382,7 +8009,7 @@ fn build_center_agent(
                             .px(14.0)
                             .py(10.0)
                             .radius(14.)
-                            .max_w((p.layout.stage - 2. * p.layout.thread_margin()) * 0.88)
+                            .max_w((p.layout.stage - pad_l - pad_r).max(240.) * 0.86)
                             .fill(p.elevated)
                             .border(1., p.border_subtle)
                             .child(
@@ -7399,11 +8026,14 @@ fn build_center_agent(
             continue;
         }
 
-        let mut turn = col().key(format!("agent-msg-{idx}")).w_full().gap(8.0);
-        turn = turn.child(conversation::speaker(s, p, idx, item));
+        let mut turn = col().key(format!("agent-msg-{idx}")).w_full().gap(10.0);
+        if let Some(activity) = turn::activity_block(s, p, idx, item, style_xs, code_style) {
+            turn = turn.child(activity);
+        }
         turn = turn.child(render_agent_markdown(
             &format!("ag-md-{idx}"),
             &item.body,
+            item.parsed_md.as_deref(),
             p,
             style_xs,
             style_sm,
@@ -7411,99 +8041,7 @@ fn build_center_agent(
             style_base,
             code_style,
         ));
-        if !item.tool_cards.is_empty() {
-            let mut summary_row = row().w_full().gap(6.0).center_y().scroll_x();
-            for (c_idx, tc) in item.tool_cards.iter().enumerate() {
-                let prefix = if tc.expanded { "▾" } else { "▸" };
-                summary_row = summary_row.child(
-                    el().key(format!("agent-tool-{idx}-{c_idx}"))
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(if tc.expanded { p.elevated } else { p.canvas })
-                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                            s.toggle_tool_card(idx, c_idx);
-                        })
-                        .child(
-                            text(format!("{prefix} {}", tc.title))
-                                .font(style_xs)
-                                .color(p.fg_secondary),
-                        ),
-                );
-            }
-            turn = turn.child(summary_row);
-            for (c_idx, tc) in item.tool_cards.iter().enumerate() {
-                if tc.expanded && !tc.detail.is_empty() {
-                    let preview = tc.preview();
-                    turn = turn.child(
-                        el().key(format!("agent-tool-detail-{idx}-{c_idx}"))
-                            .w_full()
-                            .px(10.0)
-                            .py(7.0)
-                            .radius(p.tokens.layout.radius_md)
-                            .fill(p.panel)
-                            .border(1.0, p.border_subtle)
-                            .child(
-                                text(preview)
-                                    .wrap_anywhere()
-                                    .font(code_style)
-                                    .color(p.fg_secondary),
-                            ),
-                    );
-                }
-            }
-        }
-        if !item.modified_files.is_empty()
-            || (!item.verification_status.is_empty() && item.verification_status != "none")
-        {
-            let (status_label, status_color) = match item.verification_status.as_str() {
-                "verified" => (s.tr("已通过检查", "Checks passed"), p.safe),
-                "failed" => (s.tr("检查失败", "Checks failed"), p.danger),
-                "unverified" => (s.tr("未运行检查", "Not verified"), p.advisor),
-                _ => ("", p.fg_muted),
-            };
-            let mut vrow = row()
-                .key(format!("turn-verify-summary-{idx}"))
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .scroll_x();
-            if !status_label.is_empty() {
-                vrow = vrow.child(badge(p, status_label, status_color));
-            }
-            if !item.modified_files.is_empty() {
-                vrow = vrow.child(hint(
-                    format!(
-                        "{} {} {}",
-                        s.tr("已改", "Changed"),
-                        item.modified_files.len(),
-                        s.tr("个文件", "files")
-                    ),
-                    p.fg_secondary,
-                ));
-                for (f_idx, rel) in item.modified_files.iter().take(3).enumerate() {
-                    let target_path = s.workspace_root.join(rel);
-                    let display_name = Path::new(rel)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    vrow = vrow.child(
-                        el().key(format!("turn-file-{idx}-{f_idx}"))
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.panel)
-                            .hover_fill(p.hover)
-                            .on_press(move |s: &mut DesktopState| s.open_file(&target_path))
-                            .child(hint(display_name, p.accent)),
-                    );
-                }
-            }
-            if !item.last_verification_command.is_empty() {
-                vrow =
-                    vrow.child(hint(item.last_verification_command.clone(), p.fg_muted).truncate());
-            }
+        if let Some(vrow) = turn::verify_summary(s, p, idx, item) {
             turn = turn.child(vrow);
         }
         let body = item.body.clone();
@@ -7530,6 +8068,7 @@ fn build_center_agent(
                         .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
                             s.blur_text_inputs(Some(tx));
                             if s.agent_running
+                                || s.turn_files.range(index..).nth(1).is_some()
                                 || !s.snapshot.connected
                                 || s.snapshot.sftp_only
                                 || !s.dirty_tab_paths().is_empty()
@@ -7543,7 +8082,14 @@ fn build_center_agent(
                             }
                         })
                         .child(glyph(&icons::REWIND, p.accent))
-                        .child(hint(s.tr("撤回本轮改动", "Undo turn"), p.accent)),
+                        .child(hint(
+                            if s.turn_files.range(index..).nth(1).is_some() {
+                                s.tr("查看回退范围", "Review changes to undo")
+                            } else {
+                                s.tr("撤回本轮改动", "Undo turn")
+                            },
+                            p.accent,
+                        )),
                 );
             }
             actions = actions.child(
@@ -7583,248 +8129,45 @@ fn build_center_agent(
     if let Some(notice) = interruption {
         timeline = timeline.child(notice);
     }
-    if !s.agent_plan.is_empty() {
-        let done = s
-            .agent_plan
-            .iter()
-            .filter(|step| step.status == "completed")
-            .count();
-        let total = s.agent_plan.len();
-        let mut plan_card = col()
-            .key("agent-plan-card")
-            .w_full()
-            .px(12.0)
-            .py(10.0)
-            .gap(6.0)
-            .radius(p.tokens.layout.radius_md)
-            .fill(p.panel)
-            .border(1.0, p.border_subtle)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text(format!(
-                            "{} ({done}/{total})",
-                            s.tr("任务计划", "Task plan")
-                        ))
-                        .font(style_xs)
-                        .color(p.fg_primary),
-                    )
-                    .child(el().grow(1.))
-                    .child(
-                        el().w(74.).h(4.).radius(2.).fill(p.elevated).child(
-                            el().h(4.)
-                                .w(if total > 0 {
-                                    74. * (done as f32 / total as f32)
-                                } else {
-                                    0.
-                                })
-                                .radius(2.)
-                                .fill(if done == total { p.safe } else { p.accent }),
-                        ),
-                    ),
-            );
-        for (idx, step) in s.agent_plan.iter().enumerate() {
-            let (mark, col_ref) = match step.status.as_str() {
-                "completed" => ("✓", p.safe),
-                "in_progress" => ("●", p.accent),
-                "failed" => ("!", p.danger),
-                _ => ("○", p.fg_muted),
-            };
-            let label = if step.note.is_empty() {
-                step.title.clone()
-            } else {
-                format!("{} · {}", step.title, step.note)
-            };
-            plan_card = plan_card.child(
-                row()
-                    .key(format!("agent-plan-step-{idx}"))
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(text(mark).font(style_xs).color(col_ref))
-                    .child(
-                        text(label)
-                            .font(style_xs)
-                            .color(if step.status == "in_progress" {
-                                p.fg_primary
-                            } else {
-                                p.fg_secondary
-                            })
-                            .wrap_anywhere(),
-                    ),
-            );
-        }
-        if !s.agent_running && s.agent_exec_mode == "plan" {
-            plan_card = plan_card.child(
-                row()
-                    .key("agent-plan-approve-bar")
-                    .w_full()
-                    .pt(4.0)
-                    .gap(8.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        el().key("plan-approve-execute-btn")
-                            .px(10.0)
-                            .py(5.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.blue)
-                            .hover_fill(c(p.tokens.colors.action.primary_hover))
-                            .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                s.approve_plan_and_run("execute");
-                            })
-                            .child(
-                                text(s.tr("按方案执行", "Approve & execute"))
-                                    .font(style_xs)
-                                    .color(Color::WHITE),
-                            ),
-                    )
-                    .child(
-                        el().key("plan-approve-advisor-btn")
-                            .px(10.0)
-                            .py(5.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.elevated)
-                            .border(1.0, p.border_subtle)
-                            .hover_fill(p.hover)
-                            .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                s.approve_plan_and_run("advisor");
-                            })
-                            .child(
-                                text(s.tr("生成待审补丁", "Propose patches"))
-                                    .font(style_xs)
-                                    .color(p.fg_primary),
-                            ),
-                    ),
-            );
-        }
-        timeline = timeline.child(plan_card);
-    }
+    let has_running_bg_procs = s
+        .agent_status
+        .as_ref()
+        .is_some_and(|st| st.background_procs.iter().any(|p| p.running));
     if s.agent_running
         || !s.agent_streaming_text.is_empty()
         || !s.agent_streaming_reasoning.is_empty()
         || !s.agent_pending_tool_cards.is_empty()
+        || has_running_bg_procs
     {
-        let status_label = if s.agent_running {
-            let step_prefix = if s.agent_current_step > 0 {
-                format!("{} {} · ", s.tr("步骤", "Step"), s.agent_current_step)
-            } else {
-                String::new()
-            };
-            if !s.agent_active_tool_label.is_empty() {
-                format!(
-                    "{step_prefix}{} · {}",
-                    s.tr("正在执行", "Running"),
-                    s.agent_active_tool_label
-                )
-            } else if s.agent_pending_tool_cards.is_empty() {
-                format!("{step_prefix}正在执行中…")
-            } else {
-                format!(
-                    "{step_prefix}正在执行中 · 已执行 {} 个工具",
-                    s.agent_pending_tool_cards.len()
-                )
-            }
+        let rendered_md = if s.agent_streaming_text.is_empty() {
+            None
         } else {
-            "流式输出".to_string()
+            Some(render_agent_markdown(
+                "ag-md-stream",
+                &s.agent_streaming_text,
+                None,
+                p,
+                style_xs,
+                style_sm,
+                style_sm_med,
+                style_base,
+                code_style,
+            ))
         };
-        let mut streaming_card = col()
-            .key("agent-streaming-card")
-            .w_full()
-            .gap(8.0)
-            .child(text(status_label).font(style_xs).color(p.accent).truncate());
-
-        if s.agent_running && !s.agent_active_tool_output.is_empty() {
-            streaming_card = streaming_card.child(
-                col()
-                    .key("agent-live-tool-output")
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .gap(4.0)
-                    .radius(p.tokens.layout.radius_md)
-                    .fill(p.panel)
-                    .border(1.0, p.border_subtle)
-                    .max_h(160.0)
-                    .child(
-                        text(s.tr("命令实时输出", "Live output"))
-                            .font(style_xs)
-                            .color(p.fg_muted),
-                    )
-                    .child(
-                        text(s.agent_active_tool_output.clone())
-                            .font(ui_text(11.5, 400., 17.).mono())
-                            .color(p.fg_secondary)
-                            .wrap_anywhere(),
-                    ),
-            );
-        }
-
-        if !s.agent_streaming_reasoning.is_empty() {
-            streaming_card = streaming_card.child(
-                col()
-                    .key("agent-streaming-thinking")
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .gap(4.0)
-                    .radius(p.tokens.layout.radius_md)
-                    .fill(p.panel)
-                    .border(1.0, p.border_subtle)
-                    .child(text("思考过程").font(style_xs).color(p.fg_muted))
-                    .child(
-                        text(s.agent_streaming_reasoning.clone())
-                            .font(style_xs)
-                            .color(p.fg_secondary),
-                    ),
-            );
-        }
-
-        if !s.agent_pending_tool_cards.is_empty() {
-            let mut tools_col = col().key("agent-streaming-tools").w_full().gap(4.0);
-            for (t_idx, tc) in s.agent_pending_tool_cards.iter().enumerate() {
-                tools_col = tools_col.child(
-                    row()
-                        .key(format!("stream-tool-{t_idx}"))
-                        .w_full()
-                        .px(8.0)
-                        .py(4.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .border(1.0, p.border_subtle)
-                        .child(text("⚙").font(style_xs).color(p.accent))
-                        .child(
-                            text(tc.title.clone())
-                                .font(style_xs)
-                                .color(p.fg_secondary)
-                                .truncate(),
-                        ),
-                );
-            }
-            streaming_card = streaming_card.child(tools_col);
-        }
-
-        if !s.agent_streaming_text.is_empty() {
-            streaming_card = streaming_card.child(
-                text(s.agent_streaming_text.clone())
-                    .wrap_anywhere()
-                    .font(style_sm)
-                    .color(p.fg_primary),
-            );
-        }
-
-        timeline = timeline.child(streaming_card);
+        timeline = timeline.child(turn::streaming_block(
+            s,
+            p,
+            rendered_md,
+            style_xs,
+            code_style,
+        ));
     }
 
     let mut composer_dock = col()
         .key("agent-composer-box")
         .w_full()
-        .px(p.layout.thread_margin())
+        .pl(pad_l)
+        .pr(pad_r)
         .pt(8.)
         .pb(if p.layout.width > 1280. { 14. } else { 12. })
         .gap(7.);
@@ -7832,38 +8175,88 @@ fn build_center_agent(
     if !patches.is_empty() {
         timeline = timeline.child(review::changes(s, p, &patches));
         composer_dock = composer_dock.child(review::strip(s, p, &patches));
-    } else if let Some(grant) = first_pending_grant {
+    }
+    if let Some(grant) = first_pending_grant {
         let rid = grant.request_id.clone();
         let tok = grant.approval_token.clone();
-        composer_dock = composer_dock.child(
-            row()
+        let rid_reject = grant.request_id.clone();
+        let tok_reject = grant.approval_token.clone();
+        let cmd_display = if !grant.command_preview.trim().is_empty() {
+            grant.command_preview.trim().to_string()
+        } else {
+            grant.reason.clone()
+        };
+        let reason_line = if !grant.reason.trim().is_empty() && grant.reason.trim() != cmd_display {
+            grant.reason.trim().to_string()
+        } else {
+            s.tr(
+                "该命令不在默认只读白名单内，确认后将在本地沙箱中运行。",
+                "This command is outside the default read-only allowlist and will run in the local sandbox once approved.",
+            )
+            .to_string()
+        };
+        timeline = timeline.child(
+            col()
                 .key("agent-grant-strip")
-                .flex_wrap()
                 .w_full()
-                .px(12.0)
-                .py(8.0)
-                .gap(8.0)
-                .radius(p.tokens.layout.radius_md)
-                .fill(p.advisor.alpha(0.14))
-                .border(1.0, p.advisor.alpha(0.5))
-                .justify_between()
-                .center_y()
+                .px(14.0)
+                .py(12.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(p.panel)
+                .border(1.0, p.advisor.alpha(0.45))
                 .child(
-                    text(format!("沙箱升级 [{}] · {}", grant.profile, grant.reason))
-                        .font(style_xs)
-                        .color(p.advisor)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            el().size(28., 28.)
+                                .radius(8.)
+                                .center()
+                                .fill(p.advisor.alpha(0.14))
+                                .child(glyph(&icons::SHIELD_ALERT, p.advisor)),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(s.tr("需要允许运行命令", "Allow command execution"))
+                                        .font(ui_text(13., 600., 18.))
+                                        .color(p.fg_primary),
+                                )
+                                .child(hint(reason_line, p.fg_secondary).wrap_anywhere()),
+                        ),
+                )
+                .child(
+                    el().w_full()
+                        .px(11.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(p.canvas)
+                        .border(1.0, p.border_subtle)
+                        .child(
+                            text(format!("$ {cmd_display}"))
+                                .font(ui_text(12., 400., 18.).mono())
+                                .color(p.fg_primary)
+                                .wrap_anywhere(),
+                        ),
                 )
                 .child(
                     row()
-                        .gap(6.0)
+                        .w_full()
+                        .gap(8.0)
                         .center_y()
                         .child(
                             el().key("strip-grant-approve-btn")
                                 .disabled(!s.whole_workspace())
-                                .px(8.0)
-                                .py(3.0)
-                                .radius(p.tokens.layout.radius_sm)
+                                .opacity(if s.whole_workspace() { 1.0 } else { 0.45 })
+                                .h(30.0)
+                                .px(14.0)
+                                .center()
+                                .radius(8.0)
                                 .fill(p.blue)
                                 .hover_fill(c(p.tokens.colors.action.primary_hover))
                                 .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
@@ -7881,19 +8274,35 @@ fn build_center_agent(
                                         );
                                     }
                                 })
-                                .child(text("批准画像").font(style_xs).color(Color::WHITE)),
+                                .child(small(s.tr("允许运行", "Allow"), Color::WHITE)),
                         )
                         .child(
-                            el().key("strip-grant-review-btn")
-                                .px(8.0)
-                                .py(3.0)
-                                .radius(p.tokens.layout.radius_sm)
-                                .fill(p.canvas)
-                                .border(1.0, p.border_strong)
-                                .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                                    s.execute_command("agent.review_drawer", None);
+                            el().key("strip-grant-reject-btn")
+                                .disabled(!s.whole_workspace())
+                                .opacity(if s.whole_workspace() { 1.0 } else { 0.45 })
+                                .h(30.0)
+                                .px(12.0)
+                                .center()
+                                .radius(8.0)
+                                .fill(p.elevated)
+                                .border(1.0, p.border_subtle)
+                                .hover_fill(p.hover)
+                                .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                                    if s.whole_workspace()
+                                        && let Some(client) = &s.client
+                                    {
+                                        client.request_agent_grant_decision(
+                                            AgentGrantDecisionReq {
+                                                workspace_root: s.workspace_root_str(),
+                                                request_id: rid_reject.clone(),
+                                                approved: false,
+                                                is_trusted_input: true,
+                                                approval_token: tok_reject.clone(),
+                                            },
+                                        );
+                                    }
                                 })
-                                .child(text("详情").font(style_xs).color(p.fg_primary)),
+                                .child(small(s.tr("拒绝", "Deny"), p.fg_secondary)),
                         ),
                 ),
         );
@@ -7995,75 +8404,6 @@ fn build_center_agent(
         composer_dock = composer_dock.child(q_card);
     }
 
-    if let Some(status) = &s.agent_status
-        && !status.background_procs.is_empty()
-    {
-        let running_count = status.background_procs.iter().filter(|p| p.running).count();
-        let mut bg_bar = col()
-            .key("agent-bg-procs-bar")
-            .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(4.0)
-            .radius(p.tokens.layout.radius_md)
-            .fill(p.panel)
-            .border(1.0, p.border_subtle)
-            .child(
-                text(format!("后台进程（{running_count} 运行中）"))
-                    .font(style_xs)
-                    .color(p.fg_muted),
-            );
-        for proc_info in status.background_procs.iter().take(4) {
-            let bg_id = proc_info.bg_id.clone();
-            let elapsed_secs = proc_info.elapsed_ms / 1000;
-            let state_label = if proc_info.running {
-                format!("运行中 · {elapsed_secs}s")
-            } else if proc_info.has_exit_code {
-                format!("已退出 ({})", proc_info.exit_code)
-            } else {
-                "已停止".to_string()
-            };
-            let mut proc_row = row()
-                .key(format!("agent-bg-proc-{bg_id}"))
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(format!("{bg_id}: {}", proc_info.command_preview))
-                        .font(style_xs)
-                        .color(p.fg_primary)
-                        .truncate()
-                        .grow(1.0),
-                )
-                .child(
-                    text(state_label)
-                        .font(style_xs)
-                        .color(if proc_info.running {
-                            p.accent
-                        } else {
-                            p.fg_muted
-                        }),
-                );
-            if proc_info.running && s.whole_workspace() {
-                let stop_id = bg_id.clone();
-                proc_row = proc_row.child(
-                    el().key(format!("agent-bg-proc-stop-{bg_id}"))
-                        .px(8.0)
-                        .py(2.0)
-                        .radius(999.)
-                        .border(1.0, p.danger)
-                        .hover_fill(p.hover)
-                        .on_press(move |s: &mut DesktopState| {
-                            s.trigger_stop_bg_proc(stop_id.clone());
-                        })
-                        .child(text("停止").font(style_xs).color(p.danger)),
-                );
-            }
-            bg_bar = bg_bar.child(proc_row);
-        }
-        composer_dock = composer_dock.child(bg_bar);
-    }
-
     if !s.agent_queued_prompts.is_empty() {
         let mut q_bar = col()
             .key("agent-queue-bar")
@@ -8131,9 +8471,12 @@ fn build_center_agent(
         .min_w(0.0)
         .h_full()
         .clip_x()
-        .fill(p.canvas)
-        .child(header);
-    if !s.active_tasks.is_empty() {
+        .fill(p.canvas);
+    let show_parallel_bar = s.active_tasks.len() > 1
+        || s.active_tasks
+            .iter()
+            .any(|t| !t.session_id.is_empty() && t.session_id != s.agent_active_session_id);
+    if show_parallel_bar {
         let mut bar = row()
             .key("agent-parallel-tasks-bar")
             .w_full()
@@ -8155,8 +8498,9 @@ fn build_center_agent(
             let stop_tid = task.task_id.clone();
             let mode_zh = match task.mode.as_str() {
                 "plan" => "规划",
-                "execute" => "执行",
-                _ => "顾问",
+                "advisor" => "询问审核",
+                "full" => "完全放行",
+                _ => "自动判断",
             };
             let mut detail_parts = vec![mode_zh.to_string()];
             if task.current_step > 0 {
@@ -8227,7 +8571,59 @@ fn build_center_agent(
         );
         stage = stage.child(bar);
     }
-    stage.child(timeline).child(composer_dock)
+    stage = stage.child(timeline);
+    if !p.layout.corner_float
+        && let Some(plan_card) = turn::plan_dock(s, p, style_xs)
+    {
+        stage = stage.child(col().w_full().pl(pad_l).pr(pad_r).pt(6.).child(plan_card));
+    }
+    stage = stage.child(composer_dock);
+    let user_turns: Vec<(usize, &str)> = s
+        .agent_timeline
+        .iter()
+        .enumerate()
+        .filter(|(idx, e)| *idx >= visible_start && e.role_tag == "user")
+        .map(|(idx, e)| (idx, e.body.as_str()))
+        .collect();
+    if user_turns.len() >= 2 && p.layout.stage >= 640. {
+        let count = user_turns.len().min(12);
+        let mut rail = col()
+            .key("turn-jump-rail")
+            .absolute(6.0, 120.0)
+            .w(16.0)
+            .gap(4.0)
+            .center();
+        for (i, (msg_idx, prompt_txt)) in
+            user_turns.iter().skip(user_turns.len() - count).enumerate()
+        {
+            let is_last = i + 1 == count;
+            let preview: String = prompt_txt.chars().take(24).collect();
+            let target_key = format!("agent-msg-{msg_idx}");
+            rail = rail.child(
+                el().key(format!("turn-jump-dot-{i}"))
+                    .w(14.0)
+                    .h(if is_last { 18.0 } else { 10.0 })
+                    .center()
+                    .radius(4.0)
+                    .hover_fill(p.hover)
+                    .help(preview)
+                    .on_press(move |_: &mut DesktopState, tx: &mut Tx| {
+                        tx.scroll_into_view_in("agent-timeline-scroll", target_key.clone());
+                    })
+                    .child(
+                        el().w(4.0)
+                            .h(if is_last { 14.0 } else { 4.0 })
+                            .radius(999.0)
+                            .fill(if is_last { p.accent } else { p.border_strong }),
+                    ),
+            );
+        }
+        stage = stage.child(rail);
+    }
+    if let Some(corner) = turn::subagent_corner_dock(s, p, style_xs) {
+        stage = stage.child(corner);
+    }
+    stage
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9184,9 +9580,18 @@ fn build_drawer_review(
                     .fill(p.advisor.alpha(0.14))
                     .border(1.0, p.advisor)
                     .child(
-                        text(format!("授权申请 [{}]: {}", grant.profile, grant.reason))
-                            .font(style_xs)
-                            .color(p.fg_primary),
+                        text(format!(
+                            "{}：{}",
+                            s.tr("请求运行命令", "Command approval"),
+                            if !grant.command_preview.trim().is_empty() {
+                                grant.command_preview.trim()
+                            } else {
+                                grant.reason.as_str()
+                            }
+                        ))
+                        .font(ui_text(12., 400., 18.).mono())
+                        .color(p.fg_primary)
+                        .wrap_anywhere(),
                     )
                     .child(
                         row()
@@ -9194,9 +9599,9 @@ fn build_drawer_review(
                             .child(
                                 el().key(format!("grant-approve-{idx}"))
                                     .disabled(!s.whole_workspace())
-                                    .px(8.0)
-                                    .py(3.0)
-                                    .radius(p.tokens.layout.radius_sm)
+                                    .px(10.0)
+                                    .py(4.0)
+                                    .radius(8.0)
                                     .fill(p.blue)
                                     .hover_fill(c(p.tokens.colors.action.primary_hover))
                                     .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
@@ -9214,15 +9619,17 @@ fn build_drawer_review(
                                             );
                                         }
                                     })
-                                    .child(text("批准画像").font(style_xs).color(Color::WHITE)),
+                                    .child(small(s.tr("允许运行", "Allow"), Color::WHITE)),
                             )
                             .child(
                                 el().key(format!("grant-reject-{idx}"))
                                     .disabled(!s.whole_workspace())
-                                    .px(8.0)
-                                    .py(3.0)
-                                    .radius(p.tokens.layout.radius_sm)
+                                    .px(10.0)
+                                    .py(4.0)
+                                    .radius(8.0)
                                     .fill(p.elevated)
+                                    .border(1.0, p.border_subtle)
+                                    .hover_fill(p.hover)
                                     .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
                                         if s.whole_workspace()
                                             && let Some(client) = &s.client
@@ -9238,7 +9645,7 @@ fn build_drawer_review(
                                             );
                                         }
                                     })
-                                    .child(text("拒绝").font(style_xs).color(p.fg_secondary)),
+                                    .child(small(s.tr("拒绝", "Deny"), p.fg_secondary)),
                             ),
                     ),
             );
@@ -9247,9 +9654,13 @@ fn build_drawer_review(
         let active_grants: Vec<_> = st.active_grants.iter().filter(|g| !g.revoked).collect();
         if !active_grants.is_empty() {
             panel = panel.child(
-                text(format!("生效中授权画像 ({})", active_grants.len()))
-                    .font(style_xs)
-                    .color(p.safe),
+                text(format!(
+                    "{} ({})",
+                    s.tr("已允许的命令权限", "Allowed permissions"),
+                    active_grants.len()
+                ))
+                .font(style_xs)
+                .color(p.safe),
             );
             for (g_idx, ag) in active_grants.iter().enumerate() {
                 panel = panel.child(
@@ -9318,10 +9729,16 @@ fn build_drawer_review(
 
 fn audit_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
     let mut panel = col().w_full().gap(6.);
-    let audit_summary = s
-        .agent_audit_report
-        .as_ref()
-        .map_or_else(|| "尚未校验审计链".to_string(), |r| r.summary.clone());
+    let audit_summary = s.agent_audit_report.as_ref().map_or_else(
+        || {
+            s.tr(
+                "本地操作记录已加密保存",
+                "Local activity logs are encrypted",
+            )
+            .to_string()
+        },
+        |r| r.summary.clone(),
+    );
     let audit_ok = s.agent_audit_report.as_ref().is_some_and(|r| r.ok);
     panel = panel.child(
         col()
@@ -9330,9 +9747,16 @@ fn audit_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
             .px(10.0)
             .py(8.0)
             .gap(6.0)
-            .radius(p.tokens.layout.radius_sm)
-            .fill(p.elevated)
-            .border(1.0, if audit_ok { p.safe } else { p.border_subtle })
+            .radius(10.0)
+            .fill(p.panel)
+            .border(
+                1.0,
+                if audit_ok {
+                    p.safe.alpha(0.5)
+                } else {
+                    p.border_subtle
+                },
+            )
             .child(text(audit_summary).font(style_xs).color(if audit_ok {
                 p.safe
             } else {
@@ -9343,26 +9767,28 @@ fn audit_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
                     .gap(6.0)
                     .child(
                         el().key("audit-verify-btn")
-                            .px(8.0)
-                            .py(3.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.blue)
-                            .hover_fill(c(p.tokens.colors.action.primary_hover))
+                            .px(9.0)
+                            .py(4.0)
+                            .radius(8.0)
+                            .fill(p.elevated)
+                            .border(1.0, p.border_subtle)
+                            .hover_fill(p.hover)
                             .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
                                 if let Some(client) = &s.client {
                                     client.request_agent_audit_verify(s.workspace_root_str());
                                 }
                             })
-                            .child(text("校验审计链").font(style_xs).color(Color::WHITE)),
+                            .child(small(s.tr("检查记录", "Verify logs"), p.fg_primary)),
                     )
                     .child(
                         el().key("audit-export-btn")
                             .disabled(!s.whole_workspace())
-                            .px(8.0)
-                            .py(3.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.canvas)
-                            .border(1.0, p.border_strong)
+                            .px(9.0)
+                            .py(4.0)
+                            .radius(8.0)
+                            .fill(p.elevated)
+                            .border(1.0, p.border_subtle)
+                            .hover_fill(p.hover)
                             .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
                                 if s.whole_workspace()
                                     && let Some(client) = &s.client
@@ -9377,7 +9803,7 @@ fn audit_panel(s: &DesktopState, p: &Palette, style_xs: TextStyle) -> El {
                                     });
                                 }
                             })
-                            .child(text("水印导出 JSONL").font(style_xs).color(p.fg_primary)),
+                            .child(small(s.tr("导出记录", "Export logs"), p.fg_secondary)),
                     ),
             ),
     );
@@ -10199,7 +10625,13 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return s.host_key(ev, tx);
     }
     if s.dialog.is_some() {
-        if matches!(ev.key, Key::Escape) {
+        if matches!(ev.key, Key::Escape)
+            || (matches!(s.dialog, Some(conversation::Dialog::Help))
+                && matches!(ev.key, Key::Function(1))
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt)
+        {
             s.dialog = None;
         }
         return true;
@@ -10209,6 +10641,17 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.new_project = None;
             s.blur_text_inputs(Some(tx));
         }
+        return true;
+    }
+    if matches!(ev.key, Key::Function(1))
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !s.command_palette_open
+    {
+        s.close_picker(Some(tx));
+        s.blur_text_inputs(Some(tx));
+        s.dialog = Some(conversation::Dialog::Help);
         return true;
     }
     if matches!(ev.key, Key::Escape)
@@ -10243,6 +10686,10 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) && s.global_search_open && !s.command_palette_open {
         s.blur_text_inputs(Some(tx));
         s.close_global_search();
+        return true;
+    }
+    if matches!(ev.key, Key::Escape) && s.subagent_dock_open && !s.command_palette_open {
+        s.subagent_dock_open = false;
         return true;
     }
 
@@ -10619,6 +11066,7 @@ fn startup_phases(start: Instant, ready: Instant) -> serde_json::Value {
     phases["display_ms"] = phases
         .get("frame.first.on_display")
         .cloned()
+        .or_else(|| phases.get("frame.first.presented").cloned())
         .or_else(|| phases.get("harnix.presented").cloned())
         .unwrap_or(serde_json::Value::Null);
     phases
@@ -10682,11 +11130,17 @@ fn report_startup(app: &DesktopState, tx: &mut Tx, outcome: PresentedOutcome, at
 fn arm_startup_probe(tx: &mut Tx, attempt: u32) {
     tx.after_presented::<DesktopState>(move |app, outcome, tx| {
         tx.live_only();
-        // 如果框架跳过了这个绘制请求，先检查之前的首帧是否已经显示。
-        let outcome = rune::marks::marks()
-            .into_iter()
+        // 如果框架跳过了这个绘制请求，先检查之前的首帧是否已经显示（含 cpu-boot 路径）。
+        let marks = rune::marks::marks();
+        let outcome = marks
+            .iter()
             .find(|(key, _)| *key == "frame.first.on_display")
-            .map_or(outcome, |(_, at)| PresentedOutcome::Presented(Some(at)));
+            .or_else(|| {
+                marks
+                    .iter()
+                    .find(|(key, _)| *key == "frame.first.presented")
+            })
+            .map_or(outcome, |(_, at)| PresentedOutcome::Presented(Some(*at)));
         let ready = matches!(outcome, PresentedOutcome::Presented(_))
             && (app.mode == AppMode::LiteSingleFile || !app.snapshot.connecting);
         if ready || attempt >= 8 {
@@ -10847,6 +11301,7 @@ pub fn run_window(state: DesktopState) {
         ..AppSpec::without_init("Harnix", (1280.0, 800.0), view_desktop)
     };
     App::new(spec)
+        .titlebar(Titlebar::new(40.0).own_frame(true))
         .with_state(state)
         .args(Vec::new())
         .on_ime(on_ime)
@@ -10984,7 +11439,7 @@ fn slash_command_suggestions(
         ("/new", "新建空白会话"),
         ("/compact", "压缩早先对话"),
         ("/plan", "进入只读规划模式"),
-        ("/mode", "切换规划/顾问/执行模式"),
+        ("/mode", "切换执行权限（询问审核/自动判断/完全放行/规划）"),
         ("/effort", "调整推理等级（仅当前会话）"),
         ("/memory", "查看长期记忆"),
         ("/commit", "生成提交与 PR 草案"),
@@ -11376,6 +11831,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         rt.state.toggle_exec_mode();
+        assert_eq!(rt.state.agent_exec_mode, "advisor");
+        rt.state.toggle_exec_mode();
         assert_eq!(rt.state.agent_exec_mode, "execute");
         rt.state.begin_new_connection();
         assert!(rt.state.connection_editor.is_some());
@@ -11425,7 +11882,7 @@ mod tests {
             slash_hits,
             vec![(
                 "/mode".to_string(),
-                "切换规划/顾问/执行模式".to_string(),
+                "切换执行权限（询问审核/自动判断/完全放行/规划）".to_string(),
                 false
             )]
         );

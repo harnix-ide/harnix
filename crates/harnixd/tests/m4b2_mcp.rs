@@ -431,6 +431,7 @@ async fn m4b2_mcp_end_to_end_trust_invocation_and_fingerprint_lock() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await

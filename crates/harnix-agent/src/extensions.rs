@@ -63,7 +63,7 @@ pub struct PostToolUseHook {
     pub timeout_secs: u64,
 }
 
-/// 任务结束前在沙箱里运行的门禁钩子配置。
+/// 通用生命周期钩子配置（用于 `session_start` / `user_prompt_submit` / `pre_compact` / `subagent_stop` / `stop`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopHook {
     pub name: String,
@@ -74,12 +74,85 @@ pub struct StopHook {
     pub timeout_secs: u64,
 }
 
+/// 生命周期钩子别名，覆盖全生命周期事件。
+pub type LifecycleHook = StopHook;
+
+/// `PreToolUse` / `UserPromptSubmit` 结构化 JSON 决策输出（兼容 Claude Code `hookSpecificOutput` 与扁平格式）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HookJsonDecision {
+    /// `"allow"` / `"deny"` / `"ask"`
+    pub decision: Option<String>,
+    pub reason: Option<String>,
+    pub updated_input: Option<serde_json::Value>,
+    pub additional_context: Option<String>,
+}
+
+/// 解析 Hook stdout 中的结构化 JSON 决策（支持 Claude Code 的 `hookSpecificOutput` 嵌套或顶层字段）。
+pub fn parse_hook_json_decision(stdout: &str) -> Option<HookJsonDecision> {
+    let trimmed = stdout.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let scope = val.get("hookSpecificOutput").unwrap_or(&val);
+    let decision = scope
+        .get("permissionDecision")
+        .or_else(|| scope.get("decision"))
+        .or_else(|| val.get("decision"))
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "allow" | "deny" | "ask" | "block"));
+    let reason = scope
+        .get("permissionDecisionReason")
+        .or_else(|| scope.get("reason"))
+        .or_else(|| val.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let updated_input = scope
+        .get("updatedInput")
+        .or_else(|| scope.get("updated_input"))
+        .or_else(|| val.get("updatedInput"))
+        .or_else(|| val.get("updated_input"))
+        .filter(|v| v.is_object())
+        .cloned();
+    let additional_context = scope
+        .get("additionalContext")
+        .or_else(|| scope.get("additional_context"))
+        .or_else(|| val.get("additionalContext"))
+        .or_else(|| val.get("additional_context"))
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if decision.is_none()
+        && reason.is_none()
+        && updated_input.is_none()
+        && additional_context.is_none()
+    {
+        return None;
+    }
+    Some(HookJsonDecision {
+        decision,
+        reason,
+        updated_input,
+        additional_context,
+    })
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct HooksFile {
+    #[serde(default)]
+    session_start: Vec<LifecycleHook>,
+    #[serde(default)]
+    user_prompt_submit: Vec<LifecycleHook>,
     #[serde(default)]
     pre_tool_use: Vec<PreToolUseHook>,
     #[serde(default)]
     post_tool_use: Vec<PostToolUseHook>,
+    #[serde(default)]
+    pre_compact: Vec<LifecycleHook>,
+    #[serde(default)]
+    subagent_stop: Vec<LifecycleHook>,
     #[serde(default)]
     stop: Vec<StopHook>,
 }
@@ -207,25 +280,73 @@ pub fn render_custom_command(cmd: &CustomSlashCommand, args: &str) -> String {
     }
 }
 
-fn read_hooks_file(workspace_canon: &Path) -> HooksFile {
-    let path = workspace_canon.join(".harnix").join("hooks.json");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
+fn read_hooks_file_at(path: &Path) -> HooksFile {
+    if let Some(parent) = path.parent()
+        && let Ok(pmeta) = fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return HooksFile::default();
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return HooksFile::default();
     };
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_HOOKS_BYTES {
         return HooksFile::default();
     }
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = fs::read_to_string(path) else {
         return HooksFile::default();
     };
     serde_json::from_str::<HooksFile>(&raw).unwrap_or_default()
 }
 
+fn read_hooks_file(workspace_canon: &Path) -> HooksFile {
+    read_hooks_file_at(&workspace_canon.join(".harnix").join("hooks.json"))
+}
+
+fn read_merged_hooks_files(
+    workspace_canon: &Path,
+    user_config_dir: Option<&Path>,
+    enable_project_hooks: bool,
+) -> Vec<HooksFile> {
+    let mut files = Vec::new();
+    if let Some(udir) = user_config_dir {
+        files.push(read_hooks_file_at(&udir.join("hooks.json")));
+    }
+    if enable_project_hooks {
+        files.push(read_hooks_file(workspace_canon));
+    }
+    files
+}
+
+fn normalize_lifecycle_hooks(hooks: Vec<LifecycleHook>, max_timeout: u64) -> Vec<LifecycleHook> {
+    hooks
+        .into_iter()
+        .filter(|h| !h.program.trim().is_empty())
+        .map(|mut h| {
+            if h.name.trim().is_empty() {
+                h.name = h.program.clone();
+            }
+            h.timeout_secs = h.timeout_secs.clamp(1, max_timeout);
+            h
+        })
+        .take(MAX_HOOKS)
+        .collect()
+}
+
 /// 读取工作区 `.harnix/hooks.json` 中的 `pre_tool_use` 钩子列表。
 pub fn load_pre_tool_use_hooks(workspace_canon: &Path) -> Vec<PreToolUseHook> {
-    read_hooks_file(workspace_canon)
-        .pre_tool_use
+    load_pre_tool_use_hooks_merged(workspace_canon, None, true)
+}
+
+/// 合并读取用户级与项目级 `pre_tool_use` 钩子列表。
+pub fn load_pre_tool_use_hooks_merged(
+    workspace_canon: &Path,
+    user_config_dir: Option<&Path>,
+    enable_project_hooks: bool,
+) -> Vec<PreToolUseHook> {
+    read_merged_hooks_files(workspace_canon, user_config_dir, enable_project_hooks)
         .into_iter()
+        .flat_map(|f| f.pre_tool_use)
         .filter(|h| !h.program.trim().is_empty())
         .map(|mut h| {
             if h.name.trim().is_empty() {
@@ -240,9 +361,18 @@ pub fn load_pre_tool_use_hooks(workspace_canon: &Path) -> Vec<PreToolUseHook> {
 
 /// 读取工作区 `.harnix/hooks.json` 中的 `post_tool_use` 钩子列表。
 pub fn load_post_tool_use_hooks(workspace_canon: &Path) -> Vec<PostToolUseHook> {
-    read_hooks_file(workspace_canon)
-        .post_tool_use
+    load_post_tool_use_hooks_merged(workspace_canon, None, true)
+}
+
+/// 合并读取用户级与项目级 `post_tool_use` 钩子列表。
+pub fn load_post_tool_use_hooks_merged(
+    workspace_canon: &Path,
+    user_config_dir: Option<&Path>,
+    enable_project_hooks: bool,
+) -> Vec<PostToolUseHook> {
+    read_merged_hooks_files(workspace_canon, user_config_dir, enable_project_hooks)
         .into_iter()
+        .flat_map(|f| f.post_tool_use)
         .filter(|h| !h.program.trim().is_empty())
         .map(|mut h| {
             if h.name.trim().is_empty() {
@@ -257,19 +387,29 @@ pub fn load_post_tool_use_hooks(workspace_canon: &Path) -> Vec<PostToolUseHook> 
 
 /// 读取工作区 `.harnix/hooks.json` 中的 `stop` 钩子列表。
 pub fn load_stop_hooks(workspace_canon: &Path) -> Vec<StopHook> {
-    read_hooks_file(workspace_canon)
-        .stop
-        .into_iter()
-        .filter(|h| !h.program.trim().is_empty())
-        .map(|mut h| {
-            if h.name.trim().is_empty() {
-                h.name = h.program.clone();
-            }
-            h.timeout_secs = h.timeout_secs.clamp(1, 60);
-            h
-        })
-        .take(MAX_HOOKS)
-        .collect()
+    load_lifecycle_hooks_merged(workspace_canon, None, true, "stop")
+}
+
+/// 按事件名合并读取用户级与项目级生命周期钩子（`session_start` / `user_prompt_submit` / `pre_compact` / `subagent_stop` / `stop`）。
+pub fn load_lifecycle_hooks_merged(
+    workspace_canon: &Path,
+    user_config_dir: Option<&Path>,
+    enable_project_hooks: bool,
+    event: &str,
+) -> Vec<LifecycleHook> {
+    let raw: Vec<LifecycleHook> =
+        read_merged_hooks_files(workspace_canon, user_config_dir, enable_project_hooks)
+            .into_iter()
+            .flat_map(|f| match event {
+                "session_start" => f.session_start,
+                "user_prompt_submit" => f.user_prompt_submit,
+                "pre_compact" => f.pre_compact,
+                "subagent_stop" => f.subagent_stop,
+                "stop" => f.stop,
+                _ => Vec::new(),
+            })
+            .collect();
+    normalize_lifecycle_hooks(raw, 60)
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -368,5 +508,20 @@ mod tests {
         assert!(glob_match("**/*.rs", "lib.rs"));
         assert!(glob_match("src/*.rs", "src/main.rs"));
         assert!(!glob_match("src/*.rs", "src/a/main.rs"));
+    }
+
+    #[test]
+    fn parse_hook_json_decision_handles_claude_code_and_flat_formats() {
+        let nested = r#"{"hookSpecificOutput":{"permissionDecision":"allow","permissionDecisionReason":"rewritten safely","updatedInput":{"path":"src/safe.rs"},"additionalContext":"check tests"}}"#;
+        let d = parse_hook_json_decision(nested).unwrap();
+        assert_eq!(d.decision.as_deref(), Some("allow"));
+        assert_eq!(d.reason.as_deref(), Some("rewritten safely"));
+        assert_eq!(d.updated_input.unwrap()["path"], "src/safe.rs");
+        assert_eq!(d.additional_context.as_deref(), Some("check tests"));
+
+        let flat_deny = r#"{"decision":"deny","reason":"forbidden path"}"#;
+        let d2 = parse_hook_json_decision(flat_deny).unwrap();
+        assert_eq!(d2.decision.as_deref(), Some("deny"));
+        assert_eq!(d2.reason.as_deref(), Some("forbidden path"));
     }
 }

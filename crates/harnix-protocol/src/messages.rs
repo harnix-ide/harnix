@@ -1747,6 +1747,8 @@ pub struct AgentSessionTurnReq {
     pub inline_images: Vec<AgentInlineImageProto>,
     #[prost(string, tag = "18")]
     pub reasoning_effort: String,
+    #[prost(string, tag = "19")]
+    pub ide_context: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1968,6 +1970,10 @@ pub struct AgentProviderConfigReq {
     pub connection_kind: String,
     #[prost(string, tag = "23")]
     pub connection_display_name: String,
+    #[prost(uint32, tag = "24")]
+    pub max_budget_cents: u32,
+    #[prost(string, tag = "25")]
+    pub web_search_provider: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -2012,6 +2018,10 @@ pub struct AgentProviderConfigResp {
     /// 会导致配置回退或越界的错误诊断，不能当作可关闭的普通提示。
     #[prost(string, repeated, tag = "21")]
     pub config_errors: Vec<String>,
+    #[prost(uint32, tag = "22")]
+    pub max_budget_cents: u32,
+    #[prost(string, tag = "23")]
+    pub web_search_provider: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

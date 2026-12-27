@@ -5,17 +5,20 @@ use rune::Icon;
 #[derive(Clone, Copy, Default)]
 pub(super) struct WorkbenchLayout {
     pub title_inset: f32,
+    pub chrome_insets: ChromeInsets,
     pub blur_allowed: bool,
     pub width: f32,
+    pub height: f32,
     pub stage: f32,
     pub drawer: f32,
     pub mobile: bool,
     pub overlay: bool,
     pub rail: bool,
     pub maximized: bool,
+    pub corner_float: bool,
 }
 impl WorkbenchLayout {
-    fn new(s: &DesktopState, width: f32) -> Self {
+    fn new(s: &DesktopState, width: f32, height: f32) -> Self {
         let mobile = width <= 760.;
         let maximized = s.drawer_open
             && s.terminal_max
@@ -51,16 +54,24 @@ impl WorkbenchLayout {
         } else {
             available - if s.drawer_open { drawer + 1. } else { 0. }
         };
+        let corner_float = s.mode == AppMode::FullWorkspace
+            && !mobile
+            && !s.drawer_open
+            && s.subagent_dock_open
+            && stage >= 700.;
         Self {
             title_inset: 0.,
+            chrome_insets: ChromeInsets::default(),
             blur_allowed: false,
             width,
+            height,
             stage,
             drawer,
             mobile,
             overlay,
             rail,
             maximized,
+            corner_float,
         }
     }
     pub fn gutter(self) -> f32 {
@@ -68,6 +79,14 @@ impl WorkbenchLayout {
     }
     pub fn thread_margin(self) -> f32 {
         self.gutter().max((self.stage - 720.) / 2.)
+    }
+    pub fn thread_margins(self) -> (f32, f32) {
+        let m = self.thread_margin();
+        (m, m)
+    }
+    /// 扣除左右窗口控制按钮占用（如 macOS 红绿灯或 Windows 标题栏按钮）后的可用顶栏宽度。
+    pub fn titlebar_usable_width(self) -> f32 {
+        (self.width - self.chrome_insets.leading - self.chrome_insets.trailing).max(0.)
     }
 }
 
@@ -214,6 +233,24 @@ impl DesktopState {
             self.drawer_tab = DrawerTab::Files
         }
     }
+    /// 切换右上角悬浮任务窗；窄窗回退到右侧子任务抽屉，右侧抽屉开启时优先收起抽屉并呼出悬浮窗。
+    pub(super) fn toggle_corner_task_dock(&mut self) {
+        let layout = self.last_layout.get();
+        let available_stage = layout.stage
+            + if self.drawer_open && !layout.mobile {
+                layout.drawer + 1.
+            } else {
+                0.
+            };
+        if layout.mobile || available_stage < 700. {
+            self.show_tab(DrawerTab::Subagents);
+        } else if self.drawer_open {
+            self.drawer_open = false;
+            self.subagent_dock_open = true;
+        } else {
+            self.subagent_dock_open = !self.subagent_dock_open;
+        }
+    }
     pub(super) fn activate_tab(&mut self, tab: DrawerTab) -> bool {
         match tab {
             DrawerTab::Launcher => {
@@ -252,7 +289,11 @@ impl DesktopState {
             DrawerTab::Files if self.snapshot.is_remote && !self.remote_sftp_mode => {
                 self.trigger_remote_fs_list(self.remote_cur_dir.clone())
             }
-            DrawerTab::Launcher | DrawerTab::Files | DrawerTab::Search | DrawerTab::Settings => {}
+            DrawerTab::Launcher
+            | DrawerTab::Files
+            | DrawerTab::Search
+            | DrawerTab::Settings
+            | DrawerTab::Subagents => {}
         }
         true
     }
@@ -482,12 +523,15 @@ fn panel_panic_fallback(
 }
 
 pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
-    let mut layout = WorkbenchLayout::new(s, cx.window_size().0);
-    layout.title_inset = cx.titlebar_inset();
+    let (win_w, win_h) = cx.window_size();
+    let mut layout = WorkbenchLayout::new(s, win_w, win_h);
+    layout.chrome_insets = cx.chrome_insets();
+    layout.title_inset = layout.chrome_insets.leading.max(cx.titlebar_inset());
     layout.blur_allowed = cx.blur_allowed();
     s.last_layout.set(layout);
     let tokens = ThemeTokens::for_kind(s.theme_kind);
     let p = &Palette::from_tokens(tokens, layout);
+    cx.caption_color(p.fg_secondary);
     let xs = ui_text(11., 400., 16.);
     let sm = ui_text(12., 400., 18.);
     let med = ui_text(12., 500., 18.);
@@ -504,7 +548,8 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         .on_drop_files(files::drop_files)
         .w_full()
         .h_full()
-        .fill(p.canvas);
+        .fill(p.canvas)
+        .child(custom_titlebar(s, p));
     let mut main = row().key("workspace-body").w_full().grow(1.).min_h(0.);
     if s.mode == AppMode::LiteSingleFile {
         main = main.child(build_center_editor(s, p, xs, sm, med, body, code));
@@ -539,6 +584,7 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
                 || match s.drawer_tab {
                     DrawerTab::Files => build_drawer_files(s, p, xs, sm, med, body, code),
                     DrawerTab::Review => build_drawer_review(s, p, xs, med, code),
+                    DrawerTab::Subagents => turn::subagent_drawer_view(s, p, xs, sm, code),
                     DrawerTab::Remote | DrawerTab::Terminal => ssh_panel(s, p, xs, med),
                     DrawerTab::Transfer => transfer::view(s, p),
                     other => col().w_full().grow(1.).min_h(0.).px(12.).py(12.).child(
@@ -702,49 +748,286 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     root
 }
 
-fn rail(s: &DesktopState, p: &Palette) -> El {
-    let overlay = p.layout.overlay;
-    let mut header = row()
-        .w_full()
-        .h(46.)
-        .px(10.)
-        .center_y()
-        .gap(8.)
-        .window_drag_thresholded();
-    if p.layout.title_inset > 0. {
-        header = header.child(el().w(p.layout.title_inset));
+/// 一体化无边框自定义顶栏 + 自定义菜单栏（彻底取代 Windows / Linux 默认系统菜单栏，且不含冗余 Logo 文字）。
+fn custom_titlebar(s: &DesktopState, p: &Palette) -> El {
+    let l = p.layout;
+    let bar_bg = settings_sidebar_bg(p);
+    let mut left = row()
+        .key("custom-titlebar-left")
+        .h_full()
+        .pl(if l.title_inset > 0. {
+            l.title_inset + 6.
+        } else {
+            10.
+        })
+        .pr(6.)
+        .gap(2.)
+        .center_y();
+
+    let usable_w = l.titlebar_usable_width();
+    let compact_menu = usable_w <= 520.;
+    for (kind, key, label) in [
+        (TopMenuKind::File, "top-menu-file", s.tr("文件", "File")),
+        (TopMenuKind::Edit, "top-menu-edit", s.tr("编辑", "Edit")),
+        (TopMenuKind::View, "top-menu-view", s.tr("视图", "View")),
+        (TopMenuKind::Help, "top-menu-help", s.tr("帮助", "Help")),
+    ] {
+        let open = s.picker_is(&PickerMenu::TopMenu(kind));
+        left = left.child(
+            el().key(key)
+                .label(label)
+                .h(26.)
+                .px(if compact_menu { 5. } else { 8. })
+                .center()
+                .radius(6.)
+                .fill(if open { p.overlay } else { Color::TRANSPARENT })
+                .hover_fill(p.hover)
+                .press_fill(p.press)
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.toggle_picker(PickerMenu::TopMenu(kind), tx);
+                })
+                .child(small(
+                    label,
+                    if open { p.fg_primary } else { p.fg_secondary },
+                )),
+        );
     }
-    header = header
-        .child(mark(p, 24.))
-        .child(
-            text("Harnix")
-                .font(ui_text(14., 600., 20.))
-                .color(p.fg_primary)
-                .shrink()
-                .truncate(),
-        )
-        .child(el().grow(1.))
-        .child(
+
+    if s.mode == AppMode::FullWorkspace {
+        left = left.child(
             tool(
                 p,
                 "toggle-left-btn",
                 t(s.locale, TextKey::ToggleLeftRail),
                 &i::PANEL,
             )
+            .size(28., 28.)
+            .radius(7.)
             .on_press(move |s: &mut DesktopState| {
-                if overlay {
-                    s.overlay_open = false
+                if l.overlay {
+                    s.overlay_open = !s.overlay_open;
                 } else {
-                    s.left_rail_open = false
+                    s.left_rail_open = !s.left_rail_open;
                 }
             }),
         );
+    }
+
+    let center_title = if s.mode == AppMode::LiteSingleFile {
+        s.active_tab_ref()
+            .map(|tab| tab.title.clone())
+            .unwrap_or_else(|| s.tr("单文件编辑", "Single file").to_string())
+    } else {
+        s.agent_sessions
+            .iter()
+            .find(|x| x.session_id == s.agent_active_session_id)
+            .map(|x| x.title.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(s.tr("新会话", "New session"))
+            .to_string()
+    };
+
+    let mut center = row()
+        .key("agent-center-header")
+        .grow(1.)
+        .min_w(0.)
+        .h_full()
+        .px(10.)
+        .gap(6.)
+        .center_y()
+        .window_drag_thresholded();
+    if s.mode == AppMode::FullWorkspace && !compact_menu {
+        center = center.child(
+            small(format!("{} /", s.project()), p.fg_muted)
+                .max_w((usable_w * 0.22).max(80.))
+                .truncate(),
+        );
+    }
+    center = center.child(
+        text(center_title)
+            .font(ui_text(12.5, 500., 18.))
+            .color(p.fg_primary)
+            .truncate()
+            .grow(1.)
+            .shrink(),
+    );
+
+    let mut right = row()
+        .key("custom-titlebar-right")
+        .h_full()
+        .pl(6.)
+        .pr(if l.chrome_insets.trailing > 0. {
+            l.chrome_insets.trailing + 8.
+        } else {
+            10.
+        })
+        .gap(6.)
+        .center_y();
+
+    if s.mode == AppMode::FullWorkspace {
+        if usable_w > 640. {
+            let compact = |v: u64| {
+                if v >= 1000 {
+                    format!("{}k", v / 1000)
+                } else {
+                    v.to_string()
+                }
+            };
+            let mut ctx_text = if s.agent_context_window_tokens > 0 {
+                format!(
+                    "{} / {}",
+                    compact(s.agent_active_context_tokens.max(s.context_tokens)),
+                    compact(s.agent_context_window_tokens)
+                )
+            } else {
+                compact(s.context_tokens)
+            };
+            if s.agent_estimated_cost_usd >= 0.0005 {
+                ctx_text.push_str(&format!(" · ${:.3}", s.agent_estimated_cost_usd));
+            }
+            let pct = if s.agent_context_window_tokens > 0 {
+                ((s.agent_active_context_tokens.saturating_mul(100))
+                    / s.agent_context_window_tokens.max(1))
+                .min(100)
+            } else {
+                0
+            };
+            let ring_color = if pct >= 85 {
+                p.danger
+            } else if pct >= 65 {
+                p.advisor
+            } else {
+                p.accent
+            };
+            let mut meter =
+                row()
+                    .key("ctx-window-pill")
+                    .label(s.tr(
+                        "当前会话上下文占用，点击可压缩历史",
+                        "Session context usage, click to compact",
+                    ))
+                    .help(s.tr(
+                        "当前会话上下文占用，点击可压缩历史",
+                        "Session context usage, click to compact",
+                    ))
+                    .h(26.)
+                    .px(9.)
+                    .gap(6.)
+                    .center_y()
+                    .radius(999.)
+                    .border(
+                        1.,
+                        if pct >= 65 {
+                            ring_color
+                        } else {
+                            p.border_subtle
+                        },
+                    )
+                    .fill(p.panel)
+                    .hover_fill(p.hover)
+                    .hover_border(p.border_strong)
+                    .press_fill(p.press)
+                    .child(el().size(12., 12.).radius(6.).border(2., ring_color))
+                    .child(text(ctx_text).font(ui_text(11., 400., 16.).mono()).color(
+                        if pct >= 65 {
+                            ring_color
+                        } else {
+                            p.fg_secondary
+                        },
+                    ));
+            if s.agent_context_window_tokens > 0 {
+                meter = meter.on_press(|s: &mut DesktopState| {
+                    if s.agent_running {
+                        s.status_notice = s
+                            .tr(
+                                "任务运行中，请等待本轮结束或暂停后再压缩上下文",
+                                "Task is running; wait or pause before compacting context",
+                            )
+                            .to_string();
+                    } else if !s.whole_workspace() {
+                        s.readonly_notice();
+                    } else if s.agent_active_session_id.is_empty() {
+                        s.status_notice = s
+                            .tr(
+                                "当前尚无已保存会话，发送消息后可压缩上下文",
+                                "No active session yet; send a message before compacting",
+                            )
+                            .to_string();
+                    } else {
+                        s.trigger_session_compact("");
+                    }
+                });
+            }
+            right = right.child(meter);
+        }
+
+        if let Some(sub_pill) = turn::subagent_header_pill(s, p) {
+            right = right.child(sub_pill);
+        }
+
+        let drawer_label = if s.drawer_open {
+            s.tr("收起右侧抽屉", "Close side drawer")
+        } else {
+            s.tr("展开右侧抽屉", "Open side drawer")
+        };
+        right = right.child(
+            el().key("drawer-toggle-btn")
+                .label(drawer_label)
+                .help(drawer_label)
+                .size(28., 28.)
+                .center()
+                .radius(7.)
+                .fill(if s.drawer_open {
+                    p.overlay
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(p.hover)
+                .press_fill(p.press)
+                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    if l.mobile {
+                        s.show_tab(s.drawer_tab);
+                    } else {
+                        s.execute_command("view.toggle_drawer", None);
+                    }
+                })
+                .child(glyph(
+                    &i::PANEL_RIGHT,
+                    if s.drawer_open {
+                        p.fg_primary
+                    } else {
+                        p.fg_secondary
+                    },
+                )),
+        );
+    }
+
+    col()
+        .key("custom-titlebar")
+        .w_full()
+        .h(40.)
+        .fill(bar_bg)
+        .child(
+            row()
+                .w_full()
+                .h(39.)
+                .center_y()
+                .child(left)
+                .child(center)
+                .child(right),
+        )
+        .child(line(p))
+}
+
+fn rail(s: &DesktopState, p: &Palette) -> El {
+    let overlay = p.layout.overlay;
     let nav = |ic: &'static Icon, label: &str, key: &str| {
         row()
             .key(key.to_string())
             .label(label.to_string())
             .w_full()
-            .h(34.)
+            .h(32.)
             .px(10.)
             .center_y()
             .gap(10.)
@@ -754,15 +1037,15 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
             .child(glyph(ic, p.fg_secondary))
             .child(
                 text(label)
-                    .font(ui_text(13., 500., 18.))
+                    .font(ui_text(12.5, 500., 18.))
                     .color(p.fg_secondary),
             )
     };
     let actions = col()
         .w_full()
-        .px(8.)
-        .gap(1.)
-        .child(el().h(1.))
+        .px(10.)
+        .pt(8.)
+        .gap(2.)
         .child(
             nav(&i::HOME, s.tr("工作台", "Workbench"), "rail-home")
                 .fill(if s.launcher_open {
@@ -792,7 +1075,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
             row()
                 .key("new-session-btn")
                 .w_full()
-                .h(34.)
+                .h(32.)
                 .px(10.)
                 .gap(10.)
                 .center_y()
@@ -809,7 +1092,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
                 .child(glyph(&i::PLUS, p.accent))
                 .child(
                     text(s.tr("新建会话", "New session"))
-                        .font(ui_text(13., 500., 18.))
+                        .font(ui_text(12.5, 500., 18.))
                         .color(p.fg_primary),
                 ),
         );
@@ -817,12 +1100,12 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
         row()
             .key("left-session-search-box")
             .w_full()
-            .h(34.)
-            .px(10.)
-            .gap(8.)
+            .h(30.)
+            .px(9.)
+            .gap(7.)
             .center_y()
-            .radius(10.)
-            .fill(p.elevated)
+            .radius(8.)
+            .fill(p.canvas)
             .border(
                 1.,
                 if s.session_search_input.focused {
@@ -847,7 +1130,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
     let project = s.project();
     let q = s.session_search_input.text.trim().to_lowercase();
     let project_match = project.to_lowercase().contains(&q);
-    let mut sessions = col().w_full();
+    let mut sessions = col().w_full().gap(2.);
     let mut count = 0;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -873,10 +1156,22 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
             _ => format!("{}{}", elapsed / 86400, s.tr(" 天前", "d")),
         };
         let active = id == s.agent_active_session_id;
+        let session_running = (!id.is_empty() && s.active_tasks.iter().any(|t| t.session_id == id))
+            || (active && s.agent_running);
+        let session_pending_grant = active
+            && s.agent_status
+                .as_ref()
+                .is_some_and(|st| st.pending_grants.iter().any(|g| g.status == "pending"));
         let id = id.to_owned();
-        let mut title_row = row().w_full().center_y().child(
+        let mut title_row = row().w_full().center_y().gap(6.);
+        if session_running {
+            title_row = title_row.child(dot(p.accent));
+        } else if session_pending_grant {
+            title_row = title_row.child(dot(p.advisor));
+        }
+        title_row = title_row.child(
             text(title.to_owned())
-                .font(ui_text(12.5, if active { 600. } else { 400. }, 19.))
+                .font(ui_text(12.5, if active { 600. } else { 400. }, 18.))
                 .color(if active { p.fg_primary } else { p.fg_secondary })
                 .grow(1.)
                 .shrink()
@@ -898,11 +1193,11 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
         let card = col()
             .key(format!("session-{id}"))
             .w_full()
-            .h(56.)
-            .px(10.)
+            .h(54.)
+            .px(9.)
             .py(8.)
             .gap(3.)
-            .radius(10.)
+            .radius(9.)
             .fill(if active {
                 p.overlay
             } else {
@@ -920,7 +1215,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
                 row()
                     .w_full()
                     .center_y()
-                    .child(hint(s.host(), p.fg_secondary).grow(1.).shrink().truncate())
+                    .child(hint(s.host(), p.fg_muted).grow(1.).shrink().truncate())
                     .child(hint(age, p.fg_muted)),
             );
         sessions = sessions.child(card);
@@ -930,13 +1225,13 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
         .child(
             row()
                 .w_full()
-                .h(30.)
+                .h(28.)
                 .gap(7.)
                 .px(8.)
                 .center_y()
-                .child(glyph(&i::FOLDER, p.fg_secondary))
-                .child(small(project, p.fg_secondary).grow(1.).shrink().truncate())
-                .child(small(count.to_string(), p.fg_muted)),
+                .child(glyph(&i::FOLDER, p.fg_muted))
+                .child(small(project, p.fg_muted).grow(1.).shrink().truncate())
+                .child(hint(count.to_string(), p.fg_muted)),
         )
         .child(sessions);
     col()
@@ -949,11 +1244,10 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
         .h_full()
         .fill(settings_sidebar_bg(p))
         .clip_x()
-        .child(header)
         .child(actions)
-        .child(el().h(13.))
+        .child(el().h(8.))
         .child(search)
-        .child(el().h(10.))
+        .child(el().h(8.))
         .child(list)
         .child(line(p))
         .child(
@@ -988,6 +1282,12 @@ impl DrawerTab {
                 s.tr("审阅", "Review"),
                 s.tr("审阅改动", "Review changes"),
                 "⌘⇧R",
+            ),
+            Self::Subagents => (
+                &i::BRANCH,
+                s.tr("子任务", "Subagents"),
+                s.tr("子任务详情", "Subagent details"),
+                "",
             ),
             Self::Search => (
                 &i::SEARCH,
@@ -1129,15 +1429,7 @@ fn drawer_header(s: &DesktopState, p: &Palette) -> El {
             )
             .child(divider(p).key(format!("tab-line-{tab:?}")));
     }
-    let mut header = row()
-        .w_full()
-        .h(45.)
-        .fill(p.panel)
-        .center_y()
-        .window_drag_thresholded();
-    if p.layout.mobile {
-        header = header.child(el().w(p.layout.title_inset + 6.));
-    }
+    let mut header = row().w_full().h(45.).fill(p.panel).center_y();
     header = header.child(strip).child(
         tool(p, "drawer-add", s.tr("快捷入口", "Quick actions"), &i::PLUS).on_press(
             |s: &mut DesktopState, tx: &mut Tx| {

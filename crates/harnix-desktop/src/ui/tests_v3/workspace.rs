@@ -152,8 +152,12 @@ async fn workspace_control_two_windows_exchange_and_recover_on_disconnect() {
     assert!(!first.state.writer());
     click(&mut first, "composer-lease-request");
     wait_for(&mut first, DesktopState::writer).await;
-    // 点可写标志主动释放，未保存的草稿仍在。
-    click(&mut first, "composer-lease-pill");
+    // 通过右上角悬浮窗「环境信息 -> 让出为只读」主动释放控制权，未保存的草稿仍在。
+    if first.state.drawer_open || !first.state.subagent_dock_open {
+        click(&mut first, "subagent-dock-toggle");
+    }
+    click(&mut first, "corner-sec-env");
+    click(&mut first, "corner-env-toggle-access");
     wait_for(&mut first, |s| {
         s.access
             .state

@@ -400,6 +400,7 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
             connection_id: String::new(),
             connection_kind: "deepseek".to_string(),
             connection_display_name: "DeepSeek".to_string(),
+            ..Default::default()
         }),
     )
     .await
@@ -431,6 +432,7 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
             image_paths: Vec::new(),
             inline_images: Vec::new(),
             reasoning_effort: String::new(),
+            ide_context: String::new(),
         }),
     )
     .await
@@ -563,6 +565,7 @@ async fn m4b2e_sandbox_denial_diagnosis_grant_upgrade_and_budget_e2e() {
                 image_paths: Vec::new(),
                 inline_images: Vec::new(),
                 reasoning_effort: String::new(),
+                ide_context: String::new(),
             }),
         )
         .await

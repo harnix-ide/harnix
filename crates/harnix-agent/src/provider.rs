@@ -44,12 +44,14 @@ impl DataEgressMode {
     }
 }
 
-/// Provider 协议族：OpenAI 兼容与 Anthropic 原生两类覆盖主流生态（FR-F1/F2）。
+/// Provider 协议族：覆盖 OpenAI Chat Completions、OpenAI Responses API、Anthropic 原生与 Google Gemini 原生四类协议（FR-F1/F2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     OpenAiCompat,
     AnthropicNative,
+    OpenAiResponses,
+    GeminiNative,
 }
 
 /// 模型能力声明（FR-F3 能力协商与显式降级）。
@@ -136,6 +138,40 @@ pub fn preset_providers() -> Vec<ProviderPreset> {
             default_caps: ProviderCapabilities {
                 supports_vision: true,
                 context_window: 128_000,
+                ..ProviderCapabilities::default()
+            },
+        },
+        ProviderPreset {
+            id: "openai_responses",
+            display_name: "OpenAI Responses (Codex / GPT-5)",
+            kind: ProviderKind::OpenAiResponses,
+            default_base_url: "https://api.openai.com/v1",
+            default_model: "gpt-5.2-codex",
+            suggested_models: &["gpt-5.2-codex", "gpt-5", "o3", "o4-mini"],
+            api_key_env: "OPENAI_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities {
+                supports_vision: true,
+                supports_reasoning: true,
+                supports_prompt_cache: true,
+                context_window: 200_000,
+                ..ProviderCapabilities::default()
+            },
+        },
+        ProviderPreset {
+            id: "gemini",
+            display_name: "Google Gemini",
+            kind: ProviderKind::GeminiNative,
+            default_base_url: "https://generativelanguage.googleapis.com",
+            default_model: "gemini-2.5-pro",
+            suggested_models: &["gemini-2.5-pro", "gemini-2.5-flash"],
+            api_key_env: "GEMINI_API_KEY",
+            is_local: false,
+            default_caps: ProviderCapabilities {
+                supports_vision: true,
+                supports_reasoning: true,
+                supports_prompt_cache: true,
+                context_window: 1_000_000,
                 ..ProviderCapabilities::default()
             },
         },
@@ -390,7 +426,10 @@ pub fn model_supports_reasoning(model: &str) -> bool {
         "opus-4",
         "sonnet-4",
         "claude-3-7",
+        "gpt-5",
         "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-3",
         "k1.5",
         "k2",
     ];
@@ -604,7 +643,7 @@ impl ProviderConfig {
 /// 推理等级支持按实际发送逻辑判断：Anthropic 映射 thinking budget，OpenAI/自定义支持，DeepSeek/Ollama 不发。
 pub fn model_supports_reasoning_effort(kind: &str, model: &str) -> bool {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => true,
+        "anthropic" | "openai_responses" | "gemini" => true,
         "deepseek" | "ollama" => false,
         "openai" | "custom" => true,
         _ => {
@@ -647,6 +686,18 @@ pub enum ChatRole {
     Tool,
 }
 
+/// 工具结果附带的多模态附件（如 `fs_read` 读取的工作区截图/图片）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolAttachment {
+    Image {
+        #[serde(default)]
+        path: String,
+        mime: String,
+        url_or_data: String,
+    },
+}
+
 /// 统一语义中间层：结构化内容块（FR-F1/F2）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -656,6 +707,11 @@ pub enum ContentBlock {
     },
     Reasoning {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    RedactedReasoning {
+        data: String,
     },
     ToolCall {
         id: String,
@@ -666,6 +722,8 @@ pub enum ContentBlock {
         tool_call_id: String,
         content: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ToolAttachment>,
     },
     ImageRef {
         mime: String,
@@ -799,7 +857,7 @@ impl ChatResponse {
         self.content
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Reasoning { text } => Some(text.as_str()),
+                ContentBlock::Reasoning { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -875,6 +933,10 @@ pub fn adapter_for_kind(kind: ProviderKind) -> Arc<dyn ProviderAdapter> {
     match kind {
         ProviderKind::OpenAiCompat => Arc::new(OpenAiCompatAdapter),
         ProviderKind::AnthropicNative => Arc::new(AnthropicNativeAdapter),
+        ProviderKind::OpenAiResponses => {
+            Arc::new(crate::provider_protocols::OpenAiResponsesAdapter)
+        }
+        ProviderKind::GeminiNative => Arc::new(crate::provider_protocols::GeminiNativeAdapter),
     }
 }
 
@@ -931,6 +993,21 @@ pub fn negotiate_capabilities(
                 msg.content.push(ContentBlock::Text {
                     text: "[图片输入已省略：当前模型未声明视觉支持]".to_string(),
                 });
+            }
+            for blk in &mut msg.content {
+                if let ContentBlock::ToolResult {
+                    attachments,
+                    content,
+                    ..
+                } = blk
+                    && !attachments.is_empty()
+                {
+                    attachments.clear();
+                    stripped = true;
+                    if !content.contains("不支持视觉") {
+                        content.push_str("\n[图片附件已省略：当前模型未声明视觉支持]");
+                    }
+                }
             }
         }
         if stripped {
@@ -1153,7 +1230,7 @@ fn format_image_data_url(mime: &str, url_or_data: &str) -> String {
     }
 }
 
-fn split_base64_image<'a>(mime: &'a str, url_or_data: &'a str) -> (&'a str, &'a str) {
+pub(crate) fn split_base64_image<'a>(mime: &'a str, url_or_data: &'a str) -> (&'a str, &'a str) {
     if let Some(rest) = url_or_data.strip_prefix("data:")
         && let Some((media_part, data_part)) = rest.split_once(";base64,")
     {
@@ -1234,7 +1311,8 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } => text_parts.push(text.clone()),
-                        ContentBlock::Reasoning { text } => reasoning_parts.push(text.clone()),
+                        ContentBlock::Reasoning { text, .. } => reasoning_parts.push(text.clone()),
+                        ContentBlock::RedactedReasoning { .. } => {}
                         ContentBlock::ToolCall {
                             id,
                             name,
@@ -1280,10 +1358,12 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                 msgs.push(Value::Object(obj));
             }
             ChatRole::Tool => {
+                let mut pending_images: Vec<(String, String)> = Vec::new();
                 for block in &msg.content {
                     if let ContentBlock::ToolResult {
                         tool_call_id,
                         content,
+                        attachments,
                         ..
                     } = block
                     {
@@ -1292,7 +1372,33 @@ fn build_openai_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                             "tool_call_id": tool_call_id,
                             "content": content,
                         }));
+                        for att in attachments {
+                            let ToolAttachment::Image {
+                                path, url_or_data, ..
+                            } = att;
+                            pending_images.push((path.clone(), url_or_data.clone()));
+                        }
                     }
+                }
+                // OpenAI Chat Completions 的 role="tool" 不支持 image_url，紧跟一条 user 视觉附件消息供模型观察
+                if !pending_images.is_empty() {
+                    let mut parts = Vec::with_capacity(pending_images.len() * 2);
+                    for (path, url_or_data) in pending_images {
+                        let label = if path.is_empty() {
+                            "[工具读取的图片附件]".to_string()
+                        } else {
+                            format!("[工具读取的工作区图片：{path}]")
+                        };
+                        parts.push(json!({ "type": "text", "text": label }));
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": url_or_data }
+                        }));
+                    }
+                    msgs.push(json!({
+                        "role": "user",
+                        "content": parts,
+                    }));
                 }
             }
         }
@@ -1345,7 +1451,7 @@ fn supports_openai_reasoning_effort(cfg: &ProviderConfig) -> bool {
     model_supports_reasoning_effort(&cfg.preset_id, &cfg.model)
 }
 
-fn response_error(code: &str, message: &str) -> ProviderError {
+pub(crate) fn response_error(code: &str, message: &str) -> ProviderError {
     ProviderError::Fatal {
         code: code.to_owned(),
         message: message.to_owned(),
@@ -1369,11 +1475,11 @@ fn model_error() -> ProviderError {
     response_error("PROVIDER_ERROR", "模型服务返回了错误事件")
 }
 
-fn incomplete_response() -> ProviderError {
+pub(crate) fn incomplete_response() -> ProviderError {
     response_error("INCOMPLETE_RESPONSE", "模型回复缺少结束信号")
 }
 
-fn refused_response() -> ProviderError {
+pub(crate) fn refused_response() -> ProviderError {
     response_error("RESPONSE_REFUSED", "模型拒绝回答或回复被过滤")
 }
 
@@ -1382,14 +1488,18 @@ fn check_stop_reason(kind: ProviderKind, value: &Value) -> Result<Option<&str>, 
         return Ok(None);
     }
     match (kind, value.as_str()) {
-        (ProviderKind::OpenAiCompat, Some("stop" | "tool_calls"))
-        | (ProviderKind::AnthropicNative, Some("end_turn" | "stop_sequence" | "tool_use")) => {
-            Ok(value.as_str())
-        }
-        (_, Some("length" | "max_tokens" | "model_context_window_exceeded")) => Err(
+        (
+            ProviderKind::OpenAiCompat | ProviderKind::OpenAiResponses,
+            Some("stop" | "tool_calls"),
+        )
+        | (ProviderKind::AnthropicNative, Some("end_turn" | "stop_sequence" | "tool_use"))
+        | (ProviderKind::GeminiNative, Some("STOP" | "stop" | "tool_calls")) => Ok(value.as_str()),
+        (_, Some("length" | "max_tokens" | "MAX_TOKENS" | "model_context_window_exceeded")) => Err(
             response_error("RESPONSE_TRUNCATED", "模型达到长度限制，回复已截断"),
         ),
-        (_, Some("refusal" | "content_filter")) => Err(refused_response()),
+        (_, Some("refusal" | "content_filter" | "SAFETY" | "RECITATION")) => {
+            Err(refused_response())
+        }
         (_, Some("pause_turn")) => Err(response_error("RESPONSE_PAUSED", "模型暂停了本轮回复")),
         _ => Err(response_error(
             "INVALID_STOP_REASON",
@@ -1405,16 +1515,16 @@ fn invalid_tool_call() -> ProviderError {
     )
 }
 
-fn invalid_tool_arguments() -> ProviderError {
+pub(crate) fn invalid_tool_arguments() -> ProviderError {
     response_error("INVALID_TOOL_ARGUMENTS", "工具参数必须是完整的 JSON 对象")
 }
 
-fn parse_tool_arguments(raw: &str) -> Result<Value, ProviderError> {
+pub(crate) fn parse_tool_arguments(raw: &str) -> Result<Value, ProviderError> {
     serde_json::from_str(raw).map_err(|_| invalid_tool_arguments())
 }
 
 // 先检查本轮的全部工具，避免前几个调用已经执行才发现后面的参数残缺。
-fn checked_response(
+pub(crate) fn checked_response(
     response: ChatResponse,
     tx: Option<&mpsc::UnboundedSender<StreamDelta>>,
 ) -> Result<ChatResponse, ProviderError> {
@@ -1511,6 +1621,7 @@ fn parse_openai_non_stream(
     {
         blocks.push(ContentBlock::Reasoning {
             text: reasoning.to_string(),
+            signature: None,
         });
     }
     if let Some(text) = msg.get("content").and_then(Value::as_str)
@@ -1729,6 +1840,7 @@ impl OpenAiStreamAccumulator {
         if !self.reasoning.is_empty() {
             blocks.push(ContentBlock::Reasoning {
                 text: self.reasoning,
+                signature: None,
             });
         }
         if !self.text.is_empty() {
@@ -1771,6 +1883,43 @@ fn push_anthropic_message(messages: &mut Vec<Value>, role: &str, mut content: Ve
     messages.push(json!({ "role": role, "content": content }));
 }
 
+fn build_anthropic_tool_result_block(
+    tool_call_id: &str,
+    res: &str,
+    is_error: bool,
+    attachments: &[ToolAttachment],
+) -> Value {
+    if attachments.is_empty() {
+        return json!({
+            "type": "tool_result",
+            "tool_use_id": tool_call_id,
+            "content": res,
+            "is_error": is_error,
+        });
+    }
+    let mut blocks = vec![json!({ "type": "text", "text": res })];
+    for att in attachments {
+        let ToolAttachment::Image {
+            mime, url_or_data, ..
+        } = att;
+        let (media_type, b64_data) = split_base64_image(mime, url_or_data);
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": b64_data,
+            }
+        }));
+    }
+    json!({
+        "type": "tool_result",
+        "tool_use_id": tool_call_id,
+        "content": blocks,
+        "is_error": is_error,
+    })
+}
+
 fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
     let mut system_blocks = Vec::new();
     let mut messages = Vec::new();
@@ -1806,13 +1955,14 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                             tool_call_id,
                             content: res,
                             is_error,
+                            attachments,
                         } => {
-                            content.push(json!({
-                                "type": "tool_result",
-                                "tool_use_id": tool_call_id,
-                                "content": res,
-                                "is_error": is_error,
-                            }));
+                            content.push(build_anthropic_tool_result_block(
+                                tool_call_id,
+                                res,
+                                *is_error,
+                                attachments,
+                            ));
                         }
                         _ => {}
                     }
@@ -1823,6 +1973,23 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                 let mut content = Vec::new();
                 for b in &msg.content {
                     match b {
+                        ContentBlock::Reasoning {
+                            text,
+                            signature: Some(sig),
+                        } if !sig.is_empty() => {
+                            // Anthropic 多轮工具调用要求原样回传带有效签名的 thinking 块，不能改动或重排。
+                            content.push(json!({
+                                "type": "thinking",
+                                "thinking": text,
+                                "signature": sig,
+                            }));
+                        }
+                        ContentBlock::RedactedReasoning { data } => {
+                            content.push(json!({
+                                "type": "redacted_thinking",
+                                "data": data,
+                            }));
+                        }
                         ContentBlock::Text { text } => {
                             content.push(json!({ "type": "text", "text": text }));
                         }
@@ -1850,14 +2017,15 @@ fn build_anthropic_payload(cfg: &ProviderConfig, req: &ChatRequest) -> Value {
                         tool_call_id,
                         content: res,
                         is_error,
+                        attachments,
                     } = b
                     {
-                        content.push(json!({
-                            "type": "tool_result",
-                            "tool_use_id": tool_call_id,
-                            "content": res,
-                            "is_error": is_error,
-                        }));
+                        content.push(build_anthropic_tool_result_block(
+                            tool_call_id,
+                            res,
+                            *is_error,
+                            attachments,
+                        ));
                     }
                 }
                 push_anthropic_message(&mut messages, "user", content);
@@ -1949,9 +2117,28 @@ fn parse_anthropic_non_stream(
         for item in arr {
             match item.get("type").and_then(Value::as_str) {
                 Some("thinking") => {
-                    if let Some(t) = item.get("thinking").and_then(Value::as_str) {
-                        blocks.push(ContentBlock::Reasoning {
-                            text: t.to_string(),
+                    let t = item
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let signature = item
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if !t.is_empty() || signature.is_some() {
+                        blocks.push(ContentBlock::Reasoning { text: t, signature });
+                    }
+                }
+                Some("redacted_thinking") => {
+                    if let Some(data) = item
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        blocks.push(ContentBlock::RedactedReasoning {
+                            data: data.to_string(),
                         });
                     }
                 }
@@ -2009,7 +2196,11 @@ fn parse_anthropic_non_stream(
 
 enum AnthropicBlockInProgress {
     Text(String),
-    Thinking(String),
+    Thinking {
+        text: String,
+        signature: Option<String>,
+    },
+    RedactedThinking(String),
     ToolUse {
         id: String,
         name: String,
@@ -2097,8 +2288,27 @@ impl AnthropicStreamAccumulator {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
+                        let signature = cb
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        self.blocks.insert(
+                            idx,
+                            AnthropicBlockInProgress::Thinking {
+                                text: initial,
+                                signature,
+                            },
+                        );
+                    }
+                    Some("redacted_thinking") => {
+                        let data = cb
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         self.blocks
-                            .insert(idx, AnthropicBlockInProgress::Thinking(initial));
+                            .insert(idx, AnthropicBlockInProgress::RedactedThinking(data));
                     }
                     Some("tool_use") => {
                         self.blocks.insert(
@@ -2159,17 +2369,34 @@ impl AnthropicStreamAccumulator {
                         let t = delta["thinking"]
                             .as_str()
                             .ok_or_else(invalid_content_block)?;
-                        let entry = self
-                            .blocks
-                            .entry(idx)
-                            .or_insert_with(|| AnthropicBlockInProgress::Thinking(String::new()));
-                        let AnthropicBlockInProgress::Thinking(buf) = entry else {
+                        let entry = self.blocks.entry(idx).or_insert_with(|| {
+                            AnthropicBlockInProgress::Thinking {
+                                text: String::new(),
+                                signature: None,
+                            }
+                        });
+                        let AnthropicBlockInProgress::Thinking { text: buf, .. } = entry else {
                             return Err(invalid_content_block());
                         };
                         buf.push_str(t);
                         if let Some(sender) = tx {
                             let _ = sender.send(StreamDelta::Reasoning(t.to_string()));
                         }
+                    }
+                    "signature_delta" => {
+                        let sig_part = delta["signature"]
+                            .as_str()
+                            .ok_or_else(invalid_content_block)?;
+                        let entry = self.blocks.entry(idx).or_insert_with(|| {
+                            AnthropicBlockInProgress::Thinking {
+                                text: String::new(),
+                                signature: None,
+                            }
+                        });
+                        let AnthropicBlockInProgress::Thinking { signature, .. } = entry else {
+                            return Err(invalid_content_block());
+                        };
+                        signature.get_or_insert_with(String::new).push_str(sig_part);
                     }
                     "input_json_delta" => return Err(invalid_tool_call()),
                     _ => {}
@@ -2220,9 +2447,18 @@ impl AnthropicStreamAccumulator {
         let mut content = Vec::new();
         for blk in self.blocks.into_values() {
             match blk {
-                AnthropicBlockInProgress::Thinking(t) => {
-                    if !t.is_empty() {
-                        content.push(ContentBlock::Reasoning { text: t });
+                AnthropicBlockInProgress::Thinking { text: t, signature } => {
+                    let sig = signature.filter(|s| !s.is_empty());
+                    if !t.is_empty() || sig.is_some() {
+                        content.push(ContentBlock::Reasoning {
+                            text: t,
+                            signature: sig,
+                        });
+                    }
+                }
+                AnthropicBlockInProgress::RedactedThinking(data) => {
+                    if !data.is_empty() {
+                        content.push(ContentBlock::RedactedReasoning { data });
                     }
                 }
                 AnthropicBlockInProgress::Text(t) => {
@@ -2417,7 +2653,7 @@ impl<F: FnMut(Option<&str>, &str) -> Result<(), ProviderError>> SseParser<F> {
     }
 }
 
-async fn post_json_bytes(
+pub(crate) async fn post_json_bytes(
     url_str: &str,
     headers: &[(String, String)],
     body: Vec<u8>,
@@ -2440,7 +2676,7 @@ async fn post_json_bytes(
     Ok(bytes.to_vec())
 }
 
-async fn post_json_stream<F>(
+pub(crate) async fn post_json_stream<F>(
     url_str: &str,
     headers: &[(String, String)],
     body: Vec<u8>,
@@ -2478,8 +2714,11 @@ where
 pub fn build_models_endpoint_url(kind: ProviderKind, base_url: &str) -> String {
     let mut trimmed = base_url.trim().trim_end_matches('/').to_string();
     match kind {
-        ProviderKind::OpenAiCompat => {
-            if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        ProviderKind::OpenAiCompat | ProviderKind::OpenAiResponses => {
+            if let Some(prefix) = trimmed
+                .strip_suffix("/chat/completions")
+                .or_else(|| trimmed.strip_suffix("/responses"))
+            {
                 trimmed = prefix.trim_end_matches('/').to_string();
             }
             if trimmed.ends_with("/models") {
@@ -2500,6 +2739,15 @@ pub fn build_models_endpoint_url(kind: ProviderKind, base_url: &str) -> String {
                 format!("{trimmed}/v1/models")
             }
         }
+        ProviderKind::GeminiNative => {
+            if trimmed.ends_with("/models") {
+                trimmed
+            } else if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") {
+                format!("{trimmed}/models")
+            } else {
+                format!("{trimmed}/v1beta/models")
+            }
+        }
     }
 }
 
@@ -2510,6 +2758,16 @@ fn parse_model_ids_from_json(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let collect = |arr: &[Value], out: &mut Vec<String>| {
         for item in arr {
+            if let Some(methods) = item
+                .get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+                && !methods
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|m| m == "generateContent")
+            {
+                continue;
+            }
             let id = item
                 .get("id")
                 .and_then(Value::as_str)
@@ -2652,7 +2910,7 @@ async fn fetch_models_with_identity(
         .timeout(Duration::from_secs(timeout_secs))
         .header("Accept", "application/json");
     match preset.kind {
-        ProviderKind::OpenAiCompat => {
+        ProviderKind::OpenAiCompat | ProviderKind::OpenAiResponses => {
             if !api_key.trim().is_empty() {
                 rb = rb.header("Authorization", format!("Bearer {}", api_key.trim()));
             }
@@ -2662,6 +2920,11 @@ async fn fetch_models_with_identity(
                 rb = rb.header("x-api-key", api_key.trim());
             }
             rb = rb.header("anthropic-version", "2023-06-01");
+        }
+        ProviderKind::GeminiNative => {
+            if !api_key.trim().is_empty() {
+                rb = rb.header("x-goog-api-key", api_key.trim());
+            }
         }
     }
     let resp = match rb.send().await {
@@ -3309,6 +3572,7 @@ mod tests {
                     content: vec![
                         ContentBlock::Reasoning {
                             text: "old thought".to_string(),
+                            signature: None,
                         },
                         ContentBlock::Text {
                             text: "old reply".to_string(),
@@ -3321,6 +3585,7 @@ mod tests {
                     content: vec![
                         ContentBlock::Reasoning {
                             text: "active thought".to_string(),
+                            signature: None,
                         },
                         ContentBlock::ToolCall {
                             id: "call_1".to_string(),
@@ -3335,6 +3600,7 @@ mod tests {
                         tool_call_id: "call_1".to_string(),
                         content: "fn main() {}".to_string(),
                         is_error: false,
+                        attachments: Vec::new(),
                     }],
                 },
                 ChatMessage {
@@ -4257,5 +4523,216 @@ mod tests {
                 .unwrap_or("")
                 .contains("local_only")
         );
+    }
+
+    #[test]
+    fn anthropic_thinking_signature_and_redacted_blocks_roundtrip_verbatim() {
+        // 1. 流式解析 thinking_delta + signature_delta + redacted_thinking + tool_use
+        let mut acc = AnthropicStreamAccumulator::new("anthropic", "claude-sonnet-4-6", Vec::new());
+        acc.feed_sse(
+            Some("message_start"),
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":120}}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_part_1"}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"_part_2"}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"ENC_DATA_XYZ"}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"fs_read","input":{}}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"src/lib.rs\"}"}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(
+            Some("message_delta"),
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}"#,
+            None,
+        )
+        .unwrap();
+        acc.feed_sse(Some("message_stop"), r#"{"type":"message_stop"}"#, None)
+            .unwrap();
+
+        let resp = acc.finish(None).unwrap();
+        assert_eq!(resp.content.len(), 3);
+        assert_eq!(
+            resp.content[0],
+            ContentBlock::Reasoning {
+                text: "step 1".to_string(),
+                signature: Some("sig_part_1_part_2".to_string()),
+            }
+        );
+        assert_eq!(
+            resp.content[1],
+            ContentBlock::RedactedReasoning {
+                data: "ENC_DATA_XYZ".to_string(),
+            }
+        );
+
+        // 2. 多轮工具回传必须原样按序携带 thinking+signature 与 redacted_thinking，且跳过无签名的跨厂商推理块
+        let an_cfg = ProviderConfig::from_preset_or_default(
+            "anthropic",
+            Some("claude-sonnet-4-6"),
+            None,
+            "sk-ant-test".to_string(),
+            DataEgressMode::CloudDirect,
+        );
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::User, "read lib"),
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![
+                        ContentBlock::Reasoning {
+                            text: "unsigned from deepseek".into(),
+                            signature: None,
+                        },
+                        resp.content[0].clone(),
+                        resp.content[1].clone(),
+                        resp.content[2].clone(),
+                    ],
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_call_id: "toolu_1".into(),
+                        content: "pub fn ok() {}".into(),
+                        is_error: false,
+                        attachments: Vec::new(),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 4096,
+            temperature: None,
+            stream: true,
+            reasoning_effort: ReasoningEffort::Medium,
+        };
+        let payload = build_anthropic_payload(&an_cfg, &req);
+        let asst_content = payload["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(asst_content.len(), 3);
+        assert_eq!(asst_content[0]["type"], "thinking");
+        assert_eq!(asst_content[0]["thinking"], "step 1");
+        assert_eq!(asst_content[0]["signature"], "sig_part_1_part_2");
+        assert_eq!(asst_content[1]["type"], "redacted_thinking");
+        assert_eq!(asst_content[1]["data"], "ENC_DATA_XYZ");
+        assert_eq!(asst_content[2]["type"], "tool_use");
+    }
+
+    #[test]
+    fn multimodal_tool_result_encodes_for_anthropic_openai_and_strips_without_vision() {
+        let img = ToolAttachment::Image {
+            path: "ui/shot.png".into(),
+            mime: "image/png".into(),
+            url_or_data: "data:image/png;base64,AAAA".into(),
+        };
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::User, "看下 ui/shot.png"),
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![ContentBlock::ToolCall {
+                        id: "c1".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({ "path": "ui/shot.png" }),
+                    }],
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_call_id: "c1".into(),
+                        content: "[已读取图片 ui/shot.png]".into(),
+                        is_error: false,
+                        attachments: vec![img],
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            stream: false,
+            reasoning_effort: ReasoningEffort::Auto,
+        };
+
+        let an_cfg = ProviderConfig {
+            id: "anthropic".into(),
+            preset_id: "anthropic".into(),
+            kind: ProviderKind::AnthropicNative,
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4-6".into(),
+            api_key: "sk-ant".into(),
+            egress_mode: DataEgressMode::CloudDirect,
+            capabilities: ProviderCapabilities {
+                supports_vision: true,
+                ..Default::default()
+            },
+            max_retries: 0,
+            retry_base_delay_ms: 0,
+        };
+        let an_payload = build_anthropic_payload(&an_cfg, &req);
+        let an_str = an_payload.to_string();
+        assert!(an_str.contains("\"type\":\"tool_result\""), "an={an_str}");
+        assert!(an_str.contains("\"type\":\"image\""), "an={an_str}");
+        assert!(an_str.contains("\"data\":\"AAAA\""), "an={an_str}");
+
+        let oai_cfg = ProviderConfig {
+            kind: ProviderKind::OpenAiCompat,
+            model: "gpt-4o".into(),
+            ..an_cfg.clone()
+        };
+        let oai_payload = build_openai_payload(&oai_cfg, &req);
+        let oai_msgs = oai_payload["messages"].as_array().unwrap();
+        assert_eq!(oai_msgs.last().unwrap()["role"], "user");
+        assert!(
+            oai_payload
+                .to_string()
+                .contains("data:image/png;base64,AAAA"),
+            "oai={oai_payload}"
+        );
+
+        let no_vis_cfg = ProviderConfig {
+            capabilities: ProviderCapabilities {
+                supports_vision: false,
+                ..Default::default()
+            },
+            ..oai_cfg
+        };
+        let (degraded, notices) = negotiate_capabilities(&no_vis_cfg, &req);
+        assert!(!notices.is_empty());
+        let deg_payload = build_openai_payload(&no_vis_cfg, &degraded);
+        assert!(!deg_payload.to_string().contains("image_url"));
     }
 }

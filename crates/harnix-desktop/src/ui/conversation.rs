@@ -10,179 +10,6 @@ fn egress_mode_label(s: &DesktopState) -> &'static str {
     }
 }
 
-pub(super) fn stage_header(s: &DesktopState, p: &Palette) -> El {
-    let l = p.layout;
-    let mut row = row()
-        .key("agent-center-header")
-        .h(45.)
-        .w_full()
-        .px(l.gutter())
-        .gap(6.)
-        .center_y()
-        .window_drag_thresholded();
-    if !l.rail || l.overlay {
-        row = row.child(el().w(p.layout.title_inset)).child(
-            tool(
-                p,
-                "stage-show-left-btn",
-                t(s.locale, TextKey::ToggleLeftRail),
-                &i::PANEL,
-            )
-            .on_press(move |s: &mut DesktopState| {
-                if l.overlay {
-                    s.overlay_open = true
-                } else {
-                    s.left_rail_open = true
-                }
-            }),
-        );
-    }
-    let title = s
-        .agent_sessions
-        .iter()
-        .find(|x| x.session_id == s.agent_active_session_id)
-        .map(|x| x.title.as_str())
-        .filter(|v| !v.is_empty())
-        .unwrap_or(s.tr("新会话", "New session"));
-    let mut row = row
-        .child(
-            small(format!("{} /", s.project()), p.fg_secondary)
-                .max_w(l.stage * 0.32)
-                .truncate(),
-        )
-        .child(
-            text(title.to_string())
-                .font(ui_text(13., 600., 20.))
-                .color(p.fg_primary)
-                .truncate()
-                .grow(1.)
-                .shrink(),
-        );
-    if l.stage > 400. {
-        let compact = |v: u64| {
-            if v >= 1000 {
-                format!("{}k", v / 1000)
-            } else {
-                v.to_string()
-            }
-        };
-        row = row.child(
-            rune::row()
-                .key("budget")
-                .label(s.tr("会话累计用量", "Session usage"))
-                .px(10.)
-                .h(26.)
-                .center_y()
-                .gap(6.)
-                .radius(999.)
-                .border(1., p.border_subtle)
-                .fill(p.panel)
-                .child(el().size(12., 12.).radius(6.).border(2., p.accent))
-                .child(
-                    text(compact(s.context_tokens))
-                        .font(ui_text(11., 400., 16.).mono())
-                        .color(p.fg_secondary),
-                ),
-        );
-        if s.agent_context_window_tokens > 0 && l.stage > 520. {
-            let pct = ((s.agent_active_context_tokens.saturating_mul(100))
-                / s.agent_context_window_tokens.max(1))
-            .min(100);
-            let ctx_color = if pct >= 85 {
-                p.danger
-            } else if pct >= 65 {
-                p.advisor
-            } else {
-                p.accent
-            };
-            row = row.child(
-                rune::row()
-                    .key("ctx-window-pill")
-                    .label(s.tr(
-                        "当前上下文窗口占用，点击压缩历史",
-                        "Active context window usage, click to compact",
-                    ))
-                    .px(10.)
-                    .h(26.)
-                    .center_y()
-                    .gap(5.)
-                    .radius(999.)
-                    .border(
-                        1.,
-                        if pct >= 65 {
-                            ctx_color
-                        } else {
-                            p.border_subtle
-                        },
-                    )
-                    .fill(p.panel)
-                    .hover_fill(p.hover)
-                    .hover_border(p.border_strong)
-                    .press_fill(p.press)
-                    .on_press(|s: &mut DesktopState| {
-                        if s.agent_running {
-                            s.status_notice = s
-                                .tr(
-                                    "任务运行中，请等待本轮结束或暂停后再压缩上下文",
-                                    "Task is running; wait or pause before compacting context",
-                                )
-                                .to_string();
-                        } else if !s.whole_workspace() {
-                            s.readonly_notice();
-                        } else if s.agent_active_session_id.is_empty() {
-                            s.status_notice = s
-                                .tr(
-                                    "当前尚无已保存会话，发送消息后可压缩上下文",
-                                    "No active session yet; send a message before compacting",
-                                )
-                                .to_string();
-                        } else {
-                            s.trigger_session_compact("");
-                        }
-                    })
-                    .child(dot(ctx_color))
-                    .child(
-                        text(format!("{} {pct}%", s.tr("上下文", "Ctx")))
-                            .font(ui_text(11., 400., 16.).mono())
-                            .color(if pct >= 65 { ctx_color } else { p.fg_secondary }),
-                    ),
-            );
-        }
-    }
-    let label = if s.drawer_open {
-        s.tr("收起抽屉", "Close panel")
-    } else {
-        s.tr("展开抽屉", "Open panel")
-    };
-    let mut toggle = rune::row()
-        .key("drawer-toggle-btn")
-        .label(label)
-        .help(label)
-        .h(28.)
-        .px(10.)
-        .gap(5.)
-        .center_y()
-        .border(1., p.border_subtle)
-        .radius(9.)
-        .fill(p.panel)
-        .hover_fill(p.hover)
-        .press_fill(p.press)
-        .help(label)
-        .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-            s.blur_text_inputs(Some(tx));
-            if l.mobile {
-                s.show_tab(s.drawer_tab);
-            } else {
-                s.execute_command("view.toggle_drawer", None)
-            }
-        })
-        .child(glyph(&i::PANEL_RIGHT, p.fg_primary));
-    if l.stage > 590. {
-        toggle = toggle.child(small(label, p.fg_secondary));
-    }
-    col().w_full().child(row.child(toggle)).child(line(p))
-}
-
 pub(super) fn welcome(s: &DesktopState, p: &Palette) -> El {
     let narrow = p.layout.stage <= 480.;
     let action = |key: usize, ic: &'static rune::Icon, title: &'static str| {
@@ -219,12 +46,20 @@ pub(super) fn welcome(s: &DesktopState, p: &Palette) -> El {
             "规划模式（只读调研并输出方案）",
             "Plan mode (read-only research & plan)",
         )
-    } else if s.agent_exec_mode == "execute" {
-        s.tr("执行模式", "Execute mode")
+    } else if s.agent_exec_mode == "advisor" {
+        s.tr(
+            "询问审核（写入与敏感命令前先确认）",
+            "Request review (ask before edits & sensitive commands)",
+        )
+    } else if s.agent_exec_mode == "full" {
+        s.tr(
+            "完全放行（自动放行全部命令与改动）",
+            "Full auto (run all commands & edits directly)",
+        )
     } else {
         s.tr(
-            "顾问模式先生成待审补丁",
-            "Advisor mode proposes patches first",
+            "自动判断（常规操作自动放行，高危操作确认）",
+            "Auto (auto-allow safe actions, confirm risky ones)",
         )
     };
     let mut welcome = col()
@@ -304,47 +139,6 @@ pub(super) fn welcome(s: &DesktopState, p: &Palette) -> El {
         welcome = welcome.child(el().h(2.)).child(keys);
     }
     welcome
-}
-
-pub(super) fn speaker(s: &DesktopState, p: &Palette, idx: usize, item: &AgentTimelineEntry) -> El {
-    let mut head = row().gap(8.).center_y().child(mark(p, 22.)).child(
-        text("Harnix")
-            .font(ui_text(13., 600., 19.))
-            .color(p.fg_primary),
-    );
-    let open = s.expanded_steps.contains(&idx);
-    if !item.reasoning.is_empty() {
-        head = head.child(
-            row()
-                .key(format!("steps-{idx}"))
-                .gap(4.)
-                .center_y()
-                .h(24.)
-                .px(8.)
-                .radius(8.)
-                .hover_fill(p.hover)
-                .press_fill(p.press)
-                .on_press(move |s: &mut DesktopState| {
-                    if !s.expanded_steps.remove(&idx) {
-                        s.expanded_steps.insert(idx);
-                    }
-                })
-                .child(glyph(
-                    if open {
-                        &i::CHEVRON_DOWN
-                    } else {
-                        &i::CHEVRON_RIGHT
-                    },
-                    p.fg_secondary,
-                ))
-                .child(small(s.tr("思考过程", "Reasoning"), p.fg_secondary)),
-        );
-    }
-    let mut title = col().w_full().gap(6.).child(head);
-    if open {
-        title = title.child(small(item.reasoning.clone(), p.fg_secondary));
-    }
-    title
 }
 
 pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
@@ -427,13 +221,13 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
             .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
     );
     let top = row()
+        .key("composer-top-bar")
         .w_full()
-        .h(38.)
+        .h(36.)
         .px(11.)
         .center_y()
         .gap(6.)
-        .child(access::applicant(s, p).unwrap_or(controls))
-        .child(access::controls(s, p, "composer"));
+        .child(controls);
     let placeholder = if !can_send {
         s.tr(
             "只读旁观，接管后可发送指令",
@@ -505,19 +299,18 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                     false
                 }),
         );
-    let mode = if s.agent_exec_mode == "plan" {
-        s.tr("规划", "Plan")
-    } else if s.agent_exec_mode == "execute" {
-        s.tr("执行", "Execute")
-    } else {
-        s.tr("顾问", "Advisor")
+    let (mode_icon, mode_icon_color, mode_label) = match s.agent_exec_mode.as_str() {
+        "plan" => (&i::FILE_TEXT, p.fg_secondary, s.tr("规划", "Plan")),
+        "advisor" => (&i::LOCK, p.fg_secondary, s.tr("询问审核", "Request Review")),
+        "full" => (&i::SHIELD_ALERT, p.advisor, s.tr("完全放行", "Full Auto")),
+        _ => (&i::SHIELD, p.fg_secondary, s.tr("自动判断", "Auto")),
     };
     let mut bottom = row()
         .key("composer-bottom-controls")
         .w_full()
-        .h(48.)
+        .h(46.)
         .px(if compact { 6. } else { 10. })
-        .gap(if compact { 3. } else { 9. })
+        .gap(if compact { 3. } else { 8. })
         .center_y()
         .child(
             tool(
@@ -556,17 +349,18 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .disabled(!can_send)
                 .h(28.)
                 .px(10.)
-                .gap(2.)
+                .gap(5.)
                 .center_y()
                 .radius(999.)
                 .hover_fill(p.hover)
                 .press_fill(p.press)
-                .help(s.tr("切换执行模式", "Switch execution mode"))
+                .help(s.tr("切换执行权限", "Switch execution permissions"))
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
                     s.toggle_picker(PickerMenu::Mode, tx);
                 })
-                .child(small(mode, p.fg_secondary))
-                .child(glyph(&i::CHEVRON_DOWN, p.fg_secondary)),
+                .child(glyph(mode_icon, mode_icon_color))
+                .child(small(mode_label, p.fg_secondary))
+                .child(glyph(&i::CHEVRON_DOWN, p.fg_muted)),
         )
         .child(
             row()
@@ -644,24 +438,22 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
                 .child(glyph(&i::CHEVRON_DOWN, p.fg_muted)),
         );
     }
+    let egress_tip = format!("{} · {}", s.tr("沙箱隔离", "Sandbox"), egress_mode_label(s));
     let mut sandbox = row()
         .key("composer-security")
         .h(28.)
-        .px(10.)
+        .px(8.)
         .gap(5.)
         .center_y()
         .radius(999.)
         .hover_fill(p.hover)
         .press_fill(p.press)
-        .help(s.tr("沙箱与网络出端设置", "Sandbox and network egress settings"))
+        .label(egress_tip.clone())
+        .help(egress_tip)
         .on_press(|s: &mut DesktopState| s.open_settings(SettingsSection::Security))
-        .child(glyph(&i::SHIELD, p.safe));
+        .child(glyph(&i::SHIELD_CHECK, p.safe));
     if !compact {
         sandbox = sandbox.child(hint(s.tr("沙箱", "Sandbox"), p.safe));
-    }
-    if p.layout.stage > 590. {
-        sandbox =
-            sandbox.child(hint(egress_mode_label(s), p.fg_muted).key("composer-egress-label"));
     }
     let send = if s.agent_running {
         el().key("agent-cancel-btn")
@@ -779,7 +571,11 @@ pub(super) fn composer(s: &DesktopState, p: &Palette) -> El {
     } else {
         card.shadow(6., 24., p.fg_primary.alpha(0.07))
     };
-    let mut card_final = card.child(top).child(line(p));
+    let mut card_final = card;
+    if let Some(ro_strip) = access::composer_readonly_strip(s, p) {
+        card_final = card_final.child(ro_strip.key("composer-readonly-wrap"));
+    }
+    card_final = card_final.child(top).child(line(p).key("composer-top-sep"));
     if !s.agent_attached_images.is_empty() {
         let mut bar = row()
             .key("composer-image-bar")
@@ -901,6 +697,13 @@ pub(super) fn shortcuts(s: &DesktopState, p: &Palette) -> El {
         ("⌘⌥T", s.tr("SSH 与保活终端", "SSH and live terminal")),
         ("⌘⌥F", s.tr("文件传输 (SFTP)", "File transfer (SFTP)")),
         ("⌘,", s.tr("设置", "Settings")),
+        ("⌘B", s.tr("切换左侧会话栏", "Toggle sidebar")),
+        ("⌘J", s.tr("切换右侧工作抽屉", "Toggle side drawer")),
+        (
+            "⌘T",
+            s.tr("切换深色 / 浅色主题", "Toggle dark / light theme"),
+        ),
+        ("F1", s.tr("快捷键速查", "Keyboard shortcuts")),
         ("Enter / Shift+Enter", s.tr("发送 / 换行", "Send / newline")),
         ("@", s.tr("引用工作区文件", "Mention a workspace file")),
         ("⌘S", s.tr("保存当前文件", "Save file")),
@@ -909,7 +712,13 @@ pub(super) fn shortcuts(s: &DesktopState, p: &Palette) -> El {
         ("⌥↓", s.tr("多光标向下扩展", "Add cursor below")),
         ("⌘W", s.tr("关闭当前标签", "Close tab")),
         ("/compact", s.tr("压缩历史对话", "Compact conversation")),
-        ("/mode", s.tr("切换顾问和执行模式", "Switch mode")),
+        (
+            "/mode",
+            s.tr(
+                "切换执行权限（询问审核/自动判断/完全放行/规划）",
+                "Switch execution permissions",
+            ),
+        ),
         ("/role", s.tr("切换角色", "Switch role")),
         ("/diff", s.tr("审阅补丁", "Review patches")),
         ("/mcp", s.tr("打开扩展设置", "Open extensions")),
@@ -1002,18 +811,51 @@ impl Dialog {
                     col()
                         .key("memory-dialog")
                         .w_full()
+                        .gap(8.)
                         .px(12.)
                         .py(10.)
                         .radius(12.)
                         .fill(p.panel)
                         .border(1., p.border_subtle)
-                        .child(small(display, p.fg_primary).wrap_anywhere()),
+                        .child(small(display, p.fg_primary).wrap_anywhere())
+                        .child(
+                            hint(
+                                s.tr(
+                                    "提示：详细经验可按主题存放在 .harnix/memory/*.md，对话中可直接让 Agent 调用 memory_write(action=\"consolidate\") 去重整理。",
+                                    "Tip: Topic memories live in .harnix/memory/*.md; ask the Agent to run memory_write(action=\"consolidate\") to deduplicate and prune empty topics.",
+                                ),
+                                p.fg_muted,
+                            )
+                            .wrap_anywhere(),
+                        ),
                 );
             }
             Self::Rewind { index, snapshot } => {
                 let index = *index;
                 let generation = s.session_generation;
                 let dirty_files = s.dirty_tab_paths();
+                let paths: std::collections::BTreeSet<_> = s
+                    .turn_files
+                    .range(index..)
+                    .flat_map(|(_, files)| files.iter().map(String::as_str))
+                    .collect();
+                if snapshot.is_some() && !paths.is_empty() {
+                    let files = paths.into_iter().collect::<Vec<_>>().join("\n");
+                    body = body.child(
+                        col()
+                            .key("rewind-files")
+                            .w_full()
+                            .gap(4.)
+                            .child(small(
+                                s.tr(
+                                    "恢复代码会撤销本轮及之后对以下文件的改动",
+                                    "Restoring code undoes edits from this turn onward",
+                                ),
+                                p.fg_primary,
+                            ))
+                            .child(hint(files, p.fg_secondary).wrap_anywhere()),
+                    );
+                }
                 if !dirty_files.is_empty() {
                     let preview = dirty_files.join(", ");
                     body = body.child(
@@ -1074,8 +916,8 @@ impl Dialog {
                         "restore_code_only",
                         s.tr("仅恢复代码到本轮快照", "Restore code only"),
                         s.tr(
-                            "先保存当前文件，再恢复本轮写前快照。",
-                            "Back up current files and restore the pre-edit snapshot.",
+                            "保留当前对话，撤销本轮及之后的代码改动。",
+                            "Undo code changes from this turn onward and keep the conversation.",
                         ),
                         true,
                     ),
@@ -1137,8 +979,8 @@ impl Dialog {
                                 s.tr("请先保存未保存的改动。", "Save pending edits first.")
                             } else {
                                 s.tr(
-                                    "恢复后，工作区文件会回到快照中的版本。",
-                                    "Workspace files will revert to this snapshot.",
+                                    "只撤销这次写入。若与后来的改动冲突，所有文件保持原样。",
+                                    "Undo only this write. A conflict leaves all files unchanged.",
                                 )
                             },
                             p.advisor,

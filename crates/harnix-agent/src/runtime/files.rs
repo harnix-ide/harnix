@@ -257,3 +257,172 @@ impl AgentRuntime {
         Ok(())
     }
 }
+
+// 记录本次写入的两端。撤销时以写入后的内容为共同基线，保留之后的独立改动。
+#[derive(Serialize, Deserialize)]
+struct FileEdit {
+    path: String,
+    before: Option<String>,
+    after: Option<String>,
+    #[cfg(unix)]
+    mode: Option<u32>,
+}
+
+struct Restore {
+    target: PathBuf,
+    current: Option<String>,
+    desired: Option<String>,
+    #[cfg(unix)]
+    mode: Option<u32>,
+}
+
+impl AgentRuntime {
+    pub(super) fn undo_path(&self, id: &str) -> Result<PathBuf, String> {
+        if !id
+            .strip_prefix("snap-")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("快照编号无效".into());
+        }
+        Ok(self.state_dir.join("undo").join(format!("{id}.enc")))
+    }
+
+    pub(super) fn commit_recorded(
+        &self,
+        id: &str,
+        changes: &[Change<'_>],
+        finish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut files = Vec::with_capacity(changes.len());
+        for ch in changes {
+            let rel = ch
+                .path
+                .strip_prefix(&self.workspace_canon)
+                .map_err(|_| "写入路径越界")?
+                .to_str()
+                .ok_or("路径不是 UTF-8")?
+                .replace('\\', "/");
+            if self.write_target(&rel)? != ch.path {
+                return Err(format!("路径已变化：{rel}"));
+            }
+            files.push(FileEdit {
+                path: rel,
+                before: ch.old.map(str::to_owned),
+                after: ch.new.map(str::to_owned),
+                #[cfg(unix)]
+                mode: {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::symlink_metadata(ch.path)
+                        .ok()
+                        .map(|m| m.permissions().mode() & 0o777)
+                },
+            });
+        }
+        let path = self.undo_path(id)?;
+        let prepare = || -> io::Result<_> {
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            let encoded = serde_json::to_vec(&(id, &files))?;
+            temp.write_all(encrypt_at_rest(&self.patch_store.key, &encoded)?.as_bytes())?;
+            temp.as_file().sync_all()?;
+            Ok(temp)
+        };
+        let temp = prepare().map_err(|e| format!("准备撤销记录失败：{e}"))?;
+        commit_changes(changes, || {
+            temp.persist_noclobber(&path)
+                .map_err(|e| format!("保存撤销记录失败：{e}"))?;
+            if let Err(e) = finish() {
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+            Ok(())
+        })?;
+        let paths = files.into_iter().map(|f| f.path).collect::<Vec<_>>();
+        self.code_index.invalidate_files(Some(&paths));
+        Ok(())
+    }
+
+    fn read_edits(&self, id: &str) -> Result<Vec<FileEdit>, String> {
+        let data = fs::read_to_string(self.undo_path(id)?)
+            .map_err(|_| format!("快照 {id} 缺少逐文件记录，无法安全撤销。可以仅回退对话。"))?;
+        let bytes = decrypt_at_rest(&self.patch_store.key, &data).map_err(|e| e.to_string())?;
+        let (source, files): (String, Vec<FileEdit>) =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if source != id {
+            return Err("撤销记录与快照不匹配".into());
+        }
+        Ok(files)
+    }
+
+    // 先在内存中倒着合并各轮写入。所有文件都能恢复后才写盘。
+    pub(super) fn restore_edits(
+        &self,
+        ids: &[String],
+        safety_id: &str,
+        finish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut plan = BTreeMap::new();
+        for id in ids.iter().rev() {
+            for edit in self.read_edits(id)? {
+                let rel = &edit.path;
+                let target = self.write_target(rel)?;
+                let entry = match plan.entry(rel.clone()) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let current = read_text(&target)?;
+                        e.insert(Restore {
+                            target,
+                            desired: current.clone(),
+                            current,
+                            #[cfg(unix)]
+                            mode: None,
+                        })
+                    }
+                };
+                if entry.desired == edit.before {
+                    continue;
+                }
+                let conflict =
+                    || format!("撤销冲突：{rel} 已有其他修改，未写入任何文件。请先检查差异。");
+                if entry.desired == edit.after {
+                    #[cfg(unix)]
+                    if edit.after.is_none() {
+                        entry.mode = edit.mode;
+                    }
+                    entry.desired = edit.before;
+                } else if let (Some(base), Some(current), Some(old)) =
+                    (&edit.after, &entry.desired, &edit.before)
+                {
+                    entry.desired =
+                        Some(three_way_merge_text(base, current, old).map_err(|_| conflict())?);
+                } else {
+                    return Err(conflict());
+                }
+            }
+        }
+        let changes: Vec<_> = plan
+            .values()
+            .filter(|p| p.current != p.desired)
+            .map(|p| Change {
+                path: &p.target,
+                old: p.current.as_deref(),
+                new: p.desired.as_deref(),
+            })
+            .collect();
+        self.commit_recorded(safety_id, &changes, || {
+            #[cfg(unix)]
+            for p in plan.values() {
+                use std::os::unix::fs::PermissionsExt;
+                if p.current.is_none()
+                    && p.desired.is_some()
+                    && let Some(mode) = p.mode
+                {
+                    fs::set_permissions(&p.target, fs::Permissions::from_mode(mode))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            finish()
+        })
+    }
+}

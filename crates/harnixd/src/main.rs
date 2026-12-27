@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use std::process;
 
 use harnixd::agent::{HeadlessAgentRunOptions, run_headless_agent_task};
+use harnixd::cron::{CronAutomation, CronStore};
 use harnixd::{DaemonConfig, ensure_daemon_running, run_daemon, run_health_check};
 
 fn print_usage(bin: &str) {
     eprintln!(
-        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--image <path> ...] [--session-id <id>] [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode plan|advisor|execute] [--out <file>] [--require-verification] [--runtime-dir <dir>]"
+        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --cron-list [--runtime-dir <dir>]\n  {bin} --cron-add --name <name> --schedule \"<5-field-cron>\" --workspace <dir> --prompt <text> [--mode plan|advisor|execute|full] [--egress local_only|client_proxy|cloud_direct] [--runtime-dir <dir>]\n  {bin} --cron-remove <id> [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--image <path> ...] [--session-id <id>] [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode plan|advisor|execute|full] [--out <file>] [--output-schema <file>] [--max-budget-usd <num>] [--max-tokens <num>] [--require-verification] [--runtime-dir <dir>]"
     );
 }
 
@@ -33,10 +34,18 @@ async fn main() {
     let mut egress = "local_only".to_string();
     let mut exec_mode = "execute".to_string();
     let mut out_path: Option<PathBuf> = None;
+    let mut output_schema_path: Option<PathBuf> = None;
+    let mut max_budget_usd: Option<f64> = None;
+    let mut max_total_tokens: Option<u64> = None;
     let mut require_verification = false;
     let mut use_saved_credentials = false;
     let mut session_id: Option<String> = None;
     let mut image_paths: Vec<String> = Vec::new();
+    let mut cron_list = false;
+    let mut cron_add = false;
+    let mut cron_remove: Option<String> = None;
+    let mut cron_name: Option<String> = None;
+    let mut cron_schedule: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -116,8 +125,54 @@ async fn main() {
                 session_id = Some(take_val("--session-id", i));
                 i += 2;
             }
+            "--cron-list" => {
+                cron_list = true;
+                i += 1;
+            }
+            "--cron-add" => {
+                cron_add = true;
+                i += 1;
+            }
+            "--cron-remove" => {
+                cron_remove = Some(take_val("--cron-remove", i));
+                i += 2;
+            }
+            "--name" => {
+                cron_name = Some(take_val("--name", i));
+                i += 2;
+            }
+            "--schedule" => {
+                cron_schedule = Some(take_val("--schedule", i));
+                i += 2;
+            }
             "--image" => {
                 image_paths.push(take_val("--image", i));
+                i += 2;
+            }
+            "--output-schema" => {
+                output_schema_path = Some(PathBuf::from(take_val("--output-schema", i)));
+                i += 2;
+            }
+            "--max-budget-usd" => {
+                let raw = take_val("--max-budget-usd", i);
+                match raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => max_budget_usd = Some(v),
+                    _ => {
+                        eprintln!("非法 --max-budget-usd 值: {raw}");
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--max-tokens" => {
+                let raw = take_val("--max-tokens", i);
+                match raw.parse::<u64>() {
+                    Ok(v) if v > 0 => max_total_tokens = Some(v),
+                    _ => {
+                        eprintln!("非法 --max-tokens 值: {raw}");
+                        process::exit(2);
+                    }
+                }
                 i += 2;
             }
             "-h" | "--help" => {
@@ -129,6 +184,102 @@ async fn main() {
                 print_usage(bin);
                 process::exit(2);
             }
+        }
+    }
+
+    if cron_list || cron_add || cron_remove.is_some() {
+        let rt_dir = match runtime_dir.as_ref() {
+            Some(dir) => dir.clone(),
+            None => match DaemonConfig::with_default_dir(false) {
+                Ok(cfg) => cfg.runtime_dir,
+                Err(err) => {
+                    eprintln!("定位运行目录失败: {err}");
+                    process::exit(1);
+                }
+            },
+        };
+        let store = CronStore::new(&rt_dir);
+        if cron_list {
+            match store.list() {
+                Ok(items) if items.is_empty() => println!("当前没有已配置的定时自动化任务。"),
+                Ok(items) => {
+                    for job in items {
+                        println!(
+                            "{}\t[{}]\t{}\t{}\tstatus={}\t{}",
+                            job.id,
+                            if job.enabled { "enabled" } else { "disabled" },
+                            job.schedule,
+                            job.name,
+                            if job.last_status.is_empty() {
+                                "never"
+                            } else {
+                                job.last_status.as_str()
+                            },
+                            job.workspace
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("读取定时任务失败: {err}");
+                    process::exit(1);
+                }
+            }
+            return;
+        }
+        if let Some(rm_id) = cron_remove {
+            match store.remove(&rm_id) {
+                Ok(true) => println!("已删除定时任务: {rm_id}"),
+                Ok(false) => {
+                    eprintln!("未找到定时任务: {rm_id}");
+                    process::exit(1);
+                }
+                Err(err) => {
+                    eprintln!("删除定时任务失败: {err}");
+                    process::exit(1);
+                }
+            }
+            return;
+        }
+        if cron_add {
+            let Some(name) = cron_name else {
+                eprintln!("--cron-add 需要指定 --name <name>");
+                process::exit(2);
+            };
+            let Some(schedule) = cron_schedule else {
+                eprintln!("--cron-add 需要指定 --schedule \"<5-field-cron>\"");
+                process::exit(2);
+            };
+            let Some(workspace) = ws_dir else {
+                eprintln!("--cron-add 需要指定 --workspace <dir>");
+                process::exit(2);
+            };
+            let Some(prompt_text) = prompt else {
+                eprintln!("--cron-add 需要指定 --prompt <text>");
+                process::exit(2);
+            };
+            match store.add(CronAutomation {
+                id: String::new(),
+                name,
+                schedule,
+                workspace: workspace.display().to_string(),
+                prompt: prompt_text,
+                mode: exec_mode,
+                provider,
+                model,
+                egress_mode: egress,
+                enabled: true,
+                last_run_minute: 0,
+                last_run_ms: 0,
+                last_status: String::new(),
+                last_summary: String::new(),
+            }) {
+                Ok(job) => println!("已添加定时任务: {} ({})", job.id, job.schedule),
+                Err(err) => {
+                    eprintln!("添加定时任务失败: {err}");
+                    process::exit(1);
+                }
+            }
+            return;
         }
     }
 
@@ -146,8 +297,26 @@ async fn main() {
             process::exit(2);
         };
         let Some(mode) = harnix_agent::ExecutionMode::parse_str(&exec_mode) else {
-            eprintln!("未知 --mode 值: {exec_mode}（支持 plan / advisor / execute）");
+            eprintln!("未知 --mode 值: {exec_mode}（支持 plan / advisor / execute / full）");
             process::exit(2);
+        };
+        let output_schema = if let Some(schema_path) = output_schema_path {
+            match std::fs::read_to_string(&schema_path)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string())
+                }) {
+                Ok(val) => Some(val),
+                Err(err) => {
+                    eprintln!(
+                        "读取 --output-schema 失败（{}）: {err}",
+                        schema_path.display()
+                    );
+                    process::exit(2);
+                }
+            }
+        } else {
+            None
         };
         let rt_dir = runtime_dir.unwrap_or_else(|| {
             std::env::temp_dir().join(format!("harnixd-agent-run-{}", process::id()))
@@ -168,12 +337,15 @@ async fn main() {
             use_saved_credentials,
             session_id,
             image_paths,
+            output_schema,
+            max_budget_usd,
+            max_total_tokens,
         })
         .await
         {
             Ok(prov) => {
                 println!(
-                    "session={} status={} steps={} tools={} tokens={}/{} cache_read={}",
+                    "session={} status={} steps={} tools={} tokens={}/{} cache_read={} cost_usd={:.4}",
                     prov.session_id.as_deref().unwrap_or(""),
                     prov.status,
                     prov.messages
@@ -183,8 +355,15 @@ async fn main() {
                     prov.tool_records.len(),
                     prov.total_input_tokens,
                     prov.total_output_tokens,
-                    prov.total_cache_read_tokens
+                    prov.total_cache_read_tokens,
+                    prov.estimated_cost_usd
                 );
+                if let Some(ref structured) = prov.structured_output {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(structured).unwrap_or_default()
+                    );
+                }
                 if prov.status != "completed" {
                     process::exit(1);
                 }
