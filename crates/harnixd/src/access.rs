@@ -1,5 +1,7 @@
 //! 控制权跟随已鉴权的传输连接。路径按服务端文件系统归一化。
-use harnix_protocol::{MuxStream, WorkspaceAccess, WorkspaceRequest, read_frame, write_frame};
+use harnix_protocol::{
+    MuxStream, PluginCatalogChanged, WorkspaceAccess, WorkspaceRequest, read_frame, write_frame,
+};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -20,6 +22,10 @@ struct Lease {
 struct Registry {
     live: HashSet<u64>,
     leases: BTreeMap<PathBuf, Lease>,
+    watches: BTreeMap<(u64, PathBuf), usize>,
+    control_generations: BTreeMap<PathBuf, u64>,
+    plugin_revisions: BTreeMap<PathBuf, u64>,
+    plugin_negotiated_conns: HashSet<u64>,
     next: u64,
     writes: BTreeMap<u64, (u64, PathBuf)>,
 }
@@ -142,6 +148,26 @@ impl Registry {
         Ok(state)
     }
 
+    fn snapshot_with_plugins(
+        &self,
+        client: u64,
+        root: &Path,
+        watch_plugins: bool,
+    ) -> Result<WorkspaceAccess, String> {
+        let mut state = self.snapshot(client, root)?;
+        if watch_plugins
+            && self.plugin_negotiated_conns.contains(&client)
+            && let Some(&plugin_rev) = self.plugin_revisions.get(root)
+            && plugin_rev > 0
+        {
+            state.plugin_catalog_changed = Some(PluginCatalogChanged {
+                workspace_root: root.display().to_string(),
+                revision: plugin_rev,
+            });
+        }
+        Ok(state)
+    }
+
     fn act(&mut self, client: u64, root: &Path, req: &WorkspaceRequest) -> Result<(), String> {
         let current = self.snapshot(client, root)?;
         let action = req.action.as_str();
@@ -199,6 +225,7 @@ impl Registry {
             .inherited_from
             .clone()
             .unwrap_or_else(|| root.to_owned());
+        let mut touched_paths = Vec::new();
         for (path, lease) in &mut self.leases {
             // 子项目借用父项目的控制权时一起交接。单独持有的子项目保持原状。
             if path == root
@@ -209,7 +236,12 @@ impl Registry {
                 if lease.pending.is_some_and(|(who, _)| who == writer) {
                     lease.pending = None;
                 }
+                touched_paths.push(path.clone());
             }
+        }
+        for path in touched_paths {
+            let entry = self.control_generations.entry(path).or_insert(0);
+            *entry += 1;
         }
     }
 
@@ -264,24 +296,145 @@ impl Drop for Write {
     }
 }
 
+pub(crate) struct WatchGuard {
+    access: Arc<Access>,
+    client: u64,
+    root: PathBuf,
+}
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        let mut reg = self.access.registry.lock().unwrap();
+        let key = (self.client, self.root.clone());
+        if let Some(count) = reg.watches.get_mut(&key) {
+            if *count <= 1 {
+                reg.watches.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 impl Access {
     pub fn connect(&self, client: u64) {
         self.registry.lock().unwrap().live.insert(client);
     }
+
+    pub fn mark_plugin_negotiated(&self, client: u64) {
+        self.registry
+            .lock()
+            .unwrap()
+            .plugin_negotiated_conns
+            .insert(client);
+    }
+
     pub fn disconnect(&self, client: u64) {
         let mut reg = self.registry.lock().unwrap();
         reg.live.remove(&client);
-        reg.leases.retain(|_, lease| {
+        reg.plugin_negotiated_conns.remove(&client);
+        reg.watches.retain(|(c, _), _| *c != client);
+        let mut released_roots = Vec::new();
+        reg.leases.retain(|path, lease| {
             lease.members.remove(&client);
             if lease.writer == client {
                 lease.writer = 0;
                 lease.pending = None;
+                released_roots.push(path.clone());
             } else if lease.pending.is_some_and(|(who, _)| who == client) {
                 lease.pending = None;
             }
             !lease.members.is_empty()
         });
+        for path in released_roots {
+            let entry = reg.control_generations.entry(path).or_insert(0);
+            *entry += 1;
+        }
         self.updated.send_replace(());
+    }
+
+    /// 校验当前连接是否活跃订阅了目标规范工作区（不会自动加入工作区）。
+    pub fn watched_root(&self, client: u64, root: &str) -> Result<PathBuf, String> {
+        let canon = root_path(root)?;
+        let reg = self.registry.lock().unwrap();
+        if !reg.live.contains(&client) {
+            return Err("连接已关闭".into());
+        }
+        let active = reg
+            .watches
+            .get(&(client, canon.clone()))
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        if !active {
+            return Err("当前连接尚未订阅该工作区".into());
+        }
+        Ok(canon)
+    }
+
+    /// 登记一条存活的工作区 watch 订阅（测试或 `serve` 使用，析构自动释放）。
+    #[cfg(test)]
+    pub(crate) fn register_watch_for_test(
+        self: &Arc<Self>,
+        client: u64,
+        root: &str,
+    ) -> Result<WatchGuard, String> {
+        let canon = root_path(root)?;
+        let mut reg = self.registry.lock().unwrap();
+        if reg.join(client, &canon)? {
+            self.updated.send_replace(());
+        }
+        *reg.watches.entry((client, canon.clone())).or_insert(0) += 1;
+        Ok(WatchGuard {
+            access: Arc::clone(self),
+            client,
+            root: canon,
+        })
+    }
+
+    /// 读取当前工作区控制权交接代次（供 P1a 导入票据与提交核验使用）。
+    #[allow(dead_code)]
+    pub fn control_generation(&self, root: &Path) -> u64 {
+        self.registry
+            .lock()
+            .unwrap()
+            .control_generations
+            .get(root)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 发布插件目录版本变更通知（独立计数，绝不递增工作区文件 `revision`）。
+    #[allow(dead_code)]
+    pub fn notify_plugin_catalog_changed(&self, root: &Path, plugin_revision: u64) {
+        let mut reg = self.registry.lock().unwrap();
+        reg.plugin_revisions
+            .insert(root.to_path_buf(), plugin_revision);
+        drop(reg);
+        self.updated.send_replace(());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(
+        &self,
+        client: u64,
+        root: &Path,
+        watch_plugins: bool,
+    ) -> Result<WorkspaceAccess, String> {
+        self.registry
+            .lock()
+            .unwrap()
+            .snapshot_with_plugins(client, root, watch_plugins)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_for_test(
+        &self,
+        client: u64,
+        root: &Path,
+        req: &WorkspaceRequest,
+    ) -> Result<WorkspaceAccess, String> {
+        self.process(client, root, req)
     }
 
     // 普通 RPC 和旧版客户端同样受限。未订阅的连接在第一次写入时登记。
@@ -360,13 +513,28 @@ impl Access {
         };
         let mut changes = self.updated.subscribe();
         let mut permit = None;
+        let mut watch_guard = None;
         let result = root_path(&req.workspace_root).and_then(|root| {
             let state = if req.action == "local_write" {
                 let paths = req.paths.iter().map(PathBuf::from).collect::<Vec<_>>();
                 permit = Some(self.begin(client, &req.workspace_root, &paths, true)?);
                 self.registry.lock().unwrap().snapshot(client, &root)?
             } else {
-                self.process(client, &root, &req)?
+                let st = self.process(client, &root, &req)?;
+                if req.action == "watch" {
+                    let mut reg = self.registry.lock().unwrap();
+                    *reg.watches.entry((client, root.clone())).or_insert(0) += 1;
+                    let enriched = reg.snapshot_with_plugins(client, &root, req.watch_plugins)?;
+                    drop(reg);
+                    watch_guard = Some(WatchGuard {
+                        access: Arc::clone(self),
+                        client,
+                        root: root.clone(),
+                    });
+                    enriched
+                } else {
+                    st
+                }
             };
             Ok((root, state))
         });
@@ -402,7 +570,7 @@ impl Access {
                 _ = read_frame::<_, WorkspaceRequest>(&mut stream, &mut rbuf) => break,
                 change = changes.changed() => {
                     if change.is_err() { break; }
-                    let Ok(next) = self.registry.lock().unwrap().snapshot(client, &root) else { break };
+                    let Ok(next) = self.registry.lock().unwrap().snapshot_with_plugins(client, &root, req.watch_plugins) else { break };
                     if next != last {
                         if write_frame(&mut stream, &next, &mut wbuf).await.is_err() { break; }
                         last = next;
@@ -410,6 +578,7 @@ impl Access {
                 }
             }
         }
+        drop(watch_guard);
     }
 }
 

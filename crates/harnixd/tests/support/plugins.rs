@@ -1,0 +1,214 @@
+//! P0 与 P1a 共用的服务端插件测试夹具：托管临时目录、真实 `run_daemon_until`、双连接与工作区订阅。
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use harnix_protocol::{
+    ControlEnvelope, EndpointKind, HelloResp, MuxClient, MuxStream, RuntimeInfo, StreamKind,
+    TOKEN_FILENAME, WorkspaceAccess, WorkspaceRequest, control_envelope, read_frame, write_frame,
+};
+use harnixd::{DaemonConfig, run_daemon_until};
+
+pub struct PluginHarness {
+    pub root: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub workspace_a: PathBuf,
+    pub workspace_b: PathBuf,
+    pub info: RuntimeInfo,
+    pub mux_a: MuxClient,
+    pub ctrl_a: MuxStream,
+    pub hello_a: HelloResp,
+    pub mux_b: MuxClient,
+    pub ctrl_b: MuxStream,
+    pub hello_b: HelloResp,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    server: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    next_id: u64,
+}
+
+impl PluginHarness {
+    pub async fn start(tag: &str, features: &[String]) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() % 1_000_000_000)
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let base = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+        let root = base.join(format!("hx-plug-{tag}-{}-{nanos}", std::process::id()));
+        let runtime_dir = root.join("rt");
+        let workspace_a = root.join("ws-a");
+        let workspace_b = root.join("ws-b");
+        fs::create_dir_all(&workspace_a).unwrap();
+        fs::create_dir_all(&workspace_b).unwrap();
+
+        let (info, shutdown_tx, server) = spawn_daemon(&runtime_dir).await;
+        let (mux_a, ctrl_a, hello_a) =
+            connect_client(&runtime_dir, &info, "client-a", features).await;
+        let (mux_b, ctrl_b, hello_b) =
+            connect_client(&runtime_dir, &info, "client-b", features).await;
+
+        Self {
+            root,
+            runtime_dir,
+            workspace_a,
+            workspace_b,
+            info,
+            mux_a,
+            ctrl_a,
+            hello_a,
+            mux_b,
+            ctrl_b,
+            hello_b,
+            shutdown_tx: Some(shutdown_tx),
+            server: Some(server),
+            next_id: 1,
+        }
+    }
+
+    pub async fn watch(
+        mux: &MuxClient,
+        root: &Path,
+        watch_plugins: bool,
+    ) -> (MuxStream, WorkspaceAccess) {
+        let mut stream = mux.open_stream(StreamKind::Workspace, 0).await.unwrap();
+        write_frame(
+            &mut stream,
+            &WorkspaceRequest {
+                workspace_root: root.display().to_string(),
+                action: "watch".into(),
+                watch_plugins,
+                ..Default::default()
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let state = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_frame::<_, WorkspaceAccess>(&mut stream, &mut Vec::new()),
+        )
+        .await
+        .expect("workspace watch timeout")
+        .unwrap()
+        .unwrap();
+        (stream, state)
+    }
+
+    pub async fn rpc(
+        stream: &mut MuxStream,
+        id: u64,
+        payload: control_envelope::Payload,
+    ) -> control_envelope::Payload {
+        write_frame(
+            stream,
+            &ControlEnvelope {
+                id,
+                payload: Some(payload),
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_frame::<_, ControlEnvelope>(stream, &mut Vec::new()),
+        )
+        .await
+        .expect("control rpc timeout")
+        .unwrap()
+        .unwrap();
+        reply.payload.expect("control reply payload")
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(srv) = self.server.take() {
+            let _ = srv.await;
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for PluginHarness {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn spawn_daemon(
+    runtime_dir: &Path,
+) -> (
+    RuntimeInfo,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let rt_clone = runtime_dir.to_path_buf();
+    let server = tokio::spawn(async move {
+        run_daemon_until(
+            DaemonConfig {
+                runtime_dir: rt_clone,
+                exit_with_clients: false,
+            },
+            Some(ready_tx),
+            Some(shutdown_rx),
+        )
+        .await
+    });
+    let info = ready_rx.await.expect("daemon ready");
+    (info, shutdown_tx, server)
+}
+
+async fn connect_client(
+    runtime_dir: &Path,
+    info: &RuntimeInfo,
+    client_id: &str,
+    features: &[String],
+) -> (MuxClient, MuxStream, HelloResp) {
+    let token = fs::read_to_string(runtime_dir.join(TOKEN_FILENAME))
+        .expect("token file")
+        .trim()
+        .to_string();
+    let mux = match info.endpoint_kind {
+        EndpointKind::UnixSocket => {
+            #[cfg(unix)]
+            {
+                let stream = tokio::net::UnixStream::connect(&info.endpoint)
+                    .await
+                    .expect("connect uds");
+                MuxClient::connect(stream)
+            }
+            #[cfg(not(unix))]
+            panic!("unix socket unsupported");
+        }
+        EndpointKind::TcpLoopback => {
+            let stream = tokio::net::TcpStream::connect(&info.endpoint)
+                .await
+                .expect("connect tcp");
+            MuxClient::connect(stream)
+        }
+    };
+    let (ctrl, hello) = mux
+        .open_control_with_features(client_id, "0.3.2", &token, features)
+        .await
+        .expect("hello handshake");
+    (mux, ctrl, hello)
+}

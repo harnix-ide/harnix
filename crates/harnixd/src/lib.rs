@@ -439,6 +439,9 @@ where
                 accepted && resp.features.iter().any(|f| f == FEATURE_PLUGIN_CATALOG_V1);
             if accepted {
                 conn_auth.store(true, Ordering::SeqCst);
+                if stream_plugin_negotiated {
+                    st.access.mark_plugin_negotiated(conn_id);
+                }
                 st.forwards.register_mux(conn_id, srv_handle).await;
                 st.events.record(
                     "client_connected",
@@ -559,6 +562,13 @@ fn write_permission(
         P::AgentSteerReq(r) => &r.workspace_root,
         P::AgentQuestionAnswerReq(r) => &r.workspace_root,
         P::AgentBgProcStopReq(r) => &r.workspace_root,
+        P::PluginPreviewReq(r) => {
+            return st.access.whole(client, &r.workspace_root, false).map(Some);
+        }
+        P::PluginApplyReq(r) => return st.access.whole(client, &r.workspace_root, false).map(Some),
+        P::PluginInvokeReq(r) => {
+            return st.access.whole(client, &r.workspace_root, false).map(Some);
+        }
         _ => return Ok(None),
     };
     st.access.whole(client, root, true).map(Some)
@@ -570,26 +580,21 @@ async fn dispatch_control_payload(
     plugin_negotiated: bool,
     payload: Option<control_envelope::Payload>,
 ) -> DispatchReply {
-    if matches!(
-        payload.as_ref(),
-        Some(
-            control_envelope::Payload::PluginCatalogReq(_)
-                | control_envelope::Payload::PluginPreviewReq(_)
-                | control_envelope::Payload::PluginApplyReq(_)
-                | control_envelope::Payload::PluginInvokeReq(_)
-                | control_envelope::Payload::PluginRequestStatusReq(_)
-        )
-    ) && !plugin_negotiated
+    let permit = if let Some(ref p) = payload
+        && crate::plugins::rpc::classify(p).is_some()
     {
-        return DispatchReply::Send(Box::new(error_payload(
-            "PLUGIN_NOT_NEGOTIATED",
-            "当前控制流未协商 plugin_catalog_v1 能力",
-        )));
-    }
-    let permit = match write_permission(st, conn_id, payload.as_ref()) {
-        Ok(permit) => permit,
-        Err(reason) => {
-            return DispatchReply::Send(Box::new(error_payload("WORKSPACE_READ_ONLY", reason)));
+        match crate::plugins::rpc::check_plugin_access(&st.access, conn_id, plugin_negotiated, p) {
+            Ok((_, _, permit)) => permit,
+            Err(err) => {
+                return DispatchReply::Send(Box::new(control_envelope::Payload::Error(err)));
+            }
+        }
+    } else {
+        match write_permission(st, conn_id, payload.as_ref()) {
+            Ok(permit) => permit,
+            Err(reason) => {
+                return DispatchReply::Send(Box::new(error_payload("WORKSPACE_READ_ONLY", reason)));
+            }
         }
     };
     let reply = match payload {
