@@ -1670,7 +1670,7 @@ pub(super) fn subagent_corner_dock(
                             .press_fill(p.press)
                             .on_press(move |s: &mut DesktopState| {
                                 if failed {
-                                    s.access.reset();
+                                    s.reset_plugin_catalog(); s.access.reset();
                                     s.subscribe_access();
                                 } else if managed {
                                     if s.writer() {

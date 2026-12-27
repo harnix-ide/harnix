@@ -107,6 +107,7 @@ impl DesktopState {
                 WorkspaceRequest {
                     workspace_root: self.workspace_root_str(),
                     action: action.into(),
+                    watch_plugins: self.snapshot.plugins && action == "watch",
                     ticket,
                     ..Default::default()
                 },
@@ -125,6 +126,11 @@ impl DesktopState {
             self.blur_text_inputs(None);
             return;
         }
+        self.sync_plugins(
+            epoch,
+            &state.canonical_root,
+            state.plugin_catalog_changed.as_ref().map(|n| n.revision),
+        );
         let previous = self.access.state.replace(state.clone());
         if let Some(old) = &previous {
             if old.writer_id != state.writer_id {
@@ -326,6 +332,7 @@ pub(super) fn composer_readonly_strip(s: &DesktopState, p: &Palette) -> Option<E
             .press_fill(p.press)
             .on_press(move |s: &mut DesktopState| {
                 if action == "retry" {
+                    s.reset_plugin_catalog();
                     s.access.reset();
                     s.subscribe_access();
                 } else {
@@ -502,6 +509,7 @@ pub(super) fn controls(s: &DesktopState, p: &Palette, prefix: &'static str) -> E
             .press_fill(p.press)
             .on_press(move |s: &mut DesktopState| {
                 if action == "retry" {
+                    s.reset_plugin_catalog();
                     s.access.reset();
                     s.subscribe_access();
                 } else {

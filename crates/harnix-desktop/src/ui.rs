@@ -56,6 +56,7 @@ mod rename;
 use lsp::build_drawer_lsp;
 mod model_settings;
 mod palette;
+mod plugins;
 mod popover;
 mod provider_check;
 mod recovery;
@@ -509,6 +510,7 @@ pub struct DesktopState {
     pub last_find_matches: usize,
     pub commands: CommandRegistry,
     pub keymap: Keymap,
+    plugins: plugins::PluginUi,
     pub module_host: ModuleHost,
     pub last_module_output: String,
     pub status_notice: String,
@@ -855,6 +857,7 @@ impl DesktopState {
             last_find_matches: 0,
             commands,
             keymap: Keymap::default_platform(),
+            plugins: Default::default(),
             module_host,
             last_module_output: String::new(),
             status_notice: String::new(),
@@ -4416,9 +4419,11 @@ impl DesktopState {
 
     fn handle_client_event(&mut self, ev: ClientEvent) {
         match ev {
+            ClientEvent::Plugin(reply) => self.receive_plugin(*reply),
             ClientEvent::Workspace(epoch, state) => self.apply_access(epoch, state),
             ClientEvent::Refreshed(rel, resp) => self.refresh_remote(rel, resp),
             ClientEvent::RemoteRestored => {
+                self.reset_plugin_catalog();
                 self.access.reset();
                 if self.initial_sync_sent
                     && let Some(client) = &self.client
@@ -11166,6 +11171,7 @@ fn poll_connection(s: &mut DesktopState, mut focus: Option<&mut Tx>) -> bool {
                         .tr("连接已断开，重命名已取消", "Disconnected. Rename canceled.")
                         .into();
                 }
+                s.reset_plugin_catalog();
                 s.access.reset();
                 if s.agent_running {
                     s.agent_running = false;

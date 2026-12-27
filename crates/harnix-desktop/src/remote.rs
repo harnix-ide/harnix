@@ -555,10 +555,11 @@ where
 
     // 3. 在隧道内打开首条 yamux Control 流并完成令牌握手
     let (ctrl, hello) = mux
-        .open_control_and_hello(
+        .open_control_with_features(
             "harnix-desktop-remote",
             env!("CARGO_PKG_VERSION"),
             &bootstrap.token,
+            &[harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into()],
         )
         .await
         .map_err(|e| RemoteConnectError {

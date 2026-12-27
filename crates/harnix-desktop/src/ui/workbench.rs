@@ -529,7 +529,10 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
     layout.title_inset = layout.chrome_insets.leading.max(cx.titlebar_inset());
     layout.blur_allowed = cx.blur_allowed();
     s.last_layout.set(layout);
-    let tokens = ThemeTokens::for_kind(s.theme_kind);
+    let mut tokens = ThemeTokens::for_kind(s.theme_kind);
+    if let Some(color) = s.plugins.accent {
+        tokens = tokens.with_plugin_accent(color);
+    }
     let p = &Palette::from_tokens(tokens, layout);
     cx.caption_color(p.fg_secondary);
     let xs = ui_text(11., 400., 16.);

@@ -1,6 +1,7 @@
 //! 桌面端与 `harnixd` 通信客户端：本地建锁拉起、系统 SSH 单隧道建连、心跳重连与流多路复用控制。
 
 mod access;
+pub mod plugins;
 pub(crate) use access::LocalPermit;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -55,6 +56,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// 供 UI 渲染消费的连接快照，不包含底层传输或协议类型。
 #[derive(Debug, Clone)]
 pub struct ConnectionSnapshot {
+    pub plugins: bool,
     pub connecting: bool,
     pub reconnecting: bool,
     pub connected: bool,
@@ -79,6 +81,7 @@ pub struct ConnectionSnapshot {
 impl Default for ConnectionSnapshot {
     fn default() -> Self {
         Self {
+            plugins: false,
             connecting: true,
             reconnecting: false,
             connected: false,
@@ -115,6 +118,7 @@ impl ConnectionSnapshot {
 /// 异步推送到 UI 的 M2/M3 后端结果事件。
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
+    Plugin(Box<plugins::PluginReply>),
     Workspace(u64, harnix_protocol::WorkspaceAccess),
     Refreshed(String, FsReadResp),
     RemoteRestored,
@@ -209,6 +213,7 @@ pub enum ClientEvent {
 }
 
 enum ClientCommand {
+    Plugin(u64, Box<plugins::PluginRequest>),
     Workspace {
         epoch: u64,
         req: harnix_protocol::WorkspaceRequest,
@@ -396,6 +401,8 @@ impl Drop for PtyStream {
 }
 
 struct ActiveConn {
+    plugin_epoch: Option<u64>,
+    plugin_home: Option<PathBuf>,
     mux: MuxClient,
     ctrl: MuxStream,
     tunnel: Option<SshTunnelGuard>,
@@ -1089,6 +1096,10 @@ async fn establish_local_conn(
     };
     snapshot.server_pid = Some(hello.server_pid);
     snapshot.server_version = hello.server_version.clone();
+    snapshot.plugins = hello
+        .features
+        .iter()
+        .any(|x| x == harnix_protocol::FEATURE_PLUGIN_CATALOG_V1);
     snapshot.protocol_version = hello.chosen_version;
     snapshot.push_log(format!(
         "Hello v{} 握手通过 (pid={})",
@@ -1110,6 +1121,8 @@ async fn establish_local_conn(
         ActiveConn {
             mux,
             ctrl,
+            plugin_epoch: None,
+            plugin_home: Some(runtime_dir.to_owned()),
             tunnel: None,
             is_remote: false,
             local_forwards: HashMap::new(),
@@ -1146,6 +1159,10 @@ async fn establish_remote_conn(
     snapshot.endpoint_label = format!("ssh:{} · yamux/UDS ({elapsed_ms:.0}ms)", target.host);
     snapshot.server_pid = Some(hello.server_pid);
     snapshot.server_version = hello.server_version.clone();
+    snapshot.plugins = hello
+        .features
+        .iter()
+        .any(|x| x == harnix_protocol::FEATURE_PLUGIN_CATALOG_V1);
     snapshot.protocol_version = hello.chosen_version;
     snapshot.push_log(format!(
         "SSH 单隧道建连成功 {:.1}ms (pid={}, reused={})",
@@ -1165,6 +1182,8 @@ async fn establish_remote_conn(
         ActiveConn {
             mux,
             ctrl,
+            plugin_epoch: None,
+            plugin_home: None,
             tunnel: Some(guard),
             is_remote: true,
             local_forwards: HashMap::new(),
@@ -1228,216 +1247,217 @@ async fn run_client_loop(
 
     loop {
         tokio::select! {
-            _ = heartbeat.tick() => {
-                let mut need_reconnect = false;
-                if let Some(ref mut c) = conn {
-                    if c.is_remote {
-                        if let Some(ref mut tunnel) = c.tunnel
-                            && !tunnel.is_alive()
-                        {
-                            need_reconnect = true;
-                        } else if execute_ping_and_info(&mut c.ctrl, &mut next_id, &mut ping_seq, &mut snapshot).await.is_err() {
-                            need_reconnect = true;
-                        } else {
-                            let _ = snap_tx.send(snapshot.clone());
-                        }
-                    }
-                } else if current_remote.is_some() && !suspended && !snapshot.sftp_only {
-                    need_reconnect = true;
-                }
+                   _ = heartbeat.tick() => {
+                       let mut need_reconnect = false;
+                       if let Some(ref mut c) = conn {
+                           if c.is_remote {
+                               if let Some(ref mut tunnel) = c.tunnel
+                                   && !tunnel.is_alive()
+                               {
+                                   need_reconnect = true;
+                               } else if execute_ping_and_info(&mut c.ctrl, &mut next_id, &mut ping_seq, &mut snapshot).await.is_err() {
+                                   need_reconnect = true;
+                               } else {
+                                   let _ = snap_tx.send(snapshot.clone());
+                               }
+                           }
+                       } else if current_remote.is_some() && !suspended && !snapshot.sftp_only {
+                           need_reconnect = true;
+                       }
 
-                if need_reconnect
-                    && let Some(ref tgt) = current_remote
-                {
-                    try_reconnect_remote(
-                        tgt,
-                        &mut conn,
-                        &mut next_id,
-                        &mut ping_seq,
-                        &mut resume_ptys,
-                        &transfer_link,
-                        &mut snapshot,
-                        &snap_tx,
-                        &ev_tx,
-                    ).await;
-                }
-            }
-            maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else { break };
-                match cmd {
-                    ClientCommand::Shutdown | ClientCommand::Disconnect => {
-                        transfer_link.send_replace(None);
-                        if let Some(mut c) = conn.take() { c.disconnect(); }
-                        if let Some(task) = agent_events_task.take() { task.abort(); }
-                        if matches!(cmd, ClientCommand::Shutdown) { break; }
-                        suspended = true;
-                        snapshot.connected = false;
-                        snapshot.reconnecting = false;
-                        snapshot.connecting = false;
-                        snapshot.status_label = "已断开".into();
-                        let _ = snap_tx.send(snapshot.clone());
-                    }
-                    ClientCommand::Reconnect => {
-                        suspended = false;
-                        if let Some(ref tgt) = current_remote {
-                            try_reconnect_remote(
-                                tgt,
-                                &mut conn,
-                                &mut next_id,
-                                &mut ping_seq,
-                                &mut resume_ptys,
-                                &transfer_link,
-                                &mut snapshot,
-                                &snap_tx,
-                                &ev_tx,
-                            ).await;
-                        } else if let Ok((c, nid, pseq)) =
-                            establish_local_conn(&runtime_dir, server_bin.as_deref(), &mut snapshot).await
-                        {
-                            transfer_link.send_replace(Some(c.mux.clone()));
-                            conn = Some(c);
-                            next_id = nid;
-                            ping_seq = pseq;
-                            let _ = snap_tx.send(snapshot.clone());
-                        }
-                    }
-                    ClientCommand::Transfer(transfer) => {
-                        let tx = ev_tx.clone();
-                        let link = transfer_link.subscribe();
-                        let remote = current_remote.is_some();
-                        tokio::spawn(async move {
-                            let _ = tx.send(transfer.run(link,remote).await);
-                        });
-                    }
-                    ClientCommand::SftpList { target, remote_dir } => {
-                        let dir_c = remote_dir.clone();
-                        match tokio::task::spawn_blocking(move || sftp_list_dir(&target, &dir_c)).await {
-                            Ok(Ok(entries)) => {
-                                let _ = ev_tx.send(ClientEvent::FsListed {
-                                    rel_path: remote_dir,
-                                    entries,
-                                    via_sftp: true,
-                                });
-                            }
-                            Ok(Err(e)) => {
-                                let _ = ev_tx.send(ClientEvent::BackendError(e));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ClientEvent::BackendError(e.to_string()));
-                            }
-                        }
-                    }
-                    ClientCommand::SftpUpload { target, local_path, remote_dest } => {
-                        let _permit = if snapshot.sftp_only {
-                            None
-                        } else if let Some(active) = &conn {
-                            match access::transfer_permit(&active.mux, &target.remote_workspace, Path::new(&remote_dest)).await {
-                                Ok(permit) => Some(permit),
-                                Err(message) => {
-                                    let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message});
-                                    continue;
-                                }
-                            }
-                        } else {
-                            let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:"请先连接目标工作区".into()});
-                            continue;
-                        };
-                        let lp = local_path.clone();
-                        let rd = remote_dest.clone();
-                        match tokio::task::spawn_blocking(move || sftp_upload_atomic(&target, &lp, &rd)).await {
-                            Ok(Ok(())) => {
-                                let size = fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
-                                let _ = ev_tx.send(ClientEvent::TransferCompleted {
-                                    direction: "upload (SFTP)".to_string(),
-                                    rel_path: remote_dest,
-                                    bytes: size,
-                                    sha256: String::new(),
-                                    message: "纯 SSH SFTP 原子上传完成".to_string(),
-                                });
-                            }
-                            Ok(Err(e)) => {
-                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:e});
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:e.to_string()});
-                            }
-                        }
-                    }
-                    ClientCommand::SftpDownload { target, remote_path, local_dest } => {
-                        let rp = remote_path.clone();
-                        let ld = local_dest.clone();
-                        match tokio::task::spawn_blocking(move || sftp_download_atomic(&target, &rp, &ld)).await {
-                            Ok(Ok(())) => {
-                                let size = fs::metadata(&local_dest).map(|m| m.len()).unwrap_or(0);
-                                let _ = ev_tx.send(ClientEvent::TransferCompleted {
-                                    direction: "download (SFTP)".to_string(),
-                                    rel_path: remote_path,
-                                    bytes: size,
-                                    sha256: String::new(),
-                                    message: "纯 SSH SFTP 原子下载完成".to_string(),
-                                });
-                            }
-                            Ok(Err(e)) => {
-                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_path,message:e});
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_path,message:e.to_string()});
-                            }
-                        }
-                    }
-                    ClientCommand::CheckProvider(id, req) => {
-                        let mux = conn.as_ref().map(|c| c.mux.clone());
-                        let tx = ev_tx.clone();
-                        tokio::spawn(async move {
-                            let result = tokio::time::timeout(Duration::from_secs(15), async {
-                                let mut stream = mux?.open_stream(StreamKind::ProviderCheck, 0).await.ok()?;
-                                write_frame(&mut stream, &req, &mut Vec::new()).await.ok()?;
-                                read_frame::<_, ProviderCheckResp>(&mut stream, &mut Vec::new()).await.ok()?
-                            }).await;
-                            let resp = result.ok().flatten().unwrap_or_else(|| ProviderCheckResp {
-                                ok: false,
-                                message: "未收到测试结果，请检查连接和服务端版本".into(),
-                            });
-                            let _ = tx.send(ClientEvent::ProviderChecked(id, resp));
-                        });
-                    }
-                    ClientCommand::AgentSubscribeEvents(ws_root) => {
-                        if let Some(old) = agent_events_task.take() {
-                            old.abort();
-                        }
-                        if let Some(ref c) = conn {
-                            agent_events_task = Some(spawn_agent_events_task(
-                                c.mux.clone(),
-                                ws_root,
-                                ev_tx.clone(),
-                            ));
-                        }
-                    }
-                    ClientCommand::AgentSessionTurn(generation, _) if conn.is_none() => {
-                        let _ = ev_tx.send(ClientEvent::AgentSessionTurnStarted(generation, AgentSessionTurnResp {
-                            status: "error".into(), message: "服务端未连接".into(), ..Default::default()
-                        }));
-                    }
-                    other => {
-                        let Some(ref mut c) = conn else {
-                            let _ = ev_tx.send(ClientEvent::BackendError("尚未连接到 harnixd".to_string()));
-                            continue;
-                        };
-                        dispatch_connected_command(
-                            c,
-                            &mut next_id,
-                            &mut ping_seq,
-                            &mut snapshot,
-                            &snap_tx,
-                            &ev_tx,
-                            &mut resume_ptys,
-                            other,
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
+                       if need_reconnect
+                           && let Some(ref tgt) = current_remote
+                       {
+                           try_reconnect_remote(
+                               tgt,
+                               &mut conn,
+                               &mut next_id,
+                               &mut ping_seq,
+                               &mut resume_ptys,
+                               &transfer_link,
+                               &mut snapshot,
+                               &snap_tx,
+                               &ev_tx,
+                           ).await;
+                       }
+                   }
+                   maybe_cmd = cmd_rx.recv() => {
+                       let Some(cmd) = maybe_cmd else { break };
+                       match cmd {
+                           ClientCommand::Shutdown | ClientCommand::Disconnect => {
+                               transfer_link.send_replace(None);
+                               if let Some(mut c) = conn.take() { c.disconnect(); }
+                               if let Some(task) = agent_events_task.take() { task.abort(); }
+                               if matches!(cmd, ClientCommand::Shutdown) { break; }
+                               suspended = true;
+                               snapshot.connected = false;
+                               snapshot.reconnecting = false;
+                               snapshot.connecting = false;
+                               snapshot.status_label = "已断开".into();
+                               let _ = snap_tx.send(snapshot.clone());
+                           }
+                           ClientCommand::Reconnect => {
+                               suspended = false;
+                               if let Some(ref tgt) = current_remote {
+                                   try_reconnect_remote(
+                                       tgt,
+                                       &mut conn,
+                                       &mut next_id,
+                                       &mut ping_seq,
+                                       &mut resume_ptys,
+                                       &transfer_link,
+                                       &mut snapshot,
+                                       &snap_tx,
+                                       &ev_tx,
+                                   ).await;
+                               } else if let Ok((c, nid, pseq)) =
+                                   establish_local_conn(&runtime_dir, server_bin.as_deref(), &mut snapshot).await
+                               {
+                                   transfer_link.send_replace(Some(c.mux.clone()));
+                                   conn = Some(c);
+                                   next_id = nid;
+                                   ping_seq = pseq;
+                                   let _ = snap_tx.send(snapshot.clone());
+                               }
+                           }
+                           ClientCommand::Transfer(transfer) => {
+                               let tx = ev_tx.clone();
+                               let link = transfer_link.subscribe();
+                               let remote = current_remote.is_some();
+                               tokio::spawn(async move {
+                                   let _ = tx.send(transfer.run(link,remote).await);
+                               });
+                           }
+                           ClientCommand::SftpList { target, remote_dir } => {
+                               let dir_c = remote_dir.clone();
+                               match tokio::task::spawn_blocking(move || sftp_list_dir(&target, &dir_c)).await {
+                                   Ok(Ok(entries)) => {
+                                       let _ = ev_tx.send(ClientEvent::FsListed {
+                                           rel_path: remote_dir,
+                                           entries,
+                                           via_sftp: true,
+                                       });
+                                   }
+                                   Ok(Err(e)) => {
+                                       let _ = ev_tx.send(ClientEvent::BackendError(e));
+                                   }
+                                   Err(e) => {
+                                       let _ = ev_tx.send(ClientEvent::BackendError(e.to_string()));
+                                   }
+                               }
+                           }
+                           ClientCommand::SftpUpload { target, local_path, remote_dest } => {
+                               let _permit = if snapshot.sftp_only {
+                                   None
+                               } else if let Some(active) = &conn {
+                                   match access::transfer_permit(&active.mux, &target.remote_workspace, Path::new(&remote_dest)).await {
+                                       Ok(permit) => Some(permit),
+                                       Err(message) => {
+                                           let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message});
+                                           continue;
+                                       }
+                                   }
+                               } else {
+                                   let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:"请先连接目标工作区".into()});
+                                   continue;
+                               };
+                               let lp = local_path.clone();
+                               let rd = remote_dest.clone();
+                               match tokio::task::spawn_blocking(move || sftp_upload_atomic(&target, &lp, &rd)).await {
+                                   Ok(Ok(())) => {
+                                       let size = fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+                                       let _ = ev_tx.send(ClientEvent::TransferCompleted {
+                                           direction: "upload (SFTP)".to_string(),
+                                           rel_path: remote_dest,
+                                           bytes: size,
+                                           sha256: String::new(),
+                                           message: "纯 SSH SFTP 原子上传完成".to_string(),
+                                       });
+                                   }
+                                   Ok(Err(e)) => {
+                                       let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:e});
+                                   }
+                                   Err(e) => {
+                                       let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_dest,message:e.to_string()});
+                                   }
+                               }
+                           }
+                           ClientCommand::SftpDownload { target, remote_path, local_dest } => {
+                               let rp = remote_path.clone();
+                               let ld = local_dest.clone();
+                               match tokio::task::spawn_blocking(move || sftp_download_atomic(&target, &rp, &ld)).await {
+                                   Ok(Ok(())) => {
+                                       let size = fs::metadata(&local_dest).map(|m| m.len()).unwrap_or(0);
+                                       let _ = ev_tx.send(ClientEvent::TransferCompleted {
+                                           direction: "download (SFTP)".to_string(),
+                                           rel_path: remote_path,
+                                           bytes: size,
+                                           sha256: String::new(),
+                                           message: "纯 SSH SFTP 原子下载完成".to_string(),
+                                       });
+                                   }
+                                   Ok(Err(e)) => {
+                                       let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_path,message:e});
+                                   }
+                                   Err(e) => {
+                                       let _ = ev_tx.send(ClientEvent::TransferFailed{rel_path:remote_path,message:e.to_string()});
+                                   }
+                               }
+                           }
+                           ClientCommand::CheckProvider(id, req) => {
+                               let mux = conn.as_ref().map(|c| c.mux.clone());
+                               let tx = ev_tx.clone();
+                               tokio::spawn(async move {
+                                   let result = tokio::time::timeout(Duration::from_secs(15), async {
+                                       let mut stream = mux?.open_stream(StreamKind::ProviderCheck, 0).await.ok()?;
+                                       write_frame(&mut stream, &req, &mut Vec::new()).await.ok()?;
+                                       read_frame::<_, ProviderCheckResp>(&mut stream, &mut Vec::new()).await.ok()?
+                                   }).await;
+                                   let resp = result.ok().flatten().unwrap_or_else(|| ProviderCheckResp {
+                                       ok: false,
+                                       message: "未收到测试结果，请检查连接和服务端版本".into(),
+                                   });
+                                   let _ = tx.send(ClientEvent::ProviderChecked(id, resp));
+                               });
+                           }
+                           ClientCommand::AgentSubscribeEvents(ws_root) => {
+                               if let Some(old) = agent_events_task.take() {
+                                   old.abort();
+                               }
+                               if let Some(ref c) = conn {
+                                   agent_events_task = Some(spawn_agent_events_task(
+                                       c.mux.clone(),
+                                       ws_root,
+                                       ev_tx.clone(),
+                                   ));
+                               }
+                           }
+                           ClientCommand::Plugin(epoch,req) if conn.is_none()=>{let r=plugins::dispatch(None,&mut next_id,epoch,*req).await;let _=ev_tx.send(ClientEvent::Plugin(Box::new(r)));}
+        ClientCommand::AgentSessionTurn(generation, _) if conn.is_none() => {
+                               let _ = ev_tx.send(ClientEvent::AgentSessionTurnStarted(generation, AgentSessionTurnResp {
+                                   status: "error".into(), message: "服务端未连接".into(), ..Default::default()
+                               }));
+                           }
+                           other => {
+                               let Some(ref mut c) = conn else {
+                                   let _ = ev_tx.send(ClientEvent::BackendError("尚未连接到 harnixd".to_string()));
+                                   continue;
+                               };
+                               dispatch_connected_command(
+                                   c,
+                                   &mut next_id,
+                                   &mut ping_seq,
+                                   &mut snapshot,
+                                   &snap_tx,
+                                   &ev_tx,
+                                   &mut resume_ptys,
+                                   other,
+                               )
+                               .await;
+                           }
+                       }
+                   }
+               }
     }
 }
 
@@ -1777,7 +1797,19 @@ async fn dispatch_connected_command(
                 }
             }
         }
-        ClientCommand::Workspace { epoch, req, reply } => {
+        ClientCommand::Plugin(epoch, req) => {
+            let r = plugins::dispatch(Some(c), next_id, epoch, *req).await;
+            let _ = ev_tx.send(ClientEvent::Plugin(Box::new(r)));
+        }
+        ClientCommand::Workspace {
+            epoch,
+            mut req,
+            reply,
+        } => {
+            if req.action == "watch" {
+                req.watch_plugins &= snapshot.plugins;
+                c.plugin_epoch = req.watch_plugins.then_some(epoch);
+            }
             let watch = req.action == "watch";
             let task = tokio::spawn(access::run(c.mux.clone(), epoch, req, reply, ev_tx.clone()));
             if watch && let Some(old) = c.workspace_task.replace(task) {
@@ -2559,6 +2591,16 @@ async fn send_control_rpc(
     next_id: &mut u64,
     payload: control_envelope::Payload,
 ) -> Result<control_envelope::Payload, String> {
+    match send_control_envelope(ctrl, next_id, payload).await? {
+        control_envelope::Payload::Error(err) => Err(format!("{}: {}", err.code, err.message)),
+        r => Ok(r),
+    }
+}
+async fn send_control_envelope(
+    ctrl: &mut MuxStream,
+    next_id: &mut u64,
+    payload: control_envelope::Payload,
+) -> Result<control_envelope::Payload, String> {
     let req_id = *next_id;
     *next_id += 1;
     let mut wbuf = Vec::with_capacity(512);
@@ -2579,10 +2621,10 @@ async fn send_control_rpc(
         .await
         .map_err(|e| format!("读取控制响应失败: {e}"))?
         .ok_or_else(|| "控制通道已关闭".to_string())?;
+    if env.id != req_id {
+        return Err("响应编号不一致".into());
+    }
     match env.payload {
-        Some(control_envelope::Payload::Error(err)) => {
-            Err(format!("{}: {}", err.code, err.message))
-        }
         Some(other) => Ok(other),
         None => Err("服务端返回空信封载荷".to_string()),
     }
@@ -2846,7 +2888,12 @@ async fn try_connect_existing(
     };
 
     let (ctrl, hello) = mux
-        .open_control_and_hello("harnix-desktop", env!("CARGO_PKG_VERSION"), &token)
+        .open_control_with_features(
+            "harnix-desktop",
+            env!("CARGO_PKG_VERSION"),
+            &token,
+            &[harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into()],
+        )
         .await
         .map_err(|e| io::Error::new(e.kind(), describe_connect_error(&e.to_string())))?;
     Ok((mux, ctrl, info, hello))

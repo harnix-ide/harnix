@@ -616,6 +616,7 @@ fn rewind_dialog_targets_the_preceding_user_turn_and_escape_closes_it() {
 }
 
 mod daily;
+mod plugins;
 
 #[test]
 fn startup_probe_only_runs_when_requested_and_keeps_initial_sync() {
