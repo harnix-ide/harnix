@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "id": "acme.appearance",
+  "name": "外观与高亮示例",
+  "version": "1.0.0",
+  "api_version": ">=1.0, <2.0",
+  "capabilities": [],
+  "contributions": {
+    "commands": ["commands/"],
+    "themes": ["theme.json"],
+    "highlights": {
+      "rust": "rust.scm"
+    },
+    "keybindings": [
+      {
+        "command": "inspect",
+        "chord": "Ctrl+N"
+      }
+    ]
+  }
+}

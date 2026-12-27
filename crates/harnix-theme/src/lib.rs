@@ -284,6 +284,12 @@ impl ThemeTokens {
         }
     }
 
+    /// 仅覆盖语义强调文字颜色（`colors.text.accent`），其余令牌保持不变且可随时恢复默认。
+    pub fn with_plugin_accent(mut self, accent: Rgba) -> Self {
+        self.colors.text.accent = accent;
+        self
+    }
+
     /// 浅色主题（与设计稿 v3 一致）。
     pub fn light() -> Self {
         Self {
@@ -460,5 +466,23 @@ mod tests {
     fn theme_toggle_switches_between_dark_and_light() {
         assert_eq!(ThemeKind::Dark.toggle(), ThemeKind::Light);
         assert_eq!(ThemeKind::Light.toggle(), ThemeKind::Dark);
+    }
+
+    #[test]
+    fn restore_accent() {
+        let accent = Rgba::from_rgba_u8(245, 158, 11, 255);
+        for kind in [ThemeKind::Dark, ThemeKind::Light] {
+            let base = ThemeTokens::for_kind(kind);
+            let tinted = base.with_plugin_accent(accent);
+            assert_eq!(tinted.colors.text.accent, accent);
+            // 仅修改 colors.text.accent，其余表面与文字令牌保持不变
+            assert_eq!(tinted.colors.surface, base.colors.surface);
+            assert_eq!(tinted.colors.border, base.colors.border);
+            assert_eq!(tinted.colors.text.primary, base.colors.text.primary);
+            assert_eq!(tinted.colors.signal, base.colors.signal);
+
+            let restored = ThemeTokens::for_kind(kind);
+            assert_eq!(restored, base);
+        }
     }
 }

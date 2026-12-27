@@ -5,7 +5,7 @@
 use std::ops::Range;
 use std::path::Path;
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Parser, Query, QueryCursor, Tree};
 
 use crate::document::EditorDocument;
 
@@ -74,6 +74,7 @@ pub struct SyntaxHighlighter {
     last_revision: u64,
     cached_source: String,
     degraded: bool,
+    plugin_query: Option<Query>,
 }
 
 impl SyntaxHighlighter {
@@ -99,7 +100,33 @@ impl SyntaxHighlighter {
             last_revision: 0,
             cached_source: String::new(),
             degraded: false,
+            plugin_query: None,
         }
+    }
+
+    /// 设置或清除插件提供的 Tree-sitter 高亮查询（仅允许 Rust/Go；先编译后替换，失败保留旧规则，`None` 恢复默认）。
+    pub fn set_plugin_query(&mut self, source: Option<&str>) -> Result<(), String> {
+        let Some(src) = source else {
+            self.plugin_query = None;
+            return Ok(());
+        };
+        let ts_lang = match self.language {
+            LanguageId::Rust => tree_sitter_rust::LANGUAGE.into(),
+            LanguageId::Go => tree_sitter_go::LANGUAGE.into(),
+            other => {
+                return Err(format!(
+                    "插件高亮查询仅支持 Rust 和 Go，当前语言 {other:?} 不受支持"
+                ));
+            }
+        };
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            return Err("插件高亮查询不能为空".to_string());
+        }
+        let compiled =
+            Query::new(&ts_lang, trimmed).map_err(|e| format!("编译插件高亮查询失败: {e}"))?;
+        self.plugin_query = Some(compiled);
+        Ok(())
     }
 
     pub fn language(&self) -> LanguageId {
@@ -157,6 +184,16 @@ impl SyntaxHighlighter {
                     let abs_start = doc_line_start + window_byte_offset_in_line;
                     let abs_end = abs_start + window_text.len();
                     let mut raw = Vec::new();
+                    if let Some(ref query) = self.plugin_query {
+                        collect_query_spans(
+                            query,
+                            tree.root_node(),
+                            self.cached_source.as_bytes(),
+                            abs_start,
+                            abs_end,
+                            &mut raw,
+                        );
+                    }
                     collect_ts_spans(
                         tree.root_node(),
                         self.language,
@@ -182,6 +219,56 @@ impl SyntaxHighlighter {
         };
 
         (spans, false)
+    }
+}
+
+fn collect_query_spans(
+    query: &Query,
+    root: Node<'_>,
+    source: &[u8],
+    win_start: usize,
+    win_end: usize,
+    out: &mut Vec<HighlightSpan>,
+) {
+    let mut cursor = QueryCursor::new();
+    cursor.set_byte_range(win_start..win_end);
+    let capture_names = query.capture_names();
+    for (m, cap_idx) in cursor.captures(query, root, source) {
+        let cap = m.captures[cap_idx];
+        let Some(name) = capture_names.get(cap.index as usize) else {
+            continue;
+        };
+        let Some(kind) = classify_capture_name(name) else {
+            continue;
+        };
+        let node = cap.node;
+        if node.end_byte() <= win_start || node.start_byte() >= win_end {
+            continue;
+        }
+        let start = node.start_byte().saturating_sub(win_start);
+        let end = node.end_byte().min(win_end).saturating_sub(win_start);
+        if end > start {
+            out.push(HighlightSpan {
+                range: start..end,
+                kind,
+            });
+        }
+    }
+}
+
+fn classify_capture_name(name: &str) -> Option<HighlightKind> {
+    let head = name.split('.').next().unwrap_or(name);
+    match head {
+        "keyword" => Some(HighlightKind::Keyword),
+        "type" | "type_name" => Some(HighlightKind::TypeName),
+        "function" | "method" => Some(HighlightKind::Function),
+        "string" => Some(HighlightKind::String),
+        "comment" => Some(HighlightKind::Comment),
+        "number" | "constant" => Some(HighlightKind::Number),
+        "macro" => Some(HighlightKind::Macro),
+        "operator" => Some(HighlightKind::Operator),
+        "heading" | "title" => Some(HighlightKind::Heading),
+        _ => None,
     }
 }
 
@@ -460,4 +547,47 @@ fn tokenize_json_line(line: &str) -> Vec<HighlightSpan> {
         range: 0..line.len(),
         kind: HighlightKind::Normal,
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_query_preserves_previous() {
+        let src = "fn demo(value: usize) -> usize { value + 1 }\n";
+        let doc = EditorDocument::from_text(src);
+        let mut highlighter = SyntaxHighlighter::new(LanguageId::Rust);
+        highlighter.sync_document(&doc);
+
+        let line = "fn demo(value: usize) -> usize { value + 1 }";
+        let (original_spans, degraded) = highlighter.highlight_line_window(0, line, 0, line.len());
+        assert!(!degraded);
+
+        assert!(
+            highlighter
+                .set_plugin_query(Some("(identifier) @function"))
+                .is_ok()
+        );
+        let (spans_before_error, _) = highlighter.highlight_line_window(0, line, 0, line.len());
+        assert_ne!(spans_before_error, original_spans);
+
+        // 非法查询必须报错且原样保留上一次成功编译的规则
+        assert!(highlighter.set_plugin_query(Some("(")).is_err());
+        let (spans_after_error, _) = highlighter.highlight_line_window(0, line, 0, line.len());
+        assert_eq!(spans_after_error, spans_before_error);
+
+        // 停用（None）后恢复原始默认高亮
+        assert!(highlighter.set_plugin_query(None).is_ok());
+        let (spans_after_disable, _) = highlighter.highlight_line_window(0, line, 0, line.len());
+        assert_eq!(spans_after_disable, original_spans);
+
+        // 非 Rust/Go 语言拒绝加载插件高亮查询
+        let mut plain = SyntaxHighlighter::new(LanguageId::Markdown);
+        assert!(
+            plain
+                .set_plugin_query(Some("(identifier) @function"))
+                .is_err()
+        );
+    }
 }

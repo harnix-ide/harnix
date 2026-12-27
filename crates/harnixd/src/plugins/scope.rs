@@ -11,8 +11,9 @@ use harnix_plugin::{
     PackageRef, State, build_catalog, resolve, transition,
 };
 use harnix_protocol::{
-    MAX_FRAME_BYTES, PluginCatalogEntryProto, PluginCatalogResp, PluginInstance,
-    PluginKeybindingProto, PluginPackageStatusProto, encode_frame,
+    MAX_FRAME_BYTES, PluginCatalogEntryProto, PluginCatalogResp, PluginHighlightQueryProto,
+    PluginInstance, PluginKeybindingProto, PluginPackageStatusProto, PluginThemeOverlayProto,
+    encode_frame,
 };
 
 use super::PluginError;
@@ -666,8 +667,8 @@ fn build_workspace_catalog(
                 },
                 description: extra.description,
                 default_key: extra.default_key,
-                theme_overlay: None,
-                highlight_query: None,
+                theme_overlay: extra.theme_overlay,
+                highlight_query: extra.highlight_query,
             }
         })
         .collect();
@@ -692,6 +693,23 @@ fn build_workspace_catalog(
 struct ExtraEntryMeta {
     description: String,
     default_key: String,
+    theme_overlay: Option<PluginThemeOverlayProto>,
+    highlight_query: Option<PluginHighlightQueryProto>,
+}
+
+const MAX_PLUGIN_THEME_BYTES: usize = 16 * 1024;
+const MAX_PLUGIN_HIGHLIGHT_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginThemeFile {
+    text: PluginThemeTextFile,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginThemeTextFile {
+    accent: [u8; 4],
 }
 
 fn extract_package_contributions(
@@ -742,6 +760,7 @@ fn extract_package_contributions(
                     ExtraEntryMeta {
                         description: format!("{} 命令", manifest.name),
                         default_key: cmd_keys.get(stem).cloned().unwrap_or_default(),
+                        ..Default::default()
                     },
                 );
             }
@@ -772,7 +791,7 @@ fn extract_package_contributions(
                     (ContributionKind::Skill, full_name),
                     ExtraEntryMeta {
                         description: desc,
-                        default_key: String::new(),
+                        ..Default::default()
                     },
                 );
             }
@@ -806,7 +825,7 @@ fn extract_package_contributions(
                     (ContributionKind::Role, full_name),
                     ExtraEntryMeta {
                         description: title,
-                        default_key: String::new(),
+                        ..Default::default()
                     },
                 );
             }
@@ -836,11 +855,124 @@ fn extract_package_contributions(
                     (ContributionKind::Agent, full_name),
                     ExtraEntryMeta {
                         description: format!("{} 子代理", manifest.name),
-                        default_key: String::new(),
+                        ..Default::default()
                     },
                 );
             }
         }
+    }
+
+    // Themes（仅下发经清单和大小核验的语义字段 text.accent RGBA u8，不传本机路径）
+    for theme_rel in &c.themes {
+        let rec = pkg
+            .files
+            .iter()
+            .find(|r| &r.fact.path == theme_rel)
+            .ok_or_else(|| {
+                PluginError::new(
+                    "INVALID_THEME",
+                    format!("主题声明文件 `{theme_rel}` 不存在"),
+                )
+            })?;
+        if rec.bytes.len() > MAX_PLUGIN_THEME_BYTES {
+            return Err(PluginError::new(
+                "INVALID_THEME",
+                "主题声明超过 16 KiB 上限",
+            ));
+        }
+        let parsed: PluginThemeFile = serde_json::from_slice(&rec.bytes).map_err(|e| {
+            PluginError::new(
+                "INVALID_THEME",
+                format!("主题 `{theme_rel}` 仅允许覆盖语义字段 text.accent（RGBA u8 四通道）: {e}"),
+            )
+        })?;
+        let stem = Path::new(theme_rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("theme")
+            .to_ascii_lowercase();
+        let full_name = format!("{plugin_id}:{stem}");
+        out.push(Contribution {
+            plugin_id: plugin_id.clone(),
+            kind: ContributionKind::Theme,
+            local_name: stem,
+            title: format!("{} 配色", manifest.name),
+            source_label: source_label.to_string(),
+            side: ExecutionSide::Server,
+            instance: instance.clone(),
+        });
+        meta.insert(
+            (ContributionKind::Theme, full_name),
+            ExtraEntryMeta {
+                description: format!("{} 强调色", manifest.name),
+                theme_overlay: Some(PluginThemeOverlayProto {
+                    has_accent: true,
+                    accent_r: u32::from(parsed.text.accent[0]),
+                    accent_g: u32::from(parsed.text.accent[1]),
+                    accent_b: u32::from(parsed.text.accent[2]),
+                    accent_a: u32::from(parsed.text.accent[3]),
+                }),
+                ..Default::default()
+            },
+        );
+    }
+
+    // Highlights（仅允许 Rust/Go，经清单和大小核验后下发查询声明文本，不传本机路径）
+    for (lang, query_rel) in &c.highlights {
+        let lang_norm = lang.trim().to_ascii_lowercase();
+        if !matches!(lang_norm.as_str(), "rust" | "go") {
+            return Err(PluginError::new(
+                "UNSUPPORTED_HIGHLIGHT_LANG",
+                format!("插件高亮查询仅支持 rust/go，不支持 `{lang}`"),
+            ));
+        }
+        let rec = pkg
+            .files
+            .iter()
+            .find(|r| &r.fact.path == query_rel)
+            .ok_or_else(|| {
+                PluginError::new(
+                    "INVALID_HIGHLIGHT",
+                    format!("高亮查询声明文件 `{query_rel}` 不存在"),
+                )
+            })?;
+        if rec.bytes.len() > MAX_PLUGIN_HIGHLIGHT_BYTES {
+            return Err(PluginError::new(
+                "INVALID_HIGHLIGHT",
+                "高亮查询文件超过 32 KiB 上限",
+            ));
+        }
+        let query_source = std::str::from_utf8(&rec.bytes)
+            .map_err(|_| PluginError::new("INVALID_HIGHLIGHT", "高亮查询不是有效的 UTF-8 文本"))?
+            .trim()
+            .to_string();
+        if query_source.is_empty() {
+            return Err(PluginError::new(
+                "INVALID_HIGHLIGHT",
+                "高亮查询内容不能为空",
+            ));
+        }
+        let full_name = format!("{plugin_id}:{lang_norm}");
+        out.push(Contribution {
+            plugin_id: plugin_id.clone(),
+            kind: ContributionKind::Highlight,
+            local_name: lang_norm.clone(),
+            title: format!("{} ({lang_norm})", manifest.name),
+            source_label: source_label.to_string(),
+            side: ExecutionSide::Server,
+            instance: instance.clone(),
+        });
+        meta.insert(
+            (ContributionKind::Highlight, full_name),
+            ExtraEntryMeta {
+                description: format!("{lang_norm} 高亮查询"),
+                highlight_query: Some(PluginHighlightQueryProto {
+                    language: lang_norm,
+                    query_source,
+                }),
+                ..Default::default()
+            },
+        );
     }
 
     Ok(())
@@ -962,5 +1094,93 @@ fn kind_to_wire(kind: ContributionKind) -> &'static str {
         ContributionKind::Highlight => "highlight",
         ContributionKind::Tool => "tool",
         ContributionKind::View => "view",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use harnix_protocol::PluginApplyReq;
+
+    use crate::plugins::{PluginHost, RequestContext};
+
+    #[test]
+    fn appearance_fixture_emits_verified_theme_and_highlight_declarations() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "harnix-appearance-scope-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let canon = ws.canonicalize().unwrap();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/plugins/acme.appearance");
+
+        let host = PluginHost::open(&home).unwrap();
+        let ctx = RequestContext {
+            user_id: "alice".into(),
+            client_id: 1,
+            workspace_root: canon.clone(),
+            catalog_revision: 0,
+            control_generation: 0,
+        };
+        let preview = host.preview(&ctx, &fixture).unwrap();
+        let applied = host
+            .apply(
+                &ctx,
+                &PluginApplyReq {
+                    workspace_root: canon.display().to_string(),
+                    action: "install_enable".into(),
+                    ticket: preview.ticket,
+                    package: None,
+                    expected_revision: Some(0),
+                    request_id: "app-1".into(),
+                    local_proof: String::new(),
+                },
+            )
+            .unwrap();
+        assert!(applied.enabled);
+
+        let cat = host.catalog_proto(&canon, None);
+        let theme = cat
+            .entries
+            .iter()
+            .find(|e| e.kind == "theme")
+            .expect("theme entry");
+        let overlay = theme.theme_overlay.as_ref().expect("theme overlay");
+        assert!(overlay.has_accent);
+        assert_eq!(
+            (
+                overlay.accent_r,
+                overlay.accent_g,
+                overlay.accent_b,
+                overlay.accent_a
+            ),
+            (245, 158, 11, 255)
+        );
+
+        let hl = cat
+            .entries
+            .iter()
+            .find(|e| e.kind == "highlight")
+            .expect("highlight entry");
+        let query = hl.highlight_query.as_ref().expect("highlight query");
+        assert_eq!(query.language, "rust");
+        assert_eq!(query.query_source, "(identifier) @function");
+
+        // 确认目录中不包含本机插件目录路径
+        let serialized = format!("{cat:?}");
+        assert!(!serialized.contains(&home.display().to_string()));
+        assert!(!serialized.contains(&fixture.display().to_string()));
+
+        let _ = crate::plugins::store::remove_dir_force(&base);
     }
 }
