@@ -153,4 +153,45 @@ mod tests {
         assert!(summary.contains("行数: 2"));
         assert!(summary.contains("词数: 4"));
     }
+
+    #[test]
+    fn l1_stays_local() {
+        use crate::commands::{
+            CommandExecutionSide, CommandOwner, DynamicCommand, DynamicCommands,
+        };
+        use crate::keymap::Keymap;
+
+        let host = ModuleHost::with_builtin_modules();
+        let doc = EditorDocument::from_text("alpha beta gamma\ndelta epsilon");
+        let word_count_before = host
+            .dispatch("module.word_stats.run", Some(&doc), Locale::ZhCn)
+            .unwrap();
+
+        // 注册并随后撤下插件动态命令和建议键位，不应影响静态 L1 模块本地执行
+        let mut dynamic = DynamicCommands::default();
+        let mut keys = Keymap::default_platform();
+        let owner = CommandOwner {
+            workspace: "/ws".into(),
+            plugin_id: "acme.review".into(),
+            instance_id: "inst-1".into(),
+            generation: 1,
+        };
+        let cmd = DynamicCommand {
+            full_name: "acme.review:check".into(),
+            owner: owner.clone(),
+            title: "评审".into(),
+            source_label: "本地导入".into(),
+            default_key: Some("Ctrl+Alt+K".into()),
+            side: CommandExecutionSide::Server,
+        };
+        dynamic.replace(vec![cmd.clone()]).unwrap();
+        let _ = keys.replace_suggestions(&[cmd]);
+        dynamic.remove_owner(&owner);
+        keys.remove_owner(&owner);
+
+        let word_count_after = host
+            .dispatch("module.word_stats.run", Some(&doc), Locale::ZhCn)
+            .unwrap();
+        assert_eq!(word_count_after, word_count_before);
+    }
 }

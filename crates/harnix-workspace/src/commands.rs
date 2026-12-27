@@ -1,5 +1,7 @@
 //! 命令注册表与命令面板检索（FR-B10）。
 
+use std::collections::BTreeMap;
+
 use crate::i18n::{Locale, TextKey, t};
 
 /// 静态命令元数据。
@@ -304,6 +306,113 @@ impl CommandRegistry {
                     || t(locale, cmd.title_key).to_lowercase().contains(&q)
                     || t(Locale::EnUs, cmd.title_key).to_lowercase().contains(&q)
                     || cmd.shortcut_hint.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+}
+
+/// 插件动态命令的执行位置（动态目录仅允许服务端处理器）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandExecutionSide {
+    Client,
+    Server,
+}
+
+/// 插件动态命令的完整实例所有者身份（按实例撤项，不靠短名误删）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CommandOwner {
+    pub workspace: String,
+    pub plugin_id: String,
+    pub instance_id: String,
+    pub generation: u64,
+}
+
+/// 服务端插件下发的动态命令元数据（全自有字符串，不泄漏静态引用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicCommand {
+    pub full_name: String,
+    pub owner: CommandOwner,
+    pub title: String,
+    pub source_label: String,
+    pub default_key: Option<String>,
+    pub side: CommandExecutionSide,
+}
+
+/// 按全名索引的独立动态命令目录：只接收服务端插件命令，整批校验通过后才原子替换。
+#[derive(Debug, Clone, Default)]
+pub struct DynamicCommands {
+    entries: BTreeMap<String, DynamicCommand>,
+}
+
+impl DynamicCommands {
+    pub fn replace(&mut self, items: Vec<DynamicCommand>) -> Result<(), String> {
+        let mut candidate = BTreeMap::new();
+        for item in items {
+            if item.side != CommandExecutionSide::Server {
+                return Err(format!(
+                    "插件命令 `{}` 只能声明在服务端执行，拒绝客户端处理器",
+                    item.full_name
+                ));
+            }
+            let Some((plugin_id, local_name)) = item.full_name.split_once(':') else {
+                return Err(format!(
+                    "动态命令 `{}` 必须使用 `<plugin_id>:<local_name>` 全名",
+                    item.full_name
+                ));
+            };
+            if plugin_id.is_empty()
+                || local_name.is_empty()
+                || local_name.contains(':')
+                || plugin_id != item.owner.plugin_id
+                || item.owner.instance_id.trim().is_empty()
+            {
+                return Err(format!(
+                    "动态命令 `{}` 所有者身份与全名不一致",
+                    item.full_name
+                ));
+            }
+            if candidate.contains_key(&item.full_name) {
+                return Err(format!("动态命令全名 `{}` 存在重复", item.full_name));
+            }
+            candidate.insert(item.full_name.clone(), item);
+        }
+        self.entries = candidate;
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&DynamicCommand> {
+        self.entries.get(name)
+    }
+
+    pub fn all(&self) -> Vec<&DynamicCommand> {
+        self.entries.values().collect()
+    }
+
+    pub fn remove_owner(&mut self, owner: &CommandOwner) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, cmd| &cmd.owner != owner);
+        before.saturating_sub(self.entries.len())
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn search(&self, query: &str) -> Vec<&DynamicCommand> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.entries.values().collect();
+        }
+        self.entries
+            .values()
+            .filter(|cmd| {
+                cmd.full_name.to_lowercase().contains(&q)
+                    || cmd.title.to_lowercase().contains(&q)
+                    || cmd.source_label.to_lowercase().contains(&q)
+                    || cmd
+                        .default_key
+                        .as_deref()
+                        .is_some_and(|k| k.to_lowercase().contains(&q))
             })
             .collect()
     }
