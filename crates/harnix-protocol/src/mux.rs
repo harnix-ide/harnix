@@ -232,12 +232,24 @@ impl MuxClient {
         open_yamux_stream_with_header(&self.open_tx, kind, session_id, priority).await
     }
 
-    /// 打开控制流并完成协议版本与令牌 `Hello` 握手。
+    /// 打开控制流并完成协议版本与令牌 `Hello` 握手（不宣告可选扩展能力）。
     pub async fn open_control_and_hello(
         &self,
         client_id: &str,
         client_version: &str,
         token: &str,
+    ) -> io::Result<(MuxStream, HelloResp)> {
+        self.open_control_with_features(client_id, client_version, token, &[])
+            .await
+    }
+
+    /// 打开控制流并完成带可选能力列表的 `Hello` 握手。
+    pub async fn open_control_with_features(
+        &self,
+        client_id: &str,
+        client_version: &str,
+        token: &str,
+        features: &[String],
     ) -> io::Result<(MuxStream, HelloResp)> {
         let mut stream = self.open_stream(StreamKind::Control, 0).await?;
         let mut wbuf = Vec::with_capacity(128);
@@ -248,6 +260,7 @@ impl MuxClient {
             client_id: client_id.to_string(),
             client_version: client_version.to_string(),
             token: token.to_string(),
+            features: features.to_vec(),
         };
         write_frame(&mut stream, &req, &mut wbuf).await?;
 
@@ -332,5 +345,57 @@ mod v2_negotiate_tests {
         assert_eq!(PROTOCOL_VERSION_MAX, 2);
         assert_eq!(crate::messages::negotiate_version(1, 1, 2, 2), None);
         assert_eq!(crate::messages::negotiate_version(2, 2, 2, 2), Some(2));
+    }
+
+    #[tokio::test]
+    async fn separate_control_streams() {
+        use crate::messages::{FEATURE_PLUGIN_CATALOG_V1, negotiate_plugins};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let _ = serve_connection(server_io, |mut stream| async move {
+                let mut rbuf = Vec::new();
+                let mut wbuf = Vec::new();
+                let Ok(Some(_hdr)) = read_frame::<_, StreamHeader>(&mut stream, &mut rbuf).await
+                else {
+                    return;
+                };
+                let Ok(Some(hello)) = read_frame::<_, HelloReq>(&mut stream, &mut rbuf).await
+                else {
+                    return;
+                };
+                let features = negotiate_plugins(&hello.features, true);
+                let resp = HelloResp {
+                    accepted: true,
+                    chosen_version: 2,
+                    server_version: "0.3.2".into(),
+                    server_pid: 1,
+                    error_message: String::new(),
+                    features,
+                };
+                let _ = write_frame(&mut stream, &resp, &mut wbuf).await;
+            })
+            .await;
+        });
+
+        let client = MuxClient::connect(client_io);
+        let (_s1, first) = client
+            .open_control_with_features(
+                "c1",
+                "0.3.2",
+                "tok",
+                &[FEATURE_PLUGIN_CATALOG_V1.to_string()],
+            )
+            .await
+            .unwrap();
+        let (_s2, second) = client
+            .open_control_and_hello("c1", "0.3.2", "tok")
+            .await
+            .unwrap();
+
+        assert_eq!(first.features, ["plugin_catalog_v1"]);
+        assert!(second.features.is_empty());
+        assert_eq!(first.chosen_version, 2);
+        srv.abort();
     }
 }

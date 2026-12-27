@@ -93,6 +93,7 @@ proptest! {
             client_id,
             client_version,
             token,
+            features: Vec::new(),
         };
         let mut buf = Vec::new();
         encode_frame(&req, &mut buf).expect("encode HelloReq");
@@ -230,6 +231,7 @@ async fn mux_duplex_hello_and_ping_round_trip() {
                     server_version: "0.1.0-test".to_string(),
                     server_pid: 100,
                     error_message: String::new(),
+                    features: Vec::new(),
                 },
                 &mut wbuf,
             )

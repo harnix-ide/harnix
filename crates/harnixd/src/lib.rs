@@ -22,13 +22,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harnix_protocol::{
     AgentStreamEvent, ConfigDiagnosticProto, ConfigInspectReq, ConfigInspectResp, ControlEnvelope,
-    EndpointKind, ErrorResp, FileTransferInitResp, HelloReq, HelloResp, LOCK_FILENAME,
-    PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, PingReq, PongResp, PortForwardOpenResp,
-    PriorityGate, PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq,
-    PtyOpenResp, RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME, ServerInfoReq,
+    EndpointKind, ErrorResp, FEATURE_PLUGIN_CATALOG_V1, FileTransferInitResp, HelloReq, HelloResp,
+    LOCK_FILENAME, PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, PingReq, PongResp,
+    PortForwardOpenResp, PriorityGate, PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp,
+    PtyOpenReq, PtyOpenResp, RUNTIME_INFO_FILENAME, RuntimeInfo, SOCKET_FILENAME, ServerInfoReq,
     ServerInfoResp, StreamHeader, StreamKind, TOKEN_FILENAME, constant_time_eq, control_envelope,
-    default_runtime_dir, ensure_secure_dir, negotiate_version, pty_frame, read_frame,
-    read_runtime_info, serve_connection_duplex, write_frame, write_runtime_info_atomic,
+    default_runtime_dir, ensure_secure_dir, negotiate_plugins, negotiate_version, pty_frame,
+    read_frame, read_runtime_info, serve_connection_duplex, write_frame, write_runtime_info_atomic,
 };
 use harnix_workspace::{HarnixConfig, load_resolved_config, save_workspace_trust};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -410,6 +410,7 @@ where
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     server_pid: std::process::id(),
                     error_message: "invalid handshake token".to_string(),
+                    features: Vec::new(),
                 },
                 (true, None) => HelloResp {
                     accepted: false,
@@ -420,6 +421,7 @@ where
                         "incompatible protocol version range [{}..={}]",
                         hello.min_version, hello.max_version
                     ),
+                    features: Vec::new(),
                 },
                 (true, Some(chosen)) => HelloResp {
                     accepted: true,
@@ -427,10 +429,14 @@ where
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     server_pid: std::process::id(),
                     error_message: String::new(),
+                    // P0 阶段正式服务端不宣告插件能力，待 P1a 完整验收后再启用
+                    features: negotiate_plugins(&hello.features, false),
                 },
             };
 
             let accepted = resp.accepted;
+            let stream_plugin_negotiated =
+                accepted && resp.features.iter().any(|f| f == FEATURE_PLUGIN_CATALOG_V1);
             if accepted {
                 conn_auth.store(true, Ordering::SeqCst);
                 st.forwards.register_mux(conn_id, srv_handle).await;
@@ -451,7 +457,9 @@ where
             while let Ok(Some(env)) = read_frame::<_, ControlEnvelope>(&mut stream, &mut rbuf).await
             {
                 let _hp = st.priority_gate.enter_high();
-                let reply_payload = dispatch_control_payload(&st, conn_id, env.payload).await;
+                let reply_payload =
+                    dispatch_control_payload(&st, conn_id, stream_plugin_negotiated, env.payload)
+                        .await;
                 if matches!(reply_payload, DispatchReply::Skip) {
                     continue;
                 }
@@ -559,8 +567,25 @@ fn write_permission(
 async fn dispatch_control_payload(
     st: &Arc<ServerState>,
     conn_id: u64,
+    plugin_negotiated: bool,
     payload: Option<control_envelope::Payload>,
 ) -> DispatchReply {
+    if matches!(
+        payload.as_ref(),
+        Some(
+            control_envelope::Payload::PluginCatalogReq(_)
+                | control_envelope::Payload::PluginPreviewReq(_)
+                | control_envelope::Payload::PluginApplyReq(_)
+                | control_envelope::Payload::PluginInvokeReq(_)
+                | control_envelope::Payload::PluginRequestStatusReq(_)
+        )
+    ) && !plugin_negotiated
+    {
+        return DispatchReply::Send(Box::new(error_payload(
+            "PLUGIN_NOT_NEGOTIATED",
+            "当前控制流未协商 plugin_catalog_v1 能力",
+        )));
+    }
     let permit = match write_permission(st, conn_id, payload.as_ref()) {
         Ok(permit) => permit,
         Err(reason) => {

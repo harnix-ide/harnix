@@ -2,6 +2,9 @@
 
 use prost::Message;
 
+mod plugins;
+pub use plugins::*;
+
 /// 当前协议支持的最小主版本号。
 pub const PROTOCOL_VERSION_MIN: u32 = 2;
 /// 当前协议支持的最大主版本号。
@@ -120,6 +123,8 @@ pub struct HelloReq {
     pub client_version: String,
     #[prost(string, tag = "5")]
     pub token: String,
+    #[prost(string, repeated, tag = "6")]
+    pub features: Vec<String>,
 }
 
 /// 服务端对 `HelloReq` 的握手响应。
@@ -135,6 +140,8 @@ pub struct HelloResp {
     pub server_pid: u32,
     #[prost(string, tag = "5")]
     pub error_message: String,
+    #[prost(string, repeated, tag = "6")]
+    pub features: Vec<String>,
 }
 
 /// 连通性与往返延迟探测请求。
@@ -2388,7 +2395,7 @@ pub struct ControlEnvelope {
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -2413,9 +2420,11 @@ pub mod control_envelope {
         CancelReq, ConfigInspectReq, ConfigInspectResp, ErrorResp, EventPollReq, EventPollResp,
         FsListReq, FsListResp, FsReadReq, FsReadResp, FsWriteReq, FsWriteResp, GitActionReq,
         GitActionResp, GitDiffReq, GitDiffResp, GitStatusReq, GitStatusResp, LspDocSyncReq,
-        LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq, PongResp,
-        PortForwardReq, PortForwardResp, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp,
-        SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
+        LspDocSyncResp, LspEnsureReq, LspEnsureResp, LspQueryReq, LspQueryResp, PingReq,
+        PluginApplyReq, PluginApplyResp, PluginCatalogReq, PluginCatalogResp, PluginInvokeReq,
+        PluginInvokeResp, PluginPreviewReq, PluginPreviewResp, PluginRequestStatusReq,
+        PluginRequestStatusResp, PongResp, PortForwardReq, PortForwardResp, PtyKillReq,
+        PtyKillResp, PtyListReq, PtyListResp, SearchReq, SearchResp, ServerInfoReq, ServerInfoResp,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -2612,6 +2621,26 @@ pub mod control_envelope {
         AgentMcpPromptGetReq(AgentMcpPromptGetReq),
         #[prost(message, tag = "109")]
         AgentMcpPromptGetResp(AgentMcpPromptGetResp),
+        #[prost(message, tag = "110")]
+        PluginCatalogReq(PluginCatalogReq),
+        #[prost(message, tag = "111")]
+        PluginCatalogResp(PluginCatalogResp),
+        #[prost(message, tag = "112")]
+        PluginPreviewReq(PluginPreviewReq),
+        #[prost(message, tag = "113")]
+        PluginPreviewResp(PluginPreviewResp),
+        #[prost(message, tag = "114")]
+        PluginApplyReq(PluginApplyReq),
+        #[prost(message, tag = "115")]
+        PluginApplyResp(PluginApplyResp),
+        #[prost(message, tag = "116")]
+        PluginInvokeReq(PluginInvokeReq),
+        #[prost(message, tag = "117")]
+        PluginInvokeResp(PluginInvokeResp),
+        #[prost(message, tag = "118")]
+        PluginRequestStatusReq(PluginRequestStatusReq),
+        #[prost(message, tag = "119")]
+        PluginRequestStatusResp(PluginRequestStatusResp),
     }
 }
 
@@ -2652,6 +2681,8 @@ pub struct WorkspaceRequest {
     pub ticket: u64,
     #[prost(string, repeated, tag = "4")]
     pub paths: Vec<String>,
+    #[prost(bool, tag = "5")]
+    pub watch_plugins: bool,
 }
 
 /// 订阅时立即返回完整状态。控制权或磁盘内容变化时再次推送。
@@ -2675,6 +2706,8 @@ pub struct WorkspaceAccess {
     pub revision: u64,
     #[prost(string, tag = "9")]
     pub error: String,
+    #[prost(message, optional, tag = "10")]
+    pub plugin_catalog_changed: Option<PluginCatalogChanged>,
 }
 #[cfg(test)]
 mod v2_tests {
@@ -2748,5 +2781,250 @@ mod v2_tests {
         assert_eq!(back.provider_kind, "deepseek");
         assert!(negotiate_version(1, 1, 2, 2).is_none());
         assert_eq!(negotiate_version(2, 2, 2, 2), Some(2));
+    }
+
+    #[test]
+    fn hello_v2_compat() {
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacyHelloReq {
+            #[prost(uint32, tag = "1")]
+            min_version: u32,
+            #[prost(uint32, tag = "2")]
+            max_version: u32,
+            #[prost(string, tag = "3")]
+            client_id: String,
+            #[prost(string, tag = "4")]
+            client_version: String,
+            #[prost(string, tag = "5")]
+            token: String,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacyResp {
+            #[prost(bool, tag = "1")]
+            accepted: bool,
+            #[prost(uint32, tag = "2")]
+            chosen_version: u32,
+            #[prost(string, tag = "3")]
+            server_version: String,
+            #[prost(uint32, tag = "4")]
+            server_pid: u32,
+            #[prost(string, tag = "5")]
+            error_message: String,
+        }
+        let legacy = LegacyHelloReq {
+            min_version: 2,
+            max_version: 2,
+            client_id: "old".into(),
+            client_version: "0.3.2".into(),
+            token: "tok".into(),
+        }
+        .encode_to_vec();
+        assert!(
+            HelloReq::decode(legacy.as_slice())
+                .unwrap()
+                .features
+                .is_empty()
+        );
+        let first = HelloResp {
+            accepted: true,
+            chosen_version: 2,
+            server_version: "0.3.2".into(),
+            server_pid: 42,
+            error_message: String::new(),
+            features: vec!["plugin_catalog_v1".into()],
+        };
+        assert_eq!(first.chosen_version, 2);
+        assert!(negotiate_plugins(&first.features, false).is_empty());
+        assert_eq!(
+            negotiate_plugins(&first.features, true),
+            vec!["plugin_catalog_v1".to_string()]
+        );
+        assert!(
+            LegacyResp::decode(first.encode_to_vec().as_slice())
+                .unwrap()
+                .accepted
+        );
+    }
+
+    #[test]
+    fn plugin_frames_roundtrip() {
+        let inst = PluginInstance {
+            workspace: "/ws/a".into(),
+            plugin_id: "acme.review".into(),
+            instance_id: "inst-1".into(),
+            generation: 2,
+        };
+        let target = PluginTarget {
+            full_name: "acme.review:check".into(),
+            instance: Some(inst.clone()),
+        };
+        let payloads = vec![
+            control_envelope::Payload::PluginCatalogReq(PluginCatalogReq {
+                workspace_root: "/ws/a".into(),
+                known_revision: Some(1),
+            }),
+            control_envelope::Payload::PluginCatalogResp(PluginCatalogResp {
+                revision: 2,
+                unchanged: false,
+                entries: vec![PluginCatalogEntryProto {
+                    full_name: "acme.review:check".into(),
+                    kind: "command".into(),
+                    local_name: "check".into(),
+                    title: "变更评审".into(),
+                    source_label: "local".into(),
+                    instance: Some(inst.clone()),
+                    execution_side: "server".into(),
+                    description: "检查改动".into(),
+                    default_key: "Ctrl+N".into(),
+                    theme_overlay: Some(PluginThemeOverlayProto {
+                        has_accent: true,
+                        accent_r: 10,
+                        accent_g: 20,
+                        accent_b: 30,
+                        accent_a: 255,
+                    }),
+                    highlight_query: Some(PluginHighlightQueryProto {
+                        language: "rust".into(),
+                        query_source: "(identifier) @function".into(),
+                    }),
+                }],
+                packages: vec![PluginPackageStatusProto {
+                    plugin_id: "acme.review".into(),
+                    name: "评审助手".into(),
+                    version: "1.0.0".into(),
+                    content_sha256: "a".repeat(64),
+                    source_label: "local".into(),
+                    installed: true,
+                    enabled: true,
+                    state: "Loaded".into(),
+                    error_message: String::new(),
+                    instance: Some(inst.clone()),
+                }],
+                keybindings: vec![PluginKeybindingProto {
+                    command: "acme.review:check".into(),
+                    chord: "Ctrl+N".into(),
+                    instance: Some(inst.clone()),
+                    source_label: "local".into(),
+                }],
+            }),
+            control_envelope::Payload::PluginPreviewReq(PluginPreviewReq {
+                workspace_root: "/ws/a".into(),
+                source_dir: "/tmp/acme.review".into(),
+                local_proof: "proof-1".into(),
+            }),
+            control_envelope::Payload::PluginPreviewResp(PluginPreviewResp {
+                ticket: "tkt-1".into(),
+                source: "local".into(),
+                version: "1.0.0".into(),
+                digest: "b".repeat(64),
+                contributions: vec![PluginPreviewContributionProto {
+                    kind: "command".into(),
+                    local_name: "check".into(),
+                    title: "check".into(),
+                }],
+                expires_ms: 1798270300000,
+                plugin_id: "acme.review".into(),
+                name: "评审助手".into(),
+                capabilities: vec![PluginPreviewCapabilityProto {
+                    resource: "fs".into(),
+                    action: "read".into(),
+                    scope: vec!["workspace/**".into()],
+                }],
+                runs_external_code: false,
+            }),
+            control_envelope::Payload::PluginApplyReq(PluginApplyReq {
+                workspace_root: "/ws/a".into(),
+                action: "install_enable".into(),
+                ticket: "tkt-1".into(),
+                package: Some(PluginPackageIdentityProto {
+                    plugin_id: "acme.review".into(),
+                    source: "local".into(),
+                    version: "1.0.0".into(),
+                    content_sha256: "b".repeat(64),
+                }),
+                expected_revision: Some(0),
+                request_id: "req-1".into(),
+                local_proof: "proof-1".into(),
+            }),
+            control_envelope::Payload::PluginApplyResp(PluginApplyResp {
+                installed: true,
+                enabled: true,
+                revision: 1,
+                error_message: String::new(),
+                plugin_id: "acme.review".into(),
+            }),
+            control_envelope::Payload::PluginInvokeReq(PluginInvokeReq {
+                workspace_root: "/ws/a".into(),
+                command: Some(target.clone()),
+                args: "src/lib.rs".into(),
+                role: Some(target),
+                request_id: "req-2".into(),
+                turn: Some(Box::new(AgentSessionTurnReq {
+                    workspace_root: "/ws/a".into(),
+                    ..Default::default()
+                })),
+            }),
+            control_envelope::Payload::PluginInvokeResp(PluginInvokeResp {
+                turn: Some(AgentSessionTurnResp {
+                    session_id: "sess-1".into(),
+                    task_id: "task-1".into(),
+                    ..Default::default()
+                }),
+            }),
+            control_envelope::Payload::PluginRequestStatusReq(PluginRequestStatusReq {
+                workspace_root: "/ws/a".into(),
+                request_id: "req-2".into(),
+            }),
+            control_envelope::Payload::PluginRequestStatusResp(PluginRequestStatusResp {
+                state: "completed".into(),
+                apply: None,
+                invoke: Some(PluginInvokeResp {
+                    turn: Some(AgentSessionTurnResp {
+                        session_id: "sess-1".into(),
+                        task_id: "task-1".into(),
+                        ..Default::default()
+                    }),
+                }),
+                error_code: String::new(),
+                error_message: String::new(),
+            }),
+        ];
+
+        for (idx, payload) in payloads.into_iter().enumerate() {
+            let original = ControlEnvelope {
+                id: idx as u64 + 1,
+                payload: Some(payload),
+            };
+            let decoded = ControlEnvelope::decode(original.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(decoded, original);
+        }
+
+        let wreq = WorkspaceRequest {
+            workspace_root: "/ws/a".into(),
+            action: "watch".into(),
+            ticket: 0,
+            paths: vec![],
+            watch_plugins: true,
+        };
+        assert_eq!(
+            WorkspaceRequest::decode(wreq.encode_to_vec().as_slice()).unwrap(),
+            wreq
+        );
+
+        let wacc = WorkspaceAccess {
+            client_id: 1,
+            writer_id: 1,
+            canonical_root: "/ws/a".into(),
+            revision: 3,
+            plugin_catalog_changed: Some(PluginCatalogChanged {
+                workspace_root: "/ws/a".into(),
+                revision: 7,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            WorkspaceAccess::decode(wacc.encode_to_vec().as_slice()).unwrap(),
+            wacc
+        );
     }
 }
