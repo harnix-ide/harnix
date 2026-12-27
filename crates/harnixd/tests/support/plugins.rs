@@ -212,3 +212,61 @@ async fn connect_client(
         .expect("hello handshake");
     (mux, ctrl, hello)
 }
+impl PluginHarness {
+    pub fn root_a(&self) -> String {
+        self.workspace_a
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string()
+    }
+    pub async fn send(&mut self, p: control_envelope::Payload) -> control_envelope::Payload {
+        let id = self.alloc_id();
+        Self::rpc(&mut self.ctrl_a, id, p).await
+    }
+    pub async fn catalog(&mut self) -> harnix_protocol::PluginCatalogResp {
+        use control_envelope::Payload as P;
+        match self
+            .send(P::PluginCatalogReq(harnix_protocol::PluginCatalogReq {
+                workspace_root: self.root_a(),
+                known_revision: None,
+            }))
+            .await
+        {
+            P::PluginCatalogResp(c) => c,
+            r => panic!("目录请求失败 {r:?}"),
+        }
+    }
+    pub async fn install(&mut self, source: &Path, id: &str) {
+        use control_envelope::Payload as P;
+        let local_proof = fs::read_to_string(self.runtime_dir.join("plugin-import.token"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let workspace_root = self.root_a();
+        let rev = self.catalog().await.revision;
+        let req = harnix_protocol::PluginPreviewReq {
+            workspace_root: workspace_root.clone(),
+            source_dir: source.display().to_string(),
+            local_proof: local_proof.clone(),
+        };
+        let preview = match self.send(P::PluginPreviewReq(req)).await {
+            P::PluginPreviewResp(x) => x,
+            r => panic!("预览失败 {r:?}"),
+        };
+        assert!(!preview.runs_external_code);
+        let req = harnix_protocol::PluginApplyReq {
+            workspace_root,
+            action: "install_enable".into(),
+            ticket: preview.ticket,
+            request_id: id.into(),
+            expected_revision: Some(rev),
+            local_proof,
+            ..Default::default()
+        };
+        match self.send(P::PluginApplyReq(req)).await {
+            P::PluginApplyResp(x) => assert!(x.enabled, "{x:?}"),
+            r => panic!("安装失败 {r:?}"),
+        };
+    }
+}

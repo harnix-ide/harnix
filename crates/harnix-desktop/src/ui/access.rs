@@ -262,6 +262,7 @@ impl DesktopState {
             tab.doc = EditorDocument::from_text(text);
             tab.viewport.invalidate_all();
             tab.highlighter = SyntaxHighlighter::new(LanguageId::from_path(&tab.path));
+            self.plugins.prepare_tab(tab);
             tab.cursors.set_single(tab.doc.clamp_char_boundary(cursor));
             tab.sync_derived();
         }

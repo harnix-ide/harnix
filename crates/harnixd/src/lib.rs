@@ -463,8 +463,7 @@ where
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     server_pid: std::process::id(),
                     error_message: String::new(),
-                    // P0 阶段正式服务端不宣告插件能力，待 P1a 完整验收后再启用
-                    features: negotiate_plugins(&hello.features, false),
+                    features: negotiate_plugins(&hello.features, st.plugins.is_some()),
                 },
             };
 

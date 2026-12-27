@@ -349,6 +349,7 @@ pub struct AttachedImage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueuedPrompt {
+    plugin: plugins::Selection,
     pub prompt: String,
     pub image_paths: Vec<String>,
     pub inline_images: Vec<harnix_protocol::AgentInlineImageProto>,
@@ -612,6 +613,7 @@ pub struct DesktopState {
     pub agent_prompt_input: TextEdit,
     pub agent_attached_images: Vec<AttachedImage>,
     pub agent_queued_prompts: Vec<QueuedPrompt>,
+    queued_selection: Option<plugins::Selection>,
     pub agent_pending_question: Option<PendingQuestionUi>,
     pub model_menu_effort_row: Option<String>,
     pub model_menu_index: usize,
@@ -969,6 +971,7 @@ impl DesktopState {
             agent_prompt_input: TextEdit::new(""),
             agent_attached_images: Vec::new(),
             agent_queued_prompts: Vec::new(),
+            queued_selection: None,
             agent_pending_question: None,
             model_menu_effort_row: None,
             model_menu_index: 0,
@@ -1092,6 +1095,19 @@ impl DesktopState {
     }
 
     pub(super) fn agent_role_options(&self) -> Vec<AgentRoleOption> {
+        let mut options = self.base_role_options();
+        for e in &self.plugins.catalog.entries {
+            if e.kind == "role" && !options.iter().any(|o| o.name == e.full_name) {
+                options.push(AgentRoleOption {
+                    name: e.full_name.clone(),
+                    title: format!("{} · {}", e.title, e.source_label),
+                    description: e.description.clone(),
+                });
+            }
+        }
+        options
+    }
+    fn base_role_options(&self) -> Vec<AgentRoleOption> {
         if !self.agent_roles.is_empty() {
             return self
                 .agent_roles
@@ -1330,7 +1346,8 @@ impl DesktopState {
 
     fn push_tab(&mut self, path: PathBuf, doc: EditorDocument) {
         self.split_preview = false;
-        let tab = TabDoc::from_loaded(path, doc);
+        let mut tab = TabDoc::from_loaded(path, doc);
+        self.plugins.prepare_tab(&mut tab);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         if self.mode == AppMode::FullWorkspace {
@@ -3564,8 +3581,8 @@ impl DesktopState {
             "/role" => {
                 const ROLES: &[&str] =
                     &["implementer", "designer", "diagnoser", "fixer", "reviewer"];
-                if ROLES.contains(&arg) {
-                    self.agent_role = arg.to_string();
+                if ROLES.contains(&arg) || self.plugins.target("role", arg).is_some() {
+                    self.select_agent_role(arg.to_string());
                     self.status_notice = format!("已切换 Agent 角色：{arg}");
                 } else {
                     self.status_notice =
@@ -3690,7 +3707,7 @@ impl DesktopState {
             self.status_notice = "请先输入给 Agent 的指令".to_string();
             return;
         }
-        if prompt.starts_with('/') {
+        if prompt.starts_with('/') && self.plugin_selection(&prompt).command.is_none() {
             self.agent_prompt_input = TextEdit::new("");
             self.try_handle_slash_command(&prompt);
             return;
@@ -3961,6 +3978,10 @@ impl DesktopState {
             }
             return;
         }
+        let selection = self
+            .queued_selection
+            .take()
+            .unwrap_or_else(|| self.plugin_selection(&prompt));
         self.turn = turn::Turn::submitted(&prompt);
         let timeline_body = if labels.is_empty() {
             prompt.clone()
@@ -4001,7 +4022,11 @@ impl DesktopState {
         let req = self.build_session_turn_request(prompt, active_file, image_paths, inline_images);
         if let Some(client) = &self.client {
             self.session_generation += 1;
-            client.request_agent_session_turn(self.session_generation, req);
+            if selection != plugins::Selection::default() {
+                self.send_plugin_turn(selection, req);
+            } else {
+                client.request_agent_session_turn(self.session_generation, req);
+            }
         }
     }
     pub fn trigger_agent_steer(&mut self) {
@@ -4064,6 +4089,7 @@ impl DesktopState {
             split_attached_images(std::mem::take(&mut self.agent_attached_images));
         self.agent_prompt_input = TextEdit::new("");
         self.agent_queued_prompts.push(QueuedPrompt {
+            plugin: self.plugin_selection(&prompt),
             prompt,
             image_paths,
             inline_images,
@@ -4086,6 +4112,15 @@ impl DesktopState {
         }
         if !self.agent_running || self.agent_active_task_id.is_empty() {
             self.status_notice = "当前任务未在运行，请等待启动或直接发送".to_string();
+            return;
+        }
+        if self.agent_queued_prompts[idx].plugin != plugins::Selection::default() {
+            self.status_notice = self
+                .tr(
+                    "插件请求只能在下一轮执行",
+                    "Plugin requests require a new turn",
+                )
+                .into();
             return;
         }
         if !self.agent_queued_prompts[idx].image_paths.is_empty()
@@ -4595,12 +4630,14 @@ impl DesktopState {
                         self.status_notice = "远端文件不是 UTF-8 文本".into();
                         return;
                     };
-                    self.tabs.push(TabDoc::from_remote(
+                    let mut tab = TabDoc::from_remote(
                         rel_path.clone(),
                         resp.modified_ms,
                         EditorDocument::from_text(text),
                         origin,
-                    ));
+                    );
+                    self.plugins.prepare_tab(&mut tab);
+                    self.tabs.push(tab);
                     self.active_tab = self.tabs.len() - 1;
                 }
                 self.show_tab(DrawerTab::Files);
@@ -5367,6 +5404,7 @@ impl DesktopState {
                             && self.client.is_some()
                         {
                             let next = self.agent_queued_prompts.remove(0);
+                            self.queued_selection = Some(next.plugin);
                             let mut labels = next.image_paths.clone();
                             labels.extend(next.inline_images.iter().map(|i| i.filename.clone()));
                             self.submit_agent_prompt_with_images(
@@ -10702,12 +10740,17 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if let Some(chord) = key_to_chord(ev)
-        && let Some(cmd_id) = s.keymap.lookup(&chord)
+        && let Some(cmd_id) = s.keymap.effective(&chord, None).map(str::to_owned)
     {
         if s.picker_menu != PickerMenu::None {
             s.close_picker(Some(tx));
         }
-        s.execute_command(cmd_id, Some(tx));
+        if s.plugins.commands.get(&cmd_id).is_some() {
+            s.fill_plugin_command(&cmd_id);
+            tx.focus("agent-prompt-input", false);
+        } else {
+            s.execute_command(&cmd_id, Some(tx));
+        }
         return true;
     }
 

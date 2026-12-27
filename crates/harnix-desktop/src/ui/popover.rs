@@ -942,7 +942,7 @@ fn composer_picker(s: &DesktopState, p: &Palette) -> Option<El> {
                     p,
                 )
                 .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                    s.agent_role = pick.clone();
+                    s.select_agent_role(pick.clone());
                     s.close_picker(Some(tx));
                 }),
             );
@@ -1685,7 +1685,7 @@ fn settings_default_role_picker(s: &DesktopState, p: &Palette) -> Option<El> {
                 p,
             )
             .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                s.agent_role = pick.clone();
+                s.select_agent_role(pick.clone());
                 s.close_picker(Some(tx));
             }),
         );
@@ -1761,8 +1761,26 @@ fn autocomplete_popup(s: &DesktopState, p: &Palette) -> Option<El> {
         .as_ref()
         .map(|st| st.custom_commands.as_slice())
         .unwrap_or(&[]);
-    let slash_sugg =
+    let mut slash_sugg =
         slash_command_suggestions(&s.agent_prompt_input.text, custom_cmds, &s.mcp_servers);
+    if let Some(prefix) = s.agent_prompt_input.text.trim_start().strip_prefix('/')
+        && !prefix.contains(char::is_whitespace)
+    {
+        for cmd in s
+            .plugins
+            .commands
+            .all()
+            .into_iter()
+            .filter(|c| c.full_name.starts_with(prefix))
+            .take(10)
+        {
+            slash_sugg.push((
+                format!("/{}", cmd.full_name),
+                cmd.source_label.clone(),
+                true,
+            ));
+        }
+    }
     if !slash_sugg.is_empty() {
         let mut panel = menu_surface("agent-slash-suggestions", 380.0, p)
             .px(8.0)
@@ -1786,7 +1804,13 @@ fn autocomplete_popup(s: &DesktopState, p: &Palette) -> Option<El> {
                     .fill(p.panel)
                     .hover_fill(p.overlay)
                     .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
-                        if needs_args {
+                        if s.plugins
+                            .commands
+                            .get(cmd_owned.trim_start_matches('/'))
+                            .is_some()
+                        {
+                            s.fill_plugin_command(cmd_owned.trim_start_matches('/'));
+                        } else if needs_args {
                             s.agent_prompt_input = TextEdit::new(format!("{cmd_owned} "));
                             s.agent_prompt_input.focused = true;
                         } else {

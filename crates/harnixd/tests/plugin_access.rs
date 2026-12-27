@@ -1,19 +1,17 @@
-//! P0-05 集成验收（C06）：验证正式服务端默认不宣告插件能力、未协商请求被拒绝且普通命令正常。
+//! P0-05 集成验收（C06）：验证未协商请求被拒绝且普通命令正常。
 
 #[path = "support/plugins.rs"]
 mod plugin_support;
 
 use harnix_protocol::{
-    FEATURE_PLUGIN_CATALOG_V1, PingReq, PluginCatalogReq, PluginPreviewReq,
-    control_envelope::Payload as P,
+    PingReq, PluginCatalogReq, PluginPreviewReq, control_envelope::Payload as P,
 };
 use plugin_support::PluginHarness;
 
 #[tokio::test]
 async fn unnegotiated_plugin_requests_fail_while_normal_commands_work() {
-    let mut h = PluginHarness::start("p0-access", &[FEATURE_PLUGIN_CATALOG_V1.to_string()]).await;
+    let mut h = PluginHarness::start("p0-access", &[]).await;
 
-    // P0 阶段正式服务端不宣告 plugin_catalog_v1
     assert!(h.hello_a.accepted);
     assert!(h.hello_a.features.is_empty());
     assert!(h.hello_b.accepted);

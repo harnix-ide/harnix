@@ -317,7 +317,9 @@ impl DesktopState {
             let idx = match file.target {
                 CodeActionTarget::Open(i) => i,
                 CodeActionTarget::New(tab) => {
-                    self.tabs.push(*tab);
+                    let mut tab = *tab;
+                    self.plugins.prepare_tab(&mut tab);
+                    self.tabs.push(tab);
                     self.tabs.len() - 1
                 }
             };

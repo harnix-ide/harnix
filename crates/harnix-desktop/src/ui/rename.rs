@@ -217,7 +217,9 @@ impl DesktopState {
             let idx = match file.target {
                 Target::Open(i) => i,
                 Target::New(tab) => {
-                    self.tabs.push(*tab);
+                    let mut tab = *tab;
+                    self.plugins.prepare_tab(&mut tab);
+                    self.tabs.push(tab);
                     self.tabs.len() - 1
                 }
             };

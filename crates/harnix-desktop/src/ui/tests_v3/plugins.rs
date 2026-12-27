@@ -29,3 +29,201 @@ fn reconnect_resets_revision() {
     assert!(!ui.accept_catalog(1, "/a", catalog(43)));
     assert_eq!(ui.catalog.revision, 1);
 }
+
+use crate::client::{
+    DaemonClientHandle,
+    plugins::{PluginReply, PluginRequest},
+};
+use harnix_protocol::{
+    ErrorResp, PluginCatalogEntryProto, PluginInstance, control_envelope::Payload as P,
+};
+fn review_catalog() -> PluginCatalogResp {
+    let mut resp = catalog(2);
+    for (name, kind) in [("check", "command"), ("risk-review", "role")] {
+        resp.entries.push(PluginCatalogEntryProto {
+            full_name: format!("acme.review:{name}"),
+            local_name: name.into(),
+            kind: kind.into(),
+            execution_side: "server".into(),
+            instance: Some(PluginInstance {
+                workspace: "/b".into(),
+                plugin_id: "acme.review".into(),
+                instance_id: "abc".into(),
+                generation: 1,
+            }),
+            ..Default::default()
+        });
+    }
+    resp
+}
+#[test]
+fn review_from_two_windows() {
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.plugins.bind(2, "/b");
+    assert!(s.plugins.accept_catalog(2, "/b", review_catalog()));
+    s.select_agent_role("acme.review:risk-review".into());
+    s.fill_plugin_command("acme.review:check");
+    s.agent_prompt_input.text.push_str("src/lib.rs");
+    s.access.managed = true;
+    s.trigger_agent_run();
+    assert!(commands.next_plugin().is_none());
+    s.access.managed = false;
+    s.trigger_agent_run();
+    let Some(PluginRequest::Invoke(req)) = commands.next_plugin() else {
+        panic!("没有插件请求")
+    };
+    assert_eq!(req.args, "src/lib.rs");
+    assert_eq!(req.command.unwrap().full_name, "acme.review:check");
+    assert_eq!(req.role.unwrap().full_name, "acme.review:risk-review");
+    assert!(req.turn.unwrap().prompt.is_empty());
+}
+#[test]
+fn stale_keeps_draft() {
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.plugins.bind(2, "/b");
+    assert!(s.plugins.accept_catalog(2, "/b", review_catalog()));
+    s.agent_prompt_input.text = "/acme.review:check src/lib.rs".into();
+    s.agent_attached_images.push(crate::ui::AttachedImage {
+        display_name: "test.png".into(),
+        workspace_rel_path: None,
+        inline_mime: Some("image/png".into()),
+        inline_bytes: Some(vec![1, 2, 3]),
+    });
+    let original = s.agent_attached_images.clone();
+    s.trigger_agent_run();
+    let Some(PluginRequest::Invoke(req)) = commands.next_plugin() else {
+        panic!("没有插件请求")
+    };
+    s.receive_plugin(PluginReply {
+        epoch: 2,
+        root: "/b".into(),
+        id: req.request_id,
+        result: Err(ErrorResp {
+            code: "PLUGIN_STALE".into(),
+            message: "插件已停用".into(),
+        }),
+    });
+    assert!(!s.agent_running);
+    assert_eq!(s.agent_prompt_input.text, "/acme.review:check src/lib.rs");
+    assert_eq!(s.agent_attached_images, original);
+    assert!(matches!(
+        commands.next_plugin(),
+        Some(PluginRequest::Catalog(_))
+    ));
+    assert!(commands.next_plugin().is_none());
+}
+#[test]
+fn appearance_and_light_mode() {
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.plugins.bind(2, "/b");
+    let mut c = review_catalog();
+    c.entries[0].theme_overlay = Some(harnix_protocol::PluginThemeOverlayProto {
+        has_accent: true,
+        accent_g: 255,
+        accent_a: 255,
+        ..Default::default()
+    });
+    for catalog in [c, catalog(3)] {
+        let enabled = catalog.revision == 2;
+        s.receive_plugin(PluginReply {
+            epoch: 2,
+            root: "/b".into(),
+            id: String::new(),
+            result: Ok(P::PluginCatalogResp(catalog)),
+        });
+        assert_eq!(s.plugins.accent.is_some(), enabled);
+    }
+    assert!(s.can_manage_plugins());
+    s.snapshot.sftp_only = true;
+    assert!(!s.can_manage_plugins());
+    s.snapshot.sftp_only = false;
+    s.mode = crate::ui::AppMode::LiteSingleFile;
+    assert!(!s.can_manage_plugins());
+}
+
+#[test]
+fn queued_selection_and_unknown_result_keep_original_request() {
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.plugins.bind(2, "/b");
+    assert!(s.plugins.accept_catalog(2, "/b", review_catalog()));
+    s.agent_prompt_input.text = "/acme.review:check src/lib.rs".into();
+    s.queue_agent_prompt();
+    let mut next = review_catalog();
+    next.revision += 1;
+    next.entries[0].instance.as_mut().unwrap().instance_id = "new".into();
+    assert!(s.plugins.accept_catalog(2, "/b", next));
+    let queued = s.agent_queued_prompts.remove(0);
+    assert_eq!(
+        queued.plugin.command.unwrap().instance.unwrap().instance_id,
+        "abc"
+    );
+    s.agent_prompt_input.text = queued.prompt;
+    s.trigger_agent_run();
+    let Some(PluginRequest::Invoke(req)) = commands.next_plugin() else {
+        panic!("没有插件请求")
+    };
+    let err = PluginReply {
+        epoch: 2,
+        root: "/b".into(),
+        id: req.request_id.clone(),
+        result: Err(ErrorResp {
+            code: "RESULT_UNKNOWN".into(),
+            message: "未知结果".into(),
+        }),
+    };
+    s.receive_plugin(err.clone());
+    let Some(PluginRequest::Status(status)) = commands.next_plugin() else {
+        panic!("没有查询请求")
+    };
+    assert_eq!(status.request_id, req.request_id);
+    s.receive_plugin(err);
+    assert!(commands.next_plugin().is_none());
+    assert!(!s.agent_running);
+}
+
+#[test]
+fn new_tabs_use_loaded_query() {
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.plugins.bind(2, "/b");
+    let mut c = review_catalog();
+    c.entries[0].highlight_query = Some(harnix_protocol::PluginHighlightQueryProto {
+        language: "rust".into(),
+        query_source: "(identifier) @function".into(),
+    });
+    s.receive_plugin(PluginReply {
+        epoch: 2,
+        root: "/b".into(),
+        id: String::new(),
+        result: Ok(P::PluginCatalogResp(c)),
+    });
+    let line = "let marker = 0;";
+    s.push_tab(
+        "marker.rs".into(),
+        harnix_editor::EditorDocument::from_text(line),
+    );
+    let tab = s.tabs.last().unwrap();
+    let (spans, _) = tab
+        .highlighter
+        .highlight_line_window(0, line, 0, line.len());
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.kind == harnix_editor::HighlightKind::Function && s.range == (4..10))
+    );
+}

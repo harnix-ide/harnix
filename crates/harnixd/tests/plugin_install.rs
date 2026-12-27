@@ -6,9 +6,7 @@ mod plugin_support;
 use std::path::Path;
 
 use harnix_plugin::parse_manifest;
-use harnix_protocol::{
-    FEATURE_PLUGIN_CATALOG_V1, PluginPreviewReq, control_envelope::Payload as P,
-};
+use harnix_protocol::{PluginPreviewReq, control_envelope::Payload as P};
 use plugin_support::PluginHarness;
 
 #[test]
@@ -30,11 +28,7 @@ fn review_fixture_matches_p0_spec_manifest() {
 
 #[tokio::test]
 async fn unnegotiated_preview_is_rejected_by_daemon() {
-    let mut h = PluginHarness::start(
-        "p1a-install-unneg",
-        &[FEATURE_PLUGIN_CATALOG_V1.to_string()],
-    )
-    .await;
+    let mut h = PluginHarness::start("p1a-install-unneg", &[]).await;
     assert!(h.hello_a.features.is_empty());
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/plugins/acme.review")
@@ -116,4 +110,88 @@ fn project_recommendation_does_not_auto_enable_or_install() {
     assert!(host.store().read_lock().unwrap().plugins.is_empty());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn installed_package_can_be_enabled_without_restart() {
+    use harnix_protocol::{FEATURE_PLUGIN_CATALOG_V1, PluginApplyReq, PluginPackageIdentityProto};
+    let mut h = PluginHarness::start("only", &[FEATURE_PLUGIN_CATALOG_V1.into()]).await;
+    let (_watch, _) = PluginHarness::watch(&h.mux_a, &h.workspace_a, true).await;
+    let root = h.root_a();
+    let original = h.catalog().await;
+    let (_watch_b, _) = PluginHarness::watch(&h.mux_b, &h.workspace_b, true).await;
+    let second = P::PluginCatalogReq(harnix_protocol::PluginCatalogReq {
+        workspace_root: h.workspace_b.display().to_string(),
+        known_revision: None,
+    });
+    assert!(
+        matches!(PluginHarness::rpc(&mut h.ctrl_b,1,second.clone()).await,P::PluginCatalogResp(c) if c.packages.is_empty())
+    );
+    let mut req = PluginPreviewReq {
+        workspace_root: root.clone(),
+        source_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/plugins/acme.review")
+            .display()
+            .to_string(),
+        ..Default::default()
+    };
+    assert!(
+        matches!(h.send(P::PluginPreviewReq(req.clone())).await,P::Error(e) if e.code=="LOCAL_PROOF_REQUIRED")
+    );
+    req.local_proof = std::fs::read_to_string(h.runtime_dir.join("plugin-import.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let proof = req.local_proof.clone();
+    let P::PluginPreviewResp(preview) = h.send(P::PluginPreviewReq(req)).await else {
+        panic!("预览失败")
+    };
+    let install = PluginApplyReq {
+        workspace_root: root.clone(),
+        action: "install".into(),
+        ticket: preview.ticket,
+        expected_revision: Some(original.revision),
+        request_id: "install-only".into(),
+        local_proof: proof,
+        ..Default::default()
+    };
+    assert!(
+        matches!(h.send(P::PluginApplyReq(install)).await,P::PluginApplyResp(r) if r.installed&&!r.enabled)
+    );
+    let catalog = h.catalog().await;
+    assert!(catalog.entries.is_empty());
+    let item = catalog
+        .packages
+        .iter()
+        .find(|p| p.plugin_id == "acme.review")
+        .expect("安装后立即可见");
+    let package = PluginPackageIdentityProto {
+        plugin_id: item.plugin_id.clone(),
+        version: item.version.clone(),
+        content_sha256: item.content_sha256.clone(),
+        source: item.source_label.clone(),
+    };
+    for (action, expected) in [("enable", true), ("disable", false)] {
+        let revision = h.catalog().await.revision;
+        let change = PluginApplyReq {
+            workspace_root: root.clone(),
+            action: action.into(),
+            package: Some(package.clone()),
+            expected_revision: Some(revision),
+            request_id: action.into(),
+            ..Default::default()
+        };
+        let result = h.send(P::PluginApplyReq(change)).await;
+        assert!(
+            matches!(result,P::PluginApplyResp(ref r) if r.enabled==expected),
+            "{result:?}"
+        );
+        assert_eq!(h.catalog().await.entries.is_empty(), !expected);
+        let seq = h.alloc_id();
+        let b = PluginHarness::rpc(&mut h.ctrl_b, seq, second.clone()).await;
+        assert!(
+            matches!(b,P::PluginCatalogResp(c) if c.entries.is_empty() && c.packages.iter().any(|p|p.plugin_id=="acme.review" && !p.enabled))
+        );
+    }
+    h.shutdown().await;
 }

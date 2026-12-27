@@ -432,6 +432,15 @@ pub(crate) struct TestClientCommands(tokio_mpsc::UnboundedReceiver<ClientCommand
 
 #[cfg(test)]
 impl TestClientCommands {
+    pub(crate) fn next_plugin(&mut self) -> Option<plugins::PluginRequest> {
+        while let Ok(cmd) = self.0.try_recv() {
+            if let ClientCommand::Plugin(_, req) = cmd {
+                return Some(*req);
+            }
+        }
+        None
+    }
+
     pub(crate) fn next_session_list(&mut self) -> Option<AgentSessionListReq> {
         while let Ok(cmd) = self.0.try_recv() {
             if let ClientCommand::AgentSessionList(req) = cmd {

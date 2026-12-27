@@ -371,6 +371,39 @@ impl ScopeManager {
         Ok(guard.revision)
     }
 
+    /// 同步共享安装记录。已有实例和各工作区的启用选择保持不变。
+    pub(super) fn note_installed(
+        &self,
+        status: PluginPackageStatusProto,
+        preserve: Option<&Path>,
+    ) -> Vec<(PathBuf, u64)> {
+        let mut updates = Vec::new();
+        for (root, scope) in self.scopes.read().unwrap().iter() {
+            let mut state = scope.lock().unwrap();
+            if state
+                .catalog
+                .packages
+                .iter()
+                .any(|p| p.plugin_id == status.plugin_id)
+            {
+                continue;
+            }
+            // 启用失败保留旧贡献版本，发起窗口根据安装结果重新拉取管理列表。
+            if Some(root.as_path()) != preserve {
+                state.revision += 1;
+                updates.push((root.clone(), state.revision));
+            }
+            let revision = state.revision;
+            let catalog = Arc::make_mut(&mut state.catalog);
+            catalog.revision = revision;
+            catalog.packages.push(status.clone());
+            catalog
+                .packages
+                .sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+        }
+        updates
+    }
+
     fn get_or_init_scope(&self, canon_root: &Path) -> Arc<Mutex<ScopeState>> {
         {
             let map = self.scopes.read().unwrap();

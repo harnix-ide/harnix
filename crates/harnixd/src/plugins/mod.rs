@@ -296,7 +296,20 @@ impl PluginHost {
                 )?;
 
                 let staged = self.importer.confirm(ctx, &req.ticket)?;
+                let name = staged.verified.package.manifest.name.clone();
+                let source_label =
+                    store::format_source_label("local_copy", staged.source_dir.to_str());
                 let pkg_ref = self.store.install(staged)?;
+                let installed = harnix_protocol::PluginPackageStatusProto {
+                    plugin_id: pkg_ref.id.clone(),
+                    name,
+                    version: pkg_ref.version.clone(),
+                    content_sha256: pkg_ref.content_sha256.clone(),
+                    source_label,
+                    installed: true,
+                    state: "Installed".into(),
+                    ..Default::default()
+                };
                 let _ = self.journal.record(
                     "plugin_install_commit",
                     &ctx.user_id,
@@ -309,18 +322,25 @@ impl PluginHost {
                     }),
                 );
 
-                if !enable_after {
+                let activation = enable_after.then(|| {
+                    self.enable_in_workspace(ctx, &canon_root, &pkg_ref.id, req.expected_revision)
+                });
+                let preserve = matches!(activation, Some(Err(_))).then_some(canon_root.as_path());
+                for (root, revision) in self.scopes.note_installed(installed, preserve) {
+                    self.broadcast_catalog_changed(&root, revision)?;
+                }
+                let Some(activation) = activation else {
+                    let current = self.snapshot(&canon_root);
                     return Ok(PluginApplyResp {
                         installed: true,
-                        enabled: false,
-                        revision: old_revision,
+                        enabled: current.enabled_ids().contains(&pkg_ref.id),
+                        revision: current.revision,
                         error_message: String::new(),
                         plugin_id: pkg_ref.id,
                     });
-                }
+                };
 
-                match self.enable_in_workspace(ctx, &canon_root, &pkg_ref.id, req.expected_revision)
-                {
+                match activation {
                     Ok(new_rev) => Ok(PluginApplyResp {
                         installed: true,
                         enabled: true,

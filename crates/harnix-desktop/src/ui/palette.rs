@@ -2,6 +2,12 @@ use super::*;
 
 #[derive(Clone)]
 enum Target {
+    Import,
+    Manage(
+        &'static str,
+        Option<harnix_protocol::PluginPackageIdentityProto>,
+    ),
+    Plugin(String),
     Command(&'static str),
     Session(String),
     File(PathBuf),
@@ -13,6 +19,12 @@ impl Target {
         s.command_palette_open = false;
         s.blur_text_inputs(Some(tx));
         match self {
+            Self::Import => s.choose_plugin(tx),
+            Self::Manage(action, package) => s.manage_plugin(action, package.clone()),
+            Self::Plugin(name) => {
+                s.fill_plugin_command(name);
+                tx.focus("agent-prompt-input", false);
+            }
             Self::Command(id) => s.execute_command(id, Some(tx)),
             Self::Session(id) => s.select_session(id.clone()),
             Self::File(path) => {
@@ -47,6 +59,66 @@ fn items(s: &DesktopState) -> Vec<Item> {
     let q = s.palette_input.text.trim().to_lowercase();
     let matches = |v: &str| v.to_lowercase().contains(&q);
     let mut items = Vec::new();
+    if let Some((_, preview)) = &s.plugins.preview {
+        let mut actions = vec![("cancel", s.tr("取消导入", "Cancel"))];
+        if !preview.runs_external_code && s.can_manage_plugins() {
+            actions.insert(
+                0,
+                ("install_enable", s.tr("安装并启用", "Install and enable")),
+            );
+            actions.insert(1, ("install", s.tr("仅安装", "Install only")));
+        }
+        return actions
+            .into_iter()
+            .map(|(action, title)| Item {
+                title: title.into(),
+                description: preview.plugin_id.clone(),
+                target: Target::Manage(action, None),
+            })
+            .collect();
+    }
+    if s.can_manage_plugins() {
+        let title = s.tr("从本地目录导入插件", "Import plugin from folder");
+        if !s.snapshot.is_remote && (matches(title) || matches("plugin.import")) {
+            items.push(Item {
+                title: title.into(),
+                description: "plugin.import".into(),
+                target: Target::Import,
+            });
+        }
+        for package in &s.plugins.catalog.packages {
+            let (action, title) = if package.enabled {
+                ("disable", s.tr("停用插件", "Disable plugin"))
+            } else {
+                ("enable", s.tr("启用插件", "Enable plugin"))
+            };
+            if !matches(title) && !matches(&package.plugin_id) && !matches(&package.name) {
+                continue;
+            }
+            let identity = harnix_protocol::PluginPackageIdentityProto {
+                plugin_id: package.plugin_id.clone(),
+                source: package.source_label.clone(),
+                version: package.version.clone(),
+                content_sha256: package.content_sha256.clone(),
+            };
+            items.push(Item {
+                title: format!("{title} · {}", package.name),
+                description: if package.error_message.is_empty() {
+                    package.plugin_id.clone()
+                } else {
+                    package.error_message.clone()
+                },
+                target: Target::Manage(action, Some(identity)),
+            });
+        }
+    }
+    for command in s.plugins.commands.search(&q) {
+        items.push(Item {
+            title: format!("/{}", command.full_name),
+            description: command.source_label.clone(),
+            target: Target::Plugin(command.full_name.clone()),
+        });
+    }
     if let Some(raw) = q.strip_prefix(':')
         && let Some(tab) = s.active_tab_ref()
     {
@@ -155,6 +227,9 @@ fn items(s: &DesktopState) -> Vec<Item> {
 
 pub(super) fn key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
+        if s.plugins.preview.is_some() {
+            s.manage_plugin("cancel", None);
+        }
         s.command_palette_open = false;
         s.blur_text_inputs(Some(tx));
         return true;
@@ -201,10 +276,50 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
             .py(14.),
         );
     }
+    if let Some((_, v)) = &s.plugins.preview {
+        let summary = if v.runs_external_code {
+            s.tr(
+                "包含可执行入口，当前版本不允许启用",
+                "Executable plugins are unavailable",
+            )
+        } else {
+            s.tr("不启动外部程序", "No external programs")
+        };
+        let mut lines = vec![
+            format!("{} · {} · {}", v.name, v.version, summary),
+            v.source.clone(),
+            format!("SHA-256  {}", v.digest),
+            s.workspace_root_str(),
+        ];
+        lines.extend(
+            v.contributions
+                .iter()
+                .map(|x| format!("{} · {}  {}", x.kind, x.local_name, x.title)),
+        );
+        lines.extend(
+            v.capabilities
+                .iter()
+                .map(|x| format!("{} · {}  {}", x.resource, x.action, x.scope.join(", "))),
+        );
+        for (index, label) in lines.into_iter().enumerate() {
+            list = list.child(
+                text(label)
+                    .key(format!("plugin-preview-{index}"))
+                    .font(ui_text(13., 400., 19.))
+                    .color(p.fg_primary)
+                    .w_full()
+                    .wrap_anywhere()
+                    .px(10.)
+                    .py(3.),
+            );
+        }
+    }
     let mut group = "";
     for (idx, item) in entries.into_iter().enumerate() {
         let (name, icon) = match &item.target {
-            Target::Command(_) => (s.tr("命令", "Commands"), &icons::ZAP),
+            Target::Command(_) | Target::Import | Target::Manage(..) | Target::Plugin(_) => {
+                (s.tr("命令", "Commands"), &icons::ZAP)
+            }
             Target::Session(_) => (s.tr("会话", "Sessions"), &icons::MESSAGE),
             _ => (s.tr("文件", "Files"), &icons::FILE_CODE),
         };
@@ -256,6 +371,9 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
             .on_input_key(key),
         )
         .child(kbd(p, "Esc").on_press(|s: &mut DesktopState, tx: &mut Tx| {
+            if s.plugins.preview.is_some() {
+                s.manage_plugin("cancel", None);
+            }
             s.command_palette_open = false;
             s.blur_text_inputs(Some(tx));
         }));
@@ -296,6 +414,9 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
                     0.28
                 }))
                 .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    if s.plugins.preview.is_some() {
+                        s.manage_plugin("cancel", None);
+                    }
                     s.command_palette_open = false;
                     s.blur_text_inputs(Some(tx));
                 }),
@@ -304,6 +425,9 @@ pub(super) fn view(s: &DesktopState, p: &Palette) -> El {
         ))
         .child(modal)
         .modal_tx(false, |s: &mut DesktopState, tx: &mut Tx| {
+            if s.plugins.preview.is_some() {
+                s.manage_plugin("cancel", None);
+            }
             s.command_palette_open = false;
             s.blur_text_inputs(Some(tx));
         })
