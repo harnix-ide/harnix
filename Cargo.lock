@@ -567,6 +567,7 @@ dependencies = [
  "harnix-workspace",
  "portable-pty",
  "ring",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

@@ -14,6 +14,7 @@ harnix-protocol = { path = "../harnix-protocol" }
 harnix-workspace = { path = "../harnix-workspace" }
 portable-pty.workspace = true
 ring.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

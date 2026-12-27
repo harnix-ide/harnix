@@ -82,6 +82,7 @@ struct ServerState {
     forwards: Arc<PortForwardManager>,
     priority_gate: Arc<PriorityGate>,
     agent: Arc<AgentManager>,
+    plugins: Option<Arc<plugins::PluginHost>>,
 }
 
 impl ServerState {
@@ -101,6 +102,7 @@ impl ServerState {
 struct RuntimeFilesGuard {
     info_path: PathBuf,
     token_path: PathBuf,
+    import_token_path: PathBuf,
     socket_path: Option<PathBuf>,
 }
 
@@ -108,6 +110,7 @@ impl Drop for RuntimeFilesGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.info_path);
         let _ = fs::remove_file(&self.token_path);
+        let _ = fs::remove_file(&self.import_token_path);
         if let Some(sock) = &self.socket_path {
             let _ = fs::remove_file(sock);
         }
@@ -156,10 +159,34 @@ pub async fn run_daemon_until(
     ensure_secure_dir(&config.runtime_dir)?;
 
     let token_path = config.runtime_dir.join(TOKEN_FILENAME);
+    let import_token_path = config
+        .runtime_dir
+        .join(plugins::PLUGIN_IMPORT_TOKEN_FILENAME);
     let info_path = config.runtime_dir.join(RUNTIME_INFO_FILENAME);
     let token = generate_and_write_token(&token_path)?;
+    let import_token = generate_and_write_token(&import_token_path)?;
 
     let lsp = Arc::new(LspManager::new());
+    let access: Arc<access::Access> = Arc::default();
+
+    // 默认 runtime 使用用户插件根；自定义临时 runtime 的测试使用其下 plugin-home，不触碰真实主目录
+    let plugin_home = match default_runtime_dir() {
+        Ok(def_rt) if def_rt == config.runtime_dir => plugins::store::default_plugin_home().ok(),
+        _ => Some(config.runtime_dir.join("plugin-home")),
+    };
+    let plugins_host = plugin_home
+        .and_then(|home| plugins::PluginHost::open(&home).ok())
+        .map(Arc::new);
+    if let Some(host) = &plugins_host {
+        host.set_import_proof(import_token);
+        let acc_notify = Arc::clone(&access);
+        let acc_gen = Arc::clone(&access);
+        host.bind_access_hooks(
+            Arc::new(move |root, rev| acc_notify.notify_plugin_catalog_changed(root, rev)),
+            Arc::new(move |root| acc_gen.control_generation(root)),
+        );
+    }
+
     let state = Arc::new(ServerState {
         token,
         started_at: Instant::now(),
@@ -168,13 +195,14 @@ pub async fn run_daemon_until(
         had_client: AtomicBool::new(false),
         exit_with_clients: config.exit_with_clients,
         exit_notify: Notify::new(),
-        access: Arc::default(),
+        access,
         pty: PtyManager::new(),
         lsp: Arc::clone(&lsp),
         events: EventLog::new(),
         forwards: Arc::new(PortForwardManager::new()),
         priority_gate: PriorityGate::new(),
         agent: Arc::new(AgentManager::new(config.runtime_dir.clone(), lsp)),
+        plugins: plugins_host,
     });
 
     #[cfg(unix)]
@@ -200,6 +228,7 @@ pub async fn run_daemon_until(
     let _cleanup = RuntimeFilesGuard {
         info_path: info_path.clone(),
         token_path: token_path.clone(),
+        import_token_path,
         socket_path,
     };
 
@@ -274,6 +303,7 @@ where
     let authenticated = Arc::new(AtomicBool::new(false));
     let fwds = Arc::clone(&state.forwards);
     let access = state.access.clone();
+    let plugins_on_drop = state.plugins.clone();
     access.connect(conn_id);
     let res = serve_connection_duplex(io, move |mut stream, srv_handle| {
         let st = Arc::clone(&state);
@@ -482,6 +512,9 @@ where
     })
     .await;
     access.disconnect(conn_id);
+    if let Some(plugins) = plugins_on_drop {
+        plugins.cleanup_client(conn_id);
+    }
     fwds.unregister_mux(conn_id).await;
     res
 }
@@ -580,23 +613,49 @@ async fn dispatch_control_payload(
     plugin_negotiated: bool,
     payload: Option<control_envelope::Payload>,
 ) -> DispatchReply {
-    let permit = if let Some(ref p) = payload
-        && crate::plugins::rpc::classify(p).is_some()
-    {
-        match crate::plugins::rpc::check_plugin_access(&st.access, conn_id, plugin_negotiated, p) {
-            Ok((_, _, permit)) => permit,
+    let Some(p) = payload else {
+        return DispatchReply::Send(Box::new(error_payload(
+            "UNSUPPORTED_PAYLOAD",
+            "unsupported control payload",
+        )));
+    };
+    if crate::plugins::rpc::classify(&p).is_some() {
+        let (_kind, canon_root, _permit) = match crate::plugins::rpc::check_plugin_access(
+            &st.access,
+            conn_id,
+            plugin_negotiated,
+            &p,
+        ) {
+            Ok(ok) => ok,
             Err(err) => {
                 return DispatchReply::Send(Box::new(control_envelope::Payload::Error(err)));
             }
-        }
-    } else {
-        match write_permission(st, conn_id, payload.as_ref()) {
-            Ok(permit) => permit,
-            Err(reason) => {
-                return DispatchReply::Send(Box::new(error_payload("WORKSPACE_READ_ONLY", reason)));
-            }
+        };
+        let reply = crate::plugins::rpc::handle_plugin_payload(
+            st.plugins.as_ref(),
+            &st.access,
+            conn_id,
+            &canon_root,
+            p,
+        );
+        return DispatchReply::Send(Box::new(reply));
+    }
+    let permit = match write_permission(st, conn_id, Some(&p)) {
+        Ok(permit) => permit,
+        Err(reason) => {
+            return DispatchReply::Send(Box::new(error_payload("WORKSPACE_READ_ONLY", reason)));
         }
     };
+    dispatch_non_plugin_control_payload(st, conn_id, p, permit).await
+}
+
+async fn dispatch_non_plugin_control_payload(
+    st: &Arc<ServerState>,
+    _conn_id: u64,
+    payload: control_envelope::Payload,
+    permit: Option<access::Write>,
+) -> DispatchReply {
+    let payload = Some(payload);
     let reply = match payload {
         Some(control_envelope::Payload::Ping(PingReq { seq, .. })) => {
             control_envelope::Payload::Pong(PongResp {

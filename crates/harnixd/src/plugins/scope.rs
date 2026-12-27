@@ -1,0 +1,900 @@
+//! 工作区级插件实例与贡献目录作用域：锁外校验、提交核验、取消与回滚。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use harnix_plugin::{
+    CatalogSnapshot, Contribution, ContributionKind, Event, ExecutionSide, Instance, InstanceRef,
+    PackageRef, State, build_catalog, resolve, transition,
+};
+use harnix_protocol::{
+    MAX_FRAME_BYTES, PluginCatalogEntryProto, PluginCatalogResp, PluginInstance,
+    PluginKeybindingProto, PluginPackageStatusProto, encode_frame,
+};
+
+use super::PluginError;
+use super::store::{
+    EnabledPackageRef, Store, WorkspaceEnabledRecord, format_source_label, random_hex_8,
+    verify_installed_object,
+};
+use super::verify::VerifiedPackage;
+
+/// 工作区不可变插件目录快照（只含已校验元数据与内存只读资源，不含宿主路径）。
+#[derive(Debug, Clone)]
+pub struct WorkspaceCatalog {
+    pub workspace_root: PathBuf,
+    pub revision: u64,
+    pub snapshot: CatalogSnapshot,
+    pub entries: Vec<PluginCatalogEntryProto>,
+    pub packages: Vec<PluginPackageStatusProto>,
+    pub keybindings: Vec<PluginKeybindingProto>,
+    pub instances: BTreeMap<String, Instance>,
+    pub resources: BTreeMap<String, VerifiedPackage>,
+}
+
+impl WorkspaceCatalog {
+    pub fn empty(workspace_root: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            revision: 0,
+            snapshot: CatalogSnapshot::default(),
+            entries: Vec::new(),
+            packages: Vec::new(),
+            keybindings: Vec::new(),
+            instances: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        }
+    }
+
+    /// 列出当前工作区所有处于活跃/已加载状态的插件 ID（确定顺序）。
+    pub fn enabled_ids(&self) -> Vec<String> {
+        self.instances
+            .iter()
+            .filter(|(_, inst)| matches!(inst.state, State::Loaded | State::Active))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// 转换为协议 `PluginCatalogResp`（若版本未变则 `unchanged = true`）。
+    pub fn to_proto(&self, known_revision: Option<u64>) -> PluginCatalogResp {
+        if known_revision == Some(self.revision) {
+            return PluginCatalogResp {
+                revision: self.revision,
+                unchanged: true,
+                entries: Vec::new(),
+                packages: Vec::new(),
+                keybindings: Vec::new(),
+            };
+        }
+        PluginCatalogResp {
+            revision: self.revision,
+            unchanged: false,
+            entries: self.entries.clone(),
+            packages: self.packages.clone(),
+            keybindings: self.keybindings.clone(),
+        }
+    }
+
+    /// 发布前核对目录编码大小是否超出协议帧上限 `MAX_FRAME_BYTES`。
+    pub fn check_frame_size(&self) -> Result<(), PluginError> {
+        let resp = self.to_proto(None);
+        let mut buf = Vec::new();
+        encode_frame(&resp, &mut buf).map_err(|err| {
+            PluginError::new(
+                "CATALOG_TOO_LARGE",
+                format!("插件目录超过协议单帧上限（{MAX_FRAME_BYTES} 字节）: {err}"),
+            )
+        })
+    }
+}
+
+/// 单个工作区作用域的可变状态。
+struct ScopeState {
+    revision: u64,
+    next_generation: u64,
+    catalog: Arc<WorkspaceCatalog>,
+    disabling: BTreeSet<String>,
+    cancel_tokens: BTreeMap<String, Arc<AtomicBool>>,
+}
+
+/// 管理所有工作区的 `PluginScope` 集合。
+pub struct ScopeManager {
+    store: Arc<Store>,
+    scopes: RwLock<BTreeMap<PathBuf, Arc<Mutex<ScopeState>>>>,
+}
+
+impl ScopeManager {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            scopes: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// 获取或按磁盘状态首次恢复指定工作区的当前不可变快照。
+    pub fn snapshot(&self, root: &Path) -> Arc<WorkspaceCatalog> {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let scope = self.get_or_init_scope(&canon);
+        let guard = scope.lock().unwrap();
+        Arc::clone(&guard.catalog)
+    }
+
+    /// 判断某个插件当前是否正在停用（停用时先挡住新请求）。
+    pub fn is_disabling(&self, root: &Path, plugin_id: &str) -> bool {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let map = self.scopes.read().unwrap();
+        let Some(scope) = map.get(&canon) else {
+            return false;
+        };
+        scope.lock().unwrap().disabling.contains(plugin_id)
+    }
+
+    /// 获取某个实例 ID 的取消标记（供在途或排队调用检查）。
+    pub fn cancel_token(&self, root: &Path, instance_id: &str) -> Option<Arc<AtomicBool>> {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let map = self.scopes.read().unwrap();
+        let scope = map.get(&canon)?;
+        scope
+            .lock()
+            .unwrap()
+            .cancel_tokens
+            .get(instance_id)
+            .cloned()
+    }
+
+    /// 在指定工作区启用一个已安装的插件包（锁外验证候选，提交前核对版本与控制权代次）。
+    pub fn enable_installed(
+        &self,
+        canon_root: &Path,
+        plugin_id: &str,
+        expected_revision: Option<u64>,
+        expected_control_gen: u64,
+        current_control_gen: &dyn Fn(&Path) -> u64,
+    ) -> Result<u64, PluginError> {
+        let lock = self.store.read_lock()?;
+        let lock_entry = lock.plugins.get(plugin_id).ok_or_else(|| {
+            PluginError::new(
+                "PLUGIN_NOT_INSTALLED",
+                format!("插件 `{plugin_id}` 尚未安装"),
+            )
+        })?;
+
+        let obj_dir = self.store.object_dir(&lock_entry.content_sha256);
+        let verified_target = verify_installed_object(
+            &obj_dir,
+            plugin_id,
+            &lock_entry.version,
+            &lock_entry.content_sha256,
+        )?;
+        ensure_declarative_supported(&verified_target)?;
+
+        let scope = self.get_or_init_scope(canon_root);
+        let (base_rev, next_gen, mut next_enabled, existing_instances) = {
+            let guard = scope.lock().unwrap();
+            if let Some(exp) = expected_revision
+                && guard.revision != exp
+            {
+                return Err(PluginError::new(
+                    "REVISION_CONFLICT",
+                    format!("目录版本已变化（期望 {exp}，当前 {}）", guard.revision),
+                ));
+            }
+            if guard.disabling.contains(plugin_id) {
+                return Err(PluginError::new(
+                    "PLUGIN_DISABLING",
+                    format!("插件 `{plugin_id}` 正在停用，请稍后重试"),
+                ));
+            }
+            let enabled_rec = self.store.read_workspace_enabled(canon_root)?;
+            (
+                guard.revision,
+                guard.next_generation + 1,
+                enabled_rec,
+                guard.catalog.instances.clone(),
+            )
+        };
+
+        // 锁外构造并校验候选目录（含依赖解析与单帧大小检查）
+        next_enabled.enabled.insert(
+            plugin_id.to_string(),
+            EnabledPackageRef {
+                plugin_id: plugin_id.to_string(),
+                version: lock_entry.version.clone(),
+                content_sha256: lock_entry.content_sha256.clone(),
+                source_kind: lock_entry.source.kind.clone(),
+                source_path: lock_entry.source.path.clone(),
+            },
+        );
+
+        let (candidate, new_instance_id) = build_workspace_catalog(
+            &self.store,
+            canon_root,
+            base_rev + 1,
+            &lock,
+            &next_enabled,
+            &existing_instances,
+            Some((plugin_id, next_gen)),
+        )?;
+        candidate.check_frame_size()?;
+
+        // 提交前再次核对版本和控制权代次
+        let mut guard = scope.lock().unwrap();
+        if guard.revision != base_rev {
+            return Err(PluginError::new(
+                "REVISION_CONFLICT",
+                "工作区目录在提交期间被并发修改",
+            ));
+        }
+        if current_control_gen(canon_root) != expected_control_gen {
+            return Err(PluginError::new(
+                "CONTROL_HANDOVER",
+                "工作区控制权已发生交接，拒绝提交启用",
+            ));
+        }
+
+        // 先落盘启用记录，失败保留旧快照
+        self.store
+            .write_workspace_enabled(canon_root, &next_enabled)?;
+
+        guard.revision = candidate.revision;
+        guard.next_generation = next_gen;
+        if let Some(inst_id) = new_instance_id {
+            guard
+                .cancel_tokens
+                .insert(inst_id, Arc::new(AtomicBool::new(false)));
+        }
+        guard.catalog = Arc::new(candidate);
+        Ok(guard.revision)
+    }
+
+    /// 停用指定工作区中的插件：先挡住新请求，落盘后使旧实例失效并取消排队调用。
+    pub fn disable_installed(
+        &self,
+        canon_root: &Path,
+        plugin_id: &str,
+        expected_revision: Option<u64>,
+        expected_control_gen: u64,
+        current_control_gen: &dyn Fn(&Path) -> u64,
+    ) -> Result<u64, PluginError> {
+        let scope = self.get_or_init_scope(canon_root);
+
+        let (base_rev, old_instance, mut next_enabled, existing_instances) = {
+            let mut guard = scope.lock().unwrap();
+            if let Some(exp) = expected_revision
+                && guard.revision != exp
+            {
+                return Err(PluginError::new(
+                    "REVISION_CONFLICT",
+                    format!("目录版本已变化（期望 {exp}，当前 {}）", guard.revision),
+                ));
+            }
+            let Some(inst) = guard.catalog.instances.get(plugin_id).cloned() else {
+                return Err(PluginError::new(
+                    "PLUGIN_NOT_ENABLED",
+                    format!("插件 `{plugin_id}` 未在当前工作区启用"),
+                ));
+            };
+            if inst.state == State::Installed {
+                return Err(PluginError::new(
+                    "PLUGIN_NOT_ENABLED",
+                    format!("插件 `{plugin_id}` 已处于停用状态"),
+                ));
+            }
+            // 先挡住新请求
+            guard.disabling.insert(plugin_id.to_string());
+            let enabled_rec = match self.store.read_workspace_enabled(canon_root) {
+                Ok(r) => r,
+                Err(e) => {
+                    guard.disabling.remove(plugin_id);
+                    return Err(e);
+                }
+            };
+            (
+                guard.revision,
+                inst,
+                enabled_rec,
+                guard.catalog.instances.clone(),
+            )
+        };
+
+        // 走 P0 状态机校验停用合法性
+        let _disabled_inst = match transition(
+            &old_instance,
+            Event::Disable(old_instance.reference.clone()),
+        ) {
+            Ok(i) => i,
+            Err(e) => {
+                scope.lock().unwrap().disabling.remove(plugin_id);
+                return Err(PluginError::new(e.code, e.message));
+            }
+        };
+
+        next_enabled.enabled.remove(plugin_id);
+        let lock = match self.store.read_lock() {
+            Ok(l) => l,
+            Err(e) => {
+                scope.lock().unwrap().disabling.remove(plugin_id);
+                return Err(e);
+            }
+        };
+
+        let candidate = match build_workspace_catalog(
+            &self.store,
+            canon_root,
+            base_rev + 1,
+            &lock,
+            &next_enabled,
+            &existing_instances,
+            None,
+        ) {
+            Ok((c, _)) => c,
+            Err(e) => {
+                scope.lock().unwrap().disabling.remove(plugin_id);
+                return Err(e);
+            }
+        };
+
+        let mut guard = scope.lock().unwrap();
+        if guard.revision != base_rev || current_control_gen(canon_root) != expected_control_gen {
+            guard.disabling.remove(plugin_id);
+            return Err(PluginError::new(
+                "CONTROL_HANDOVER",
+                "停用期间工作区版本或控制权发生变化",
+            ));
+        }
+
+        if let Err(err) = self
+            .store
+            .write_workspace_enabled(canon_root, &next_enabled)
+        {
+            // 落盘失败：仅保留仍可信的旧实例，解除停用拦截
+            guard.disabling.remove(plugin_id);
+            return Err(err);
+        }
+
+        // 持久化成功：立刻取消旧实例排队调用、撤下条目并发布新快照
+        if let Some(tok) = guard
+            .cancel_tokens
+            .remove(&old_instance.reference.instance_id)
+        {
+            tok.store(true, Ordering::SeqCst);
+        }
+        guard.disabling.remove(plugin_id);
+        guard.revision = candidate.revision;
+        guard.catalog = Arc::new(candidate);
+        Ok(guard.revision)
+    }
+
+    fn get_or_init_scope(&self, canon_root: &Path) -> Arc<Mutex<ScopeState>> {
+        {
+            let map = self.scopes.read().unwrap();
+            if let Some(existing) = map.get(canon_root) {
+                return Arc::clone(existing);
+            }
+        }
+
+        // 锁外从磁盘恢复（每次重启生成全新 instance_id）
+        let initial_state = recover_scope_state(&self.store, canon_root);
+        let mut map = self.scopes.write().unwrap();
+        Arc::clone(
+            map.entry(canon_root.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(initial_state))),
+        )
+    }
+}
+
+fn recover_scope_state(store: &Store, canon_root: &Path) -> ScopeState {
+    if store.is_lock_corrupt() {
+        return ScopeState {
+            revision: 0,
+            next_generation: 0,
+            catalog: Arc::new(WorkspaceCatalog::empty(canon_root.to_path_buf())),
+            disabling: BTreeSet::new(),
+            cancel_tokens: BTreeMap::new(),
+        };
+    }
+
+    let Ok(lock) = store.read_lock() else {
+        return ScopeState {
+            revision: 0,
+            next_generation: 0,
+            catalog: Arc::new(WorkspaceCatalog::empty(canon_root.to_path_buf())),
+            disabling: BTreeSet::new(),
+            cancel_tokens: BTreeMap::new(),
+        };
+    };
+    let Ok(enabled) = store.read_workspace_enabled(canon_root) else {
+        return ScopeState {
+            revision: 0,
+            next_generation: 0,
+            catalog: Arc::new(WorkspaceCatalog::empty(canon_root.to_path_buf())),
+            disabling: BTreeSet::new(),
+            cancel_tokens: BTreeMap::new(),
+        };
+    };
+
+    let (catalog, _) = match build_workspace_catalog(
+        store,
+        canon_root,
+        0,
+        &lock,
+        &enabled,
+        &BTreeMap::new(),
+        None,
+    ) {
+        Ok(pair) => pair,
+        Err(_) => (WorkspaceCatalog::empty(canon_root.to_path_buf()), None),
+    };
+
+    let mut cancel_tokens = BTreeMap::new();
+    for inst in catalog.instances.values() {
+        if matches!(inst.state, State::Loaded | State::Active) {
+            cancel_tokens.insert(
+                inst.reference.instance_id.clone(),
+                Arc::new(AtomicBool::new(false)),
+            );
+        }
+    }
+
+    ScopeState {
+        revision: catalog.revision,
+        next_generation: 1,
+        catalog: Arc::new(catalog),
+        disabling: BTreeSet::new(),
+        cancel_tokens,
+    }
+}
+
+fn build_workspace_catalog(
+    store: &Store,
+    canon_root: &Path,
+    revision: u64,
+    lock: &harnix_plugin::PluginLock,
+    enabled: &WorkspaceEnabledRecord,
+    existing_instances: &BTreeMap<String, Instance>,
+    activating: Option<(&str, u64)>,
+) -> Result<(WorkspaceCatalog, Option<String>), PluginError> {
+    let ws_str = canon_root.display().to_string();
+    let mut verified_map: BTreeMap<String, VerifiedPackage> = BTreeMap::new();
+    let mut instances: BTreeMap<String, Instance> = BTreeMap::new();
+    let mut packages: Vec<PluginPackageStatusProto> = Vec::new();
+    let mut new_activating_instance_id = None;
+
+    // 1. 核验所有在当前工作区启用的包；副本异常的单个包转入 Suspended 隔离
+    for (plugin_id, sel) in &enabled.enabled {
+        let source_label = format_source_label(&sel.source_kind, sel.source_path.as_deref());
+        let lock_ok = lock
+            .plugins
+            .get(plugin_id)
+            .is_some_and(|e| e.content_sha256 == sel.content_sha256 && e.version == sel.version);
+
+        let verify_res = if lock_ok {
+            verify_installed_object(
+                &store.object_dir(&sel.content_sha256),
+                plugin_id,
+                &sel.version,
+                &sel.content_sha256,
+            )
+        } else {
+            Err(PluginError::new(
+                "LOCK_MISMATCH",
+                "锁文件与工作区选中记录不一致",
+            ))
+        };
+
+        match verify_res {
+            Ok(pkg) => {
+                // 决定实例身份：若本次正新启用该插件或首次恢复，则分配新 instance_id
+                let inst_ref = if let Some((act_id, act_gen)) = activating
+                    && act_id == plugin_id
+                {
+                    let fresh_id = format!("inst-{}", random_hex_8());
+                    new_activating_instance_id = Some(fresh_id.clone());
+                    InstanceRef {
+                        workspace: ws_str.clone(),
+                        plugin_id: plugin_id.clone(),
+                        instance_id: fresh_id,
+                        generation: act_gen,
+                    }
+                } else if let Some(prev) = existing_instances.get(plugin_id)
+                    && matches!(prev.state, State::Loaded | State::Active)
+                    && prev.package.content_sha256 == sel.content_sha256
+                {
+                    prev.reference.clone()
+                } else {
+                    InstanceRef {
+                        workspace: ws_str.clone(),
+                        plugin_id: plugin_id.clone(),
+                        instance_id: format!("inst-{}", random_hex_8()),
+                        generation: 1,
+                    }
+                };
+
+                let base_inst = Instance {
+                    reference: inst_ref.clone(),
+                    package: PackageRef {
+                        id: plugin_id.clone(),
+                        version: sel.version.clone(),
+                        content_sha256: sel.content_sha256.clone(),
+                        source: source_label.clone(),
+                    },
+                    state: State::Installed,
+                    declarative_only: true,
+                };
+                let loaded_inst = transition(&base_inst, Event::Enable(inst_ref.clone()))
+                    .map_err(|e| PluginError::new(e.code, e.message))?;
+
+                instances.insert(plugin_id.clone(), loaded_inst);
+                verified_map.insert(plugin_id.clone(), pkg);
+            }
+            Err(err) => {
+                // 正在显式启用该插件时直接报错；恢复已有记录时将其隔离为 Suspended
+                if activating.is_some_and(|(id, _)| id == plugin_id) {
+                    return Err(err);
+                }
+                let susp_ref = InstanceRef {
+                    workspace: ws_str.clone(),
+                    plugin_id: plugin_id.clone(),
+                    instance_id: format!("inst-susp-{}", random_hex_8()),
+                    generation: 0,
+                };
+                let susp_inst = Instance {
+                    reference: susp_ref.clone(),
+                    package: PackageRef {
+                        id: plugin_id.clone(),
+                        version: sel.version.clone(),
+                        content_sha256: sel.content_sha256.clone(),
+                        source: source_label.clone(),
+                    },
+                    state: State::Suspended,
+                    declarative_only: true,
+                };
+                instances.insert(plugin_id.clone(), susp_inst);
+                packages.push(PluginPackageStatusProto {
+                    plugin_id: plugin_id.clone(),
+                    name: plugin_id.clone(),
+                    version: sel.version.clone(),
+                    content_sha256: sel.content_sha256.clone(),
+                    source_label,
+                    installed: lock.plugins.contains_key(plugin_id),
+                    enabled: false,
+                    state: "Suspended".to_string(),
+                    error_message: err.message,
+                    instance: Some(to_proto_instance(&susp_ref)),
+                });
+            }
+        }
+    }
+
+    // 2. 依赖拓扑顺序校验（使用 P0 的 resolve）
+    let pkgs: Vec<_> = verified_map.values().map(|v| v.package.clone()).collect();
+    if !pkgs.is_empty() {
+        let host_api = semver::Version::new(1, 0, 0);
+        resolve(&pkgs, &host_api)
+            .map_err(|e| PluginError::new("DEPENDENCY_CONFLICT", e.to_string()))?;
+    }
+
+    // 3. 构造贡献目录与安全元数据（不携带模板正文或宿主路径）
+    let mut contributions = Vec::new();
+    let mut entry_meta: BTreeMap<(ContributionKind, String), ExtraEntryMeta> = BTreeMap::new();
+    let mut keybindings = Vec::new();
+
+    for (plugin_id, pkg) in &verified_map {
+        let inst = &instances[plugin_id];
+        let source_label = inst.package.source.clone();
+        extract_package_contributions(
+            pkg,
+            &inst.reference,
+            &source_label,
+            &mut contributions,
+            &mut entry_meta,
+            &mut keybindings,
+        )?;
+        packages.push(PluginPackageStatusProto {
+            plugin_id: plugin_id.clone(),
+            name: pkg.package.manifest.name.clone(),
+            version: pkg.package.manifest.version.clone(),
+            content_sha256: pkg.package.package_ref.content_sha256.clone(),
+            source_label,
+            installed: true,
+            enabled: true,
+            state: format!("{:?}", inst.state),
+            error_message: String::new(),
+            instance: Some(to_proto_instance(&inst.reference)),
+        });
+    }
+
+    // 4. 补入已安装但未在当前工作区启用的包状态
+    for (plugin_id, lock_entry) in &lock.plugins {
+        if enabled.enabled.contains_key(plugin_id) {
+            continue;
+        }
+        let source_label =
+            format_source_label(&lock_entry.source.kind, lock_entry.source.path.as_deref());
+        let name = verify_installed_object(
+            &store.object_dir(&lock_entry.content_sha256),
+            plugin_id,
+            &lock_entry.version,
+            &lock_entry.content_sha256,
+        )
+        .map(|p| p.package.manifest.name)
+        .unwrap_or_else(|_| plugin_id.clone());
+        packages.push(PluginPackageStatusProto {
+            plugin_id: plugin_id.clone(),
+            name,
+            version: lock_entry.version.clone(),
+            content_sha256: lock_entry.content_sha256.clone(),
+            source_label,
+            installed: true,
+            enabled: false,
+            state: "Installed".to_string(),
+            error_message: String::new(),
+            instance: None,
+        });
+    }
+    packages.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+
+    let snapshot =
+        build_catalog(&contributions).map_err(|c| PluginError::new(c.code, c.message))?;
+
+    let entries = snapshot
+        .entries
+        .iter()
+        .map(|e| {
+            let extra = entry_meta
+                .get(&(e.kind, e.full_name.clone()))
+                .cloned()
+                .unwrap_or_default();
+            PluginCatalogEntryProto {
+                full_name: e.full_name.clone(),
+                kind: kind_to_wire(e.kind).to_string(),
+                local_name: e.local_name.clone(),
+                title: e.title.clone(),
+                source_label: e.source_label.clone(),
+                instance: Some(to_proto_instance(&e.instance)),
+                execution_side: match e.side {
+                    ExecutionSide::Client => "client".to_string(),
+                    ExecutionSide::Server => "server".to_string(),
+                },
+                description: extra.description,
+                default_key: extra.default_key,
+                theme_overlay: None,
+                highlight_query: None,
+            }
+        })
+        .collect();
+
+    Ok((
+        WorkspaceCatalog {
+            workspace_root: canon_root.to_path_buf(),
+            revision,
+            snapshot,
+            entries,
+            packages,
+            keybindings,
+            instances,
+            resources: verified_map,
+        },
+        new_activating_instance_id,
+    ))
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExtraEntryMeta {
+    description: String,
+    default_key: String,
+}
+
+fn extract_package_contributions(
+    pkg: &VerifiedPackage,
+    instance: &InstanceRef,
+    source_label: &str,
+    out: &mut Vec<Contribution>,
+    meta: &mut BTreeMap<(ContributionKind, String), ExtraEntryMeta>,
+    keybindings: &mut Vec<PluginKeybindingProto>,
+) -> Result<(), PluginError> {
+    let manifest = &pkg.package.manifest;
+    let plugin_id = &manifest.id;
+    let c = &manifest.contributions;
+
+    // 键位先建立本地名映射，供命令摘要附带默认键位
+    let mut cmd_keys: BTreeMap<String, String> = BTreeMap::new();
+    for kb in &c.keybindings {
+        cmd_keys.insert(kb.command.clone(), kb.chord.clone());
+        keybindings.push(PluginKeybindingProto {
+            command: format!("{plugin_id}:{}", kb.command),
+            chord: kb.chord.clone(),
+            instance: Some(to_proto_instance(instance)),
+            source_label: source_label.to_string(),
+        });
+    }
+
+    // Commands
+    for dir in &c.commands {
+        let prefix = dir.trim_end_matches('/');
+        for rec in &pkg.files {
+            let rel = &rec.fact.path;
+            if let Some(rest) = rel.strip_prefix(&format!("{prefix}/"))
+                && !rest.contains('/')
+                && let Some(stem) = rest.strip_suffix(".md")
+            {
+                let full_name = format!("{plugin_id}:{stem}");
+                out.push(Contribution {
+                    plugin_id: plugin_id.clone(),
+                    kind: ContributionKind::Command,
+                    local_name: stem.to_string(),
+                    title: format!("/{full_name}"),
+                    source_label: source_label.to_string(),
+                    side: ExecutionSide::Server,
+                    instance: instance.clone(),
+                });
+                meta.insert(
+                    (ContributionKind::Command, full_name),
+                    ExtraEntryMeta {
+                        description: format!("{} 命令", manifest.name),
+                        default_key: cmd_keys.get(stem).cloned().unwrap_or_default(),
+                    },
+                );
+            }
+        }
+    }
+
+    // Skills（仅提取 frontmatter 摘要，绝不把正文放入目录）
+    for dir in &c.skills {
+        let prefix = dir.trim_end_matches('/');
+        for rec in &pkg.files {
+            let rel = &rec.fact.path;
+            if let Some(rest) = rel.strip_prefix(&format!("{prefix}/"))
+                && let Some(skill_name) = rest.strip_suffix("/SKILL.md")
+                && !skill_name.contains('/')
+            {
+                let desc = extract_skill_description(&rec.bytes);
+                let full_name = format!("{plugin_id}:{skill_name}");
+                out.push(Contribution {
+                    plugin_id: plugin_id.clone(),
+                    kind: ContributionKind::Skill,
+                    local_name: skill_name.to_string(),
+                    title: skill_name.to_string(),
+                    source_label: source_label.to_string(),
+                    side: ExecutionSide::Server,
+                    instance: instance.clone(),
+                });
+                meta.insert(
+                    (ContributionKind::Skill, full_name),
+                    ExtraEntryMeta {
+                        description: desc,
+                        default_key: String::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    // Roles（只提取 id 和 title，绝不泄露 system_prompt）
+    if let Some(roles_rel) = &c.roles
+        && let Some(rec) = pkg.files.iter().find(|r| &r.fact.path == roles_rel)
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&rec.bytes)
+        && let Some(arr) = val.as_array()
+    {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id)
+                    .to_string();
+                let full_name = format!("{plugin_id}:{id}");
+                out.push(Contribution {
+                    plugin_id: plugin_id.clone(),
+                    kind: ContributionKind::Role,
+                    local_name: id.to_string(),
+                    title: title.clone(),
+                    source_label: source_label.to_string(),
+                    side: ExecutionSide::Server,
+                    instance: instance.clone(),
+                });
+                meta.insert(
+                    (ContributionKind::Role, full_name),
+                    ExtraEntryMeta {
+                        description: title,
+                        default_key: String::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    // Subagents
+    for dir in &c.agents {
+        let prefix = dir.trim_end_matches('/');
+        for rec in &pkg.files {
+            let rel = &rec.fact.path;
+            if let Some(rest) = rel.strip_prefix(&format!("{prefix}/"))
+                && !rest.contains('/')
+                && let Some(stem) = rest.strip_suffix(".md")
+            {
+                let full_name = format!("{plugin_id}:{stem}");
+                out.push(Contribution {
+                    plugin_id: plugin_id.clone(),
+                    kind: ContributionKind::Agent,
+                    local_name: stem.to_string(),
+                    title: stem.to_string(),
+                    source_label: source_label.to_string(),
+                    side: ExecutionSide::Server,
+                    instance: instance.clone(),
+                });
+                meta.insert(
+                    (ContributionKind::Agent, full_name),
+                    ExtraEntryMeta {
+                        description: format!("{} 子代理", manifest.name),
+                        default_key: String::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn extract_skill_description(bytes: &[u8]) -> String {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return String::new();
+    };
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix("---") else {
+        return String::new();
+    };
+    let Some(end) = rest.find("\n---") else {
+        return String::new();
+    };
+    for line in rest[..end].lines() {
+        if let Some(val) = line.trim().strip_prefix("description:") {
+            return val.trim().trim_matches('"').trim_matches('\'').to_string();
+        }
+    }
+    String::new()
+}
+
+fn ensure_declarative_supported(pkg: &VerifiedPackage) -> Result<(), PluginError> {
+    let m = &pkg.package.manifest;
+    if m.contributions.hooks.is_some()
+        || m.contributions.mcp_servers.is_some()
+        || !m.contributions.tools.is_empty()
+        || !m.contributions.views.is_empty()
+        || !m.contributions.palette_commands.is_empty()
+        || m.runtime
+            .as_ref()
+            .is_some_and(|r| r.wasm.is_some() || r.process.is_some())
+    {
+        return Err(PluginError::new(
+            "RUNTIME_UNAVAILABLE",
+            "当前版本（P1a）仅支持纯声明式插件，暂不支持外部运行时、Hook、MCP 或回调入口",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn to_proto_instance(inst: &InstanceRef) -> PluginInstance {
+    PluginInstance {
+        workspace: inst.workspace.clone(),
+        plugin_id: inst.plugin_id.clone(),
+        instance_id: inst.instance_id.clone(),
+        generation: inst.generation,
+    }
+}
+
+fn kind_to_wire(kind: ContributionKind) -> &'static str {
+    match kind {
+        ContributionKind::Command => "command",
+        ContributionKind::Skill => "skill",
+        ContributionKind::Role => "role",
+        ContributionKind::Agent => "agent",
+        ContributionKind::Theme => "theme",
+        ContributionKind::Highlight => "highlight",
+        ContributionKind::Tool => "tool",
+        ContributionKind::View => "view",
+    }
+}

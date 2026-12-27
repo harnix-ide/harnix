@@ -393,7 +393,6 @@ impl Access {
     }
 
     /// 读取当前工作区控制权交接代次（供 P1a 导入票据与提交核验使用）。
-    #[allow(dead_code)]
     pub fn control_generation(&self, root: &Path) -> u64 {
         self.registry
             .lock()
@@ -405,7 +404,6 @@ impl Access {
     }
 
     /// 发布插件目录版本变更通知（独立计数，绝不递增工作区文件 `revision`）。
-    #[allow(dead_code)]
     pub fn notify_plugin_catalog_changed(&self, root: &Path, plugin_revision: u64) {
         let mut reg = self.registry.lock().unwrap();
         reg.plugin_revisions

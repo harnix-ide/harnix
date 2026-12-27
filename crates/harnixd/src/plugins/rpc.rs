@@ -1,10 +1,11 @@
-//! 服务端插件 RPC 分类与访问控制门控（先验协商、再验订阅、再取写许可）。
+//! 服务端插件 RPC 分类、访问控制门控与目录/预览/应用分发（先验协商、再验订阅、再取写许可）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use harnix_protocol::{ErrorResp, control_envelope};
+use harnix_protocol::{ErrorResp, PluginRequestStatusResp, control_envelope};
 
+use super::{PluginError, PluginHost, RequestContext, current_host_user};
 use crate::access::{Access, Write};
 
 /// 插件控制请求的访问级别。
@@ -78,6 +79,80 @@ pub(crate) fn check_plugin_access(
         }
     };
     Ok((kind, canon_root, permit))
+}
+
+/// 服务端已通过访问控制门控后的插件 RPC 分发（目录、预览、取消与应用）。
+/// 注意：预览和取消返回后立即释放写许可，等待确认期间允许正常控制权交接。
+pub(crate) fn handle_plugin_payload(
+    plugins: Option<&Arc<PluginHost>>,
+    access: &Arc<Access>,
+    conn_id: u64,
+    canon_root: &Path,
+    payload: control_envelope::Payload,
+) -> control_envelope::Payload {
+    use control_envelope::Payload as P;
+    let Some(host) = plugins else {
+        return P::Error(ErrorResp {
+            code: "PLUGIN_HOST_UNAVAILABLE".into(),
+            message: "插件宿主初始化失败，当前处于降级模式（编辑器和内置功能不受影响）".into(),
+        });
+    };
+
+    let ctx = RequestContext {
+        user_id: current_host_user(),
+        client_id: conn_id,
+        workspace_root: canon_root.to_path_buf(),
+        catalog_revision: host.snapshot(canon_root).revision,
+        control_generation: access.control_generation(canon_root),
+    };
+
+    match payload {
+        P::PluginCatalogReq(req) => {
+            P::PluginCatalogResp(host.catalog_proto(canon_root, req.known_revision))
+        }
+        P::PluginPreviewReq(req) => {
+            if let Err(err) = host.verify_local_proof(&req.local_proof) {
+                return plugin_err_payload(err);
+            }
+            match host.preview(&ctx, Path::new(&req.source_dir)) {
+                Ok(preview) => P::PluginPreviewResp(PluginHost::preview_to_proto(preview)),
+                Err(err) => plugin_err_payload(err),
+            }
+        }
+        P::PluginApplyReq(req) => {
+            if matches!(req.action.as_str(), "install" | "install_enable")
+                && let Err(err) = host.verify_local_proof(&req.local_proof)
+            {
+                return plugin_err_payload(err);
+            }
+            match host.apply(&ctx, &req) {
+                Ok(resp) => P::PluginApplyResp(resp),
+                Err(err) => plugin_err_payload(err),
+            }
+        }
+        P::PluginRequestStatusReq(_req) => P::PluginRequestStatusResp(PluginRequestStatusResp {
+            state: "unknown".into(),
+            apply: None,
+            invoke: None,
+            error_code: String::new(),
+            error_message: String::new(),
+        }),
+        P::PluginInvokeReq(_) => P::Error(ErrorResp {
+            code: "PLUGIN_INVOKE_UNAVAILABLE".into(),
+            message: "插件会话调用尚未接入".into(),
+        }),
+        _ => P::Error(ErrorResp {
+            code: "UNSUPPORTED_CONTROL".into(),
+            message: "非插件控制消息".into(),
+        }),
+    }
+}
+
+fn plugin_err_payload(err: PluginError) -> control_envelope::Payload {
+    control_envelope::Payload::Error(ErrorResp {
+        code: err.code,
+        message: err.message,
+    })
 }
 
 #[cfg(test)]
@@ -328,5 +403,115 @@ mod tests {
             ),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn rpc_local_proof_and_handover_reacquire_invalidates_ticket() {
+        let tmp = TempDir::new("rpc-proof");
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let canon = ws.canonicalize().unwrap();
+        let root_str = canon.display().to_string();
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugins/acme.review");
+
+        let host = Arc::new(PluginHost::open(&home).unwrap());
+        let proof = "a".repeat(64);
+        host.set_import_proof(proof.clone());
+
+        let access = Arc::new(Access::default());
+        let access_notify = Arc::clone(&access);
+        let access_gen = Arc::clone(&access);
+        host.bind_access_hooks(
+            Arc::new(move |r, rev| access_notify.notify_plugin_catalog_changed(r, rev)),
+            Arc::new(move |r| access_gen.control_generation(r)),
+        );
+
+        let owner = 1u64;
+        let peer = 2u64;
+        access.connect(owner);
+        access.connect(peer);
+        access.mark_plugin_negotiated(owner);
+        access.mark_plugin_negotiated(peer);
+        let _w1 = access.register_watch_for_test(owner, &root_str).unwrap();
+        let _w2 = access.register_watch_for_test(peer, &root_str).unwrap();
+
+        // 缺少 local_proof 的预览被拒绝
+        let missing = handle_plugin_payload(
+            Some(&host),
+            &access,
+            owner,
+            &canon,
+            P::PluginPreviewReq(PluginPreviewReq {
+                workspace_root: root_str.clone(),
+                source_dir: fixture.display().to_string(),
+                local_proof: String::new(),
+            }),
+        );
+        match missing {
+            P::Error(e) => assert_eq!(e.code, "LOCAL_PROOF_REQUIRED"),
+            other => panic!("expected LOCAL_PROOF_REQUIRED, got {other:?}"),
+        }
+
+        // 正确 local_proof 预览成功，且预览返回后写许可已释放，允许控制权交接
+        let preview_reply = handle_plugin_payload(
+            Some(&host),
+            &access,
+            owner,
+            &canon,
+            P::PluginPreviewReq(PluginPreviewReq {
+                workspace_root: root_str.clone(),
+                source_dir: fixture.display().to_string(),
+                local_proof: proof.clone(),
+            }),
+        );
+        let ticket = match preview_reply {
+            P::PluginPreviewResp(r) => r.ticket,
+            other => panic!("expected PluginPreviewResp, got {other:?}"),
+        };
+
+        // 原写入者释放控制权再重新获取：控制权代次已递增，旧票据不可复用
+        access
+            .process_for_test(
+                owner,
+                &canon,
+                &WorkspaceRequest {
+                    action: "release".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        access
+            .process_for_test(
+                owner,
+                &canon,
+                &WorkspaceRequest {
+                    action: "request".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(access.control_generation(&canon) >= 2);
+
+        let stale_apply = handle_plugin_payload(
+            Some(&host),
+            &access,
+            owner,
+            &canon,
+            P::PluginApplyReq(PluginApplyReq {
+                workspace_root: root_str.clone(),
+                action: "install_enable".into(),
+                ticket,
+                package: None,
+                expected_revision: Some(0),
+                request_id: "req-stale".into(),
+                local_proof: proof,
+            }),
+        );
+        match stale_apply {
+            P::Error(e) => assert_eq!(e.code, "TICKET_CONTEXT_MISMATCH"),
+            other => panic!("expected TICKET_CONTEXT_MISMATCH, got {other:?}"),
+        }
     }
 }
