@@ -132,6 +132,30 @@ impl PluginHarness {
         id
     }
 
+    /// 关闭当前服务，保留用户目录，以一个新客户端和一个旧客户端重连。
+    pub async fn restart(&mut self) -> io::Result<()> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(server) = self.server.take() {
+            server.await.map_err(io::Error::other)??;
+        }
+        let (info, tx, server) = spawn_daemon(&self.runtime_dir).await;
+        self.info = info;
+        self.shutdown_tx = Some(tx);
+        self.server = Some(server);
+        (self.mux_a, self.ctrl_a, self.hello_a) = connect_client(
+            &self.runtime_dir,
+            &self.info,
+            "new-client",
+            &[harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into()],
+        )
+        .await;
+        (self.mux_b, self.ctrl_b, self.hello_b) =
+            connect_client(&self.runtime_dir, &self.info, "legacy-client", &[]).await;
+        Ok(())
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());

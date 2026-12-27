@@ -1,37 +1,31 @@
 # Harnix V2 插件系统架构设计规格
 
-本文件是 Harnix V2 插件系统的完整架构设计规格，对应需求条文 [FR-B1~FR-B13](../requirements/plugins.md) 与决策 D04、D05、D24、D34、D36、D39、D46、D60、D64、D65。前置背景和 SVN CLI 封装定案见 [plugins.md](plugins.md)。
+2026-12-27 评审修订。本文规定 V2 的实现与验收条件。2026-12-28 已实现 [P0](../reports/plugin-p0.md) 和 [P1a](../reports/plugin-p1a.md)，其余阶段尚未交付。V1 仍只提供第一方 L1 模块。[桌面版发布计划](../requirements/desktop-release.md)不变。下文 P0–P4 仅指插件系统内部的开发顺序。
 
-**状态**：设计规格定稿待审（**尚未开始写代码**）。
+依据为[插件需求 FR-B1–B13](../requirements/plugins.md)、[决策 D04、D05、D24、D34、D36、D37、D39、D46、D60、D64、D65、D67、D69](../decisions.md)。SVN 命令处理见[插件运行时](plugins.md)。
 
----
+## 1. 目标与边界
 
-## 1. 目标、边界与外部调研结论
+### 1.1 插件作者能做什么
 
-### 1.1 设计目标
-用**一套清单、一套权限模型、一个服务端宿主总线**，把 Harnix 的全部扩展能力统一起来：
-1. **Agent 扩展包（L0）**：统一打包、安装、启停已有的 Skills、斜杠命令、自定义子代理、Hooks、MCP Server、角色模板、配色主题与语言高亮查询。
-2. **内置静态模块（L1）**：平滑承接现有的 `crates/harnix-workspace/src/modules.rs`（`ModuleHost`），同进程零开销。
-3. **沙箱计算插件（L2 WASM）**：基于 `wasmtime` + WASI 0.2 Component Model（WIT），提供微秒级边界调用、内存上限与 Epoch 超时中断。
-4. **进程外插件（L3）**：任意语言编写的独立子进程，跑在现有 D65 OS 沙箱里，支持二进制优先协议与 JSON-RPC 2.0 兼容模式。
-5. **跨端声明式 UI**：插件在 `harnixd` 侧输出结构化控件树，`rune` 桌面端和未来 Web/PWA 瘦客户端各自原生渲染，零 WebView 依赖。
+- 用一份清单发布 Skills、斜杠命令、角色、子代理模板、配色和高亮查询。需要运行 Hook 或 MCP Server 时另行声明。
+- 用 WASM 组件实现格式化、分析或 Agent 工具。依赖本机工具链时也能使用独立进程。
+- 从服务端提供面板、状态栏和工具结果卡片。桌面端与未来的 Web 端按同一份数据渲染。
 
-### 1.2 硬边界（必须遵守）
-- **瘦客户端定位**：所有第三方插件只在 `harnixd` 运行，桌面端和移动 Web 端绝不执行第三方插件代码；SSH 远程开发时插件随远端 `harnixd` 运行，本地客户端零安装。
-- **内存安全红线**：业务、核心、协议和插件数据结构 crate 维持 `unsafe_code = "forbid"`。
-- **热路径保护**：60fps 键盘输入、光标移动、文本缓冲编辑、滚动渲染禁止跨 L2/L3 边界；插件交互全部走批量异步接口或去抖事件。
-- **默认零权限 + Fail-Closed**：插件默认无文件系统写、无外网、无子进程、无宿主机凭据访问；沙箱不可用时拒绝裸跑。
-- **本期不做**：其他生态格式（Claude Code / OpenCode / DeepSeek Harness）的兼容转换导入器、中心化官方商店服务端、WebView 嵌入式前端扩展均放到后续阶段，本期核心宿主只认 Harnix 原生格式。
+### 1.2 宿主必须保证什么
 
-### 1.3 主流方案调研取舍
+- 第三方代码只在 `harnixd` 一侧运行。SSH 项目使用远端宿主。本地编辑器命令保留在客户端。轻量模式不加载插件宿主。
+- 键盘输入、光标移动、文本编辑和滚动不等待插件 RPC。插件只接收批量或去抖后的事件。
+- 声明和安装不授予执行权限。插件隔离条件不满足时拒绝启动。业务、核心和协议 crate 保留 `unsafe_code = "forbid"`。
+- 本期只读 Harnix 原生格式。第三方格式导入、中心化商店和 WebView 扩展不在本期范围。
 
-| 参考对象 | 吸收的优点 | 规避的短板 |
-| --- | --- | --- |
-| **Zed Extensions** | Wasmtime + Component Model + WIT 类型安全边界；用 WASM 胶水动态托管外部 LSP/工具；细粒度 Capability 门控 | 扩展面偏编辑器语言配置，缺少 Agent 工具/Hook/声明式业务面板协议 |
-| **DeepSeek Harness (`dsh`)** | Git 仓库直接导入（`github:owner/repo#ref`）、本地目录热加载不重启、不弹“未签名”红字恐吓；基于 Cordis 的可逆副作用（Disposer）彻底回收；Fail-Closed 沙箱与无头模式 `ask -> deny` | 插件直接跑在宿主进程内权限面偏宽；跟踪分支动态拉取易产生上游静默变更风险 → Harnix 改用独立沙箱 + `plugins.lock.json` 锁定 `commit_sha` |
-| **Claude Code / OpenCode** | 用单一清单打包 Skills / Commands / Agents / Hooks / MCP；结构化事件总线与 `PreToolUse` / `PostToolUse` 拦截 | 缺乏强隔离的 WASM 计算层和跨端原生声明式 UI 协议 |
+### 1.3 参考方案
 
----
+| 参考对象 | Harnix 采用的做法 |
+| --- | --- |
+| Zed Extensions | 用 Wasmtime 和 WIT 约束组件接口。外部服务仍由宿主管理 |
+| DeepSeek Harness | 支持 Git 导入、本地开发和按实例回收资源。远端版本锁定到提交，更新由用户发起 |
+| Claude Code / OpenCode | 用一份清单管理 Skills、命令、Agent、Hook 和 MCP。执行时保留每项贡献的来源和权限 |
 
 ## 2. 总体架构与 Crate 边界
 
@@ -39,8 +33,9 @@
 
 ```mermaid
 flowchart TB
-    subgraph Client["瘦客户端（不跑第三方插件代码）"]
+    subgraph Client["瘦客户端（仅含内置代码）"]
         Desk["harnix-desktop (rune 原生渲染)"]
+        L1["内置 L1 / ModuleHost"]
         Web["未来 Web/PWA 瘦客户端"]
     end
 
@@ -50,7 +45,6 @@ flowchart TB
         Host["PluginHost\n安装 / 锁定 / 懒激活 / PluginScope 回收"]
         Gate["CapabilityGate + Audit\n能力鉴权 / D60 出境 / 加密审计链"]
         L0["L0 声明加载器\nSkills / Commands / Agents / Hooks / MCP / Roles / Themes"]
-        L1["L1 内置模块\n静态 trait（升级 ModuleHost）"]
         L2["L2 WASM 宿主\nharnix-plugin-wasm (wasmtime + WIT)"]
         L3["L3 进程外宿主\nD65 OS 沙箱 + Protobuf / JSON-RPC"]
         Agent["harnix-agent\nToolSearch / Hook 管线 / 角色路由 / 影子快照"]
@@ -58,54 +52,75 @@ flowchart TB
 
     Desk <--> Proto
     Web <--> Proto
+    Desk --> L1
     Proto <--> Host
-    Host --> Gate
     Host --> L0
-    Host --> L1
     Host --> L2
     Host --> L3
-    L0 --> Agent
+    L0 --> Gate
     L2 --> Gate
     L3 --> Gate
-    L2 <--> Agent
-    L3 <--> Agent
+    Host --> Gate
+    Gate <--> Agent
 ```
 
+客户端本地命令由桌面端的 `ModuleHost` 执行。服务端把命令目录同步给客户端，插件管理、授权和工作区操作的最终决定权在服务端。
+
 ### 2.2 Workspace Crate 规划
-按 D64 纪律，V2 内部 crate 默认继续保持 `publish = false`，只有对外 SDK 门面在正式发布对外生态时按需单独发布：
+按 D64，内部 crate 保持 `publish = false`。只有 SDK 门面可在对外发布时单独开放。
 
 | Crate | 定位与职责 | 依赖约束 |
 | --- | --- | --- |
-| `crates/harnix-plugin` | 清单解析与校验、Capability 类型与策略求值、`plugins.lock.json` 读写、声明式 UI Schema、L3 协议编解码、无头 `MockPluginHost` | 纯数据结构与协议，**禁止引入 `wasmtime`、渲染库和网络库**，`unsafe_code = "forbid"` |
+| `crates/harnix-plugin` | 清单解析与校验、Capability 类型与策略求值、`plugins.lock.json` 编解码、声明式 UI Schema、L3 协议编解码、无头 `MockPluginHost` | 纯数据结构与协议，**禁止引入 `wasmtime`、渲染库和网络库**，`unsafe_code = "forbid"` |
 | `crates/harnix-plugin-wasm` | `wasmtime` Engine/Store 封装、WIT 宿主绑定、Epoch 定时中断、内存/句柄限流 | 作为 `harnixd` 可选 feature（`wasm-plugins`，默认开启；极简离线构建可关闭） |
 | `crates/harnix-protocol`（扩展） | 新增插件管理 RPC、声明式 UI 快照/增量更新、UI 动作回调与状态栏消息 | 沿用现有 `yamux` + protobuf v2 帧协议 |
-| `crates/harnixd`（扩展） | `PluginHost` 生命周期调度、`PluginScope` 副作用回收、L3 沙箱子进程监督与熔断 | 复用 `harnix-agent` 的 D65 沙箱、D60 出境与加密审计链 |
-| `crates/harnix-desktop`（扩展） | 「设置 → 插件」管理界面、5 槽位与 14 类声明式原语原生渲染、故障降级卡片 | 仅渲染与采集交互，不加载任何插件代码 |
+| `crates/harnixd`（扩展） | `PluginHost` 管理安装、锁文件落盘和生命周期，`PluginScope` 负责回收，监督 L3 进程 | 复用 D65 平台后端，单独实现插件策略，接入工作区访问控制、D60 和审计 |
+| `crates/harnix-desktop`（扩展） | 「设置 → 插件」管理界面、5 槽位与 14 类声明式原语原生渲染、故障降级卡片 | 渲染界面、采集交互并执行内置本地命令，不加载第三方代码 |
 | `harnix-plugin-sdk`（后续对外） | 面向 Rust 插件作者的门面 crate（封装 WIT 绑定与 UI Builder），配套 `wit/` 与 `proto/harnix_plugin_v1.proto` | 仅对外 SDK 首发时按 D64 例外发布 |
 
 ### 2.3 四级承载层分工
-单个插件可以在同一份 `harnix-plugin.json` 中自由组合任意层：
+一个外部包可以组合 L0、L2、L3。L1 随产品编译，外部清单不能声明 L1 入口。
 
-| 层 | 载体形态 | 典型用途 | 冷启动与边界开销 |
-| --- | --- | --- | --- |
-| **L0 声明层** | Markdown / JSON / TOML / `.scm` | Skills、斜杠命令、子代理、Hooks、MCP 声明、角色模板、配色主题、Tree-sitter 高亮查询 | 零代码执行，毫秒级加载 |
-| **L1 内置层** | 第一方 Rust 静态 trait | 内核级高频功能（字数统计、内置 Git、内置命令） | 零（同进程） |
-| **L2 WASM 层** | `.wasm` Component（WASI 0.2） | 自定义 Agent 工具、毫秒级 Hook、格式化/Lint、命令处理、声明式 UI 面板后端 | 冷启动 <100ms，微秒级批量边界调用 |
-| **L3 进程外层** | 任意语言可执行文件/脚本 | SVN CLI 封装、重型外部工具、Python/Node/Go 生态扩展、定制分析服务 | 冷启动 <500ms，进程+OS 沙箱边界 |
+| 层 | 适用内容 | 执行边界 |
+| --- | --- | --- |
+| L0 纯声明 | Skill、斜杠命令文本、角色和子代理模板、主题、语法查询 | 解析数据。模板不能自授工具权限 |
+| L0 可执行声明 | 命令型 Hook、MCP Server、外部服务启动配置 | 解析时不启动。启用前单独确认，由宿主管理进程 |
+| L1 内置模块 | 编辑器命令、字数统计等第一方功能 | 静态链接，按所在进程调用 Rust trait |
+| L2 WASM 组件 | 工具、Hook、格式化、面板后端 | 独立 Store，只能经宿主函数访问外部资源 |
+| L3 独立进程 | SVN、分析服务、其他语言编写的工具 | 运行在插件专用沙箱中，调用宿主协议 |
 
 ### 2.4 统一插件清单（`harnix-plugin.json`）
-位于插件根目录 `harnix-plugin.json`（兼容 `.harnix-plugin/plugin.json`）。缺失必填字段或声明非法作用域时拒绝加载并给出精确字段报错（FR-B2）。
+宿主读取根目录的 `harnix-plugin.json`，兼容 `.harnix-plugin/plugin.json`。同时存在时明确报错。必填字段为 `schema_version`、`id`、`name`、`version`、`api_version`、`capabilities` 和 `contributions`。空权限写成空数组。未知清单版本、非法路径、缺少所需能力声明时，报出文件名和字段路径。
+
+下面的包只提供文本，P1a 就能验收。运行斜杠命令会生成提示词，后续动作仍走 Agent 的权限检查。
+
+```json
+{
+  "schema_version": 1,
+  "id": "acme.review",
+  "name": "评审助手",
+  "version": "1.0.0",
+  "api_version": ">=1.0, <2.0",
+  "capabilities": [],
+  "contributions": {
+    "skills": ["skills/"],
+    "commands": ["commands/"],
+    "roles": "roles.json"
+  }
+}
+```
+
+第二个示例只演示 SVN 的状态查询。提交和更新需要另外声明写权限、允许的子命令及适用的外联范围。示例包不能执行这两种操作。
 
 ```json
 {
   "schema_version": 1,
   "id": "acme.svn-tools",
-  "name": "SVN 工作流与面板",
+  "name": "SVN 状态面板",
   "version": "1.2.0",
   "api_version": ">=1.0, <2.0",
-  "description": "提供 SVN 状态面板、XML 后端命令与 Agent SVN 技能",
-  "license": "Apache-2.0",
   "publisher": "acme-dev",
+  "license": "Apache-2.0",
   "activation_events": [
     "onWorkspaceContains:.svn",
     "onCommand:svn.status",
@@ -113,42 +128,33 @@ flowchart TB
     "onTool:svn_status"
   ],
   "capabilities": [
-    { "resource": "fs.read", "scope": ["workspace/**"] },
-    { "resource": "proc.exec", "scope": ["svn"], "args_allow": ["status", "diff", "info", "log", "update", "commit"] },
-    { "resource": "ui.panel", "scope": ["drawer_tab:svn.panel", "statusbar_item:svn.branch"] }
+    { "resource": "vcs", "action": "read", "scope": ["workspace/**"] },
+    { "resource": "proc", "action": "exec", "scope": ["svn"], "args_allow": ["status"] },
+    { "resource": "agent", "action": "tool.register", "scope": ["svn_status"] },
+    { "resource": "ui", "action": "panel", "scope": ["drawer_tab:svn.panel"] },
+    { "resource": "ui", "action": "statusbar", "scope": ["statusbar_item:svn.branch"] }
   ],
   "contributions": {
     "skills": ["skills/"],
-    "commands": ["commands/"],
-    "agents": ["agents/"],
-    "hooks": "hooks/hooks.json",
-    "mcp_servers": "mcp.json",
-    "roles": "roles.json",
-    "themes": ["themes/"],
     "config_schema": "config.schema.json",
     "palette_commands": [
-      { "id": "svn.status", "title": "SVN: 刷新状态", "default_key": "CmdOrCtrl+Shift+S" }
+      { "id": "svn.status", "title": "刷新 SVN 状态", "handler": "process" }
     ],
     "tools": [
-      { "name": "svn_status", "summary": "查询当前工作副本的 SVN XML 变更状态", "read_only": true }
+      { "name": "svn_status", "summary": "查询工作副本状态", "read_only": true, "handler": "process", "input_schema": "schemas/status.json" }
     ],
     "views": [
-      { "id": "svn.panel", "slot": "drawer_tab", "title": "SVN" },
-      { "id": "svn.branch", "slot": "statusbar_item", "title": "SVN 状态" }
+      { "id": "svn.panel", "slot": "drawer_tab", "title": "SVN", "handler": "process" },
+      { "id": "svn.branch", "slot": "statusbar_item", "title": "SVN 状态", "handler": "process" }
     ]
   },
   "runtime": {
-    "wasm": {
-      "entry": "bin/plugin.wasm",
-      "memory_limit_mb": 64,
-      "timeout_ms": 5000
-    },
     "process": {
       "entry": "bin/harnix-svn-plugin",
       "args": [],
       "protocol": "protobuf-v1",
       "transport": "stdio",
-      "sandbox_profile": "default"
+      "sandbox_profile": "plugin"
     }
   },
   "dependencies": [
@@ -157,79 +163,95 @@ flowchart TB
 }
 ```
 
-清单治理规则：
-- **命名空间隔离**：所有对外注册的命令、工具、斜杠命令、Skill、子代理、视图 ID 统一以 `<plugin_id>:` 作为规范全名（无冲突时命令面板与 `@` 引用支持短名，冲突时要求带命名空间）；**禁止注册或覆盖内置核心工具名**（如 `fs_read`、`fs_write`、`fs_edit`、`apply_patch`、`proc_exec` 等）。
-- **懒激活**：工作区启动时仅读清单并建立 L0 索引与命令/视图占位，命中 `activation_events` 后才拉起 L2/L3。
-- **可移植路径变量**：仅支持 `${HARNIX_PLUGIN_ROOT}` 和 `${WORKSPACE_ROOT}`，展开后经过 `canonicalize` + 符号链接穿越校验，越界即拒。
-- **依赖拓扑与版本矩阵**：加载前做 DAG 拓扑排序，检测循环依赖与 `api_version` 不兼容（FR-B5/B6）；1.0 前不兼容改动附迁移说明，1.0 后至少兼容前两个次版本。
+- 纯声明贡献还可包含 `agents`、`themes` 和高亮查询。`hooks`、`mcp_servers` 引用单独配置。需要回调的贡献用 `handler` 选 `wasm` 或 `process`，必须能找到对应入口。`runtime.wasm` 指明 `entry`、`memory_limit_mb`、`timeout_ms`，只能收紧宿主上限。运行时注册也必须在清单允许的范围内。
+- 命令、工具、Skill、角色、子代理和视图的内部键由插件 ID、类型、本地名组成。对外显示 `<plugin_id>:<name>`，短名只在无歧义时使用。内置保留名禁止覆盖。适配器负责把内部键映射为各子系统接受的名字，检查长度、字符和冲突，并保留反向映射。
+- 启动时只建目录和占位项。激活事件使用包内本地名，命中后先查授权，再启动对应运行时。工具名称、摘要和输入 Schema 在激活前即可查询。`read_only` 只作提示，实际操作由宿主核对。
+- 入口、资源、Schema 和脚本必须位于已核验的包内。配置仅允许 `${HARNIX_PLUGIN_ROOT}`、`${WORKSPACE_ROOT}`，按字段限制根目录。展开后校验真实路径，拒绝越界和符号链接逃逸。工作区路径不能用作插件入口。
+- 依赖按有向无环图排序，逐个核验来源、版本和授权。缺失、循环、同 ID 来源冲突、版本区间无交集均拒绝激活。插件不能继承依赖的权限。升级检查 `api_version` 和所需接口。1.0 前破坏性变更附迁移说明，之后兼容前两个次版本（FR-B5/B6）。
 
----
+## 3. 来源信任、授权和隔离
 
-## 3. 权限能力模型、运行期沙箱与信任策略
+### 3.1 从哪里安装，如何更新
 
-### 3.1 导入信任策略：来源透明 + 首次锁定（TOFU），不做“未签名”红字阻力
-借鉴 `deepseek-harness` 的开发者友好体验，同时补齐供应链防篡改：
-- **零阻力直装**：支持 Git 仓库（`github:owner/repo#tag` 或任意 Git URL）、本地开发目录（`link:/path`）、离线压缩包与静态 Registry JSON；**普通开源 Git/本地插件不要求签名，也不弹“未签名”红字恐吓**。
-- **来源中性展示 + Commit/内容哈希锁定**：
-  - 安装时立即将分支或标签解析为具体 `commit_sha`，并计算整个插件目录树的 `content_sha256` 写入用户目录的 `plugins.lock.json`；
-  - 界面客观显示来源标签（如 `GitHub · owner/repo @ a1b2c3d`、`本地链接`、`离线包`）；
-  - **禁止静默后台自动更新**：绝不背着用户拉取远端新提交；仅当用户主动点击「更新」时才拉新版本；非 `link:` 模式下若磁盘文件与 lockfile 哈希不符，拒绝加载并提示核验。
-- **签名验签为可选增强（FR-B8）**：
-  - 若官方源或企业内网源附带 Ed25519 签名并命中信任公钥，展示低调的「已验证」徽章；
-  - 只有当管理员显式配置 `plugins.require_signature = true` 时，才拦截无签名插件。个人和开源用户默认关闭。
-- **防仓库自我授信**：项目里的 `.harnix/plugins.json` 只能写“推荐插件清单”，打开新仓库时只做提示，绝不自动下载、启用或授权。
-- **升级权限差分**：用户主动升级插件时，若新版本 `capabilities` 与旧版完全一致则沿用原授权；一旦新增能力或扩大作用域，自动暂停并要求用户确认新增项。
+宿主根据安装来源和管理员策略确定信任类别。清单里的 `publisher`、插件名和界面徽章只用于展示。Git、离线包和 Registry 都可能分发官方包，换一种传输方式不能降低该来源的要求。
 
-### 3.2 能力分级与 `CapabilityGate`
-能力以 `(resource, action, scope)` 三元组表达，按风险分三档控制交互频次（既安全又不弹窗轰炸）：
+| 来源 | 首次安装与加载 | 版本变更 |
+| --- | --- | --- |
+| 官方 | 使用官方信任公钥验证发行签名，拒绝缺失或无效签名 | 新版本重新验签 |
+| 企业 | 管理员配置来源及可信公钥，拒绝未配置、签名缺失或不匹配的包 | 按当前企业策略重新验签 |
+| 第三方 Git、离线包、独立索引 | 在策略允许时，展示规范来源、版本、内容摘要和权限供用户确认。Git 另锁定具体提交 | 必须主动更新，展示来源、内容、依赖和能力差异 |
+| `link:` 开发目录 | 用户在当前工作区显式开启开发模式并选择目录。单独存放开发授权 | 重新读取、校验和激活，不能沿用发行包授权。退出开发模式即停用 |
 
-| 风险档 | 能力 | 作用域示例 | 授权与交互策略 |
-| --- | --- | --- | --- |
-| **低风险（声明/展示）** | `ui.panel` / `ui.statusbar` / `config.read` / `events.subscribe` / L0 纯文本（Skills/Commands/Themes） | 指定槽位 ID、插件自身配置键、只读事件白名单 | 安装并启用时随插件卡片一并生效，不单独弹窗 |
-| **中风险（只读与扩展注册）** | `fs.read` / `vcs.read` / `lsp.query` / `agent.tool.register` / `agent.context` | 工作区 glob（**硬排除** `~/.ssh`、`.harnix/credentials*`、`.harnix/secrets/`） | 安装确认卡片合并展示，可随时在设置页撤销 |
-| **高风险（写入/外联/执行/拦截）** | `fs.write` / `fs.delete` / `proc.exec` / `net.fetch` / `vcs.write` / `hook.intercept` / `agent.spawn` | 目录 glob、命令 + 参数白名单、域名白名单 | **默认关闭**；需人工显式勾选或首次触发走审批门；无头模式下 `ask` 自动解析为 `deny` |
+管理员可用 `plugins.require_signature` 收紧第三方来源策略。项目配置不能关闭验签、启用开发模式或指定信任公钥。强制验签时，开发模式也不能豁免。任何来源提供了签名却无法验证时都拒绝加载，不能回退为未签名安装。
 
-硬红线（不可通过任何清单或配置绕过）：
-- 任何插件禁止读取宿主凭据库、加密审计密钥、SSH 私钥、宿主进程环境变量里的第三方 API Key。
-- L0 提示词/Skill/子代理正文一律过 `sanitize_instruction_text` 清洗，且明确不可绕过沙箱和审批。
-- 授权记录（`CapabilityGrant`）持久化在用户级配置目录并绑定 `plugin_id + content_sha256 + workspace_id`，绝不写进项目仓库。
-- **撤销即刻生效**：移除 Grant 后，下一次宿主调用立即拦截；若撤销的是 L3 启动时下发给 OS 沙箱的权限（如 `net.fetch`、`fs.write`），宿主立刻按收紧后的沙箱策略重启该 L3 进程。
-- **加密审计全覆盖**：插件安装、来源/哈希变更、授权/撤销、高风险调用与越权拒绝全部写入 `crates/harnix-agent/src/audit.rs` 加密审计链，支持按 `plugin_id` 检索导出。
+签名覆盖插件 ID、版本和内容摘要，验签使用宿主信任库。下载后先在临时目录校验，锁定实际加载的文件集。按规范相对路径排序，摘要覆盖路径、文件类型、可执行位和内容，排除单独保存的签名和宿主生成的缓存。归档和 Git 目录使用同一套计算规则。每次加载核对锁定记录。摘要不符时停止加载，用户主动更新或重载才可生成新记录。`link:` 也从核验后的只读副本加载，不能直接执行随时可变的目录内容。
 
-### 3.3 分层隔离与 Fail-Closed 沙箱
-- **L0**：单文件体积与总文件数硬上限，拒绝任何指向插件目录外的符号链接；内嵌 `hooks` / `mcp_servers` 走工作区信任门控与现有沙箱/熔断器。
-- **L2 WASM（`wasmtime`）**：
-  - 不挂载宿主默认 WASI FS/Socket，全部 I/O 只能通过 Harnix 注入的 WIT 宿主函数过 `CapabilityGate`；
-  - 每个插件独立 `Store`，硬配三道熔断：**内存上限**（默认 64 MiB，上限 256 MiB）、**Epoch 中断**（后台线程 10ms tick，单次调用默认 5s 超时强杀死循环）、**ResourceTable 句柄数上限**（默认 1,024，防句柄泄漏 DoS）；
-  - 60 秒内连续 Trap/超时 3 次自动进入 `Faulted` 熔断状态。
-- **L3 进程外**：
-  - 强制经现有 D65 OS 沙箱拉起（Linux `bwrap`/Landlock、macOS `.sbpl`、Windows AppContainer/WSL2）+ `build_scrubbed_env` 清洗环境变量；
-  - **Fail-Closed**：沙箱初始化失败时拒绝裸跑（除非用户已显式切至无沙箱档位）；
-  - 默认无网络、工作区只读、仅插件私有数据目录 `~/.harnix/plugin-data/<plugin_id>/` 可写；
-  - 获授 `net.fetch` 后仍强制遵守工作区 **D60 出境模式**（`LocalOnly` 一律拦截外网）+ DNS/IP SSRF 黑名单。
+### 3.2 每次调用如何鉴权
 
----
+`CapabilityGate` 按资源、动作和范围判断。下表用 `资源.动作` 简写清单中的两个字段。具体许可只适用于声明的路径、程序、参数、域名、事件或视图。缺少声明、范围为空或无法识别时拒绝。
 
-## 4. 宿主运行时、协议与 Agent 深度融合
+| 操作 | 授权方式 |
+| --- | --- |
+| 纯文本、`ui.panel`、`ui.statusbar`、`config.read`、`events.subscribe` | 启用时列出，仅限自身配置、指定槽位和白名单事件。事件载荷仍按读取权限过滤 |
+| `fs.read`、`vcs.read`、`lsp.query`、`agent.tool.register`、`agent.context` | 可在安装卡片逐项选择，撤销后立即停止相关访问 |
+| `fs.write`、`fs.delete`、`proc.exec`、`net.fetch`、`vcs.write`、`hook.intercept`、`agent.spawn` | 默认关闭。需要用户显式授权，具体操作仍遵守审批规则。无头模式遇到 `ask` 按 `deny` 处理 |
 
-### 4.1 生命周期状态机与 `PluginScope` 可逆回收
-```text
-Installed ──► Loaded(L0 索引生效) ──► Active(L2/L3 懒激活) ──► Unloaded
-                                          │          ▲
-                                          ▼          │ (手动重载 / 退避重启)
-                                   Faulted / Suspended
-```
+命令面板、快捷键、插件 UI、Agent 工具、Hook、后台事件和 CLI 都使用以下规则。
 
-借鉴 `dsh`（Cordis）的可逆作用域设计，每个启用中的插件在 `PluginHost` 里拥有唯一 `PluginScope`：
-- 该插件注册的命令、键位、Agent 工具、Skill、Hook、事件监听、声明式 UI 槽位、L2 Store、L3 子进程句柄全部登记在 `PluginScope` 下；
-- 停用、卸载或 `link:` 热重载时，宿主按 `PluginScope` 逆序一键销毁全部注册项并向客户端广播移除通知，做到**热切换零重启、零残留**。
+1. 服务端从已认证连接或宿主签发的任务上下文取得调用者、工作区、插件来源和实例代次。客户端或插件自报的身份不能替代这些信息。
+2. 先检查[工作区控制权](protocol.md)。读操作限当前订阅和读取范围。写入要持有对应路径的许可。命令、Agent 等无法限定路径的操作需要整个工作区的许可。旁观窗口不能借插件发起写入、启用、升级或授权。全局安装策略由宿主用户或管理员管理。
+3. 取清单、用户实际授予的权限、工作区策略、调用方权限和当前 Agent 限制的交集。由一个插件转调另一个时保留发起者的限制。没有有效调用者的后台事件只能执行获准的只读操作。工作区信任、插件授权和 MCP 信任分别检查。
+4. 规范化路径、命令参数、工作目录和目标域名。Hook 改写参数后重新鉴权。执行前按 D67 核对最终动作与审批令牌。审批期间不占写许可，确认后重查控制权、代次和授权，取得写许可并持有到实际操作结束。控制权不足时返回 `WORKSPACE_READ_ONLY`。
+5. 写前保存快照，失败即停止。安装、来源变化、授予、撤销、高风险操作与拒绝结果按 D67 脱敏后进入加密审计链，可按工作区、插件和请求编号检索。
 
-### 4.2 L0 桥接与 L1 升级
-- **L0 桥接**：插件内声明的资源由 `PluginHost` 统一注入现有子系统（`SkillCatalog`、`CustomSlashCommand`、`CustomSubagentSpec`、`Hooks`、`McpManager`、D24 角色表、`harnix-theme`）。优先级固定为：**工作区本地 `.harnix/` > 已启用插件 > 内置默认**。
-- **L1 升级**：现有 `crates/harnix-workspace/src/modules.rs` 的 `L1Module` 保持静态分发零开销，向 `PluginHost` 暴露元信息、命令与状态栏，与外部插件在同一管理视图里可见。
+`CapabilityGrant` 绑定用户、工作区、规范来源、插件 ID、内容摘要、能力与范围。用户级目录保存授权，项目里的 `.harnix/plugins.json` 仅可推荐插件，打开项目时不下载、不启用、不授权。
 
-### 4.3 L2 WASM 宿主与 WIT 契约骨架（`harnix:plugin@1.0.0`）
-WASM 执行统一放到专用 `spawn_blocking` 线程池，禁止阻塞 `tokio` 异步运行时。接口全部面向批量数据：
+- 同来源主动升级时，按新摘要重新签发仍有效且范围未扩大的许可，保留用户此前的拒绝。新增或扩大部分必须重新确认。无法证明范围缩小时按扩大处理。来源、发布者信任身份或执行入口类型变化时重新确认，不按同名插件继承。
+- 开发目录内容变化后独立确认新摘要下的可执行权限。旧摘要的授权不能直接用于新代码。停用和撤销优先于正在准备的升级，切换前重查最新授权。
+- 撤销时先使授权失效，拒绝排队请求，取消在途宿主调用并停止受影响的进程。无法取消的外部操作标记为结果待核实，保留写许可直至确认结束。已完成的外部提交不会因撤销权限而自动回滚。
+
+### 3.3 各层的执行限制
+
+- **L0** 解析时限制文件大小、文件数和总大小。提示词与模板经 `sanitize_instruction_text` 处理。命令型 Hook 需要 `hook.intercept` 和对应的 `proc.exec`。MCP 配置交给 `McpManager`，按 D46 校验配置和程序指纹。授权不足时只禁用相关贡献，不能启动进程。
+- **L2** 每个实例独立使用一个 Store。默认内存 64 MiB，最多 256 MiB，句柄上限 1,024。不给默认 WASI 文件系统或 Socket。所有 I/O 通过 WIT 调用宿主。60 秒内连续 3 次陷阱或超时进入 `Faulted`。
+- **L3** 复用 D65 的平台后端，新增插件专用策略。只读开放已核验的程序和必要运行库。写入限用户、工作区、插件和来源隔离的私有目录。默认不挂载工作区，不开放网络和创建子进程的权限。使用 `build_scrubbed_env` 清理环境。插件不得指定更宽松的沙箱配置。
+- **宿主代办** 文件读写、运行程序和网络请求逐次经过 `CapabilityGate`。授予 `net.fetch` 只允许调用宿主网络接口。按 D60 校验数据出端模式、域名、解析后的地址与每次重定向，`LocalOnly` 拒绝外网。凭据由宿主代用，插件不能读取宿主凭据、审计密钥、SSH 私钥和环境密钥。
+- **平台验收** 现有 Agent 命令沙箱可能开放工作区写入和创建子进程，不能直接套用。Linux、macOS、Windows 分别验证读、写、网络和子进程限制。无法满足时拒绝启动相应程序，明确报告缺少哪项隔离。Agent 的无沙箱设置不适用于插件。
+
+## 4. 实例、协议和 Agent 集成
+
+### 4.1 生命周期和热重载
+
+安装记录按用户保存，启用范围按工作区保存。`Installed` 表示已安装，`Loaded` 表示声明和占位项可用，`Active` 表示对应运行时已激活。纯声明包停在 `Loaded` 即可用。停用后回到 `Installed`，卸载才删除安装记录。策略收紧进入 `Suspended`，连续故障进入 `Faulted`。恢复时重新核验再激活。
+
+每个工作区内的插件实例拥有一个 `PluginScope`。它登记命令、键位、工具、Skill、Hook、监听、视图、Store、进程、在途请求与取消句柄。宿主生成 `instance_id` 和递增的 `generation`。重启后使用新的实例 ID。工具、回调、事件、UI 与后台任务都要关联这两个值。
+
+1. 在独立目录准备候选版本，校验来源、依赖、能力差异和接口。候选实例只能暂存注册项，禁止外部写入、启动服务和发布事件。
+2. 初始化失败时清理候选，保留原路由、锁文件和有效授权。原版本若已被撤销或不再可信，则保持停用。
+3. 切换前停止接收旧实例的新调用。等待在途写操作结束，取消可取消任务，超时且无法确认结果时暂停切换。再次检查授权和工作区状态。
+4. 将候选版本、工作区授权和注册目录写入同一批次。原子切换当前批次后才对外发布。重启时只恢复最后一次完整提交。不同工作区分别切换，旧版本在最后一个使用它的实例退出前保留。
+5. 切换后按逆序回收旧作用域，清除旧工具及键位绑定，广播新的命令目录和视图快照。旧代次的调用及迟到回调一律拒绝。停用和卸载采用相同的回收流程。依赖仍在使用时列出依赖方，不能静默拆除。
+
+### 4.2 统一命令目录和分端执行
+
+现有 [ModuleHost](../../crates/harnix-workspace/src/modules.rs) 在桌面端持有内置模块，字数统计依赖当前 `EditorDocument`。保留本地调用。[CommandSpec](../../crates/harnix-workspace/src/commands.rs) 的静态字符串和固定翻译键只适合内置命令。新增支持动态字符串的目录项，记录全名、来源、标题、菜单、默认键位、执行位置和所属实例。
+
+| 执行位置 | 谁能注册 | 调用过程 |
+| --- | --- | --- |
+| `client` | 桌面端内置模块 | 当前窗口执行编辑器和视图操作。涉及磁盘时仍按工作区协议申请许可 |
+| `server` | 服务端模块或已启用的插件 | 客户端发送命令全名、参数、请求编号和目标代次，`harnixd` 鉴权后分发 |
+
+插件不能声明任意客户端代码。命令面板和键位共用一份目录。用户改绑优先，冲突要提示，注销时按所属实例删除并恢复此前绑定。目录更新携带版本，断线后重新拉取。
+
+`PluginHost` 将 L0 资源接入 `SkillCatalog`、斜杠命令、子代理、角色、主题、Hook 和 MCP 管理器。非保留短名优先使用工作区本地声明，再查插件和内置默认值。插件间冲突须使用全名。解析短名不转移授权。
+
+### 4.3 L2 组件接口
+
+WASM 计算使用有并发上限的执行池。Epoch 每 10ms 推进一次，单次调用默认限时 5 秒。宿主在分派时生成统一截止时间，将剩余时间传给文件、HTTP、命令和 UI 请求。排队、等待与执行共用预算。到期后取消 I/O、清理子进程，拒绝迟到结果。宿主同时限制批量请求数、返回字节数和每实例并发数。
+
+[Wasmtime 的 Epoch](https://docs.wasmtime.dev/api/wasmtime/struct.Config.html#interaction-with-blocking-host-calls)只能中断正在执行的 WASM 指令。已经开始的 [Tokio 阻塞任务](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)也不能靠丢弃句柄停止。宿主函数优先使用可取消的异步调用，不能无限等待阻塞函数返回。
+
+以下 [WIT](https://github.com/WebAssembly/component-model/blob/main/design/mvp/WIT.md) 定义公共接口和三个绑定示例。
 
 ```wit
 package harnix:plugin@1.0.0;
@@ -251,7 +273,14 @@ interface types {
         additional-context: option<string>,
     }
     record host-event { kind: string, timestamp-ms: u64, payload-json: string }
-    record ui-action { view-id: string, action-id: string, form-values: list<kv>, selected-ids: list<string> }
+    record ui-action {
+        view-id: string,
+        revision: u64,
+        request-id: string,
+        action-id: string,
+        form-values: list<kv>,
+        selected-ids: list<string>,
+    }
 }
 
 interface host-workspace {
@@ -281,42 +310,76 @@ interface host-storage {
     kv-set: func(key: string, value: string) -> result<_, string>;
 }
 
+interface tools {
+    use types.{tool-call, tool-output};
+    invoke-tool: func(req: tool-call) -> result<tool-output, string>;
+}
+
+interface commands {
+    run-command: func(cmd-id: string, args-json: string) -> result<string, string>;
+}
+
+interface context {
+    resolve-context: func(query: string) -> result<string, string>;
+}
+
+interface hooks {
+    use types.{hook-event, hook-decision};
+    on-hook: func(ev: hook-event) -> result<hook-decision, string>;
+}
+
+interface events {
+    use types.{host-event};
+    on-events-batch: func(batch: list<host-event>);
+}
+
+interface views {
+    use types.{ui-action};
+    on-ui-action: func(act: ui-action) -> result<_, string>;
+}
+
 world harnix-plugin-v1 {
     import host-workspace;
     import host-exec;
     import host-ui;
     import host-storage;
-
     export activate: func() -> result<_, string>;
     export deactivate: func();
-    export run-command: func(cmd-id: string, args-json: string) -> result<string, string>;
-    export invoke-tool: func(req: types.tool-call) -> result<types.tool-output, string>;
-    export resolve-context: func(query: string) -> result<string, string>;
-    export on-hook: func(ev: types.hook-event) -> result<types.hook-decision, string>;
-    export on-events-batch: func(events: list<types.host-event>);
-    export on-ui-action: func(act: types.ui-action) -> result<_, string>;
+}
+
+world tool-plugin {
+    include harnix-plugin-v1;
+    export tools;
+}
+
+world full-plugin {
+    include tool-plugin;
+    export commands;
+    export context;
+    export hooks;
+    export events;
+    export views;
 }
 ```
 
-关键点：
-- 写文件统一走 `propose-edit`，自动接入 `harnix-agent` 的影子快照、待审补丁和一键回滚，插件无法绕过回滚安全网。
-- 未使用的 export 函数按组件可选绑定处理（例如纯工具插件只需导出 `invoke-tool`）。
+- `activate` 和 `deactivate` 必须提供。SDK 按贡献组合接口。纯工具插件选 `tool-plugin`，完整示例选 `full-plugin`。宿主按清单检查每个需要的导出，不能把同一个 world 中的必需导出当作可选项。
+- 导入宿主接口不授予权限。`propose-edit` 经宿主走待审补丁、写前快照和逐文件撤销。外部命令造成的副作用单独记录。`run-allowed-command` 和 `http-fetch` 遵守第 3.2 节的授权规则和本节的截止时间。
+- 服务端先校验 UI 消息外层的连接、工作区和实例信息，再把必要字段交给 `ui-action`。宿主保存调用上下文，插件不接触连接凭据。
 
-### 4.4 L3 进程外宿主协议与监督（FR-B4 / FR-B7）
-- **传输**：默认 `stdio`（与 D65 沙箱天然贴合）；支持本地 `Unix Domain Socket / Windows Named Pipe` 供常驻服务复用。
-- **双协议**：
-  - **主协议（`protobuf-v1`）**：复用 `harnix-protocol` 的 length-prefixed Protobuf over `yamux`，消息体与上述 WIT 接口 1:1 同构，支持大块二进制 Diff/文件流、并发多路复用与取消令牌。
-  - **兼容协议（`jsonrpc-2.0`）**：标准 JSON-RPC 2.0（`Content-Length` 帧或 NDJSON），方便 Python / Node / Go 开发者零额外依赖接入；文档明确标注**不适用于高频路径**。
-- **监督与熔断**：15s 心跳探活；非预期退出按 `1s → 3s → 10s` 指数退避重启；60s 内连续崩溃 3 次熔断为 `Faulted`，保存最近 4 KiB stderr 供用户在设置页排查。
-- **与 LSP / DAP / MCP 的职责边界**：标准 LSP、DAP、MCP 仍由 `harnixd` 原生管理器直接托管；插件可在清单声明静态配置，或通过 L2/L3 回调动态返回某个语言服务器/MCP 的启动命令与安装引导。
+### 4.4 L3 传输、兼容与进程监管
 
-### 4.5 与 Agent 内核的深度融合
-1. **延迟工具发现（`ToolSearch`）**：插件在清单或激活期注册的工具默认进延迟注册表，系统提示词只挂极简目录，Agent 按需搜到才加载完整 JSON Schema，避免多插件撑爆上下文。
-2. **毫秒级 WASM 钩子**：`PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `PreCompact` / `Stop` 支持 L2 WASM 实现，免去每次触发拉起 shell 子进程的开销。
-3. **自定义角色与 `@` 上下文源**：插件可注册 D24 扩展角色，也可提供 `@<plugin_id>:<query>` 动态上下文检索（如 `@svn:diff`）。
-4. **去抖事件总线**：文件保存、诊断变化、Git HEAD 变更、会话开始/空闲等事件在 `harnixd` 侧经 `150ms` 去抖并批量合并后异步投递，绝不阻塞编辑器或 Agent 主循环。
+- 默认使用 `stdio`。标准输入和标准输出保留为双向原始字节流，标准错误单独采集。现有 [BackgroundSandboxProcess](../../crates/harnix-agent/src/sandbox/policy.rs) 会合并日志并转换为文本，不能直接承载二进制帧。平台后端需要提供独立的读写管道。常驻服务可选本地 UDS 或 Windows Named Pipe，连接须绑定已启动的实例。
+- `protobuf-v1` 在 `yamux` 子流上发送带长度前缀的 protobuf 消息。`jsonrpc-2.0` 使用清单选定的 `Content-Length` 或 NDJSON 分帧。两端不得靠猜测切换格式。兼容模式不进输入和滚动路径。
+- 首次握手协商协议版本、插件 API 版本、接口集和消息大小。协议无交集、缺必需接口或实例不符时拒绝激活。两种协议共用请求编号、截止时间、取消、错误码和 WIT 的操作语义。大文件与差异分块发送，限制在途字节和队列长度。超限拒绝，慢客户端回退到快照。
+- 每 15 秒探活。异常退出按 1、3、10 秒退避，60 秒内连续崩溃 3 次立即熔断。保留最近 4 KiB 脱敏错误日志。重启分配新实例，不自动重放提交、写入等有副作用的请求。
+- LSP、DAP、MCP 仍由 `harnixd` 原生管理器托管。清单声明或运行时返回的启动建议都要重新检查来源、程序、参数与权限。插件不能借服务管理器直接执行命令。
 
----
+### 4.5 Agent 接入
+
+1. 把清单中的工具登记到 [ToolSearch](../../crates/harnix-agent/src/runtime/tool_search.rs)。提示词只带名称和摘要，需要时加载完整 Schema。活跃会话按目录版本更新缓存。已经发给模型的旧工具描述无法撤回，真正调用前必须重查实例和授权。
+2. 支持 `PreToolUse`、`PostToolUse`、`UserPromptSubmit`、`PreCompact`、`Stop`。会影响当前调用的拦截型 Hook 必须等待决定，使用单独的短超时。拒绝优先，超时不能当作允许。纯通知异步投递。
+3. 支持 D24 角色与 `@<plugin_id>:<query>` 上下文。返回内容标明来源并限制大小。角色、提示词和工具结果不能当成权限授予。
+4. 文件保存、诊断变化、Git HEAD 变更、会话开始和空闲等通知在服务端按工作区和实例隔离，150ms 去抖后批量投递。停用时清空队列，重载后旧事件不能交给新实例。
 
 ## 5. 声明式 UI 协议与跨端原生渲染
 
@@ -339,68 +402,88 @@ world harnix-plugin-v1 {
 - **展示（6 类）**：`Text`、`Badge`、`Markdown`（复用 GFM 渲染）、`CodeDiff`（复用并排/行内 Diff 视图）、`Tree`（图标、右置元信息、懒展开）、`Table`（列对齐、排序、选中、宿主虚拟滚动 + `load_more` 分页）
 - **交互（4 类）**：`Button`（`primary` / `secondary` / `ghost` / `danger`）、`Input`（单行/多行/搜索框）、`Toggle`、`Select`
 
-**内置宿主快捷动作**（按钮直接声明，客户端/宿主直达，免插件多绕一轮）：
-- `open_file { path, line }`
-- `copy_text { text }`
-- `send_to_agent { prompt }`（一键把面板里的报错或条目发给 Agent 排查）
-- `run_command { command_id, args }`
+### 5.3 按钮和表单能做什么
 
-### 5.3 单向数据流与热路径保护
-- **表单输入全在客户端本地**：`Input` 打字、列表滚动、树节点悬停完全在 `rune` / Web 本地 60fps 完成，**绝不按每次按键发 RPC**；仅在点击按钮、切换开关/下拉、回车提交或搜索框 `300ms` 去抖后，将 `UiAction { view_id, action_id, form_values, selected_ids }` 打包发往 `harnixd`。
-- **增量与节流**：插件推送 `UiViewSnapshot`（或按稳定 `key` 局部更新 `UiViewPatch`）；`harnixd` 对同一视图按 `33ms` 合并最新帧，单视图硬限 `1,000` 个可见节点、单帧载荷上限 `256 KiB`，校验通过后广播给订阅该工作区的全部客户端。
-- **故障降级**：插件超时、崩溃或熔断时，客户端自动将该插件槽位降级为统一错误卡片（含错误摘要 +「查看日志 / 重载插件」按钮），绝不影响主界面。
+- `open_file { path, line }` 只能打开当前工作区允许访问的文件。`copy_text { text }` 由用户在当前窗口点击后执行。
+- `send_to_agent { prompt }` 先展示来源和提示词，由用户确认发送。`run_command { command_id, args }` 只允许目标命令明确开放的插件入口，按最终动作重新检查权限。按钮不能代替审批，不能调用授权、凭据管理等宿主专用入口。
+- 表单、临时弹窗、通知、焦点和选择状态默认仅属于当前连接。共享视图只含允许所有订阅者查看的数据。Agent 工具卡片还受会话可见范围限制。Markdown 禁止脚本和自动外联。
 
----
+### 5.4 同步、重连和过期操作
+
+[客户端协议](protocol.md)负责连接鉴权、工作区订阅和控制权。`harnixd` 校验外层身份，再分发动作。
+
+| 消息 | 字段和处理 |
+| --- | --- |
+| 公共标识 | `workspace_id`、`plugin_id`、`instance_id`、`generation`、`view_id`、`revision`。个人视图还绑定服务端分配的 `client_id`。视图版本与工作区文件版本分开计数 |
+| `UiViewSnapshot` | 附带完整控件树与可见范围。新订阅、重连或实例切换时先发快照。客户端丢弃旧实例的树和表单 |
+| `UiViewPatch` | 附带 `base_revision` 和按稳定 `key` 标识的操作。仅在实例和基线都匹配时应用。缺帧、乱序或合并后无法连续应用时重取快照 |
+| `UiAction` | 附带 `request_id`、`action_id`、`form_values`、`selected_ids`。按已验证连接定位用户，核对视图版本、控件状态和字段。旧实例、旧版本或越权操作不得执行 |
+
+写操作在宿主登记请求编号、发起者、实例和动作摘要。重复请求只返回已知结果或处理状态。相同编号配不同内容时拒绝。连接变化后重新订阅并查询原请求状态，结果未知时不能自动重发。过期的审批必须重新发起。
+
+输入、滚动和悬停都在客户端处理。提交、选择变化或搜索框 300ms 去抖后才发送动作。宿主按视图和可见范围每 33ms 合并更新，最多 1,000 个可见节点，每帧不超过 256 KiB。超限时分页或拒绝，不能截断半个控件树。插件超时、崩溃或熔断只影响自己的槽位，显示错误摘要和日志、重载入口。
 
 ## 6. 多源分发、配置治理、无头测试与落地路线
 
-### 6.1 四种原生分发源与 `plugins.lock.json`
-1. **Git 仓库直装**：`github:owner/repo#tag` 或任意 Git URL；安装时克隆并锁定 `commit_sha` + 目录树 `content_sha256`。
-2. **本地链接开发（`link:/abs/path`）**：直接挂载本机插件目录，修改清单、L0 文件或重编 `.wasm` 后支持一键热重载，无需重启。
-3. **离线压缩包（`.hpx` / `.tar.gz`）**：满足离线与内网分发。
-4. **去中心化 Registry JSON**：纯静态 JSON 索引（列 `id`、`version`、`description`、`source`、`sha256`、可选 `ed25519_sig`），支持官方源和团队自建源并存。
+### 6.1 安装来源和锁文件
 
-`~/.harnix/plugins.lock.json` 结构示例：
+- Git 支持 `github:owner/repo#tag` 和 Git URL。分支、标签都解析为具体提交，只在用户主动安装或更新时拉取。
+- `link:/abs/path` 指向宿主所在机器上的开发目录。重载时按第 3.1 节重新核验。SSH 开发时在远端解析路径。
+- 离线包支持 `.hpx` 和 `.tar.gz`。先限制解包大小和文件数，拒绝绝对路径、越界、重名和指向包外的链接。
+- 静态 Registry JSON 提供 ID、版本、来源、摘要和可选签名。下载后核对实际内容。索引里的徽章和签名状态不能替代宿主验签。
+
+`~/.harnix/plugins.lock.json` 由宿主用户管理。记录每个已安装包和依赖的精确版本、规范来源、Git 提交（如适用）、内容摘要和签名验证信息。工作区另存启用状态、当前使用的摘要和授权。更新后尚未切换的工作区继续引用旧摘要及对应的不可变安装记录。锁文件中不放凭据或授权。以下是第三方 Git 插件的示意记录，摘要和提交号仅用于说明格式。
 
 ```json
 {
   "schema_version": 1,
   "plugins": {
-    "acme.svn-tools": {
-      "version": "1.2.0",
-      "source": { "kind": "git", "url": "https://github.com/acme/harnix-svn.git", "ref": "v1.2.0", "commit": "a1b2c3d4..." },
-      "content_sha256": "e3b0c442...",
+    "acme.review": {
+      "version": "1.0.0",
+      "source": {
+        "kind": "git",
+        "url": "https://example.org/acme/review.git",
+        "ref": "v1.0.0",
+        "commit": "0123456789abcdef0123456789abcdef01234567"
+      },
+      "content_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "signature_status": "none",
-      "enabled": true,
       "installed_ms": 1798270000000
     }
   }
 }
 ```
 
-### 6.2 三级配置与 CLI / 桌面端管理
-- **三级配置（D36）**：插件清单声明 `config_schema`，自动接入「用户 → 项目 → 工作区」三级合并与 JSON Schema 校验，非法配置精确报到路径和字段；插件凭据走宿主凭据库按 `plugin_id` 隔离，不入明文配置。
-- **CLI 命令**：
-  - `harnix plugin list` / `inspect <id>`
-  - `harnix plugin add <git-url | link:path | file.hpx | id@registry>` / `remove <id>`
-  - `harnix plugin enable <id>` / `disable <id>` / `reload <id>` / `update [id]`
-  - `harnix plugin grant <id> <cap>` / `revoke <id> <cap>`
-  - `harnix plugin check <dir>`（开发者静态体检）
-- **桌面端「设置 → 插件」**：
-  - 统一展示内置 L1 模块与外部插件（来源徽章、状态 `Loaded / Active / Faulted`、内存/重启次数）；
-  - 顶部输入框直接粘贴 Git 仓库、本地目录或离线包一键安装；
-  - 详情抽屉内提供权限逐项开关、Schema 生成的配置表单、最近日志、重载与检查更新按钮。
+### 6.2 配置和管理
 
-### 6.3 无头测试与一致性套件（FR-B7 / FR-B9）
-- `crates/harnix-plugin` 提供无头 `MockPluginHost`：插件作者可在无 GUI 的 CI 环境里完成清单校验、权限越权拦截、L2 WIT / L3 协议调用、Agent 工具输出验证、声明式 UI 树快照与 `UiAction` 回放测试。
-- `harnix plugin check <dir>` 一键验证：清单 Schema、路径防穿越、命名空间冲突、协议一致性测试套件、冷启动基准（L2 <100ms、L3 <500ms）与 UI 载荷上限。
+插件配置按用户、项目、工作区依次合并。按插件 ID 隔离配置，使用包内 `config_schema` 验证每层和最终结果，错误定位到来源、文件和字段。来源策略、信任公钥、开发模式、启用状态、授权和凭据不得从项目配置合并。凭据由宿主按用户、插件来源和工作区隔离保存。
 
-### 6.4 分阶段实施路线（每阶段可独立验收）
+| `harnix plugin` 子命令 | 作用 |
+| --- | --- |
+| `list`、`inspect <id>` | 查看来源、版本、作用范围、当前实例和错误 |
+| `add <source>`、`remove <id>`、`update [id]` | 管理安装和升级，展示依赖与授权差异 |
+| `enable <id>`、`disable <id>`、`reload <id>` | 管理目标工作区内的实例 |
+| `grant <id> <cap> --scope <scope>`、`revoke <id> <cap> --scope <scope>` | 调整目标工作区的授权。无法确定工作区时拒绝执行 |
+| `check <dir>` | 静态检查，不安装、不激活、不运行包内程序 |
 
-| 阶段 | 核心交付 | 出口验收标准 |
+桌面端「设置 → 插件」展示内置模块和外部插件的来源、运行位置、状态、资源用量、重启次数和日志。支持从 Git、本地目录和离线包安装，按作用域调整权限，按 Schema 编辑配置。CLI 与桌面端共用服务端管理接口和审计规则。
+
+### 6.3 无头验收
+
+`harnix-plugin` 提供 `MockPluginHost` 和固定输入，覆盖清单、授权、状态切换、事件去重、工具调用和 UI 快照。`check` 验证静态文件、路径、名称、依赖和契约。运行时验收另由 CI 在隔离环境中执行，实测系统沙箱、超时、取消、崩溃回收和冷启动。模拟宿主的结果不能替代平台实测。
+
+### 6.4 分阶段实施和验收
+
+各阶段的依赖见[落地方案](../superpowers/specs/2026-12-27-plugin-system-rollout-design.md)。首批 14 个任务、开发步骤和验收编号见[插件系统开发任务](../superpowers/plans/2026-12-27-plugin-system-tasks.md)。
+
+| 阶段 | 交付 | 通过条件 |
 | --- | --- | --- |
-| **P1：宿主底座 + L0 声明包 + 分发管理** | `crates/harnix-plugin`、`harnixd` `PluginHost` / `PluginScope` / `CapabilityGate`、`plugins.lock.json`、Git/本地链接/离线包安装与热重载、CLI 与设置页管理；收编现有 Skills/Commands/Agents/Hooks/MCP/主题与 L1 `ModuleHost` | Git 与本地目录导入 L0 插件秒级生效、停用零残留；权限撤销即时生效并写入加密审计链 |
-| **P2：声明式 UI 协议 + 桌面端渲染** | `harnix-protocol` 扩充 UI 与动作 protobuf 消息；`harnix-desktop`（`rune`）落地 5 槽位 + 14 类原生组件、33ms 节流与故障降级卡片 | 插件面板在 `rune` 深浅主题一致，输入/滚动 60fps 零 RPC 阻塞，插件异常自动降级 |
-| **P3：L2 WASM 宿主 + Rust SDK** | `crates/harnix-plugin-wasm`（`wasmtime` + WASI 0.2 WIT、Epoch 中断、内存/句柄上限）、WASM 毫秒级 Hook 与自定义 Agent 工具（接 `ToolSearch`）、`harnix-plugin-sdk` 内部版 | 死循环/超内存 WASM 准确熔断不拖垮 `harnixd`；冷启动 <100ms；无头 `MockPluginHost` 全绿 |
-| **P4：L3 进程外宿主 + SVN 标杆插件** | D65 沙箱 L3 子进程监督、Protobuf over `yamux` + JSON-RPC 2.0 双协议一致性测试套件；落地首个完整标杆插件 **SVN**（L0 技能 + L3 `svn --xml` + 声明式右侧抽屉/状态栏） | L3 崩溃退避重启与 3 次熔断通过；SVN 插件端到端跑通 status/diff/log/commit 且零侵入内核 |
-| **后续扩展（本期外）** | 其他生态格式兼容导入器、官方 Registry 索引、按 D64 发布对外 SDK crate、Web 瘦客户端声明式 UI 渲染器 | 按实际生态需求另行排期 |
+| P0 | 清单、权限、实例和协议契约 | 解析两份清单、锁文件和 WIT。拒绝非法作用域、缺失导出、循环依赖、无效签名和过期代次。证明旁观连接不能写入 |
+| P1a | 本地纯声明包、动态命令目录、L1 适配 | 将评审助手从本地目录复制到已核验的安装目录，使用 Skill、命令和角色。补测主题切换、键位冲突和停用恢复。不能启动 Hook 或 MCP |
+| P1b | Git、开发链接、离线包、静态索引、管理界面与 CLI | 核对来源和摘要，模拟升级失败、撤销与升级并发、热重载期间旧回调到达。旧版能恢复，旧授权不能跨来源复用 |
+| P1c | 可执行声明、专用隔离策略和审计 | 各平台实测禁读写、禁外联、禁拉起子进程。单独授权 Hook 与 MCP，撤销后停止。隔离无法建立时拒绝启动 |
+| P2 | 声明式 UI 和客户端同步 | 先由内置测试模块提供一个真实面板，跑通双窗口只读、控制权交接、重连补快照和重复点击。再覆盖 5 个槽位、14 类控件、深浅主题、输入和滚动 60fps |
+| P3 | WASM 宿主、工具、Hook 和内部 Rust SDK | 纯工具组件与完整组件都能加载。死循环、超内存、阻塞宿主调用分别受限，熔断后主服务可用。冷启动 <100ms |
+| P4 | L3 双协议、进程监管和首版 SVN 插件 | 两种协议通过同一组取消、错误和重连用例。异常进程能回收并熔断，冷启动 <500ms。先跑通 status、完整 diff、log、commit，再按 FR-D6/D7 验收全部首版命令 |
+
+对外 SDK 发布、官方 Registry、第三方格式导入和 Web 渲染器后续单独排期。P3 的内部 SDK 不发布到 crates.io。
