@@ -3,6 +3,7 @@
 pub mod lock;
 pub mod manifest;
 pub mod resolve;
+pub mod trust;
 
 pub use lock::{
     LOCK_FILE, LOCK_SCHEMA_VERSION, LockEntry, LockSource, PluginLock, decode_lock, encode_lock,
@@ -15,3 +16,4 @@ pub use manifest::{
     is_valid_plugin_id, normalize_rel_path, parse_manifest, validate_files,
 };
 pub use resolve::{LoadOrder, Package, PackageRef, ResolveError, resolve};
+pub use trust::{Origin, SourceKind, SourcePolicy, TrustDecision, Verification, evaluate_source};

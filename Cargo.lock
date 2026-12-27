@@ -562,9 +562,11 @@ version = "0.3.2"
 dependencies = [
  "getrandom 0.3.4",
  "harnix-agent",
+ "harnix-plugin",
  "harnix-protocol",
  "harnix-workspace",
  "portable-pty",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

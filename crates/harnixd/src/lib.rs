@@ -7,6 +7,7 @@ pub mod events;
 pub mod forward;
 pub mod git;
 pub mod lsp;
+pub mod plugins;
 pub mod pty;
 pub mod search;
 pub mod transfer;
