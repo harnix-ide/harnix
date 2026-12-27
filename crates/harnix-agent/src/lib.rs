@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod browser_verify;
 pub mod connections;
+pub mod contributions;
 pub mod crypto;
 pub mod custom_agents;
 pub mod extensions;
@@ -31,16 +32,21 @@ pub use connections::{
     find_connection, load_and_resolve_provider_connections, normalize_base_url,
     resolve_connection_credential, resolve_provider_connections,
 };
+pub use contributions::{
+    ContributionEntry, ContributionError, ContributionKey, ContributionKind, ContributionSnapshot,
+    ContributionSource, EmptySource, ParsedEntry, PluginTurn, ResolvedScopedName, parse_entries,
+    resolve_scoped_name,
+};
 pub use custom_agents::{
     CustomSubagentSpec, discover_custom_subagents, find_custom_subagent,
-    format_available_custom_agents,
+    format_available_custom_agents, parse_plugin_subagent_from_bytes,
 };
 pub use extensions::{
     BUILTIN_SLASH_COMMANDS, CustomSlashCommand, HookJsonDecision, LifecycleHook, PostToolUseHook,
     PreToolUseHook, StopHook, hook_matches, load_custom_commands, load_lifecycle_hooks_merged,
     load_post_tool_use_hooks, load_post_tool_use_hooks_merged, load_pre_tool_use_hooks,
-    load_pre_tool_use_hooks_merged, load_stop_hooks, parse_hook_json_decision,
-    pre_tool_hook_matches, render_custom_command,
+    load_pre_tool_use_hooks_merged, load_stop_hooks, parse_command_from_bytes,
+    parse_hook_json_decision, pre_tool_hook_matches, render_custom_command,
 };
 pub use index::{CodeIndexManager, CodeIndexStats, CodeSearchHit, IndexedSymbol, SymbolSearchHit};
 pub use mcp::{
@@ -75,8 +81,9 @@ pub use provider::{
 pub use provider_protocols::{GeminiNativeAdapter, OpenAiResponsesAdapter};
 pub use roles::{
     AutoModelDecision, AutoSelectionContext, ModelBinding, RoleProfile,
-    check_role_model_capabilities, is_auto_spec, load_roles, parse_provider_model_spec,
-    parse_provider_model_target, preset_roles, resolve_model_binding, select_auto_model,
+    check_role_model_capabilities, is_auto_spec, load_roles, parse_plugin_roles_from_bytes,
+    parse_provider_model_spec, parse_provider_model_target, preset_roles, resolve_model_binding,
+    select_auto_model,
 };
 pub use runtime::{
     ActiveTaskInfo, AgentEvent, AgentLspBridge, AgentLspCodeAction, AgentLspTextEdit,
@@ -100,7 +107,10 @@ pub use sandbox::{
     SandboxError, SandboxPolicy, ShadowSnapshot, ShadowSnapshotManager, default_sandbox_backend,
     is_domain_allowed, spawn_background_with_degrade_gate,
 };
-pub use skills::{DiscoveredSkill, SkillCatalog, discover_skills};
+pub use skills::{
+    DiscoveredSkill, SkillCatalog, discover_skills, format_plugin_skill_body,
+    format_plugin_skill_resource, parse_skill_from_bytes,
+};
 pub use web::{
     WebSearchConfig, WebSearchHit, WebSearchProvider, fetch_web_page, html_to_readable_text,
     search_web_docs, search_web_docs_with_config, validate_web_url,

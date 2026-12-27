@@ -93,6 +93,61 @@ fn parse_string_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+const PLUGIN_SUBAGENT_FORBIDDEN_TOOLS: &[&str] = &[
+    "fs_edit",
+    "fs_write",
+    "fs_delete",
+    "fs_multi_edit",
+    "fs_propose_patch",
+    "apply_patch",
+    "proc_exec",
+    "proc_start",
+    "proc_input",
+    "proc_stop",
+    "subagent_explore",
+    "subagent_review",
+    "subagent_run",
+    "subagent_send",
+    "subagent_wait",
+];
+
+/// 从已核验字节解析插件子代理（上限 32 KiB，不扩大工具、模型、写权限且禁止嵌套）。
+pub fn parse_plugin_subagent_from_bytes(
+    fallback_name: &str,
+    bytes: &[u8],
+    source_label: &str,
+) -> Result<CustomSubagentSpec, String> {
+    if (bytes.len() as u64) > MAX_AGENT_FILE_BYTES {
+        return Err(format!(
+            "插件子代理 `{fallback_name}` 超过 32 KiB 上限（实际 {} 字节）",
+            bytes.len()
+        ));
+    }
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| format!("插件子代理 `{fallback_name}` 不是有效的 UTF-8 文本"))?;
+    let mut spec = parse_agent_markdown(fallback_name, raw, "plugin", source_label)
+        .ok_or_else(|| format!("插件子代理 `{fallback_name}` 定义不合法或正文为空"))?;
+    // 强制约束：不允许指定更高模型、不允许 worktree 写权限、不允许嵌套或写/执行工具
+    spec.model = None;
+    spec.isolation = "none".to_string();
+    spec.tools.retain(|t| {
+        t != "*"
+            && !PLUGIN_SUBAGENT_FORBIDDEN_TOOLS
+                .iter()
+                .any(|bad| bad.eq_ignore_ascii_case(t))
+    });
+    for bad in PLUGIN_SUBAGENT_FORBIDDEN_TOOLS {
+        if !spec
+            .disallowed_tools
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(bad))
+        {
+            spec.disallowed_tools.push((*bad).to_string());
+        }
+    }
+    Ok(spec)
+}
+
 fn parse_agent_markdown(
     fallback_name: &str,
     raw: &str,

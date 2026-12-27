@@ -268,6 +268,36 @@ pub fn load_custom_commands(
     map.into_values().take(MAX_COMMANDS).collect()
 }
 
+/// 从已核验的字节解析单个插件斜杠命令（不接触磁盘，严格限制 32 KiB）。
+pub fn parse_command_from_bytes(
+    local_name: &str,
+    bytes: &[u8],
+    source_label: &str,
+) -> Result<CustomSlashCommand, String> {
+    if (bytes.len() as u64) > MAX_COMMAND_BYTES {
+        return Err(format!(
+            "命令文件 `{local_name}` 超过上限（{} KiB）",
+            MAX_COMMAND_BYTES / 1024
+        ));
+    }
+    let name = local_name.trim().to_ascii_lowercase();
+    if !is_valid_command_name(&name) {
+        return Err(format!("非法命令名称 `{local_name}`"));
+    }
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| format!("命令文件 `{local_name}` 不是有效的 UTF-8 文本"))?;
+    let (description, template) = parse_command_markdown(raw);
+    if template.is_empty() {
+        return Err(format!("命令文件 `{local_name}` 正文不能为空"));
+    }
+    Ok(CustomSlashCommand {
+        name,
+        description,
+        template,
+        source_path: source_label.to_string(),
+    })
+}
+
 /// 把参数填进自定义斜杠命令模板。
 pub fn render_custom_command(cmd: &CustomSlashCommand, args: &str) -> String {
     let trimmed_args = args.trim();

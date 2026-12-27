@@ -615,6 +615,7 @@ impl AgentRuntime {
                         )
                     }));
                 } else if tname == "skill_read" {
+                    let parent_tid = parent_task_id.to_string();
                     futs.push(Box::pin(async move {
                         let skill_name = targs
                             .get("name")
@@ -622,11 +623,12 @@ impl AgentRuntime {
                             .unwrap_or("")
                             .trim();
                         let resource = targs.get("resource").and_then(Value::as_str);
-                        let catalog = crate::skills::discover_skills(
-                            &self.workspace_canon,
+                        let rec = match self.read_skill_for_task(
+                            &parent_tid,
+                            skill_name,
+                            resource,
                             user_cfg_dir.as_deref(),
-                        );
-                        let rec = match catalog.read_skill(skill_name, resource) {
+                        ) {
                             Ok(body) => ToolExecutionRecord {
                                 call_id: cid,
                                 tool_name: tname,
@@ -1913,16 +1915,11 @@ impl AgentRuntime {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let spec = crate::custom_agents::find_custom_subagent(
-                &self.workspace_canon,
-                cfg.user_config_dir.as_deref(),
+            let spec = self.resolve_subagent_for_task(
+                task_id,
                 agent_name,
-            )
-            .ok_or_else(|| {
-                format!(
-                    "未找到自定义子代理 `{agent_name}`，请核对 `<available_custom_agents>` 列表"
-                )
-            })?;
+                cfg.user_config_dir.as_deref(),
+            )?;
 
             if spec.is_worktree() && mode == ExecutionMode::Plan {
                 return Err(format!(

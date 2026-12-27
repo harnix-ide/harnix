@@ -181,6 +181,76 @@ impl SkillCatalog {
     }
 }
 
+/// 从已核验字节解析单个插件 Skill（返回 `(name, description, sanitized_body)`，正文上限 48 KiB）。
+pub fn parse_skill_from_bytes(
+    fallback_name: &str,
+    bytes: &[u8],
+) -> Result<(String, String, String), String> {
+    if bytes.len() > MAX_SKILL_MD_BYTES {
+        return Err(format!(
+            "技能 `{fallback_name}` 的 SKILL.md 超过 48 KiB 上限（实际 {} 字节）",
+            bytes.len()
+        ));
+    }
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| format!("技能 `{fallback_name}` 的 SKILL.md 不是有效的 UTF-8 文本"))?;
+    let (fm_name, fm_desc, body) = parse_skill_frontmatter(raw);
+    let name = fm_name.unwrap_or_else(|| fallback_name.trim().to_string());
+    if !is_valid_skill_name(&name) {
+        return Err(format!("非法技能名称 `{name}`"));
+    }
+    let desc = fm_desc
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| format!("加载技能 `{name}` 的详细操作规程"));
+    let (clean_desc, _) = sanitize_instruction_text(&desc, 240);
+    let (sanitized_body, _) = sanitize_instruction_text(body, MAX_SKILL_MD_BYTES);
+    Ok((
+        name,
+        clean_desc.replace('\n', " ").trim().to_string(),
+        sanitized_body,
+    ))
+}
+
+/// 将已解析的插件 Skill 正文包装为与本地技能一致的 `<skill_instructions>` 文本块。
+pub fn format_plugin_skill_body(
+    display_name: &str,
+    source_label: &str,
+    body: &str,
+    bundled_resources: &[String],
+) -> String {
+    let res_list = if bundled_resources.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n附带资源（可按需调用 skill_read(name=\"{display_name}\", resource=...) 读取）：\n- {}",
+            bundled_resources.join("\n- ")
+        )
+    };
+    format!(
+        "<skill_instructions name=\"{display_name}\" source=\"{source_label}\">\n{body}{res_list}\n</skill_instructions>"
+    )
+}
+
+/// 校验并格式化单个插件 Skill 附带资源字节（上限 32 KiB）。
+pub fn format_plugin_skill_resource(
+    display_name: &str,
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    if bytes.len() > MAX_RESOURCE_BYTES {
+        return Err(format!(
+            "技能 `{display_name}` 的附带资源 `{rel_path}` 超过 32 KiB 上限（实际 {} 字节）",
+            bytes.len()
+        ));
+    }
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| format!("技能资源 `{rel_path}` 不是有效的 UTF-8 文本"))?;
+    let (sanitized, _) = sanitize_instruction_text(raw, MAX_RESOURCE_BYTES);
+    Ok(format!(
+        "<skill_resource skill=\"{display_name}\" path=\"{rel_path}\">\n{sanitized}\n</skill_resource>"
+    ))
+}
+
 /// 扫描项目级与用户级技能目录（高优先级目录优先注册，防止大量低优先级用户技能挤爆上限，严格拒绝符号链接越界）。
 pub fn discover_skills(workspace_canon: &Path, user_config_dir: Option<&Path>) -> SkillCatalog {
     let mut catalog = SkillCatalog::default();

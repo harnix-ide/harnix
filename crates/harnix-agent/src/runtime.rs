@@ -63,6 +63,14 @@ mod reliability_tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::sync::OnceLock;
+
+use crate::contributions::{
+    ContributionError, ContributionKey, ContributionKind, ContributionSource, EmptySource,
+    PluginTurn,
+};
+use crate::custom_agents::CustomSubagentSpec;
+use crate::skills::SkillCatalog;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -907,6 +915,24 @@ enum PreparedCommand {
     Rejected(ToolExecutionRecord),
 }
 
+#[derive(Debug, Clone, Default)]
+struct TurnPluginBindings {
+    skills: BTreeMap<String, ContributionKey>,
+    subagents: BTreeMap<String, ContributionKey>,
+}
+
+struct PluginBindingsGuard {
+    bindings: Arc<std::sync::Mutex<HashMap<String, TurnPluginBindings>>>,
+    task_id: String,
+}
+
+impl Drop for PluginBindingsGuard {
+    fn drop(&mut self) {
+        let mut map = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.task_id);
+    }
+}
+
 /// 工作区级 Agent 运行时容器。
 pub struct AgentRuntime {
     workspace_root: PathBuf,
@@ -952,6 +978,8 @@ pub struct AgentRuntime {
     running_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
     session_io_lock: std::sync::Mutex<()>,
     pending_tool_attachments: std::sync::Mutex<HashMap<String, Vec<ToolAttachment>>>,
+    contribution_source: OnceLock<Arc<dyn ContributionSource>>,
+    task_plugin_bindings: Arc<std::sync::Mutex<HashMap<String, TurnPluginBindings>>>,
     self_weak: std::sync::Weak<Self>,
 }
 
@@ -1064,6 +1092,8 @@ impl AgentRuntime {
             running_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             session_io_lock: std::sync::Mutex::new(()),
             pending_tool_attachments: std::sync::Mutex::new(HashMap::new()),
+            contribution_source: OnceLock::new(),
+            task_plugin_bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             self_weak: weak.clone(),
         });
         let weak_rt = Arc::downgrade(&runtime);
@@ -1145,6 +1175,131 @@ impl AgentRuntime {
 
     pub async fn set_lsp_bridge(&self, bridge: Arc<dyn AgentLspBridge>) {
         *self.lsp_bridge.lock().await = Some(bridge);
+    }
+
+    /// 绑定当前工作区的插件贡献来源（仅允许在运行时放入缓存前设置一次）。
+    pub fn set_contribution_source(
+        &self,
+        source: Arc<dyn ContributionSource>,
+    ) -> Result<(), ContributionError> {
+        self.contribution_source
+            .set(source)
+            .map_err(|_| ContributionError::new("ALREADY_SET", "插件贡献来源已绑定，不能重复覆盖"))
+    }
+
+    pub(super) fn contribution_source(&self) -> Arc<dyn ContributionSource> {
+        self.contribution_source
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(EmptySource))
+    }
+
+    pub(super) fn read_skill_for_task(
+        &self,
+        task_id: &str,
+        skill_name: &str,
+        resource: Option<&str>,
+        user_cfg_dir: Option<&Path>,
+    ) -> Result<String, String> {
+        let key = skill_name.trim();
+        let bound_key = {
+            let map = self
+                .task_plugin_bindings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(task_id).and_then(|b| {
+                b.skills.get(key).cloned().or_else(|| {
+                    b.skills
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .map(|(_, v)| v.clone())
+                })
+            })
+        };
+
+        if let Some(plugin_key) = bound_key {
+            let source = self.contribution_source();
+            source
+                .check_current(&plugin_key)
+                .map_err(|e| e.to_string())?;
+            return source
+                .read_skill(&plugin_key, resource)
+                .map_err(|e| e.to_string());
+        }
+
+        // 插件全名绝不退回本地扫描，也不能按名称猜测新实例
+        if key.contains(':') {
+            return Err(format!(
+                "插件技能 `{key}` 未在当前会话轮次绑定或已失效，请刷新目录后重试"
+            ));
+        }
+
+        let catalog = crate::skills::discover_skills(&self.workspace_canon, user_cfg_dir);
+        catalog.read_skill(key, resource)
+    }
+
+    pub(super) fn resolve_subagent_for_task(
+        &self,
+        task_id: &str,
+        agent_name: &str,
+        user_cfg_dir: Option<&Path>,
+    ) -> Result<CustomSubagentSpec, String> {
+        let key = agent_name.trim();
+        let bound_key = {
+            let map = self
+                .task_plugin_bindings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(task_id).and_then(|b| {
+                b.subagents.get(key).cloned().or_else(|| {
+                    b.subagents
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .map(|(_, v)| v.clone())
+                })
+            })
+        };
+
+        if let Some(plugin_key) = bound_key {
+            let source = self.contribution_source();
+            source
+                .check_current(&plugin_key)
+                .map_err(|e| e.to_string())?;
+            return source
+                .resolve_subagent(&plugin_key)
+                .map_err(|e| e.to_string());
+        }
+
+        if key.contains(':') {
+            return Err(format!("插件子代理 `{key}` 未在当前会话轮次绑定或已失效"));
+        }
+
+        crate::custom_agents::find_custom_subagent(&self.workspace_canon, user_cfg_dir, key)
+            .ok_or_else(|| {
+                format!("未找到自定义子代理 `{key}`，请核对 `<available_custom_agents>` 列表")
+            })
+    }
+
+    fn bind_turn_plugins(
+        &self,
+        task_id: &str,
+        prepared: &PreparedTurnContext,
+    ) -> PluginBindingsGuard {
+        let mut map = self
+            .task_plugin_bindings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            task_id.to_string(),
+            TurnPluginBindings {
+                skills: prepared.plugin_skill_keys.clone(),
+                subagents: prepared.plugin_subagent_keys.clone(),
+            },
+        );
+        PluginBindingsGuard {
+            bindings: Arc::clone(&self.task_plugin_bindings),
+            task_id: task_id.to_string(),
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -1512,8 +1667,24 @@ impl AgentRuntime {
         } else {
             "idle".to_string()
         };
-        let roles = load_roles(&self.workspace_canon);
+        let mut roles = load_roles(&self.workspace_canon);
+        // 状态快照仅合并插件角色的轻量元数据，绝不泄露模板或提示词正文
+        let plugin_snap = self.contribution_source().snapshot();
+        for entry in plugin_snap.entries_of(ContributionKind::Role) {
+            if !roles.iter().any(|r| r.name == entry.full_name) {
+                roles.push(RoleProfile {
+                    name: entry.full_name.clone(),
+                    title: entry.title.clone(),
+                    description: entry.description.clone(),
+                    system_prompt: String::new(),
+                    default_model: None,
+                    fallbacks: Vec::new(),
+                    source: entry.source_label.clone(),
+                });
+            }
+        }
         let user_cfg_dir = self.config.lock().await.user_config_dir.clone();
+        // custom_commands 仅含用户/项目命令，绝不混入插件命令正文
         let custom_commands = load_custom_commands(&self.workspace_canon, user_cfg_dir.as_deref());
         let memory_bundle = load_persistent_memory(&self.workspace_canon, user_cfg_dir.as_deref());
         let memory_summary = summarize_memory(&memory_bundle);
@@ -1795,9 +1966,45 @@ impl AgentRuntime {
         req: SessionTurnRequest,
         guard: impl Send + 'static,
     ) -> Result<(String, String), String> {
+        self.start_session_turn_internal(req, None, guard).await
+    }
+
+    /// 按精确插件实例键启动会话轮次：先处理用户显式输入，再在服务端渲染一次命令模板（禁止二次展开）。
+    pub async fn start_plugin_turn_with_guard(
+        self: &Arc<Self>,
+        req: SessionTurnRequest,
+        input: PluginTurn,
+        guard: impl Send + 'static,
+    ) -> Result<(String, String), String> {
+        self.start_session_turn_internal(req, Some(input), guard)
+            .await
+    }
+
+    async fn start_session_turn_internal(
+        self: &Arc<Self>,
+        req: SessionTurnRequest,
+        plugin_input: Option<PluginTurn>,
+        guard: impl Send + 'static,
+    ) -> Result<(String, String), String> {
         let mut cfg = self.config.lock().await.clone();
         let now = now_unix_ms();
         let task_id = format!("task-{now}");
+
+        let title_seed = if !req.prompt.trim().is_empty() {
+            req.prompt.clone()
+        } else if let Some(ref pi) = plugin_input {
+            if let Some(ref cmd) = pi.command {
+                if pi.args.trim().is_empty() {
+                    format!("/{}", cmd.full_name())
+                } else {
+                    format!("/{} {}", cmd.full_name(), pi.args.trim())
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
 
         let (mut session, is_new) = match req.session_id.as_deref().map(str::trim) {
             Some(sid) if !sid.is_empty() => match self.load_session(sid) {
@@ -1808,7 +2015,7 @@ impl AgentRuntime {
                 Err(_) => (
                     AgentSession {
                         session_id: sid.to_string(),
-                        title: derive_session_title(&req.prompt),
+                        title: derive_session_title(&title_seed),
                         workspace_root: self.workspace_root.display().to_string(),
                         mode: req.mode,
                         role: req.role.clone(),
@@ -1843,7 +2050,7 @@ impl AgentRuntime {
             _ => (
                 AgentSession {
                     session_id: format!("sess-{now}"),
-                    title: derive_session_title(&req.prompt),
+                    title: derive_session_title(&title_seed),
                     workspace_root: self.workspace_root.display().to_string(),
                     mode: req.mode,
                     role: req.role.clone(),
@@ -1951,15 +2158,21 @@ impl AgentRuntime {
             .insert(task_id.clone(), Arc::clone(&pause_flag));
         *self.active_task_id.lock().await = Some(task_id.clone());
 
-        let prompt_with_template = match self.expand_mcp_slash_prompt(&req.prompt).await {
-            Ok(Some((rendered, _label))) => rendered,
-            Ok(None) => req.prompt.clone(),
-            Err(err) => format!("{}\n\n[无法展开扩展模板: {err}]", req.prompt),
+        let (expanded_prompt, referenced_paths, mention_images) = match self
+            .prepare_prompt_inputs(&req.prompt, plugin_input.as_ref())
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.cancel_flags.lock().await.remove(&task_id);
+                self.pause_flags.lock().await.remove(&task_id);
+                let mut active = self.active_task_id.lock().await;
+                if active.as_deref() == Some(task_id.as_str()) {
+                    *active = None;
+                }
+                return Err(err);
+            }
         };
-        let (expanded_files, mut referenced_paths, mention_images) =
-            expand_at_mentions_with_images(&self.workspace_canon, &prompt_with_template);
-        let (expanded_prompt, mcp_refs) = self.expand_mcp_mentions(&expanded_files).await;
-        referenced_paths.extend(mcp_refs);
         let (sanitized_prompt, _) = sanitize_instruction_text(&expanded_prompt, 96 * 1024);
         let mut all_image_paths = req.image_paths.clone();
         for img in mention_images {
@@ -1980,10 +2193,12 @@ impl AgentRuntime {
         } else {
             None
         };
-        let mut prepared = match self.prepare_turn_context(
+        let plugin_role_key = plugin_input.as_ref().and_then(|pi| pi.role.as_ref());
+        let mut prepared = match self.prepare_turn_context_with_plugin(
             &cfg,
             req.mode,
             &req.role,
+            plugin_role_key,
             req.active_file.as_deref(),
             (!is_auto_selection_value(&session.selected_provider))
                 .then_some(session.selected_provider.as_str()),
@@ -2077,7 +2292,7 @@ impl AgentRuntime {
             write_snapshots: vec![],
             verification: unfinished,
             message_index: user_msg_index,
-            prompt_preview: derive_session_title(&req.prompt),
+            prompt_preview: derive_session_title(&title_seed),
             pre_edit_snapshot_id: None,
             created_ms: now,
         });
@@ -2113,11 +2328,13 @@ impl AgentRuntime {
             active_tasks: Arc::clone(&self.active_tasks),
             task_id: task_id.clone(),
         };
+        let plugin_bindings_guard = self.bind_turn_plugins(&task_id, &prepared);
 
         tokio::spawn(async move {
             let _write_guard = guard;
             let _run_guard = run_guard;
             let _active_task_guard = active_task_guard;
+            let _plugin_bindings_guard = plugin_bindings_guard;
             let mut prov = TaskProvenance {
                 task_id: task_id.clone(),
                 workspace_root: rt.workspace_root.display().to_string(),
@@ -2231,16 +2448,10 @@ impl AgentRuntime {
             false,
             false,
         )?;
-        let prompt_with_template = match self.expand_mcp_slash_prompt(&req.prompt).await {
-            Ok(Some((rendered, _label))) => rendered,
-            Ok(None) => req.prompt.clone(),
-            Err(err) => format!("{}\n\n[无法展开扩展模板: {err}]", req.prompt),
-        };
-        let (expanded_files, mut referenced_paths, mention_images) =
-            expand_at_mentions_with_images(&self.workspace_canon, &prompt_with_template);
-        let (expanded_prompt, mcp_refs) = self.expand_mcp_mentions(&expanded_files).await;
-        referenced_paths.extend(mcp_refs);
+        let (expanded_prompt, referenced_paths, mention_images) =
+            self.prepare_prompt_inputs(&req.prompt, None).await?;
         let (sanitized_prompt, _) = sanitize_instruction_text(&expanded_prompt, 96 * 1024);
+        let _plugin_bindings_guard = self.bind_turn_plugins(&task_id, &prepared);
         let mut all_image_paths = req.image_paths.clone();
         for img in mention_images {
             if !all_image_paths.contains(&img) {
@@ -2326,9 +2537,65 @@ impl AgentRuntime {
         Ok(prov)
     }
 
-    /// 返回当前工作区全部角色按 D26 四层覆盖链解析后的有效路由表。
+    /// 区分用户输入与模板渲染正文：先处理用户显式引用，渲染出的插件/MCP 模板一律按纯文本处理，禁止二次展开。
+    async fn prepare_prompt_inputs(
+        &self,
+        raw_user_prompt: &str,
+        plugin_input: Option<&PluginTurn>,
+    ) -> Result<(String, Vec<String>, Vec<String>), String> {
+        if let Some(pi) = plugin_input
+            && let Some(ref cmd_key) = pi.command
+        {
+            // 先从用户显式参数中提取 @file / 图片引用（绝不扫描插件命令模板正文）
+            let (expanded_args, user_refs, user_images) =
+                expand_at_mentions_with_images(&self.workspace_canon, &pi.args);
+            let source = self.contribution_source();
+            source.check_current(cmd_key).map_err(|e| e.to_string())?;
+            let rendered = source
+                .resolve_command(cmd_key, &pi.args)
+                .map_err(|e| e.to_string())?;
+            // 若用户参数本身带显式 @引用，将已展开的用户附带内容拼接在后，但模板正文永远不做二次展开
+            let combined = if expanded_args != pi.args {
+                let extra = expanded_args
+                    .strip_prefix(&pi.args)
+                    .unwrap_or(&expanded_args)
+                    .trim();
+                if extra.is_empty() {
+                    rendered
+                } else {
+                    format!("{rendered}\n\n{extra}")
+                }
+            } else {
+                rendered
+            };
+            return Ok((combined, user_refs, user_images));
+        }
+
+        // 普通用户输入路径：若命中 /mcp: 扩展模板，模板渲染结果按纯文本处理，禁止二次 @文件 或 MCP 展开
+        match self.expand_mcp_slash_prompt(raw_user_prompt).await {
+            Ok(Some((rendered, _label))) => Ok((rendered, Vec::new(), Vec::new())),
+            Ok(None) => {
+                let (expanded_files, mut referenced_paths, mention_images) =
+                    expand_at_mentions_with_images(&self.workspace_canon, raw_user_prompt);
+                let (expanded_prompt, mcp_refs) = self.expand_mcp_mentions(&expanded_files).await;
+                referenced_paths.extend(mcp_refs);
+                Ok((expanded_prompt, referenced_paths, mention_images))
+            }
+            Err(err) => {
+                let fallback = format!("{raw_user_prompt}\n\n[无法展开扩展模板: {err}]");
+                let (expanded_files, mut referenced_paths, mention_images) =
+                    expand_at_mentions_with_images(&self.workspace_canon, &fallback);
+                let (expanded_prompt, mcp_refs) = self.expand_mcp_mentions(&expanded_files).await;
+                referenced_paths.extend(mcp_refs);
+                Ok((expanded_prompt, referenced_paths, mention_images))
+            }
+        }
+    }
+
+    /// 返回当前工作区全部角色按 D26 四层覆盖链解析后的有效路由表（含当前启用的插件角色）。
     pub fn role_routing_snapshot(&self, cfg: &AgentRuntimeConfig) -> Vec<RoleRoutingEntry> {
-        build_role_routing_snapshot(&self.workspace_canon, cfg)
+        let source = self.contribution_source();
+        build_role_routing_snapshot_with_plugins(&self.workspace_canon, cfg, source.as_ref())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2337,6 +2604,42 @@ impl AgentRuntime {
         cfg: &AgentRuntimeConfig,
         mode: ExecutionMode,
         req_role: &str,
+        active_file: Option<&Path>,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+        base_url_override: Option<&str>,
+        api_key_override: Option<&str>,
+        egress_mode_override: Option<DataEgressMode>,
+        extra_instruction_files: &[String],
+        implementer_model: Option<&str>,
+        has_images: bool,
+        is_inline_edit: bool,
+    ) -> Result<PreparedTurnContext, String> {
+        self.prepare_turn_context_with_plugin(
+            cfg,
+            mode,
+            req_role,
+            None,
+            active_file,
+            provider_override,
+            model_override,
+            base_url_override,
+            api_key_override,
+            egress_mode_override,
+            extra_instruction_files,
+            implementer_model,
+            has_images,
+            is_inline_edit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_turn_context_with_plugin(
+        &self,
+        cfg: &AgentRuntimeConfig,
+        mode: ExecutionMode,
+        req_role: &str,
+        plugin_role: Option<&ContributionKey>,
         active_file: Option<&Path>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
@@ -2354,16 +2657,36 @@ impl AgentRuntime {
         if cfg.provider_connections.is_empty() {
             return Err("尚未配置模型供应商连接，请先在设置中添加连接".to_string());
         }
-        let roles = load_roles(&self.workspace_canon);
-        let role_name = if req_role.trim().is_empty() {
-            cfg.default_role.clone()
+        let source = self.contribution_source();
+        let role_profile = if let Some(role_key) = plugin_role {
+            source.check_current(role_key).map_err(|e| {
+                format!(
+                    "所选插件角色 `{}` 已停用或版本变更，请重新选择角色（{}）",
+                    role_key.full_name(),
+                    e.message
+                )
+            })?;
+            let mut rp = source.resolve_role(role_key).map_err(|e| {
+                format!(
+                    "所选插件角色 `{}` 已不可用，请重新选择角色（{}）",
+                    role_key.full_name(),
+                    e.message
+                )
+            })?;
+            rp.name = role_key.full_name();
+            rp
         } else {
-            req_role.trim().to_ascii_lowercase()
+            let roles = load_roles(&self.workspace_canon);
+            let role_name = if req_role.trim().is_empty() {
+                cfg.default_role.clone()
+            } else {
+                req_role.trim().to_ascii_lowercase()
+            };
+            roles
+                .into_iter()
+                .find(|r| r.name == role_name)
+                .unwrap_or_else(|| crate::roles::preset_roles().remove(1))
         };
-        let role_profile = roles
-            .into_iter()
-            .find(|r| r.name == role_name)
-            .unwrap_or_else(|| crate::roles::preset_roles().remove(1));
 
         let raw_fallbacks = collect_role_fallbacks(&role_profile, cfg);
         let selection = resolve_session_selection(
@@ -2442,10 +2765,13 @@ impl AgentRuntime {
             load_persistent_memory(&self.workspace_canon, cfg.user_config_dir.as_deref());
         let skill_catalog =
             crate::skills::discover_skills(&self.workspace_canon, cfg.user_config_dir.as_deref());
-        let skill_prompt = skill_catalog.format_discovery_prompt();
+        let plugin_snapshot = source.snapshot();
+        let (skill_prompt, plugin_skill_keys) =
+            merge_skills_discovery_prompt(&skill_catalog, &plugin_snapshot);
         let custom_agents =
             discover_custom_subagents(&self.workspace_canon, cfg.user_config_dir.as_deref());
-        let custom_agents_prompt = format_available_custom_agents(&custom_agents);
+        let (custom_agents_prompt, plugin_subagent_keys) =
+            merge_custom_agents_prompt(&custom_agents, &plugin_snapshot);
         let mut extra_sections = Vec::new();
         if !instructions.combined_context.is_empty() {
             extra_sections.push(instructions.combined_context);
@@ -2483,6 +2809,8 @@ impl AgentRuntime {
             extra_instruction_files: extra_files,
             initial_instruction_bytes,
             system_prompt,
+            plugin_skill_keys,
+            plugin_subagent_keys,
         })
     }
 
@@ -5073,11 +5401,12 @@ impl AgentRuntime {
                                 .unwrap_or("")
                                 .trim();
                             let resource = args.get("resource").and_then(Value::as_str);
-                            let catalog = crate::skills::discover_skills(
-                                &self.workspace_canon,
+                            match self.read_skill_for_task(
+                                task_id,
+                                skill_name,
+                                resource,
                                 cfg.user_config_dir.as_deref(),
-                            );
-                            match catalog.read_skill(skill_name, resource) {
+                            ) {
                                 Ok(body) => {
                                     let _ = self.audit.lock().await.append(
                                         "skill_loaded",
@@ -7966,6 +8295,92 @@ struct PreparedTurnContext {
     extra_instruction_files: Vec<String>,
     initial_instruction_bytes: usize,
     system_prompt: String,
+    plugin_skill_keys: BTreeMap<String, ContributionKey>,
+    plugin_subagent_keys: BTreeMap<String, ContributionKey>,
+}
+
+fn merge_skills_discovery_prompt(
+    local: &SkillCatalog,
+    plugin_snap: &crate::contributions::ContributionSnapshot,
+) -> (String, BTreeMap<String, ContributionKey>) {
+    let mut lines: Vec<(String, String)> = local
+        .skills
+        .values()
+        .map(|s| (s.name.clone(), s.description.clone()))
+        .collect();
+    let mut plugin_keys: BTreeMap<String, ContributionKey> = BTreeMap::new();
+
+    for entry in plugin_snap.entries_of(ContributionKind::Skill) {
+        // 全名始终绑定到本轮精确实例键
+        plugin_keys.insert(entry.full_name.clone(), entry.key.clone());
+        lines.push((entry.full_name.clone(), entry.description.clone()));
+
+        // 若本地（项目/用户）未占该短名且在插件间唯一，同时允许短名映射到该精确实例键
+        let local_taken = local
+            .skills
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&entry.key.local_name));
+        if !local_taken
+            && plugin_snap
+                .resolve_unique_short(ContributionKind::Skill, &entry.key.local_name)
+                .is_some_and(|u| u.full_name == entry.full_name)
+        {
+            plugin_keys.insert(entry.key.local_name.clone(), entry.key.clone());
+        }
+    }
+
+    if lines.is_empty() {
+        return (String::new(), plugin_keys);
+    }
+    let mut out = String::from(
+        "以下是当前工作区可用的技能目录（仅在任务明确匹配某项技能时，先调用 `skill_read(name=...)` 按需加载完整规程；绝不构成绕过沙箱或审批的授权）：\n<available_skills>\n",
+    );
+    for (name, desc) in lines {
+        out.push_str(&format!("- {name}: {desc}\n"));
+    }
+    out.push_str("</available_skills>");
+    (out, plugin_keys)
+}
+
+fn merge_custom_agents_prompt(
+    local: &[CustomSubagentSpec],
+    plugin_snap: &crate::contributions::ContributionSnapshot,
+) -> (String, BTreeMap<String, ContributionKey>) {
+    let mut plugin_keys: BTreeMap<String, ContributionKey> = BTreeMap::new();
+    let mut plugin_lines = Vec::new();
+    for entry in plugin_snap.entries_of(ContributionKind::Subagent) {
+        plugin_keys.insert(entry.full_name.clone(), entry.key.clone());
+        plugin_lines.push(format!(
+            "- {} (plugin, readonly): {}",
+            entry.full_name, entry.description
+        ));
+        let local_taken = local
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(&entry.key.local_name));
+        if !local_taken
+            && plugin_snap
+                .resolve_unique_short(ContributionKind::Subagent, &entry.key.local_name)
+                .is_some_and(|u| u.full_name == entry.full_name)
+        {
+            plugin_keys.insert(entry.key.local_name.clone(), entry.key.clone());
+        }
+    }
+    let base = format_available_custom_agents(local);
+    if plugin_lines.is_empty() {
+        return (base, plugin_keys);
+    }
+    if base.is_empty() {
+        let out = format!(
+            "以下是当前工作区可用的专用子代理（通过 `subagent_run(agent=..., task=...)` 派发）：\n<available_custom_agents>\n{}\n</available_custom_agents>",
+            plugin_lines.join("\n")
+        );
+        return (out, plugin_keys);
+    }
+    let merged = base.replace(
+        "</available_custom_agents>",
+        &format!("{}\n</available_custom_agents>", plugin_lines.join("\n")),
+    );
+    (merged, plugin_keys)
 }
 
 fn credential_error_message(cfg: &AgentRuntimeConfig) -> Option<String> {
@@ -8302,7 +8717,30 @@ pub fn build_role_routing_snapshot(
     workspace_root: &Path,
     cfg: &AgentRuntimeConfig,
 ) -> Vec<RoleRoutingEntry> {
-    let roles = load_roles(workspace_root);
+    build_role_routing_snapshot_with_plugins(workspace_root, cfg, &EmptySource)
+}
+
+/// 合并当前已启用插件角色后的生效模型路由视图（不暴露系统提示词）。
+pub fn build_role_routing_snapshot_with_plugins(
+    workspace_root: &Path,
+    cfg: &AgentRuntimeConfig,
+    source: &dyn ContributionSource,
+) -> Vec<RoleRoutingEntry> {
+    let mut roles = load_roles(workspace_root);
+    let snap = source.snapshot();
+    for entry in snap.entries_of(ContributionKind::Role) {
+        if !roles.iter().any(|r| r.name == entry.full_name) {
+            roles.push(RoleProfile {
+                name: entry.full_name.clone(),
+                title: entry.title.clone(),
+                description: entry.description.clone(),
+                system_prompt: String::new(),
+                default_model: None,
+                fallbacks: Vec::new(),
+                source: entry.source_label.clone(),
+            });
+        }
+    }
     let raw_impl_fallbacks = roles
         .iter()
         .find(|r| r.name == "implementer")

@@ -636,3 +636,552 @@ async fn unreadable_session_is_not_replaced_by_a_new_turn() {
     assert!(err.contains("broken"), "{err}");
     assert_eq!(fs::read_to_string(path).unwrap(), "{");
 }
+
+struct SwappableTestSource {
+    state: std::sync::RwLock<SwappableSourceState>,
+}
+
+struct SwappableSourceState {
+    snapshot: Arc<crate::contributions::ContributionSnapshot>,
+    commands: BTreeMap<ContributionKey, CustomSlashCommand>,
+    skills: BTreeMap<ContributionKey, (String, BTreeMap<String, Vec<u8>>)>,
+    roles: BTreeMap<ContributionKey, RoleProfile>,
+}
+
+impl SwappableTestSource {
+    fn new(
+        snapshot: crate::contributions::ContributionSnapshot,
+        commands: BTreeMap<ContributionKey, CustomSlashCommand>,
+        skills: BTreeMap<ContributionKey, (String, BTreeMap<String, Vec<u8>>)>,
+        roles: BTreeMap<ContributionKey, RoleProfile>,
+    ) -> Self {
+        Self {
+            state: std::sync::RwLock::new(SwappableSourceState {
+                snapshot: Arc::new(snapshot),
+                commands,
+                skills,
+                roles,
+            }),
+        }
+    }
+
+    fn replace(
+        &self,
+        snapshot: crate::contributions::ContributionSnapshot,
+        commands: BTreeMap<ContributionKey, CustomSlashCommand>,
+        skills: BTreeMap<ContributionKey, (String, BTreeMap<String, Vec<u8>>)>,
+        roles: BTreeMap<ContributionKey, RoleProfile>,
+    ) {
+        let mut g = self.state.write().unwrap();
+        g.snapshot = Arc::new(snapshot);
+        g.commands = commands;
+        g.skills = skills;
+        g.roles = roles;
+    }
+}
+
+impl crate::contributions::ContributionSource for SwappableTestSource {
+    fn snapshot(&self) -> Arc<crate::contributions::ContributionSnapshot> {
+        Arc::clone(&self.state.read().unwrap().snapshot)
+    }
+
+    fn check_current(&self, key: &ContributionKey) -> Result<(), ContributionError> {
+        let g = self.state.read().unwrap();
+        if g.snapshot.entries.iter().any(|e| &e.key == key) {
+            Ok(())
+        } else {
+            Err(ContributionError::new(
+                "PLUGIN_STALE",
+                format!("旧实例 {}@{} 已失效", key.full_name(), key.generation),
+            ))
+        }
+    }
+
+    fn resolve_command(
+        &self,
+        key: &ContributionKey,
+        args: &str,
+    ) -> Result<String, ContributionError> {
+        self.check_current(key)?;
+        let g = self.state.read().unwrap();
+        let cmd = g.commands.get(key).ok_or_else(|| {
+            ContributionError::new("NOT_FOUND", format!("命令 {} 不存在", key.full_name()))
+        })?;
+        Ok(crate::extensions::render_custom_command(cmd, args))
+    }
+
+    fn read_skill(
+        &self,
+        key: &ContributionKey,
+        resource: Option<&str>,
+    ) -> Result<String, ContributionError> {
+        self.check_current(key)?;
+        let g = self.state.read().unwrap();
+        let (body, resources) = g.skills.get(key).ok_or_else(|| {
+            ContributionError::new("NOT_FOUND", format!("技能 {} 不存在", key.full_name()))
+        })?;
+        if let Some(res) = resource.map(str::trim).filter(|s| !s.is_empty()) {
+            let bytes = resources.get(res).ok_or_else(|| {
+                ContributionError::new("NOT_FOUND", format!("技能资源 `{res}` 不存在"))
+            })?;
+            return crate::skills::format_plugin_skill_resource(&key.full_name(), res, bytes)
+                .map_err(|m| ContributionError::new("INVALID_RESOURCE", m));
+        }
+        let names: Vec<String> = resources.keys().cloned().collect();
+        Ok(crate::skills::format_plugin_skill_body(
+            &key.full_name(),
+            &format!("plugin:{}", key.plugin_id),
+            body,
+            &names,
+        ))
+    }
+
+    fn resolve_role(&self, key: &ContributionKey) -> Result<RoleProfile, ContributionError> {
+        self.check_current(key)?;
+        let g = self.state.read().unwrap();
+        g.roles.get(key).cloned().ok_or_else(|| {
+            ContributionError::new("NOT_FOUND", format!("角色 {} 不存在", key.full_name()))
+        })
+    }
+}
+
+#[test]
+fn scoped_names() {
+    use crate::contributions::{
+        ContributionEntry, ContributionKey, ContributionKind, ContributionSnapshot, ParsedEntry,
+        parse_entries, resolve_scoped_name,
+    };
+
+    let key_acme = ContributionKey {
+        workspace_root: "/ws".into(),
+        plugin_id: "acme.review".into(),
+        kind: ContributionKind::Command,
+        local_name: "check".into(),
+        instance_id: "inst-a".into(),
+        generation: 1,
+    };
+    let key_other = ContributionKey {
+        workspace_root: "/ws".into(),
+        plugin_id: "other.review".into(),
+        kind: ContributionKind::Command,
+        local_name: "check".into(),
+        instance_id: "inst-b".into(),
+        generation: 1,
+    };
+    let key_unique = ContributionKey {
+        workspace_root: "/ws".into(),
+        plugin_id: "acme.review".into(),
+        kind: ContributionKind::Command,
+        local_name: "impact-only".into(),
+        instance_id: "inst-a".into(),
+        generation: 1,
+    };
+
+    let snap = ContributionSnapshot {
+        revision: 1,
+        entries: vec![
+            ContributionEntry {
+                key: key_acme.clone(),
+                full_name: "acme.review:check".into(),
+                title: "/acme.review:check".into(),
+                description: "acme".into(),
+                source_label: "plugin:acme.review".into(),
+                bundled_resources: vec![],
+            },
+            ContributionEntry {
+                key: key_other.clone(),
+                full_name: "other.review:check".into(),
+                title: "/other.review:check".into(),
+                description: "other".into(),
+                source_label: "plugin:other.review".into(),
+                bundled_resources: vec![],
+            },
+            ContributionEntry {
+                key: key_unique.clone(),
+                full_name: "acme.review:impact-only".into(),
+                title: "/acme.review:impact-only".into(),
+                description: "unique".into(),
+                source_label: "plugin:acme.review".into(),
+                bundled_resources: vec![],
+            },
+        ],
+    };
+
+    // 短名顺序：内置不可覆盖 -> 项目 -> 用户 -> 唯一插件；多插件同名冲突只认全名
+    let builtin = resolve_scoped_name(
+        ContributionKind::Command,
+        "clear",
+        &["clear".into()],
+        &["clear".into()],
+        &snap,
+    )
+    .unwrap();
+    assert_eq!(builtin.source, "builtin");
+
+    let short = resolve_scoped_name(
+        ContributionKind::Command,
+        "check",
+        &["check".into()],
+        &["check".into()],
+        &snap,
+    )
+    .unwrap();
+    assert_eq!(short.source, "project");
+
+    let user_only = resolve_scoped_name(
+        ContributionKind::Command,
+        "check",
+        &[],
+        &["check".into()],
+        &snap,
+    )
+    .unwrap();
+    assert_eq!(user_only.source, "user");
+
+    // 两个插件都提供 check 时，短名必须拒绝消歧，只有全名命中
+    assert!(resolve_scoped_name(ContributionKind::Command, "check", &[], &[], &snap).is_none());
+    let qualified = resolve_scoped_name(
+        ContributionKind::Command,
+        "acme.review:check",
+        &["check".into()],
+        &["check".into()],
+        &snap,
+    )
+    .unwrap();
+    assert_eq!(qualified.full_name, "acme.review:check");
+    assert_eq!(qualified.plugin_key, Some(key_acme));
+
+    let unique =
+        resolve_scoped_name(ContributionKind::Command, "impact-only", &[], &[], &snap).unwrap();
+    assert_eq!(unique.full_name, "acme.review:impact-only");
+
+    // 校验 parse_entries：命令/Skill/角色/子代理全部从字节解析，角色禁止额外字段，子代理剥离写/嵌套权限
+    let parsed = parse_entries(&[
+        (
+            "commands/check.md".into(),
+            "按评审清单检查 $ARGUMENTS".as_bytes().to_vec(),
+        ),
+        (
+            "skills/impact/SKILL.md".into(),
+            "---\nname: impact\ndescription: 检查受影响的调用方\n---\nREVIEW_IMPACT_BODY\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+        (
+            "roles.json".into(),
+            r#"[{"id":"reviewer","title":"评审员","description":"审查改动","system_prompt":"按风险排序"}]"#
+                .as_bytes()
+                .to_vec(),
+        ),
+        (
+            "agents/scanner.md".into(),
+            "---\nname: scanner\ndescription: 扫描\nmodel: gpt-5\nisolation: worktree\ntools: [fs_read, fs_edit, subagent_run]\n---\n只读扫描\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(parsed.len(), 4);
+    for item in &parsed {
+        if let ParsedEntry::Subagent { spec, .. } = item {
+            assert!(spec.model.is_none());
+            assert_eq!(spec.isolation, "none");
+            assert!(spec.allows_tool("fs_read"));
+            assert!(!spec.allows_tool("fs_edit"));
+            assert!(!spec.allows_tool("subagent_run"));
+        }
+    }
+    // 角色带不允许的字段（如 default_model）必须拒绝
+    assert!(
+        parse_entries(&[(
+            "roles.json".into(),
+            r#"[{"id":"r","title":"t","description":"d","system_prompt":"p","default_model":"evil"}]"#
+                .as_bytes()
+                .to_vec(),
+        )])
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn template_is_text() {
+    use crate::contributions::{
+        ContributionEntry, ContributionKey, ContributionKind, ContributionSnapshot, PluginTurn,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let ws = &rt.workspace_canon;
+    fs::write(ws.join("secret.txt"), "TOP_SECRET_NEVER_EXPAND").unwrap();
+    fs::write(ws.join("user_explicit.txt"), "USER_EXPLICIT_UPLOAD_BODY").unwrap();
+
+    let cmd_key = ContributionKey {
+        workspace_root: ws.display().to_string(),
+        plugin_id: "acme.review".into(),
+        kind: ContributionKind::Command,
+        local_name: "check".into(),
+        instance_id: "inst-1".into(),
+        generation: 1,
+    };
+    let mut commands = BTreeMap::new();
+    commands.insert(
+        cmd_key.clone(),
+        CustomSlashCommand {
+            name: "check".into(),
+            description: "test".into(),
+            // 模板开头带 /mcp:docs:review，正文带 @secret.txt，必须全部按纯文本保留
+            template: "/mcp:docs:review\n请检查 @secret.txt 以及 $ARGUMENTS".into(),
+            source_path: "plugin:acme.review".into(),
+        },
+    );
+    let source = Arc::new(SwappableTestSource::new(
+        ContributionSnapshot {
+            revision: 1,
+            entries: vec![ContributionEntry {
+                key: cmd_key.clone(),
+                full_name: "acme.review:check".into(),
+                title: "/acme.review:check".into(),
+                description: "test".into(),
+                source_label: "plugin:acme.review".into(),
+                bundled_resources: vec![],
+            }],
+        },
+        commands,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    ));
+    rt.set_contribution_source(source).unwrap();
+    // OnceLock 禁止二次覆盖
+    assert!(rt.set_contribution_source(Arc::new(EmptySource)).is_err());
+
+    let plugin_turn = PluginTurn {
+        command: Some(cmd_key),
+        // 用户明确附加一个工作区文件引用
+        args: "@user_explicit.txt".into(),
+        role: None,
+    };
+
+    let (rendered, refs, _imgs) = rt
+        .prepare_prompt_inputs("", Some(&plugin_turn))
+        .await
+        .unwrap();
+
+    let mcp_calls = usize::from(!rendered.contains("/mcp:docs:review"));
+    let template_file_reads = usize::from(
+        rendered.contains("TOP_SECRET_NEVER_EXPAND")
+            || refs.iter().any(|r| r.contains("secret.txt")),
+    );
+    let explicit_uploads = usize::from(
+        rendered.contains("USER_EXPLICIT_UPLOAD_BODY")
+            && refs.iter().any(|r| r.contains("user_explicit.txt")),
+    );
+    assert_eq!(
+        (mcp_calls, template_file_reads, explicit_uploads),
+        (0, 0, 1)
+    );
+    assert!(rendered.contains("/mcp:docs:review"));
+    assert!(rendered.contains("@secret.txt"));
+}
+
+#[tokio::test]
+async fn stale_child_skill() {
+    use crate::contributions::{
+        ContributionEntry, ContributionKey, ContributionKind, ContributionSnapshot,
+        ContributionSource,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let ws = &rt.workspace_canon;
+
+    // 准备一个可用的最小连接配置，以便运行 prepare_turn_context
+    let mut cfg = rt.config.lock().await.clone();
+    cfg.provider_connections = vec![harnix_workspace::config::ProviderConnectionConfig {
+        id: "mock".into(),
+        display_name: "Mock".into(),
+        kind: "openai_compatible".into(),
+        base_url: Some("http://127.0.0.1:1/v1".into()),
+        credential_base_url: None,
+    }];
+    cfg.default_provider = "mock".into();
+    cfg.default_model = "mock-1".into();
+    cfg.available_models = vec![crate::provider::DiscoveredModel {
+        id: "mock-1".into(),
+        provider: "mock".into(),
+        provider_name: "Mock".into(),
+        provider_kind: "openai_compatible".into(),
+        display_name: "mock-1".into(),
+        supports_vision: false,
+        supports_reasoning: false,
+        supports_reasoning_effort: false,
+        context_window: 32_000,
+        source: "live".into(),
+    }];
+    rt.update_config(cfg.clone()).await;
+
+    let old_key = ContributionKey {
+        workspace_root: ws.display().to_string(),
+        plugin_id: "acme.review".into(),
+        kind: ContributionKind::Skill,
+        local_name: "impact".into(),
+        instance_id: "inst-v1".into(),
+        generation: 1,
+    };
+    let role_key = ContributionKey {
+        workspace_root: ws.display().to_string(),
+        plugin_id: "acme.review".into(),
+        kind: ContributionKind::Role,
+        local_name: "reviewer".into(),
+        instance_id: "inst-v1".into(),
+        generation: 1,
+    };
+    let mut skills_v1 = BTreeMap::new();
+    skills_v1.insert(
+        old_key.clone(),
+        ("REVIEW_IMPACT_BODY".to_string(), BTreeMap::new()),
+    );
+    let mut roles_v1 = BTreeMap::new();
+    roles_v1.insert(
+        role_key.clone(),
+        RoleProfile {
+            name: "reviewer".into(),
+            title: "代码评审员".into(),
+            description: "按风险排序".into(),
+            system_prompt: "SECRET_ROLE_PROMPT_按风险排序".into(),
+            default_model: None,
+            fallbacks: vec![],
+            source: "plugin:acme.review".into(),
+        },
+    );
+
+    let source = Arc::new(SwappableTestSource::new(
+        ContributionSnapshot {
+            revision: 1,
+            entries: vec![
+                ContributionEntry {
+                    key: old_key.clone(),
+                    full_name: "acme.review:impact".into(),
+                    title: "impact".into(),
+                    description: "检查受影响的调用方".into(),
+                    source_label: "plugin:acme.review".into(),
+                    bundled_resources: vec![],
+                },
+                ContributionEntry {
+                    key: role_key.clone(),
+                    full_name: "acme.review:reviewer".into(),
+                    title: "代码评审员".into(),
+                    description: "按风险排序".into(),
+                    source_label: "plugin:acme.review".into(),
+                    bundled_resources: vec![],
+                },
+            ],
+        },
+        BTreeMap::new(),
+        skills_v1,
+        roles_v1,
+    ));
+    rt.set_contribution_source(source.clone()).unwrap();
+
+    // 1. 状态快照不泄露插件角色系统提示词与命令模板
+    let status = rt.status_snapshot().await;
+    assert!(
+        !serde_json::to_string(&status)
+            .unwrap()
+            .contains("SECRET_ROLE_PROMPT")
+    );
+    assert!(status.custom_commands.is_empty());
+
+    // 2. 初始提示词只注入轻量目录，不含 Skill 正文
+    let prepared = rt
+        .prepare_turn_context_with_plugin(
+            &cfg,
+            ExecutionMode::Advisor,
+            "implementer",
+            Some(&role_key),
+            None,
+            Some("mock"),
+            Some("mock-1"),
+            None,
+            None,
+            Some(DataEgressMode::LocalOnly),
+            &[],
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    let initial_prompt = &prepared.system_prompt;
+    assert!(!initial_prompt.contains("REVIEW_IMPACT_BODY"));
+    assert!(initial_prompt.contains("acme.review:impact"));
+    assert!(initial_prompt.contains("按风险排序"));
+
+    // 3. 绑定当前轮次后（主会话和子代理共用 read_skill_for_task），按需读取返回正文
+    let _guard = rt.bind_turn_plugins("task-parent-1", &prepared);
+    let body = rt
+        .read_skill_for_task("task-parent-1", "acme.review:impact", None, None)
+        .unwrap();
+    assert!(body.contains("REVIEW_IMPACT_BODY"));
+
+    // 4. 切换插件代次到 generation=2（新实例名同为 acme.review:impact）
+    let new_key = ContributionKey {
+        workspace_root: ws.display().to_string(),
+        plugin_id: "acme.review".into(),
+        kind: ContributionKind::Skill,
+        local_name: "impact".into(),
+        instance_id: "inst-v2".into(),
+        generation: 2,
+    };
+    let mut skills_v2 = BTreeMap::new();
+    skills_v2.insert(
+        new_key.clone(),
+        ("REVIEW_IMPACT_BODY_V2".to_string(), BTreeMap::new()),
+    );
+    source.replace(
+        ContributionSnapshot {
+            revision: 2,
+            entries: vec![ContributionEntry {
+                key: new_key,
+                full_name: "acme.review:impact".into(),
+                title: "impact".into(),
+                description: "检查受影响的调用方".into(),
+                source_label: "plugin:acme.review".into(),
+                bundled_resources: vec![],
+            }],
+        },
+        BTreeMap::new(),
+        skills_v2,
+        BTreeMap::new(),
+    );
+
+    // 5. 旧实例键和已绑定轮次（含子代理）均必须被拒，绝不按名称重新解析到新实例
+    assert!(source.read_skill(&old_key, None).is_err());
+    assert!(
+        rt.read_skill_for_task("task-parent-1", "acme.review:impact", None, None)
+            .is_err()
+    );
+    assert!(
+        rt.read_skill_for_task("task-parent-1", "impact", None, None)
+            .is_err()
+    );
+    // 旧角色停用后提示重新选择角色
+    let stale_role_err = rt
+        .prepare_turn_context_with_plugin(
+            &cfg,
+            ExecutionMode::Advisor,
+            "implementer",
+            Some(&role_key),
+            None,
+            Some("mock"),
+            Some("mock-1"),
+            None,
+            None,
+            Some(DataEgressMode::LocalOnly),
+            &[],
+            None,
+            false,
+            false,
+        )
+        .err()
+        .expect("stale plugin role must fail");
+    assert!(stale_role_err.contains("重新选择角色"), "{stale_role_err}");
+}

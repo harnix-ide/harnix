@@ -249,6 +249,49 @@ pub fn preset_roles() -> Vec<RoleProfile> {
     ]
 }
 
+const MAX_PLUGIN_ROLES_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginRoleDecl {
+    id: String,
+    title: String,
+    description: String,
+    system_prompt: String,
+}
+
+/// 从已核验的 `roles.json` 字节解析插件角色：仅接受设计稿规定的 4 个字段，补来源、空模型与空回退列表。
+pub fn parse_plugin_roles_from_bytes(
+    bytes: &[u8],
+    source_label: &str,
+) -> Result<Vec<RoleProfile>, String> {
+    if bytes.len() > MAX_PLUGIN_ROLES_BYTES {
+        return Err(format!(
+            "插件角色文件超过 32 KiB 上限（实际 {} 字节）",
+            bytes.len()
+        ));
+    }
+    let decls: Vec<PluginRoleDecl> =
+        serde_json::from_slice(bytes).map_err(|e| format!("解析插件 roles.json 失败: {e}"))?;
+    let mut out = Vec::with_capacity(decls.len());
+    for d in decls {
+        let id = d.id.trim().to_ascii_lowercase();
+        if id.is_empty() || id.contains(':') || d.system_prompt.trim().is_empty() {
+            return Err(format!("插件角色 `{}` 定义不合法或提示词为空", d.id));
+        }
+        out.push(RoleProfile {
+            name: id,
+            title: d.title.trim().to_string(),
+            description: d.description.trim().to_string(),
+            system_prompt: d.system_prompt.trim().to_string(),
+            default_model: None,
+            fallbacks: Vec::new(),
+            source: source_label.to_string(),
+        });
+    }
+    Ok(out)
+}
+
 /// 加载预设角色并合并 `.harnix/agents/*.md` 自定义角色模板（FR-F12）。
 pub fn load_roles(workspace_root: &Path) -> Vec<RoleProfile> {
     let mut map: BTreeMap<String, RoleProfile> = preset_roles()
