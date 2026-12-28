@@ -613,7 +613,6 @@ pub struct DesktopState {
     pub agent_prompt_input: TextEdit,
     pub agent_attached_images: Vec<AttachedImage>,
     pub agent_queued_prompts: Vec<QueuedPrompt>,
-    queued_selection: Option<plugins::Selection>,
     pub agent_pending_question: Option<PendingQuestionUi>,
     pub model_menu_effort_row: Option<String>,
     pub model_menu_index: usize,
@@ -971,7 +970,6 @@ impl DesktopState {
             agent_prompt_input: TextEdit::new(""),
             agent_attached_images: Vec::new(),
             agent_queued_prompts: Vec::new(),
-            queued_selection: None,
             agent_pending_question: None,
             model_menu_effort_row: None,
             model_menu_index: 0,
@@ -3707,7 +3705,8 @@ impl DesktopState {
             self.status_notice = "请先输入给 Agent 的指令".to_string();
             return;
         }
-        if prompt.starts_with('/') && self.plugin_selection(&prompt).command.is_none() {
+        let selection = self.plugin_selection(&prompt);
+        if prompt.starts_with('/') && selection.command.is_none() {
             self.agent_prompt_input = TextEdit::new("");
             self.try_handle_slash_command(&prompt);
             return;
@@ -3716,6 +3715,7 @@ impl DesktopState {
             || !self.snapshot.connected
             || self.snapshot.sftp_only
             || self.client.is_none()
+            || (selection != plugins::Selection::default() && !self.snapshot.plugins)
         {
             self.status_notice = self
                 .tr("当前无法发送，已保留草稿", "Unable to send. Draft saved.")
@@ -3724,8 +3724,17 @@ impl DesktopState {
         }
         self.agent_prompt_input = TextEdit::new("");
         let attached_images = std::mem::take(&mut self.agent_attached_images);
+        let original =
+            (selection != plugins::Selection::default()).then(|| attached_images.clone());
         let (image_paths, inline_images, labels) = split_attached_images(attached_images);
-        self.submit_agent_prompt_with_images(prompt, image_paths, inline_images, labels);
+        self.submit_with_selection(
+            prompt,
+            image_paths,
+            inline_images,
+            labels,
+            selection,
+            original,
+        );
     }
 
     pub fn submit_agent_prompt(&mut self, prompt: String, attached_images: Vec<String>) {
@@ -3966,6 +3975,26 @@ impl DesktopState {
         inline_images: Vec<harnix_protocol::AgentInlineImageProto>,
         labels: Vec<String>,
     ) {
+        // 模板展开后的正文只沿用角色，不再把开头的斜杠解析成命令。
+        self.submit_with_selection(
+            prompt,
+            image_paths,
+            inline_images,
+            labels,
+            self.plugin_selection(""),
+            None,
+        );
+    }
+
+    fn submit_with_selection(
+        &mut self,
+        prompt: String,
+        image_paths: Vec<String>,
+        inline_images: Vec<harnix_protocol::AgentInlineImageProto>,
+        labels: Vec<String>,
+        selection: plugins::Selection,
+        original: Option<Vec<AttachedImage>>,
+    ) {
         if self.agent_connections.is_empty() {
             self.status_notice = "请先添加模型供应商".to_string();
             if self.composer_input_visible() {
@@ -3978,10 +4007,6 @@ impl DesktopState {
             }
             return;
         }
-        let selection = self
-            .queued_selection
-            .take()
-            .unwrap_or_else(|| self.plugin_selection(&prompt));
         self.turn = turn::Turn::submitted(&prompt);
         let timeline_body = if labels.is_empty() {
             prompt.clone()
@@ -4023,7 +4048,7 @@ impl DesktopState {
         if let Some(client) = &self.client {
             self.session_generation += 1;
             if selection != plugins::Selection::default() {
-                self.send_plugin_turn(selection, req);
+                self.send_plugin_turn(selection, req, original);
             } else {
                 client.request_agent_session_turn(self.session_generation, req);
             }
@@ -5404,14 +5429,15 @@ impl DesktopState {
                             && self.client.is_some()
                         {
                             let next = self.agent_queued_prompts.remove(0);
-                            self.queued_selection = Some(next.plugin);
                             let mut labels = next.image_paths.clone();
                             labels.extend(next.inline_images.iter().map(|i| i.filename.clone()));
-                            self.submit_agent_prompt_with_images(
+                            self.submit_with_selection(
                                 next.prompt,
                                 next.image_paths,
                                 next.inline_images,
                                 labels,
+                                next.plugin,
+                                None,
                             );
                         }
                     }
@@ -8447,6 +8473,45 @@ fn build_center_agent(
         composer_dock = composer_dock.child(q_card);
     }
 
+    if s.can_recheck_plugins() {
+        composer_dock = composer_dock.child(
+            el().key("plugin-check-status")
+                .px(12.)
+                .py(6.)
+                .on_press(DesktopState::recheck_plugins)
+                .child(
+                    text(s.tr("查询插件操作结果", "Check plugin request status"))
+                        .font(style_xs)
+                        .color(p.accent),
+                ),
+        );
+    }
+    if s.has_failed_plugin_draft() {
+        let occupied = !s.agent_prompt_input.text.is_empty() || !s.agent_attached_images.is_empty();
+        let label = if occupied {
+            s.tr(
+                "处理当前输入后可恢复插件草稿",
+                "Finish this draft before restoring the plugin draft",
+            )
+        } else {
+            s.tr(
+                "恢复未发送的插件草稿和附件",
+                "Restore plugin draft and attachments",
+            )
+        };
+        composer_dock = composer_dock.child(
+            el().key("plugin-recover-draft")
+                .px(12.)
+                .py(6.)
+                .disabled(occupied)
+                .on_press(DesktopState::recover_plugin_draft)
+                .child(text(label).font(style_xs).color(if occupied {
+                    p.fg_muted
+                } else {
+                    p.accent
+                })),
+        );
+    }
     if !s.agent_queued_prompts.is_empty() {
         let mut q_bar = col()
             .key("agent-queue-bar")

@@ -193,6 +193,13 @@ fn queued_selection_and_unknown_result_keep_original_request() {
     s.receive_plugin(err);
     assert!(commands.next_plugin().is_none());
     assert!(!s.agent_running);
+    let mut rt = super::runtime(s, 1280.);
+    super::click(&mut rt, "plugin-check-status");
+    let Some(PluginRequest::Status(retry)) = commands.next_plugin() else {
+        panic!("未按原号复查")
+    };
+    assert_eq!(retry.request_id, req.request_id);
+    assert!(commands.next_plugin().is_none());
 }
 
 #[test]
@@ -225,5 +232,147 @@ fn new_tabs_use_loaded_query() {
         spans
             .iter()
             .any(|s| s.kind == harnix_editor::HighlightKind::Function && s.range == (4..10))
+    );
+}
+
+fn connected_review() -> (crate::ui::DesktopState, crate::client::TestClientCommands) {
+    let mut s = state();
+    let (client, commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.plugins.bind(2, "/b");
+    assert!(s.plugins.accept_catalog(2, "/b", review_catalog()));
+    (s, commands)
+}
+
+#[test]
+fn reconnect_queries_original_requests_only_in_their_workspace() {
+    let (mut s, mut commands) = connected_review();
+    s.fill_plugin_command("acme.review:check");
+    s.trigger_agent_run();
+    let Some(PluginRequest::Invoke(call)) = commands.next_plugin() else {
+        panic!()
+    };
+    s.manage_plugin("disable", Some(Default::default()));
+    let Some(PluginRequest::Apply(apply)) = commands.next_plugin() else {
+        panic!()
+    };
+    s.reset_plugin_catalog();
+    s.agent_running = false;
+    s.sync_plugins(3, "/other", None);
+    assert!(matches!(
+        commands.next_plugin(),
+        Some(PluginRequest::Catalog(_))
+    ));
+    assert!(commands.next_plugin().is_none());
+    s.sync_plugins(4, "/b", None);
+    s.sync_plugins(4, "/b", None);
+    let mut ids = Vec::new();
+    while let Some(req) = commands.next_plugin() {
+        match req {
+            PluginRequest::Status(q) => {
+                assert_eq!(q.workspace_root, "/b");
+                ids.push(q.request_id);
+            }
+            PluginRequest::Catalog(_) => {}
+            _ => panic!("不应重发原操作"),
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&call.request_id) && ids.contains(&apply.request_id));
+    s.receive_plugin(PluginReply {
+        epoch: 4,
+        root: "/b".into(),
+        id: call.request_id,
+        result: Ok(P::PluginRequestStatusResp(
+            harnix_protocol::PluginRequestStatusResp {
+                state: "completed".into(),
+                invoke: Some(harnix_protocol::PluginInvokeResp {
+                    turn: Some(harnix_protocol::AgentSessionTurnResp {
+                        ok: true,
+                        task_id: "task".into(),
+                        session_id: "existing".into(),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            },
+        )),
+    });
+    assert!(s.agent_prompt_input.text.is_empty());
+    assert!(s.status_notice.contains("task"));
+}
+
+#[test]
+fn stale_images_can_be_recovered_without_overwriting_new_draft() {
+    let (mut s, mut commands) = connected_review();
+    s.agent_prompt_input.text = "/acme.review:check src/lib.rs".into();
+    s.agent_attached_images.push(crate::ui::AttachedImage {
+        display_name: "proof.png".into(),
+        workspace_rel_path: None,
+        inline_mime: Some("image/png".into()),
+        inline_bytes: Some(vec![1, 2, 3]),
+    });
+    s.agent_attached_images.push(crate::ui::AttachedImage {
+        display_name: "diff.png".into(),
+        workspace_rel_path: Some("screens/diff.png".into()),
+        inline_mime: None,
+        inline_bytes: None,
+    });
+    let images = s.agent_attached_images.clone();
+    s.trigger_agent_run();
+    let Some(PluginRequest::Invoke(call)) = commands.next_plugin() else {
+        panic!()
+    };
+    s.agent_prompt_input.text = "另一份草稿".into();
+    s.receive_plugin(PluginReply {
+        epoch: 2,
+        root: "/b".into(),
+        id: call.request_id,
+        result: Err(ErrorResp {
+            code: "PLUGIN_STALE".into(),
+            message: "已停用".into(),
+        }),
+    });
+    assert_eq!(s.agent_prompt_input.text, "另一份草稿");
+    assert!(s.agent_attached_images.is_empty());
+    let mut next = review_catalog();
+    next.revision += 1;
+    next.entries[0].instance.as_mut().unwrap().instance_id = "replacement".into();
+    assert!(s.plugins.accept_catalog(2, "/b", next));
+    s.agent_prompt_input.text.clear();
+    let mut rt = super::runtime(s, 1280.);
+    super::click(&mut rt, "plugin-recover-draft");
+    let s = &rt.state;
+    assert_eq!(s.agent_prompt_input.text, "/acme.review:check src/lib.rs");
+    assert_eq!(s.agent_attached_images, images);
+    assert_eq!(
+        s.plugin_selection(&s.agent_prompt_input.text)
+            .command
+            .unwrap()
+            .instance
+            .unwrap()
+            .instance_id,
+        "abc"
+    );
+}
+
+#[test]
+fn custom_template_is_not_a_plugin_invocation() {
+    let (mut s, mut commands) = connected_review();
+    s.agent_status = Some(harnix_protocol::AgentStatusResp {
+        custom_commands: vec![harnix_protocol::AgentCustomCommandProto {
+            name: "review".into(),
+            template: "/acme.review:check $ARGUMENTS".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    s.agent_prompt_input.text = "/review demo.rs".into();
+    s.trigger_agent_run();
+    assert_eq!(
+        commands.next_session_turn().unwrap().prompt,
+        "/acme.review:check demo.rs"
     );
 }

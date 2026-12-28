@@ -6,10 +6,10 @@ use harnix_workspace::{CommandExecutionSide, CommandOwner, DynamicCommand, Dynam
 #[derive(Default)]
 pub(super) struct PluginUi {
     pub(super) preview: Option<(u64, PluginPreviewResp)>,
-    pinned: Option<PluginTarget>,
+    pinned: Option<(String, PluginTarget)>,
     role: Option<PluginTarget>,
-    pending: Option<Pending>,
-    querying: Option<String>,
+    pending: HashMap<String, Pending>,
+    failed: Vec<PluginDraft>,
     epoch: u64,
     root: String,
     pub(super) catalog: PluginCatalogResp,
@@ -23,6 +23,11 @@ impl PluginUi {
             *self = Self {
                 epoch,
                 root: root.into(),
+                // 断线只让目录失效。旧请求要靠原号查结果，草稿仍引用当时的实例。
+                pending: std::mem::take(&mut self.pending),
+                failed: std::mem::take(&mut self.failed),
+                pinned: self.pinned.take(),
+                role: self.role.take(),
                 ..Default::default()
             };
         }
@@ -103,16 +108,11 @@ impl PluginUi {
 }
 impl DesktopState {
     pub(super) fn reset_plugin_catalog(&mut self) {
-        if let Some(p) = self.plugins.pending.take()
-            && self.agent_prompt_input.text.is_empty()
-        {
-            self.agent_prompt_input = TextEdit::new(p.prompt);
-            self.agent_attached_images.extend(p.images);
-        }
-        self.plugins = PluginUi::default();
+        self.plugins.bind(0, "");
         self.keymap.replace_suggestions(&[]);
         for tab in &mut self.tabs {
             let _ = tab.highlighter.set_plugin_query(None);
+            tab.viewport.invalidate_all();
         }
     }
     pub(super) fn sync_plugins(&mut self, epoch: u64, root: &str, revision: Option<u64>) {
@@ -122,8 +122,34 @@ impl DesktopState {
         }
         let first = self.plugins.epoch != epoch || self.plugins.root != root;
         self.plugins.bind(epoch, root);
+        if first {
+            let ids: Vec<_> = self
+                .plugins
+                .pending
+                .iter()
+                .filter(|(_, p)| p.root == root)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                self.query_plugin_status(&id);
+            }
+        }
         if first || revision.is_some_and(|n| n > self.plugins.catalog.revision) {
             self.refresh_plugins();
+        }
+    }
+    fn query_plugin_status(&mut self, id: &str) {
+        if let Some(client) = &self.client
+            && let Some(pending) = self.plugins.pending.get_mut(id)
+        {
+            pending.phase = RequestPhase::Querying;
+            client.request_plugin(
+                self.plugins.epoch,
+                PluginRequest::Status(PluginRequestStatusReq {
+                    workspace_root: self.plugins.root.clone(),
+                    request_id: id.to_owned(),
+                }),
+            );
         }
     }
     fn refresh_plugins(&self) {
@@ -139,6 +165,15 @@ impl DesktopState {
     }
     pub(super) fn receive_plugin(&mut self, r: PluginReply) {
         if r.epoch != self.plugins.epoch || r.root != self.plugins.root || !self.snapshot.connected
+        {
+            return;
+        }
+        if !r.id.is_empty()
+            && self
+                .plugins
+                .pending
+                .get(&r.id)
+                .is_none_or(|p| p.root != r.root)
         {
             return;
         }
@@ -177,6 +212,7 @@ impl DesktopState {
                 }
             }
             Ok(P::PluginApplyResp(applied)) => {
+                self.plugins.pending.remove(&r.id);
                 self.status_notice = if applied.error_message.is_empty() {
                     format!(
                         "{} · {}",
@@ -197,41 +233,61 @@ impl DesktopState {
             }
             Ok(P::PluginRequestStatusResp(status)) => {
                 if let Some(apply) = status.apply {
+                    self.plugins.pending.remove(&r.id);
                     self.status_notice = apply.error_message;
                     self.refresh_plugins();
+                } else if let Some(turn) = status.invoke.and_then(|s| s.turn) {
+                    self.finish_plugin(&r.id, turn);
                 } else {
-                    let result = status.invoke.and_then(|s| s.turn).unwrap_or_else(|| {
-                        AgentSessionTurnResp {
-                            status: "unknown".into(),
-                            message: if status.error_message.is_empty() {
-                                self.tr(
-                                    "执行结果未知，请核对任务记录",
-                                    "Unknown outcome. Check task history.",
-                                )
-                                .into()
-                            } else {
-                                status.error_message
+                    let message = if status.error_message.is_empty() {
+                        self.tr(
+                            "执行结果未知，请核对任务记录",
+                            "Unknown outcome. Check task history.",
+                        )
+                        .to_owned()
+                    } else {
+                        status.error_message
+                    };
+                    if status.state == "pending" {
+                        self.mark_plugin_unknown(&r.id);
+                    } else {
+                        self.finish_plugin(
+                            &r.id,
+                            AgentSessionTurnResp {
+                                status: if status.state == "failed" {
+                                    "error"
+                                } else {
+                                    "unknown"
+                                }
+                                .into(),
+                                message: message.clone(),
+                                ..Default::default()
                             },
-                            ..Default::default()
-                        }
-                    });
-                    self.finish_plugin(&r.id, result);
+                        );
+                    }
+                    self.status_notice = message;
+                    if status.error_code == "PLUGIN_STALE" {
+                        self.refresh_plugins();
+                    }
                 }
             }
             Err(err) => {
-                if err.code == "RESULT_UNKNOWN"
-                    && !r.id.is_empty()
-                    && self.plugins.querying.as_deref() != Some(&r.id)
-                    && let Some(client) = &self.client
+                if !r.id.is_empty()
+                    && matches!(
+                        err.code.as_str(),
+                        "RESULT_UNKNOWN" | "REQUEST_STATE_UNKNOWN"
+                    )
                 {
-                    self.plugins.querying = Some(r.id.clone());
-                    client.request_plugin(
-                        r.epoch,
-                        PluginRequest::Status(PluginRequestStatusReq {
-                            workspace_root: r.root,
-                            request_id: r.id,
-                        }),
-                    );
+                    if self
+                        .plugins
+                        .pending
+                        .get(&r.id)
+                        .is_some_and(|p| p.phase == RequestPhase::Querying)
+                    {
+                        self.mark_plugin_unknown(&r.id);
+                    } else {
+                        self.query_plugin_status(&r.id);
+                    }
                     return;
                 }
                 self.finish_plugin(
@@ -261,9 +317,21 @@ pub(super) struct Selection {
     pub(super) command: Option<PluginTarget>,
     role: Option<PluginTarget>,
 }
+#[derive(PartialEq)]
+enum RequestPhase {
+    Sent,
+    Querying,
+    Recheck,
+}
 struct Pending {
-    id: String,
+    phase: RequestPhase,
+    root: String,
+    draft: Option<PluginDraft>,
+}
+struct PluginDraft {
+    root: String,
     generation: u64,
+    selection: Selection,
     prompt: String,
     images: Vec<AttachedImage>,
 }
@@ -352,6 +420,15 @@ impl DesktopState {
             .as_ref()
             .map_or(self.plugins.catalog.revision, |p| p.0);
         if let Some(client) = &self.client {
+            let id = request_id();
+            self.plugins.pending.insert(
+                id.clone(),
+                Pending {
+                    phase: RequestPhase::Sent,
+                    root: self.plugins.root.clone(),
+                    draft: None,
+                },
+            );
             client.request_plugin(
                 self.plugins.epoch,
                 PluginRequest::Apply(PluginApplyReq {
@@ -360,7 +437,7 @@ impl DesktopState {
                     expected_revision: Some(revision),
                     ticket: preview.map(|p| p.1.ticket).unwrap_or_default(),
                     package,
-                    request_id: request_id(),
+                    request_id: id,
                     ..Default::default()
                 }),
             );
@@ -371,7 +448,10 @@ impl DesktopState {
         self.agent_role = name;
     }
     pub(super) fn fill_plugin_command(&mut self, name: &str) {
-        self.plugins.pinned = self.plugins.target("command", name);
+        self.plugins.pinned = self
+            .plugins
+            .target("command", name)
+            .map(|target| (name.to_string(), target));
         if self.plugins.pinned.is_some() {
             self.agent_prompt_input = TextEdit::new(format!("/{name} "));
             self.agent_prompt_input.focused = true;
@@ -379,8 +459,8 @@ impl DesktopState {
     }
     fn plugin_command(&self, raw: &str) -> Option<PluginTarget> {
         let name = raw.split_whitespace().next()?.strip_prefix('/')?;
-        if let Some(p) = &self.plugins.pinned
-            && p.full_name == name
+        if let Some((alias, p)) = &self.plugins.pinned
+            && alias == name
         {
             return Some(p.clone());
         }
@@ -388,10 +468,11 @@ impl DesktopState {
             return Some(p);
         }
         if name.contains(':')
-            || self
-                .agent_status
-                .as_ref()
-                .is_some_and(|st| st.custom_commands.iter().any(|c| c.name == name))
+            || self.agent_status.as_ref().is_some_and(|st| {
+                st.custom_commands
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(name))
+            })
             || matches!(
                 name,
                 "clear"
@@ -433,25 +514,33 @@ impl DesktopState {
                 .filter(|r| r.full_name == self.agent_role),
         }
     }
-    pub(super) fn send_plugin_turn(&mut self, selection: Selection, mut turn: AgentSessionTurnReq) {
+    pub(super) fn send_plugin_turn(
+        &mut self,
+        selection: Selection,
+        mut turn: AgentSessionTurnReq,
+        original: Option<Vec<AttachedImage>>,
+    ) {
         let id = request_id();
-        let mut images = Vec::new();
-        for path in &turn.image_paths {
-            images.push(AttachedImage {
-                display_name: path.clone(),
-                workspace_rel_path: Some(path.clone()),
-                inline_mime: None,
-                inline_bytes: None,
-            });
-        }
-        for item in &turn.inline_images {
-            images.push(AttachedImage {
-                display_name: item.filename.clone(),
-                workspace_rel_path: None,
-                inline_mime: Some(item.mime.clone()),
-                inline_bytes: Some(item.data.clone()),
-            });
-        }
+        let images = original.unwrap_or_else(|| {
+            let mut images = Vec::new();
+            for path in &turn.image_paths {
+                images.push(AttachedImage {
+                    display_name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                    workspace_rel_path: Some(path.clone()),
+                    inline_mime: None,
+                    inline_bytes: None,
+                });
+            }
+            for item in &turn.inline_images {
+                images.push(AttachedImage {
+                    display_name: item.filename.clone(),
+                    workspace_rel_path: None,
+                    inline_mime: Some(item.mime.clone()),
+                    inline_bytes: Some(item.data.clone()),
+                });
+            }
+            images
+        });
         let prompt = turn.prompt.clone();
         let args = if selection.command.is_some() {
             turn.prompt.clear();
@@ -464,12 +553,21 @@ impl DesktopState {
         };
         turn.workspace_root = self.plugins.root.clone();
         let generation = self.session_generation;
-        self.plugins.pending = Some(Pending {
-            id: id.clone(),
-            generation,
-            prompt,
-            images,
-        });
+        self.plugins.pending.insert(
+            id.clone(),
+            Pending {
+                phase: RequestPhase::Sent,
+                root: self.plugins.root.clone(),
+                draft: Some(PluginDraft {
+                    root: self.plugins.root.clone(),
+                    generation,
+                    selection: selection.clone(),
+                    prompt,
+                    images,
+                }),
+            },
+        );
+        self.plugins.pinned = None;
         let req = PluginInvokeReq {
             workspace_root: self.plugins.root.clone(),
             command: selection.command,
@@ -482,26 +580,98 @@ impl DesktopState {
             c.request_plugin(self.plugins.epoch, PluginRequest::Invoke(req));
         }
     }
+    fn recheck_ids(&self) -> impl Iterator<Item = &String> {
+        self.plugins
+            .pending
+            .iter()
+            .filter(|(_, p)| p.root == self.plugins.root && p.phase == RequestPhase::Recheck)
+            .map(|(id, _)| id)
+    }
+    pub(super) fn can_recheck_plugins(&self) -> bool {
+        self.recheck_ids().next().is_some()
+    }
+    pub(super) fn recheck_plugins(&mut self) {
+        let ids: Vec<_> = self.recheck_ids().cloned().collect();
+        for id in ids {
+            self.query_plugin_status(&id);
+        }
+    }
+    fn mark_plugin_unknown(&mut self, id: &str) {
+        let Some(pending) = self.plugins.pending.get_mut(id) else {
+            return;
+        };
+        pending.phase = RequestPhase::Recheck;
+        if let Some(draft) = pending.draft.as_ref()
+            && draft.generation == self.session_generation
+        {
+            self.agent_running = false;
+            self.turn.finish("unknown", "");
+        }
+        self.status_notice = self
+            .tr(
+                "执行结果未知，请核对任务记录",
+                "Unknown outcome. Check task history.",
+            )
+            .into();
+    }
+    pub(super) fn has_failed_plugin_draft(&self) -> bool {
+        self.plugins
+            .failed
+            .iter()
+            .any(|d| d.root == self.plugins.root)
+    }
+    pub(super) fn recover_plugin_draft(&mut self) {
+        if !self.agent_prompt_input.text.is_empty() || !self.agent_attached_images.is_empty() {
+            return;
+        }
+        let Some(idx) = self
+            .plugins
+            .failed
+            .iter()
+            .rposition(|d| d.root == self.plugins.root)
+        else {
+            return;
+        };
+        let draft = self.plugins.failed.remove(idx);
+        self.plugins.pinned = draft.selection.command.map(|target| {
+            let alias = draft
+                .prompt
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('/');
+            (alias.to_owned(), target)
+        });
+        if let Some(role) = draft.selection.role {
+            self.agent_role = role.full_name.clone();
+            self.plugins.role = Some(role);
+        }
+        self.agent_prompt_input = TextEdit::new(draft.prompt);
+        self.agent_attached_images = draft.images;
+    }
     fn finish_plugin(&mut self, id: &str, turn: AgentSessionTurnResp) {
-        if self.plugins.pending.as_ref().is_none_or(|p| p.id != id) {
+        let Some(draft) = self.plugins.pending.remove(id).and_then(|p| p.draft) else {
             return;
-        }
-        let pending = self.plugins.pending.take().unwrap();
-        if pending.generation != self.session_generation {
-            return;
-        }
+        };
+        let generation = draft.generation;
         if !turn.ok || turn.task_id.is_empty() {
-            if self.agent_prompt_input.text.is_empty() {
-                self.agent_prompt_input = TextEdit::new(pending.prompt);
-                self.agent_attached_images.extend(pending.images);
-            } else {
-                self.status_notice = self
-                    .tr("发送失败，草稿已保留", "Submission failed. Draft kept.")
-                    .into();
+            self.plugins.failed.push(draft);
+            if generation == self.session_generation {
+                self.recover_plugin_draft();
+                // 由插件草稿统一恢复正文、实例和图片。
+                self.agent_running = false;
+                self.turn = turn::Turn::default();
+                if turn.status == "unknown" {
+                    self.turn.finish("unknown", "");
+                }
+                self.status_notice = turn.message;
+                return;
             }
-        } else {
-            self.plugins.pinned = None;
+        } else if generation != self.session_generation || !self.agent_running {
+            self.status_notice = format!("插件任务已创建，请查看会话记录 · {}", turn.task_id);
+            self.trigger_agent_refresh();
+            return;
         }
-        self.turn_started(pending.generation, turn);
+        self.turn_started(generation, turn);
     }
 }
