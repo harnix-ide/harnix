@@ -376,3 +376,54 @@ fn custom_template_is_not_a_plugin_invocation() {
         "/acme.review:check demo.rs"
     );
 }
+#[test]
+fn late_remote_reload() {
+    use harnix_protocol::{ManageOp, PluginManageResp};
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.plugins.bind(2, "/b");
+    s.agent_prompt_input.text = "保留草稿".into();
+    s.receive_plugin(PluginReply {
+        root: "/a".into(),
+        epoch: 1,
+        id: "dist-prev".into(),
+        result: Ok(P::PluginManageResp(PluginManageResp {
+            op: ManageOp::Preview as i32,
+            ticket: "old".into(),
+            ..Default::default()
+        })),
+    });
+    assert!(s.plugins.management.preview.is_none());
+    assert_eq!(s.plugins.root, "/b");
+    assert_eq!(s.agent_prompt_input.text, "保留草稿")
+}
+#[test]
+fn legacy_and_lite_hide_distribution() {
+    let mut s = state();
+    s.plugins.bind(1, "/a");
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.snapshot.distribution = false;
+    assert!(!s.show_distribution());
+    s.snapshot.distribution = true;
+    s.snapshot.sftp_only = true;
+    assert!(!s.show_distribution())
+}
+#[test]
+fn preview_diff_and_cancel() {
+    use harnix_protocol::{ManageOp, PluginManageResp};
+    let mut s = state();
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.snapshot.distribution = true;
+    s.plugins.bind(1, "/a");
+    s.plugins.management.preview = Some(PluginManageResp {
+        op: ManageOp::Preview as i32,
+        items: vec!["1.0 -> 1.1".into()],
+        ticket: "preview".into(),
+        ..Default::default()
+    });
+    s.cancel_management();
+    assert!(s.plugins.management.preview.is_none());
+    assert!(s.plugins.management.original.is_none())
+}

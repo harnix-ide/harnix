@@ -158,6 +158,21 @@ impl ScopeManager {
         current_control_gen: &dyn Fn(&Path) -> u64,
     ) -> Result<u64, PluginError> {
         let lock = self.store.workspace_lock(canon_root)?;
+        if !lock.plugins.contains_key(plugin_id)
+            && self
+                .store
+                .read_ledger()?
+                .records
+                .values()
+                .filter(|r| r.package.id == plugin_id)
+                .count()
+                > 1
+        {
+            return Err(PluginError::new(
+                "AMBIGUOUS_RECORD",
+                "存在多个安装版本，请升级客户端并明确选择版本",
+            ));
+        }
         let lock_entry = lock.plugins.get(plugin_id).ok_or_else(|| {
             PluginError::new(
                 "PLUGIN_NOT_INSTALLED",
@@ -1278,6 +1293,24 @@ impl ScopeManager {
 }
 
 impl ScopeManager {
+    pub(super) fn remove_installed_status(&self, id: &str, digest: &str) -> Vec<(PathBuf, u64)> {
+        let mut changed = Vec::new();
+        for (root, scope) in self.scopes.read().unwrap().iter() {
+            let mut state = scope.lock().unwrap();
+            let revision = state.revision + 1;
+            let catalog = Arc::make_mut(&mut state.catalog);
+            let count = catalog.packages.len();
+            catalog
+                .packages
+                .retain(|p| p.enabled || p.plugin_id != id || p.content_sha256 != digest);
+            if count != catalog.packages.len() {
+                catalog.revision = revision;
+                state.revision = revision;
+                changed.push((root.clone(), revision));
+            }
+        }
+        changed
+    }
     pub(super) fn enforce_policy(&self) -> Result<Vec<(PathBuf, u64)>, PluginError> {
         let scopes = self.scopes.read().unwrap().clone();
         let mut changed = Vec::new();

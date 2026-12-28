@@ -5,13 +5,14 @@ use harnix_workspace::{CommandExecutionSide, CommandOwner, DynamicCommand, Dynam
 
 #[derive(Default)]
 pub(super) struct PluginUi {
+    pub(super) management: super::plugin_settings::Management,
     pub(super) preview: Option<(u64, PluginPreviewResp)>,
     pinned: Option<(String, PluginTarget)>,
     role: Option<PluginTarget>,
     pending: HashMap<String, Pending>,
     failed: Vec<PluginDraft>,
-    epoch: u64,
-    root: String,
+    pub(super) epoch: u64,
+    pub(super) root: String,
     pub(super) catalog: PluginCatalogResp,
     pub(super) commands: DynamicCommands,
     pub(super) accent: Option<harnix_theme::Rgba>,
@@ -24,6 +25,7 @@ impl PluginUi {
                 epoch,
                 root: root.into(),
                 // 断线只让目录失效。旧请求要靠原号查结果，草稿仍引用当时的实例。
+                management: self.management.rebind(&self.root, root),
                 pending: std::mem::take(&mut self.pending),
                 failed: std::mem::take(&mut self.failed),
                 pinned: self.pinned.take(),
@@ -134,6 +136,9 @@ impl DesktopState {
                 self.query_plugin_status(&id);
             }
         }
+        if first && self.snapshot.distribution {
+            self.recheck_management()
+        }
         if first || revision.is_some_and(|n| n > self.plugins.catalog.revision) {
             self.refresh_plugins();
         }
@@ -152,7 +157,7 @@ impl DesktopState {
             );
         }
     }
-    fn refresh_plugins(&self) {
+    pub(super) fn refresh_plugins(&self) {
         if let Some(client) = &self.client {
             client.request_plugin(
                 self.plugins.epoch,
@@ -166,6 +171,10 @@ impl DesktopState {
     pub(super) fn receive_plugin(&mut self, r: PluginReply) {
         if r.epoch != self.plugins.epoch || r.root != self.plugins.root || !self.snapshot.connected
         {
+            return;
+        }
+        if r.id.starts_with("dist-") || matches!(&r.result, Ok(P::PluginManageResp(_))) {
+            self.receive_management(r);
             return;
         }
         if !r.id.is_empty()

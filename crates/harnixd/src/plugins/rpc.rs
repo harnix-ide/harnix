@@ -25,6 +25,10 @@ pub enum PluginAccess {
 pub fn classify(p: &control_envelope::Payload) -> Option<PluginAccess> {
     use control_envelope::Payload as P;
     match p {
+        P::PluginManageReq(r) if r.op == harnix_protocol::ManageOp::List as i32 => {
+            Some(PluginAccess::Read)
+        }
+        P::PluginManageReq(_) => Some(PluginAccess::Manage),
         P::PluginCatalogReq(_) | P::PluginRequestStatusReq(_) => Some(PluginAccess::Read),
         P::PluginPreviewReq(_) | P::PluginApplyReq(_) => Some(PluginAccess::Manage),
         P::PluginInvokeReq(_) => Some(PluginAccess::Invoke),
@@ -36,6 +40,7 @@ pub fn classify(p: &control_envelope::Payload) -> Option<PluginAccess> {
 pub fn workspace_root_of(p: &control_envelope::Payload) -> Option<&str> {
     use control_envelope::Payload as P;
     match p {
+        P::PluginManageReq(r) => Some(&r.workspace_root),
         P::PluginCatalogReq(r) => Some(&r.workspace_root),
         P::PluginPreviewReq(r) => Some(&r.workspace_root),
         P::PluginApplyReq(r) => Some(&r.workspace_root),
@@ -118,6 +123,31 @@ pub(crate) async fn handle_plugin_payload_async(
     };
 
     match payload {
+        P::PluginManageReq(r) => {
+            let host = Arc::clone(host);
+            let hold = if r.op == harnix_protocol::ManageOp::Confirm as i32 {
+                permit
+            } else {
+                drop(permit);
+                None
+            };
+            match tokio::task::spawn_blocking(move || {
+                let _guard = hold;
+                host.manage(&ctx, &r)
+            })
+            .await
+            {
+                Ok(Ok(resp)) => P::PluginManageResp(resp),
+                Ok(Err(e)) => P::Error(ErrorResp {
+                    code: e.code,
+                    message: e.message,
+                }),
+                Err(_) => P::Error(ErrorResp {
+                    code: "RESULT_UNKNOWN".into(),
+                    message: "请按原请求号查询结果".into(),
+                }),
+            }
+        }
         // 只读查询绝不创建业务请求记录，也不触发模型发现
         P::PluginCatalogReq(req) => {
             P::PluginCatalogResp(host.catalog_proto(canon_root, req.known_revision))

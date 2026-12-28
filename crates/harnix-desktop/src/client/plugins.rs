@@ -5,6 +5,7 @@ use harnix_protocol::{
 };
 #[derive(Debug, Clone)]
 pub enum PluginRequest {
+    Manage(harnix_protocol::PluginManageReq),
     Catalog(PluginCatalogReq),
     Preview(PluginPreviewReq),
     Apply(PluginApplyReq),
@@ -29,6 +30,7 @@ impl DaemonClientHandle {
 impl PluginRequest {
     fn root_id(&self) -> (&str, &str) {
         match self {
+            Self::Manage(r) => (&r.workspace_root, &r.request_id),
             Self::Catalog(r) => (&r.workspace_root, ""),
             Self::Preview(r) => (&r.workspace_root, ""),
             Self::Apply(r) => (&r.workspace_root, &r.request_id),
@@ -49,6 +51,19 @@ impl PluginRequest {
                 })
         };
         Ok(match self {
+            Self::Manage(mut r) => {
+                r.local_proof.clear();
+                if std::path::Path::new(&r.source).is_absolute() {
+                    if c.is_remote {
+                        return Err(ErrorResp {
+                            code: "LOCAL_ONLY".into(),
+                            message: "本机路径不能发送到远端".into(),
+                        });
+                    }
+                    r.local_proof = proof()?;
+                }
+                P::PluginManageReq(r)
+            }
             Self::Catalog(r) => P::PluginCatalogReq(r),
             Self::Preview(mut r) => {
                 r.local_proof = proof()?;

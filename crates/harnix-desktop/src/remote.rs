@@ -559,7 +559,10 @@ where
             "harnix-desktop-remote",
             env!("CARGO_PKG_VERSION"),
             &bootstrap.token,
-            &[harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into()],
+            &[
+                harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into(),
+                harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1.into(),
+            ],
         )
         .await
         .map_err(|e| RemoteConnectError {

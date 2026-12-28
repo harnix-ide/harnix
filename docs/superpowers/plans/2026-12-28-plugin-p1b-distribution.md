@@ -178,7 +178,7 @@ assert_eq!(b_release_before, b_release_after);
 
 #### 7a 协议和服务端
 
-- [ ] 在 `messages/plugins.rs` 写 `distribution_needs_catalog`，在集成测试写 `legacy_projection`、`observer_cannot_change`、`lost_reply_queries_only`、`schema_rejects_project_policy`。用真实握手覆盖空能力、仅目录、只报分发和两项全报。
+- [x] 在 `messages/plugins.rs` 写 `distribution_needs_catalog`，在集成测试写 `legacy_projection`、`observer_cannot_change`、`lost_reply_queries_only`、`schema_rejects_project_policy`。用真实握手覆盖空能力、仅目录、只报分发和两项全报。
 
 ```rust
 assert!(!distribution_without_catalog);
@@ -188,15 +188,15 @@ assert_eq!((commits, status_lookups), (1, 1));
 assert!(!project_can_enable_dev_mode);
 ```
 
-- [ ] 运行 `cargo test -p harnix-protocol distribution_needs_catalog`、`cargo test -p harnixd --test plugin_management`，确认缺少新协商或管理分发。
-- [ ] 新增 `FEATURE_PLUGIN_DISTRIBUTION_V1`。在当前分支复核未占用后，为请求和响应分配 120、121，同步更新 oneof 标签列表和导出。保持旧能力的行为。新消息分别处理 `List`、`Inspect`、`Discover`、`CheckUpdates`、`Preview`、`Confirm`、`Cancel`、`Status`。预览内用独立操作枚举区分安装、切换、回退、卸载、启停、授权、开发模式、重载和配置写入。拒绝未知操作与互斥字段。
-- [ ] 在 `rpc.rs` 接入 `classify`、`workspace_root_of` 和 `check_plugin_access`。只读连接只能浏览获准的缓存摘要，状态查询另验发起者和当前权限。新操作复用 B05 的请求登记，避免重复登记。旧客户端管理动作需要唯一确定记录，否则提示升级客户端。双能力和宿主就绪时才宣告新入口。
-- [ ] 在 `config.rs` 实现 `resolve_plugin_config(schema: &serde_json::Value, layers: &[ConfigInput]) -> Result<serde_json::Value, PluginError>`。每个 `ConfigInput` 带层级、路径和插件 ID 下的配置。按用户、项目、工作区顺序合并，逐层和最终结果都校验。审查后选用 `jsonschema` 的离线配置，禁止外部引用取文件或联网。拒绝项目设置策略、凭据、启用状态和授权，错误返回来源、文件和字段。凭据不进入普通配置。
-- [ ] 重跑两条命令及 `cargo test -p harnixd --test plugin_access`。确认旧消息、旁观权限、断线去重和非法配置均通过。
+- [x] 运行 `cargo test -p harnix-protocol distribution_needs_catalog`、`cargo test -p harnixd --test plugin_management`，确认缺少新协商或管理分发。
+- [x] 新增 `FEATURE_PLUGIN_DISTRIBUTION_V1`。在当前分支复核未占用后，为请求和响应分配 120、121，同步更新 oneof 标签列表和导出。保持旧能力的行为。新消息分别处理 `List`、`Inspect`、`Discover`、`CheckUpdates`、`Preview`、`Confirm`、`Cancel`、`Status`。预览内用独立操作枚举区分安装、切换、回退、卸载、启停、授权、开发模式、重载和配置写入。拒绝未知操作与互斥字段。
+- [x] 在 `rpc.rs` 接入 `classify`、`workspace_root_of` 和 `check_plugin_access`。只读连接只能浏览获准的缓存摘要，状态查询另验发起者和当前权限。新操作复用 B05 的请求登记，避免重复登记。旧客户端管理动作需要唯一确定记录，否则提示升级客户端。双能力和宿主就绪时才宣告新入口。
+- [x] 在 `config.rs` 实现 `resolve_plugin_config(schema: &serde_json::Value, layers: &[ConfigInput]) -> Result<serde_json::Value, PluginError>`。每个 `ConfigInput` 带层级、路径和插件 ID 下的配置。按用户、项目、工作区顺序合并，逐层和最终结果都校验。审查后选用 `jsonschema` 的离线配置，禁止外部引用取文件或联网。拒绝项目设置策略、凭据、启用状态和授权，错误返回来源、文件和字段。凭据不进入普通配置。
+- [x] 重跑两条命令及 `cargo test -p harnixd --test plugin_access`。确认旧消息、旁观权限、断线去重和非法配置均通过。
 
 #### 7b 命令行和桌面
 
-- [ ] 在 CLI 测试写 `noninteractive_never_silently_confirms`、`cli_uses_same_ticket`，桌面测试写 `late_remote_reload`、`preview_diff_and_cancel`、`legacy_and_lite_hide_distribution`。断言取消后没有确认请求，SSH 不发送本机路径、证明或本机凭据。
+- [x] 在 CLI 测试写 `noninteractive_never_silently_confirms`、`cli_uses_same_ticket`，桌面测试写 `late_remote_reload`、`preview_diff_and_cancel`、`legacy_and_lite_hide_distribution`。断言取消后没有确认请求，SSH 不发送本机路径、证明或本机凭据。
 
 ```rust
 assert_eq!(cli_change, desktop_change);
@@ -204,11 +204,11 @@ assert_eq!((implicit_confirms, local_proof_bytes_sent_over_ssh), (0, 0));
 assert_eq!((current_root, draft.as_str()), ("/b", "保留草稿"));
 ```
 
-- [ ] 运行 `cargo test -p harnix-desktop --test plugin_cli` 和 `cargo test -p harnix-desktop --lib ui::tests_v3::plugins`，确认缺少管理命令和设置页。
-- [ ] 在 `plugin_cli.rs` 实现 `run_plugin_cli(args: &[String]) -> i32`。在 `main.rs` 的 `parse_launch_args` 前处理 `harnix plugin`。支持 `list`、`inspect`、`add`、`remove`、`update [id] [--check]`、`rollback`、`enable`、`disable`、`reload`、`grant`、`revoke` 和 `dev on|off`。管理请求用 `--workspace` 明确工作区，连接同一宿主并订阅。变更在同一连接中预览和确认，非交互模式要求提供与预览一致的变更摘要。没有控制权时提示接管，不自动接管。断线后只查原号。
-- [ ] 新增 `SettingsSection::Plugins` 和 `build_plugin_settings(s: &DesktopState, p: &Palette) -> El`。按已安装、当前工作区启用、可更新、已暂停分组，详情显示实际运行位置、来源、版本、风险、签名、授权、配置、日志和可用的资源统计。纯声明包不伪造进程统计。预览显示逐包变化与依赖组，支持跳过、取消、确认和复查结果。复用 `PluginUi` 按连接、根和版本过滤响应。远端只呈现宿主允许的来源。轻量、断连、仅 SFTP 和未协商客户端隐藏新增管理入口。
-- [ ] 重跑 CLI 和桌面用例，并执行 `cargo test -p harnix-desktop --test m3_remote`。记录依赖外部环境而跳过的场景。核对设置页和 CLI 的拒绝原因、审计与结果一致。
-- [ ] 执行全局检查，提交 `git commit -s -m "feat(plugin): 让设置页和 CLI 共用插件管理协议"`。
+- [x] 运行 `cargo test -p harnix-desktop --test plugin_cli` 和 `cargo test -p harnix-desktop --lib ui::tests_v3::plugins`，确认缺少管理命令和设置页。
+- [x] 在 `plugin_cli.rs` 实现 `run_plugin_cli(args: &[String]) -> i32`。在 `main.rs` 的 `parse_launch_args` 前处理 `harnix plugin`。支持 `list`、`inspect`、`add`、`remove`、`update [id] [--check]`、`rollback`、`enable`、`disable`、`reload`、`grant`、`revoke` 和 `dev on|off`。管理请求用 `--workspace` 明确工作区，连接同一宿主并订阅。变更在同一连接中预览和确认，非交互模式要求提供与预览一致的变更摘要。没有控制权时提示接管，不自动接管。断线后只查原号。
+- [x] 新增 `SettingsSection::Plugins` 和 `build_plugin_settings(s: &DesktopState, p: &Palette) -> El`。按已安装、当前工作区启用、可更新、已暂停分组，详情显示实际运行位置、来源、版本、风险、签名、授权、配置、日志和可用的资源统计。纯声明包不伪造进程统计。预览显示逐包变化与依赖组，支持跳过、取消、确认和复查结果。复用 `PluginUi` 按连接、根和版本过滤响应。远端只呈现宿主允许的来源。轻量、断连、仅 SFTP 和未协商客户端隐藏新增管理入口。
+- [x] 重跑 CLI 和桌面用例，并执行 `cargo test -p harnix-desktop --test m3_remote`。记录依赖外部环境而跳过的场景。核对设置页和 CLI 的拒绝原因、审计与结果一致。
+- [x] 执行全局检查，提交 `git commit -s -m "feat(plugin): 让设置页和 CLI 共用插件管理协议"`。
 
 ### Task 8 P1b-08 创建、检查和可复现打包
 

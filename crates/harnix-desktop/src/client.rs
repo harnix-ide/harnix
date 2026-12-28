@@ -56,6 +56,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// 供 UI 渲染消费的连接快照，不包含底层传输或协议类型。
 #[derive(Debug, Clone)]
 pub struct ConnectionSnapshot {
+    pub distribution: bool,
     pub plugins: bool,
     pub connecting: bool,
     pub reconnecting: bool,
@@ -81,6 +82,7 @@ pub struct ConnectionSnapshot {
 impl Default for ConnectionSnapshot {
     fn default() -> Self {
         Self {
+            distribution: false,
             plugins: false,
             connecting: true,
             reconnecting: false,
@@ -1105,6 +1107,10 @@ async fn establish_local_conn(
     };
     snapshot.server_pid = Some(hello.server_pid);
     snapshot.server_version = hello.server_version.clone();
+    snapshot.distribution = hello
+        .features
+        .iter()
+        .any(|f| f == harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
     snapshot.plugins = hello
         .features
         .iter()
@@ -1168,6 +1174,10 @@ async fn establish_remote_conn(
     snapshot.endpoint_label = format!("ssh:{} · yamux/UDS ({elapsed_ms:.0}ms)", target.host);
     snapshot.server_pid = Some(hello.server_pid);
     snapshot.server_version = hello.server_version.clone();
+    snapshot.distribution = hello
+        .features
+        .iter()
+        .any(|f| f == harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
     snapshot.plugins = hello
         .features
         .iter()
@@ -2605,7 +2615,7 @@ async fn send_control_rpc(
         r => Ok(r),
     }
 }
-async fn send_control_envelope(
+pub(crate) async fn send_control_envelope(
     ctrl: &mut MuxStream,
     next_id: &mut u64,
     payload: control_envelope::Payload,
@@ -2791,7 +2801,7 @@ pub fn describe_connect_error(raw: &str) -> String {
     }
 }
 
-async fn connect_or_spawn(
+pub(crate) async fn connect_or_spawn(
     runtime_dir: &Path,
     server_bin: Option<&Path>,
 ) -> io::Result<(MuxClient, MuxStream, RuntimeInfo, HelloResp)> {
@@ -2901,7 +2911,10 @@ async fn try_connect_existing(
             "harnix-desktop",
             env!("CARGO_PKG_VERSION"),
             &token,
-            &[harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into()],
+            &[
+                harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into(),
+                harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1.into(),
+            ],
         )
         .await
         .map_err(|e| io::Error::new(e.kind(), describe_connect_error(&e.to_string())))?;

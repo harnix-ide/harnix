@@ -3,6 +3,7 @@
 pub mod client;
 pub mod ime;
 pub mod launch;
+pub mod plugin_cli;
 pub mod remote;
 pub mod sftp;
 pub mod ui;

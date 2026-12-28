@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct SwitchPlan {
+    pub remove: Option<String>,
     pub policy_version: u64,
     pub expected_batch: u64,
     pub ledger_revision: u64,
@@ -22,6 +23,7 @@ impl SwitchPlan {
         next.previous = next.selected.clone();
         Ok(Self {
             policy_version: host.store.policy.version(),
+            remove: None,
             expected_batch,
             ledger_revision: host.store.read_ledger()?.revision,
             next,
@@ -46,6 +48,7 @@ impl SwitchPlan {
         for (id, k) in group {
             if plan.next.selected.get(&id) != Some(&k) {
                 plan.next.grants.grants.remove(&id);
+                plan.next.config.remove(&id);
             }
             plan.next.selected.insert(id, k);
         }
@@ -58,6 +61,9 @@ impl SwitchPlan {
             return Err(PluginError::new("NO_ROLLBACK", "没有可回退的版本"));
         }
         plan.next.selected = old.previous;
+        plan.next
+            .config
+            .retain(|id, _| plan.next.selected.get(id) == plan.next.previous.get(id));
         plan.next
             .grants
             .grants

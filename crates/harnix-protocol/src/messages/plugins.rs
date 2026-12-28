@@ -18,6 +18,9 @@ pub fn negotiate_plugins(offered: &[String], enabled: bool) -> Vec<String> {
             out.push(feat.clone());
         }
     }
+    if !out.is_empty() && offered.iter().any(|f| f == FEATURE_PLUGIN_DISTRIBUTION_V1) {
+        out.push(FEATURE_PLUGIN_DISTRIBUTION_V1.into())
+    }
     out
 }
 
@@ -321,4 +324,97 @@ pub struct PluginRequestStatusResp {
     pub error_code: String,
     #[prost(string, tag = "5")]
     pub error_message: String,
+}
+#[cfg(test)]
+#[test]
+fn distribution_needs_catalog() {
+    let c = FEATURE_PLUGIN_CATALOG_V1.to_string();
+    let d = FEATURE_PLUGIN_DISTRIBUTION_V1.to_string();
+    assert!(negotiate_plugins(std::slice::from_ref(&d), true).is_empty());
+    assert!(negotiate_plugins(&[c.clone(), d.clone()], false).is_empty());
+    assert_eq!(
+        negotiate_plugins(&[d.clone(), c.clone(), d.clone()], true),
+        [c, d]
+    );
+}
+pub const FEATURE_PLUGIN_DISTRIBUTION_V1: &str = "plugin_distribution_v1";
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum ManageOp {
+    Unknown = 0,
+    List = 1,
+    Inspect = 2,
+    Discover = 3,
+    CheckUpdates = 4,
+    Preview = 5,
+    Confirm = 6,
+    Cancel = 7,
+    Status = 8,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum ChangeOp {
+    None = 0,
+    Install = 1,
+    Switch = 2,
+    Rollback = 3,
+    Remove = 4,
+    Enable = 5,
+    Disable = 6,
+    Grant = 7,
+    Revoke = 8,
+    DevOn = 9,
+    DevOff = 10,
+    Reload = 11,
+    Config = 12,
+    Link = 13,
+    Update = 14,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PluginManageReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub request_id: String,
+    #[prost(enumeration = "ManageOp", tag = "3")]
+    pub op: i32,
+    #[prost(enumeration = "ChangeOp", tag = "4")]
+    pub change: i32,
+    #[prost(string, tag = "5")]
+    pub target: String,
+    #[prost(string, tag = "6")]
+    pub source: String,
+    #[prost(string, tag = "7")]
+    pub subdir: String,
+    #[prost(string, tag = "8")]
+    pub ticket: String,
+    #[prost(uint64, optional, tag = "9")]
+    pub expected_revision: Option<u64>,
+    #[prost(uint32, tag = "10")]
+    pub cursor: u32,
+    #[prost(string, tag = "11")]
+    pub local_proof: String,
+    #[prost(string, tag = "12")]
+    pub argument: String,
+    #[prost(string, tag = "13")]
+    pub digest: String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PluginManageResp {
+    #[prost(string, tag = "1")]
+    pub request_id: String,
+    #[prost(uint64, tag = "2")]
+    pub revision: u64,
+    #[prost(string, tag = "3")]
+    pub ticket: String,
+    #[prost(string, tag = "4")]
+    pub digest: String,
+    #[prost(uint32, optional, tag = "5")]
+    pub next_cursor: Option<u32>,
+    #[prost(string, repeated, tag = "6")]
+    pub items: Vec<String>,
+    #[prost(string, tag = "7")]
+    pub state: String,
+    #[prost(enumeration = "ManageOp", tag = "8")]
+    pub op: i32,
 }

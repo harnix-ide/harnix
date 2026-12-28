@@ -26,6 +26,14 @@ pub(super) struct Pending {
     policy: u64,
 }
 impl PluginHost {
+    pub(super) fn pending_digest(&self, ticket: &str) -> Option<String> {
+        self.approvals
+            .lock()
+            .unwrap()
+            .get(ticket)
+            .map(|p| p.preview.digest.clone())
+    }
+
     pub fn prepare_install(
         &self,
         ctx: &RequestContext,
@@ -62,11 +70,15 @@ impl PluginHost {
             let r = self.install_candidate(&plan, s)?;
             let key = r.key();
             if plan.next.selected.get(&r.package.id) != Some(&key) {
+                plan.next.config.remove(&r.package.id);
                 plan.next.grants.grants.remove(&r.package.id);
             }
             plan.next.selected.insert(r.package.id.clone(), key.clone());
             ledger.records.insert(key, r);
         }
+        plan.next
+            .config
+            .retain(|id, _| plan.next.selected.contains_key(id));
         plan.next.view(&ledger)?;
         let mut changes = Vec::new();
         let snap = self.snapshot(&ctx.workspace_root);
@@ -118,7 +130,23 @@ impl PluginHost {
             };
             changes.push(serde_json::json!({"id":id,"before":before.map(describe),"after":after.map(describe),"files":files,"capabilities":capabilities,"grants":plan.next.grants.grants.get(id)}))
         }
-        let detail = serde_json::json!({"workspace":old.canonical_root,"batch":old.number,"policy":policy,"changes":changes,"development":plan.next.development,"index":staged.as_ref().and_then(|s|s.index.as_ref())});
+        let updated = plan
+            .next
+            .config
+            .iter()
+            .filter(|(id, v)| old.config.get(*id) != Some(*v))
+            .collect::<BTreeMap<_, _>>();
+        let removal = plan
+            .remove
+            .as_ref()
+            .and_then(|key| ledger.records.get(key))
+            .map(|r| &r.package);
+        let detail = serde_json::json!({
+          "workspace":old.canonical_root,"batch":old.number,"policy":policy,
+          "changes":changes,"development":plan.next.development,
+          "remove":plan.remove,"removed_package":removal,"config_changes":updated,
+          "index":staged.as_ref().and_then(|s|s.index.as_ref())
+        });
         let digest = sha256_hex(&serde_json::to_vec(&detail).map_err(|_| invalid())?);
         let now = now_unix_ms();
         let preview = ChangePreview {
@@ -185,6 +213,15 @@ impl PluginHost {
         ticket: &str,
         request_id: &str,
     ) -> Result<u64, PluginError> {
+        self.confirm_with_digest(ctx, ticket, request_id, "")
+    }
+    pub(super) fn confirm_with_digest(
+        &self,
+        ctx: &RequestContext,
+        ticket: &str,
+        request_id: &str,
+        expected: &str,
+    ) -> Result<u64, PluginError> {
         if request_id.is_empty() || request_id.len() > 128 {
             return Err(invalid());
         }
@@ -193,7 +230,7 @@ impl PluginHost {
             workspace_root: ctx.workspace_root.clone(),
             request_id: request_id.into(),
         };
-        let digest = Sha256::digest(format!("plugin/change/{ticket}")).into();
+        let digest = Sha256::digest(format!("plugin/change/{ticket}/{expected}")).into();
         if let Admission::Existing(result) = self.requests.begin(key.clone(), digest)? {
             return match result {
                 RequestState::CompletedApply(r) => Ok(r.revision),
@@ -272,6 +309,27 @@ impl PluginHost {
             }
             self.store.register(s, r, plan.ledger_revision)?;
             plan.ledger_revision = self.store.read_ledger()?.revision;
+        }
+        if let Some(key) = plan.remove {
+            let ledger = self.store.read_ledger()?;
+            let record = ledger.records.get(&key).ok_or_else(stale)?;
+            self.store.uninstall_at(&key, Some(plan.ledger_revision))?;
+            for (root, revision) in self
+                .scopes
+                .remove_installed_status(&record.package.id, &record.package.content_sha256)
+            {
+                self.broadcast_catalog_changed(&root, revision)?;
+            }
+            let revision = self.snapshot(&ctx.workspace_root).revision;
+            self.journal.record(
+                "plugin_remove",
+                &ctx.user_id,
+                &ctx.workspace_root,
+                &record.package.id,
+                "ok",
+                serde_json::json!({"record":key}),
+            )?;
+            return Ok(revision);
         }
         self.switch_batch(ctx, plan)
     }

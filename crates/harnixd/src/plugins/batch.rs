@@ -13,6 +13,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceBatch {
     #[serde(default)]
+    pub config: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
     pub approvals: BTreeMap<String, u64>,
     pub number: u64,
     pub revision: u64,
@@ -130,6 +132,7 @@ impl Store {
         }
         let mut b = WorkspaceBatch {
             approvals: BTreeMap::new(),
+            config: BTreeMap::new(),
             number: 0,
             revision: 0,
             canonical_root: root.display().to_string(),
@@ -197,8 +200,14 @@ impl Store {
         Ok(())
     }
     pub fn uninstall_record(&self, key: &str) -> Result<(), PluginError> {
+        self.uninstall_at(key, None)
+    }
+    pub(crate) fn uninstall_at(&self, key: &str, revision: Option<u64>) -> Result<(), PluginError> {
         let _lock = self.write_lock.lock().unwrap();
         let mut l = self.read_ledger()?;
+        if revision.is_some_and(|v| v != l.revision) {
+            return Err(stale());
+        }
         let target = l.records.get(key).ok_or_else(invalid)?;
         let mut users = Vec::new();
         for r in l.records.values() {

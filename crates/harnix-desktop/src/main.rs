@@ -69,6 +69,9 @@ fn build_remote_target(opts: &LaunchOptions) -> Option<RemoteTarget> {
 fn main() {
     let proc_start = Instant::now();
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("plugin") {
+        std::process::exit(harnix_desktop::plugin_cli::run_plugin_cli(&args[2..]))
+    }
     let bin = args.first().map(String::as_str).unwrap_or("harnix");
 
     let mut opts: LaunchOptions = match parse_launch_args(&args) {

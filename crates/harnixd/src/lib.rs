@@ -468,6 +468,11 @@ where
             };
 
             let accepted = resp.accepted;
+            let distribution = accepted
+                && resp
+                    .features
+                    .iter()
+                    .any(|f| f == harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
             let stream_plugin_negotiated =
                 accepted && resp.features.iter().any(|f| f == FEATURE_PLUGIN_CATALOG_V1);
             if accepted {
@@ -493,9 +498,14 @@ where
             while let Ok(Some(env)) = read_frame::<_, ControlEnvelope>(&mut stream, &mut rbuf).await
             {
                 let _hp = st.priority_gate.enter_high();
-                let reply_payload =
-                    dispatch_control_payload(&st, conn_id, stream_plugin_negotiated, env.payload)
-                        .await;
+                let reply_payload = dispatch_control_payload(
+                    &st,
+                    conn_id,
+                    stream_plugin_negotiated,
+                    distribution,
+                    env.payload,
+                )
+                .await;
                 if matches!(reply_payload, DispatchReply::Skip) {
                     continue;
                 }
@@ -614,6 +624,7 @@ async fn dispatch_control_payload(
     st: &Arc<ServerState>,
     conn_id: u64,
     plugin_negotiated: bool,
+    distribution: bool,
     payload: Option<control_envelope::Payload>,
 ) -> DispatchReply {
     let Some(p) = payload else {
@@ -622,6 +633,12 @@ async fn dispatch_control_payload(
             "unsupported control payload",
         )));
     };
+    if matches!(p, control_envelope::Payload::PluginManageReq(_)) && !distribution {
+        return DispatchReply::Send(Box::new(error_payload(
+            "PLUGIN_NOT_NEGOTIATED",
+            "当前控制流未协商插件分发",
+        )));
+    }
     if crate::plugins::rpc::classify(&p).is_some() {
         let (_kind, canon_root, permit) = match crate::plugins::rpc::check_plugin_access(
             &st.access,

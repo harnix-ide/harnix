@@ -56,6 +56,7 @@ mod rename;
 use lsp::build_drawer_lsp;
 mod model_settings;
 mod palette;
+mod plugin_settings;
 mod plugins;
 mod popover;
 mod provider_check;
@@ -217,6 +218,7 @@ pub enum SettingsSection {
     Providers,
     Models,
     Extensions,
+    Plugins,
     Security,
     Server,
     About,
@@ -242,6 +244,7 @@ impl SettingsSection {
             Self::Shortcuts => "快捷键",
             Self::Providers => "模型",
             Self::Models => "模型",
+            Self::Plugins => "插件",
             Self::Extensions => "扩展与 MCP",
             Self::Security => "安全与信任",
             Self::Server => "连接与远程",
@@ -256,6 +259,7 @@ impl SettingsSection {
             Self::Shortcuts => "查看常用快捷键与对话快捷命令",
             Self::Providers => "管理模型供应商、角色分工与数据发送策略",
             Self::Models => "管理模型供应商、角色分工与数据发送策略",
+            Self::Plugins => "管理此工作区的插件版本与授权",
             Self::Extensions => "管理外部工具扩展（MCP）；工具默认离线运行，首次启用前需确认来源",
             Self::Security => "管理项目信任范围、代码修改保护与操作记录校验",
             Self::Server => "查看后台服务连接状态并管理远程 SSH 主机",
@@ -2960,6 +2964,9 @@ impl DesktopState {
             SettingsSection::Providers => SettingsSection::Models,
             other => other,
         };
+        if section == SettingsSection::Plugins {
+            self.list_management()
+        }
         self.settings_open = true;
         self.launcher_open = false;
         self.global_search_open = false;
@@ -6354,6 +6361,7 @@ fn build_settings_page(
         SettingsSection::Shortcuts => s.tr("快捷键", "Shortcuts"),
         SettingsSection::Providers => s.tr("服务商与密钥", "Providers & keys"),
         SettingsSection::Models => s.tr("模型", "Models"),
+        SettingsSection::Plugins => s.tr("插件", "Plugins"),
         SettingsSection::Extensions => s.tr("扩展与 MCP", "Extensions & MCP"),
         SettingsSection::Security => s.tr("安全与信任", "Security & trust"),
         SettingsSection::Server => s.tr("连接与远程", "Connection & SSH"),
@@ -6370,7 +6378,11 @@ fn build_settings_page(
         ),
         (
             s.tr("智能体", "AGENT"),
-            &[SettingsSection::Models, SettingsSection::Extensions],
+            &[
+                SettingsSection::Models,
+                SettingsSection::Extensions,
+                SettingsSection::Plugins,
+            ],
         ),
         (
             s.tr("系统", "SYSTEM"),
@@ -6395,8 +6407,12 @@ fn build_settings_page(
     for (group_label, sections) in groups {
         let mut visible = Vec::new();
         for section in sections {
+            if *section == SettingsSection::Plugins && !s.show_distribution() {
+                continue;
+            }
             let (icon, label) = match section {
                 SettingsSection::Models => (&icons::BRANCH, s.tr("模型", "Models")),
+                SettingsSection::Plugins => (&icons::SERVER, s.tr("插件", "Plugins")),
                 SettingsSection::Extensions => {
                     (&icons::SERVER, s.tr("扩展与 MCP", "Extensions & MCP"))
                 }
@@ -6450,6 +6466,9 @@ fn build_settings_page(
                     s.close_picker(None);
                     s.blur_text_inputs(Some(tx));
                     s.settings_section = section;
+                    if section == SettingsSection::Plugins {
+                        s.list_management()
+                    }
                 })
                 .child(glyph(icon, color))
                 .child(
@@ -6955,6 +6974,11 @@ fn build_settings_page(
         }
         SettingsSection::Providers | SettingsSection::Models => {
             content = content.child(model_settings::view(s, p, style_xs, style_sm, style_sm_med));
+        }
+        SettingsSection::Plugins => {
+            if s.show_distribution() {
+                content = content.child(plugin_settings::build_plugin_settings(s, p));
+            }
         }
         SettingsSection::Extensions => {
             if s.mcp_servers.is_empty() {

@@ -1,0 +1,29 @@
+use harnix_desktop::plugin_cli::{approved, confirm_request};
+use harnix_protocol::{ManageOp, PluginManageResp};
+#[test]
+fn noninteractive_never_silently_confirms() {
+    assert!(!approved("actual", None, false));
+    assert!(!approved("actual", Some("old"), false));
+    assert!(approved("actual", Some("actual"), false));
+}
+#[test]
+fn cli_uses_same_ticket() {
+    let p = PluginManageResp {
+        ticket: "ticket".into(),
+        digest: "expected".into(),
+        ..Default::default()
+    };
+    let r = confirm_request("/a", "one", &p);
+    assert_eq!(r.ticket, p.ticket);
+    assert_eq!(r.digest, p.digest);
+    assert_eq!(r.op, ManageOp::Confirm as i32)
+}
+#[test]
+fn missing_workspace_exits_before_desktop() {
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_harnix"))
+        .args(["plugin", "list"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--workspace"));
+}
