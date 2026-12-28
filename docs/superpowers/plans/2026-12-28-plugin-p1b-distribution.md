@@ -156,7 +156,7 @@ assert_eq!(inherited_grants, 0);
 
 **接口**　为 B03 的 `SourceSpec` 增加 `Link(PathBuf)`。复用 B05 的 `prepare_change` 和 `confirm_change`。新增 `PluginHost::preview_reload(&self, ctx: &RequestContext, id: &str) -> Result<ChangePreview, PluginError>`。退出开发模式沿用 B02 的工作区批次提交。
 
-- [ ] 写 `link_requires_dev_mode`、`reload_bad_query_keeps_old`、`reload_rejects_late_callback`、`exit_dev_stops_link`。同 ID 的发行包在 B 运行，A 链接同 ID 开发包。先写坏的 Rust 查询，再修复并新增能力。
+- [x] 写 `link_requires_dev_mode`、`reload_bad_query_keeps_old`、`reload_rejects_late_callback`、`exit_dev_stops_link`。同 ID 的发行包在 B 运行，A 链接同 ID 开发包。先写坏的 Rust 查询，再修复并新增能力。
 
 ```rust
 assert_eq!(after_bad_reload, old_instance);
@@ -165,10 +165,10 @@ assert!(late_callback.is_err() && new_grant_requires_confirmation);
 assert_eq!(b_release_before, b_release_after);
 ```
 
-- [ ] 运行 `cargo test -p harnixd --test plugin_link`，确认缺少按工作区隔离的开发选择。
-- [ ] 只允许宿主用户为指定工作区显式开启开发模式。规范化宿主绝对路径并复用 B03 的导入根检查。项目配置不能开启。开发授权单独保存，不沿用发行授权，不绕过强制验签。显式重载时复制完整副本，复核清单、主题、高亮和所有依赖。
-- [ ] 候选失败保留仍可信的旧实例。成功后一次切换并拒绝迟到回调。退出开发模式时停用全部开发实例，不能自动改用同名发行包。重跑定向命令及 `cargo test -p harnixd --test plugin_policy --test plugin_switch`，确认没有直接从可变路径加载。
-- [ ] 执行全局检查，提交 `git commit -s -m "feat(harnixd): 按工作区重载已核验的开发插件"`。
+- [x] 运行 `cargo test -p harnixd --test plugin_link`，确认缺少按工作区隔离的开发选择。
+- [x] 只允许宿主用户为指定工作区显式开启开发模式。规范化宿主绝对路径并复用 B03 的导入根检查。项目配置不能开启。开发授权单独保存，不沿用发行授权，不绕过强制验签。显式重载时复制完整副本，复核清单、主题、高亮和所有依赖。
+- [x] 候选失败保留仍可信的旧实例。成功后一次切换并拒绝迟到回调。退出开发模式时停用全部开发实例，不能自动改用同名发行包。重跑定向命令及 `cargo test -p harnixd --test plugin_policy --test plugin_switch`，确认没有直接从可变路径加载。
+- [x] 执行全局检查，提交 `git commit -s -m "feat(harnixd): 按工作区重载已核验的开发插件"`。
 
 ### Task 7 P1b-07 统一管理协议、CLI 和设置页
 

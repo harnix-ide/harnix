@@ -165,6 +165,9 @@ impl ScopeManager {
             )
         })?;
 
+        if lock_entry.source.kind == "link" {
+            return Err(PluginError::new("DEV_DISABLED", "请使用开发链接入口"));
+        }
         let verified_target = self.store.verify_entry(plugin_id, lock_entry, None)?;
         ensure_declarative_supported(&verified_target)?;
 
@@ -744,6 +747,24 @@ struct PluginThemeTextFile {
     accent: [u8; 4],
 }
 
+pub(crate) fn validate_declarations(pkg: &VerifiedPackage) -> Result<(), PluginError> {
+    ensure_declarative_supported(pkg)?;
+    parse_registered_agent_entries(pkg)?;
+    let instance = InstanceRef {
+        plugin_id: pkg.package.package_ref.id.clone(),
+        instance_id: "preview".into(),
+        workspace: String::new(),
+        generation: 0,
+    };
+    extract_package_contributions(
+        pkg,
+        &instance,
+        "",
+        &mut Vec::new(),
+        &mut BTreeMap::new(),
+        &mut Vec::new(),
+    )
+}
 fn extract_package_contributions(
     pkg: &VerifiedPackage,
     instance: &InstanceRef,
@@ -984,6 +1005,17 @@ fn extract_package_contributions(
                 "高亮查询内容不能为空",
             ));
         }
+        let lang = if lang_norm == "rust" {
+            tree_sitter_rust::LANGUAGE
+        } else {
+            tree_sitter_go::LANGUAGE
+        };
+        tree_sitter::Query::new(&lang.into(), &query_source).map_err(|e| {
+            PluginError::new(
+                "INVALID_HIGHLIGHT",
+                format!("无法编译高亮查询 {query_rel} {e}"),
+            )
+        })?;
         let full_name = format!("{plugin_id}:{lang_norm}");
         out.push(Contribution {
             plugin_id: plugin_id.clone(),

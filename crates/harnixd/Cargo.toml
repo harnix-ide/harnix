@@ -23,6 +23,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-rust.workspace = true
 url.workspace = true
 
 [lints]

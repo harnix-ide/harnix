@@ -48,7 +48,8 @@ impl WorkspaceBatch {
         }
         for (id, key) in &self.selected {
             let r = l.records.get(key).ok_or_else(invalid)?;
-            if r.package.id != *id
+            if (r.source.kind == "link" && !self.development)
+                || r.package.id != *id
                 || r.dependencies
                     .iter()
                     .any(|(name, k)| self.selected.get(name) != Some(k))

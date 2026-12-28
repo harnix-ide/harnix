@@ -27,6 +27,7 @@ pub(crate) fn invalid() -> PluginError {
 #[derive(Clone, Debug)]
 pub enum SourceSpec {
     Directory(PathBuf),
+    Link(PathBuf),
     Archive(PathBuf),
     Git { url: String, reference: String },
 }
@@ -160,12 +161,17 @@ impl Importer {
         let mut temp = None;
         let mut objects = BTreeMap::new();
         let root = match source {
-            SourceSpec::Directory(dir) => {
+            SourceSpec::Directory(dir) | SourceSpec::Link(dir) => {
                 if fs::symlink_metadata(dir).map_err(storage)?.is_symlink() {
                     return Err(invalid());
                 }
                 let path = dir.canonicalize().map_err(storage)?;
-                origin.kind = "local_copy".into();
+                origin.kind = if matches!(source, SourceSpec::Link(_)) {
+                    "link"
+                } else {
+                    "local_copy"
+                }
+                .into();
                 origin.path = Some(path.to_str().ok_or_else(invalid)?.into());
                 path
             }
@@ -303,7 +309,9 @@ impl super::PluginHost {
     ) -> Result<Vec<Candidate>, PluginError> {
         let path = match spec {
             SourceSpec::Git { .. } => return self.importer.discover(spec),
-            SourceSpec::Directory(path) | SourceSpec::Archive(path) => path,
+            SourceSpec::Directory(path) | SourceSpec::Link(path) | SourceSpec::Archive(path) => {
+                path
+            }
         };
         if !path.is_absolute() {
             return Err(invalid());
@@ -331,6 +339,7 @@ impl super::PluginHost {
         }
         let bound = match spec {
             SourceSpec::Directory(_) => SourceSpec::Directory(canonical),
+            SourceSpec::Link(_) => SourceSpec::Link(canonical),
             _ => SourceSpec::Archive(canonical),
         };
         self.importer.discover(&bound)

@@ -615,6 +615,9 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-rust",
  "url",
 ]
 
