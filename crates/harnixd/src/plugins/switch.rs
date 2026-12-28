@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct SwitchPlan {
+    pub policy_version: u64,
     pub expected_batch: u64,
     pub ledger_revision: u64,
     pub next: WorkspaceBatch,
@@ -20,6 +21,7 @@ impl SwitchPlan {
         next.revision = ctx.catalog_revision.checked_add(1).ok_or_else(invalid)?;
         next.previous = next.selected.clone();
         Ok(Self {
+            policy_version: host.store.policy.version(),
             expected_batch,
             ledger_revision: host.store.read_ledger()?.revision,
             next,
@@ -64,7 +66,11 @@ impl SwitchPlan {
     }
 }
 impl PluginHost {
-    pub fn switch_batch(&self, ctx: &RequestContext, plan: SwitchPlan) -> Result<u64, PluginError> {
+    pub fn switch_batch(
+        &self,
+        ctx: &RequestContext,
+        mut plan: SwitchPlan,
+    ) -> Result<u64, PluginError> {
         let root = &ctx.workspace_root;
         let old = self.store.batch(root)?;
         if old.number != plan.expected_batch
@@ -77,6 +83,19 @@ impl PluginHost {
         if l.revision != plan.ledger_revision {
             return Err(stale());
         }
+        if self.store.policy.version() != plan.policy_version {
+            return Err(stale());
+        }
+        for (id, key) in &plan.next.selected {
+            if old.selected.get(id) != Some(key) || plan.refresh.contains(id) {
+                let record = l.records.get(key).ok_or_else(invalid)?;
+                self.store.policy.check(record, plan.policy_version)?;
+                plan.next.approvals.insert(id.clone(), plan.policy_version);
+            }
+        }
+        plan.next
+            .approvals
+            .retain(|id, _| plan.next.selected.contains_key(id));
         let (enabled, lock) = plan.next.view(&l)?;
         for (id, grants) in &plan.next.grants.grants {
             let key = plan.next.selected.get(id).ok_or_else(invalid)?;
@@ -117,6 +136,9 @@ impl PluginHost {
                     return Err(PluginError::new("CONTROL_HANDOVER", "控制权已变化"));
                 }
                 let _lock = self.store.write_lock.lock().unwrap();
+                if self.store.policy.version() != plan.policy_version {
+                    return Err(stale());
+                }
                 self.store.publish_batch(
                     root,
                     plan.expected_batch,

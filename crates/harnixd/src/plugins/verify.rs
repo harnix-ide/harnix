@@ -196,6 +196,20 @@ pub fn verify_package(
     staged: &Path,
     policy: &VerifyPolicy,
 ) -> Result<VerifiedPackage, VerifyError> {
+    verify_internal(staged, policy, None)
+}
+pub(crate) fn verify_object(
+    staged: &Path,
+    policy: &VerifyPolicy,
+    signature: Option<&[u8]>,
+) -> Result<VerifiedPackage, VerifyError> {
+    verify_internal(staged, policy, Some(signature))
+}
+fn verify_internal(
+    staged: &Path,
+    policy: &VerifyPolicy,
+    detached: Option<Option<&[u8]>>,
+) -> Result<VerifiedPackage, VerifyError> {
     let root_meta = fs::symlink_metadata(staged)
         .map_err(|e| VerifyError::new("IO_ERROR", format!("无法读取插件目录元数据: {e}")))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
@@ -219,6 +233,15 @@ pub fn verify_package(
         &mut sig_bytes,
     )?;
 
+    if let Some(signature) = detached {
+        if sig_bytes.is_some() && sig_bytes.as_deref() != signature {
+            return Err(VerifyError::new(
+                "SIGNATURE_MISMATCH",
+                "对象中存在与安装记录不符的签名",
+            ));
+        }
+        sig_bytes = signature.map(|s| s.to_vec());
+    }
     // 定位唯一清单文件
     let has_root_manifest = records.iter().any(|r| r.fact.path == MANIFEST_FILE);
     let has_alt_manifest = records.iter().any(|r| r.fact.path == ALT_MANIFEST_FILE);

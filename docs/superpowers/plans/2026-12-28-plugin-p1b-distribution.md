@@ -134,7 +134,7 @@ assert_eq!(local_copy_network_calls, 0);
 
 **接口**　用 B04 的 `UpdateOffer`、B02 的 `SwitchPlan` 和既有 `CapabilityGrant`。新增 `ChangePreview` 保存可展示差异、期限和票据，私有候选只留在宿主。新增 `PluginHost::prepare_change(&self, ctx: &RequestContext, plan: SwitchPlan) -> Result<ChangePreview, PluginError>`、`PluginHost::confirm_change(&self, ctx: &RequestContext, ticket: &str, request_id: &str) -> Result<u64, PluginError>`。
 
-- [ ] 写 `old_approval_after_handoff`、`owner_changed_after_preview`、`revoke_wins_switch`、`blocked_after_restart`、`expired_feed_preserves_block`、`duplicate_confirm_once`。在确认前后用屏障控制撤销顺序，分别测试签名错误、版本倒退、过期、同号不同动作和同摘要换来源。
+- [x] 写 `old_approval_after_handoff`、`owner_changed_after_preview`、`revoke_wins_switch`、`blocked_after_restart`、`expired_feed_preserves_block`、`duplicate_confirm_once`。在确认前后用屏障控制撤销顺序，分别测试签名错误、版本倒退、过期、同号不同动作和同摘要换来源。
 
 ```rust
 assert!(old_ticket.is_err() && moved_owner.is_err());
@@ -144,11 +144,11 @@ assert!(unrelated_version_can_run);
 assert_eq!(inherited_grants, 0);
 ```
 
-- [ ] 运行 `cargo test -p harnixd --test plugin_policy`，确认 P1a 票据还不能绑定完整升级差异。
-- [ ] 在 `policy.rs` 实现 `PolicyStore::accept_signed(&self, bytes: &[u8], now_ms: u64) -> Result<u64, PluginError>`。复用 `ring` 验证独立受信公钥对原始载荷的签名。拒绝歧义字段、未知规则、无效时间和非递增版本。原子保存最后可信版本、命中范围和显式解除记录。规则和密钥只能来自宿主可信配置。离线包和 Git 不得因传输方式跳过官方或企业验签。
-- [ ] 在 `approval.rs` 实现预览与确认。绑定第 7.3 节各字段，校验警告确认、授权范围和撤销版本。按用户、工作区和请求号复用 `RequestLog`，同号不同摘要拒绝。重复确认先查结果再取票据。审批期间不持写许可。预览只持有暂存副本，不调用 `register`。确认后重新取得许可并核对代次，登记精确记录号，再以新账本版本调用 B02 的 `switch_batch`。来源不明或换主须重新选源。审计只写身份、差异摘要、动作和结果。
-- [ ] 将撤销检查接入恢复、启用、切换、回退和 Agent 实际读取。新封禁先阻止命中调用，再取消任务并发布暂停状态。解除封禁不自动启用。重跑定向命令及 `cargo test -p harnixd --test plugin_access --test plugin_review --test plugin_switch`，确认旁观连接、旧提示和旧 Skill 都不能越权。
-- [ ] 执行全局检查，提交 `git commit -s -m "feat(plugin): 复核升级确认并隔离被撤销的安装记录"`。
+- [x] 运行 `cargo test -p harnixd --test plugin_policy`，确认 P1a 票据还不能绑定完整升级差异。
+- [x] 在 `policy.rs` 实现 `PolicyStore::accept_signed(&self, bytes: &[u8], now_ms: u64) -> Result<u64, PluginError>`。复用 `ring` 验证独立受信公钥对原始载荷的签名。拒绝歧义字段、未知规则、无效时间和非递增版本。原子保存最后可信版本、命中范围和显式解除记录。规则和密钥只能来自宿主可信配置。离线包和 Git 不得因传输方式跳过官方或企业验签。
+- [x] 在 `approval.rs` 实现预览与确认。绑定第 7.3 节各字段，校验警告确认、授权范围和撤销版本。按用户、工作区和请求号复用 `RequestLog`，同号不同摘要拒绝。重复确认先查结果再取票据。审批期间不持写许可。预览只持有暂存副本，不调用 `register`。确认后重新取得许可并核对代次，登记精确记录号，再以新账本版本调用 B02 的 `switch_batch`。来源不明或换主须重新选源。审计只写身份、差异摘要、动作和结果。
+- [x] 将撤销检查接入恢复、启用、切换、回退和 Agent 实际读取。新封禁先阻止命中调用，再取消任务并发布暂停状态。解除封禁不自动启用。重跑定向命令及 `cargo test -p harnixd --test plugin_access --test plugin_review --test plugin_switch`，确认旁观连接、旧提示和旧 Skill 都不能越权。
+- [x] 执行全局检查，提交 `git commit -s -m "feat(plugin): 复核升级确认并隔离被撤销的安装记录"`。
 
 ### Task 6 P1b-06 开发链接和显式热重载
 

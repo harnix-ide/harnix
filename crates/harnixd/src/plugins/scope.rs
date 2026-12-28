@@ -19,7 +19,6 @@ use harnix_protocol::{
 use super::PluginError;
 use super::store::{
     EnabledPackageRef, Store, WorkspaceEnabledRecord, format_source_label, random_hex_8,
-    verify_installed_object,
 };
 use super::verify::VerifiedPackage;
 
@@ -166,13 +165,7 @@ impl ScopeManager {
             )
         })?;
 
-        let obj_dir = self.store.object_dir(&lock_entry.content_sha256);
-        let verified_target = verify_installed_object(
-            &obj_dir,
-            plugin_id,
-            &lock_entry.version,
-            &lock_entry.content_sha256,
-        )?;
+        let verified_target = self.store.verify_entry(plugin_id, lock_entry, None)?;
         ensure_declarative_supported(&verified_target)?;
 
         let scope = self.get_or_init_scope(canon_root);
@@ -205,6 +198,8 @@ impl ScopeManager {
         next_enabled.enabled.insert(
             plugin_id.to_string(),
             EnabledPackageRef {
+                record_key: None,
+                approved: 0,
                 plugin_id: plugin_id.to_string(),
                 version: lock_entry.version.clone(),
                 content_sha256: lock_entry.content_sha256.clone(),
@@ -520,12 +515,7 @@ fn build_workspace_catalog(
             .is_some_and(|e| e.content_sha256 == sel.content_sha256 && e.version == sel.version);
 
         let verify_res = if lock_ok {
-            verify_installed_object(
-                &store.object_dir(&sel.content_sha256),
-                plugin_id,
-                &sel.version,
-                &sel.content_sha256,
-            )
+            store.verify_entry(plugin_id, &lock.plugins[plugin_id], Some(sel))
         } else {
             Err(PluginError::new(
                 "LOCK_MISMATCH",
@@ -567,7 +557,7 @@ fn build_workspace_catalog(
                         id: plugin_id.clone(),
                         version: sel.version.clone(),
                         content_sha256: sel.content_sha256.clone(),
-                        source: source_label.clone(),
+                        source: pkg.package.package_ref.source.clone(),
                     },
                     state: State::Installed,
                     declarative_only: true,
@@ -633,7 +623,8 @@ fn build_workspace_catalog(
 
     for (plugin_id, pkg) in &verified_map {
         let inst = &instances[plugin_id];
-        let source_label = inst.package.source.clone();
+        let sel = &enabled.enabled[plugin_id];
+        let source_label = format_source_label(&sel.source_kind, sel.source_path.as_deref());
         let parsed = parse_registered_agent_entries(pkg)?;
         parsed_entries.insert(plugin_id.clone(), parsed);
         extract_package_contributions(
@@ -665,14 +656,10 @@ fn build_workspace_catalog(
         }
         let source_label =
             format_source_label(&lock_entry.source.kind, lock_entry.source.path.as_deref());
-        let name = verify_installed_object(
-            &store.object_dir(&lock_entry.content_sha256),
-            plugin_id,
-            &lock_entry.version,
-            &lock_entry.content_sha256,
-        )
-        .map(|p| p.package.manifest.name)
-        .unwrap_or_else(|_| plugin_id.clone());
+        let name = store
+            .verify_entry(plugin_id, lock_entry, None)
+            .map(|p| p.package.manifest.name)
+            .unwrap_or_else(|_| plugin_id.clone());
         packages.push(PluginPackageStatusProto {
             plugin_id: plugin_id.clone(),
             name,
@@ -1258,6 +1245,60 @@ impl ScopeManager {
     }
 }
 
+impl ScopeManager {
+    pub(super) fn enforce_policy(&self) -> Result<Vec<(PathBuf, u64)>, PluginError> {
+        let scopes = self.scopes.read().unwrap().clone();
+        let mut changed = Vec::new();
+        for (root, scope) in scopes {
+            let mut state = scope.lock().unwrap();
+            let batch = self.store.batch(&root)?;
+            let ledger = self.store.read_ledger()?;
+            let (enabled, lock) = batch.view(&ledger)?;
+            let revoked = batch
+                .selected
+                .iter()
+                .filter_map(|(id, key)| {
+                    let r = &ledger.records[key];
+                    self.store
+                        .policy
+                        .check(r, batch.approvals.get(id).copied().unwrap_or_default())
+                        .err()
+                        .map(|_| id.clone())
+                })
+                .collect::<BTreeSet<_>>();
+            if revoked.is_empty() {
+                continue;
+            }
+            let revision = state.revision + 1;
+            let mut catalog = build_workspace_catalog(
+                &self.store,
+                &root,
+                revision,
+                &lock,
+                &enabled,
+                &state.catalog.instances,
+                None,
+            )
+            .map(|v| v.0)
+            .unwrap_or_else(|_| WorkspaceCatalog::empty(root.clone()));
+            catalog.revision = revision;
+            state.cancel_tokens.retain(|id, token| {
+                let keep = catalog.instances.values().any(|inst| {
+                    inst.reference.instance_id == *id
+                        && matches!(inst.state, State::Loaded | State::Active)
+                });
+                if !keep {
+                    token.store(true, Ordering::Release)
+                }
+                keep
+            });
+            state.catalog = Arc::new(catalog);
+            state.revision = revision;
+            changed.push((root, revision))
+        }
+        Ok(changed)
+    }
+}
 #[cfg(test)]
 mod tests {
     use std::fs;

@@ -53,6 +53,9 @@ impl WorkspaceSource {
                 format!("插件 `{}` 正在停用", key.plugin_id),
             ));
         }
+        self.host
+            .check_running(&self.workspace_root, &key.plugin_id)
+            .map_err(|e| ContributionError::new("PLUGIN_STALE", e.message))?;
         let catalog = self.host.snapshot(&self.workspace_root);
         let Some(inst) = catalog.instances.get(&key.plugin_id) else {
             return Err(ContributionError::new(

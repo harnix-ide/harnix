@@ -17,9 +17,11 @@ use self::store::Store;
 use self::verify::VerifyError;
 
 pub mod agent;
+pub mod approval;
 pub mod batch;
 pub mod import;
 pub mod journal;
+pub mod policy;
 pub mod rpc;
 pub mod scope;
 pub mod source;
@@ -90,6 +92,7 @@ type ControlGenFn = Arc<dyn Fn(&Path) -> u64 + Send + Sync>;
 
 /// `harnixd` 持有的用户级插件宿主：串联导入预览、不可变存储、工作区目录与防篡改审计。
 pub struct PluginHost {
+    approvals: std::sync::Mutex<std::collections::BTreeMap<String, approval::Pending>>,
     store: Arc<Store>,
     importer: Arc<Importer>,
     journal: Arc<AuditJournal>,
@@ -109,6 +112,7 @@ impl PluginHost {
         let requests = Arc::new(RequestLog::new());
         let scopes = Arc::new(ScopeManager::new(Arc::clone(&store)));
         Ok(Self {
+            approvals: Default::default(),
             store,
             importer,
             journal,
@@ -251,6 +255,10 @@ impl PluginHost {
     /// 连接断开时清理该连接残留的未确认预览票据与暂存目录。
     pub fn cleanup_client(&self, client: u64) {
         self.importer.cleanup_for_client(client);
+        self.approvals
+            .lock()
+            .unwrap()
+            .retain(|_, p| p.ctx.client_id != client);
     }
 
     /// 执行安装、安装并启用、启用、停用或取消预览操作。

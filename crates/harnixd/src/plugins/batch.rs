@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceBatch {
+    #[serde(default)]
+    pub approvals: BTreeMap<String, u64>,
     pub number: u64,
     pub revision: u64,
     pub canonical_root: String,
@@ -57,6 +59,8 @@ impl WorkspaceBatch {
             enabled.enabled.insert(
                 id.clone(),
                 EnabledPackageRef {
+                    record_key: Some(key.clone()),
+                    approved: self.approvals.get(id).copied().unwrap_or_default(),
                     plugin_id: id.clone(),
                     version: r.package.version.clone(),
                     content_sha256: r.package.content_sha256.clone(),
@@ -124,6 +128,7 @@ impl Store {
             return Ok(b);
         }
         let mut b = WorkspaceBatch {
+            approvals: BTreeMap::new(),
             number: 0,
             revision: 0,
             canonical_root: root.display().to_string(),

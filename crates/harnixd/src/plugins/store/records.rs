@@ -137,7 +137,11 @@ impl Store {
             ));
         }
         let p = &record.package;
-        let mut policy = staged.policy.clone();
+        self.policy.check(&record, self.policy.version())?;
+        let mut policy = self.policy.verification(&p.id, &p.source);
+        if staged.policy.require_signature {
+            policy.require_signature = true;
+        }
         policy.canonical_source = p.source.clone();
         policy.confirmed_source = Some(p.source.clone());
         policy.expected_digest = Some(p.content_sha256.clone());
@@ -156,6 +160,7 @@ impl Store {
             .write_lock
             .lock()
             .map_err(|_| PluginError::new("LOCK_POISONED", "存储写锁异常"))?;
+        self.policy.check(&record, self.policy.version())?;
         let mut l = self.read_ledger()?;
         let key = record.key();
         if expected.is_none()

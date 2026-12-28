@@ -3,7 +3,6 @@ use super::{
     PluginError, PluginHost, RequestContext,
     source::{MAX_BYTES, SourceSpec, invalid},
     store::records::storage,
-    verify::VerifyPolicy,
 };
 use harnix_plugin::{
     InstallRecord, LockSource,
@@ -275,9 +274,13 @@ impl PluginHost {
                     serde_json::to_string(&(&c.source, &c.subdir)).map_err(|_| invalid())?;
                 cached.record
             } else {
-                let staged = self
-                    .importer
-                    .stage_candidate(&c, &VerifyPolicy::third_party(""))?;
+                let staged = self.importer.stage_candidate(
+                    &c,
+                    &self
+                        .store
+                        .policy
+                        .verification(&c.summary.as_ref().map_err(Clone::clone)?.0, ""),
+                )?;
                 staged.install_record()?
             };
             let entry = TreeCache {
@@ -335,13 +338,19 @@ impl PluginHost {
                 .tempfile_in(self.store.staging_dir())
                 .map_err(storage)?;
             std::fs::write(file.path(), data).map_err(storage)?;
-            return self.stage_index_files(url, &e, &SourceSpec::Archive(file.path().into()));
+            return self.stage_index_files(
+                url,
+                &hash,
+                &e,
+                &SourceSpec::Archive(file.path().into()),
+            );
         };
-        self.stage_index_files(url, &e, &spec)
+        self.stage_index_files(url, &hash, &e, &spec)
     }
     fn stage_index_files(
         &self,
         url: &str,
+        hash: &str,
         e: &IndexEntry,
         spec: &SourceSpec,
     ) -> Result<super::import::StagedPackage, PluginError> {
@@ -355,7 +364,7 @@ impl PluginHost {
             return Err(invalid());
         }
         c.source = registry_source(url, e);
-        let mut policy = VerifyPolicy::third_party("");
+        let mut policy = self.store.policy.verification(&e.id, "");
         policy.expected_digest = Some(e.content_sha256.clone());
         let mut staged = self.importer.stage_candidate(&c, &policy)?;
         if staged.verified.package.manifest.id != e.id
@@ -363,6 +372,7 @@ impl PluginHost {
         {
             return Err(invalid());
         }
+        staged.index = Some((hash.into(), e.status.clone(), e.reason.clone()));
         staged.owner_id.clone_from(&e.owner_id);
         staged.repository_id.clone_from(&e.repository_id);
         Ok(staged)
@@ -407,8 +417,13 @@ impl PluginHost {
                             && c.subdir == expected.subdir.as_deref().unwrap_or("")
                     })
                     .ok_or_else(super::batch::stale)?;
-                self.importer
-                    .stage_candidate(&c, &VerifyPolicy::third_party(""))?
+                self.importer.stage_candidate(
+                    &c,
+                    &self
+                        .store
+                        .policy
+                        .verification(&c.summary.as_ref().map_err(Clone::clone)?.0, ""),
+                )?
             }
             _ => return Err(invalid()),
         };

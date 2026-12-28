@@ -286,6 +286,7 @@ impl Importer {
             verified,
             policy,
             source: Some(item.source.clone()),
+            index: None,
             owner_id: None,
             repository_id: None,
             subdir: (!item.subdir.is_empty()).then(|| item.subdir.clone()),

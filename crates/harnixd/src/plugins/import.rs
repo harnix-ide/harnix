@@ -66,6 +66,7 @@ pub struct StagedPackage {
     pub source_dir: PathBuf,
     pub(crate) policy: VerifyPolicy,
     pub(crate) source: Option<harnix_plugin::LockSource>,
+    pub(crate) index: Option<(String, String, Option<String>)>,
     pub(crate) owner_id: Option<String>,
     pub(crate) repository_id: Option<String>,
     pub(crate) subdir: Option<String>,
@@ -279,6 +280,7 @@ impl Importer {
             policy,
             source: None,
             subdir: None,
+            index: None,
             owner_id: None,
             repository_id: None,
             cleanup_on_drop: true,
@@ -336,7 +338,7 @@ impl Importer {
     }
 }
 
-fn generate_ticket() -> Result<String, PluginError> {
+pub(crate) fn generate_ticket() -> Result<String, PluginError> {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes)
         .map_err(|e| PluginError::new("ENTROPY_ERROR", format!("生成随机票据失败: {e}")))?;

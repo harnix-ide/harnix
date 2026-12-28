@@ -29,6 +29,10 @@ const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 /// 单个工作区内被启用的插件包引用（规范根与摘要共同持久化，授权单存）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnabledPackageRef {
+    #[serde(skip)]
+    pub record_key: Option<String>,
+    #[serde(skip)]
+    pub approved: u64,
     pub plugin_id: String,
     pub version: String,
     pub content_sha256: String,
@@ -124,6 +128,7 @@ pub fn default_plugin_home() -> Result<PathBuf, PluginError> {
 
 /// 用户级插件持久化存储。
 pub struct Store {
+    pub policy: super::policy::PolicyStore,
     home: PathBuf,
     pub(crate) write_lock: Mutex<()>,
     lock_corrupt: RwLock<Option<String>>,
@@ -161,6 +166,7 @@ impl Store {
         cleanup_leftover_temps(&plugins_dir.join(OBJECTS_SUBDIR));
 
         Ok(Self {
+            policy: super::policy::PolicyStore::open(home)?,
             home: home.to_path_buf(),
             write_lock: Mutex::new(()),
             lock_corrupt: RwLock::new(corrupt_reason),
@@ -261,7 +267,15 @@ impl Store {
         let tmp_dir = self
             .objects_dir()
             .join(format!("{digest}.tmp.{}", random_hex_8()));
-        copy_dir_readonly(staged_dir, &tmp_dir)?;
+        if let Err(e) = copy_dir_readonly(staged_dir, &tmp_dir, true).and_then(|_| {
+            let mut p = VerifyPolicy::third_party(canonical_source);
+            p.expected_digest = Some(digest.to_string());
+            verify_package(&tmp_dir, &p)?;
+            Ok(())
+        }) {
+            let _ = remove_dir_force(&tmp_dir);
+            return Err(e);
+        }
         if let Err(err) = fs::rename(&tmp_dir, &final_dir) {
             let _ = remove_dir_force(&tmp_dir);
             if final_dir.is_dir()
@@ -432,8 +446,7 @@ impl Store {
                 });
                 continue;
             }
-            let obj_dir = self.object_dir(&sel.content_sha256);
-            match verify_installed_object(&obj_dir, plugin_id, &sel.version, &sel.content_sha256) {
+            match self.verify_entry(plugin_id, lock_entry, Some(sel)) {
                 Ok(pkg) => verified.push(pkg),
                 Err(err) => suspended.push(SuspendedPackage {
                     plugin_id: plugin_id.clone(),
@@ -513,42 +526,28 @@ impl Store {
     }
 }
 
-pub(crate) fn verify_installed_object(
-    obj_dir: &Path,
-    expected_id: &str,
-    expected_version: &str,
-    expected_sha256: &str,
-) -> Result<VerifiedPackage, PluginError> {
-    if !obj_dir.is_dir() {
-        return Err(PluginError::new(
-            "OBJECT_MISSING",
-            format!("安装副本 `{expected_sha256}` 缺失，禁止从源目录自动恢复"),
-        ));
+impl Store {
+    pub(crate) fn verify_entry(
+        &self,
+        id: &str,
+        e: &harnix_plugin::LockEntry,
+        sel: Option<&EnabledPackageRef>,
+    ) -> Result<VerifiedPackage, PluginError> {
+        let ledger = self.read_ledger()?;
+        let mut matched = ledger.records.iter().filter(|(key, r)| {
+            r.package.id == id
+                && r.legacy() == *e
+                && sel
+                    .and_then(|s| s.record_key.as_ref())
+                    .is_none_or(|k| k == *key)
+        });
+        let (_, record) = matched.next().ok_or_else(super::batch::invalid)?;
+        if matched.next().is_some() {
+            return Err(super::batch::invalid());
+        }
+        self.verify_record(record, sel.map_or(0, |s| s.approved))
     }
-    let canonical = format!("installed:{expected_id}:{expected_sha256}");
-    let mut policy = VerifyPolicy::third_party(&canonical);
-    policy.confirmed_source = Some(canonical);
-    policy.confirmed_digest = Some(expected_sha256.to_string());
-    policy.expected_digest = Some(expected_sha256.to_string());
-    let pkg = verify_package(obj_dir, &policy)?;
-    if pkg.package.package_ref.content_sha256 != expected_sha256 {
-        return Err(PluginError::new(
-            "OBJECT_TAMPERED",
-            format!(
-                "安装副本摘要被篡改（期望 {expected_sha256}，实际 {}）",
-                pkg.package.package_ref.content_sha256
-            ),
-        ));
-    }
-    if pkg.package.manifest.id != expected_id || pkg.package.manifest.version != expected_version {
-        return Err(PluginError::new(
-            "OBJECT_MISMATCH",
-            "安装副本清单身份与锁定记录不一致",
-        ));
-    }
-    Ok(pkg)
 }
-
 pub(crate) fn format_source_label(kind: &str, path: Option<&str>) -> String {
     match kind {
         "local_copy" => {
@@ -594,7 +593,7 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), PluginE
     Ok(())
 }
 
-fn copy_dir_readonly(src: &Path, dst: &Path) -> Result<(), PluginError> {
+fn copy_dir_readonly(src: &Path, dst: &Path, root: bool) -> Result<(), PluginError> {
     fs::create_dir_all(dst)
         .map_err(|e| PluginError::new("IO_ERROR", format!("创建对象目录失败: {e}")))?;
     let mut entries: Vec<_> = fs::read_dir(src)
@@ -604,6 +603,9 @@ fn copy_dir_readonly(src: &Path, dst: &Path) -> Result<(), PluginError> {
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
+        if root && entry.file_name() == super::verify::SIGNATURE_FILE {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&src_path)
@@ -615,7 +617,7 @@ fn copy_dir_readonly(src: &Path, dst: &Path) -> Result<(), PluginError> {
             ));
         }
         if meta.is_dir() {
-            copy_dir_readonly(&src_path, &dst_path)?;
+            copy_dir_readonly(&src_path, &dst_path, false)?;
         } else if meta.is_file() {
             let bytes = fs::read(&src_path)
                 .map_err(|e| PluginError::new("IO_ERROR", format!("读取暂存文件失败: {e}")))?;
@@ -708,7 +710,7 @@ pub(crate) fn random_hex_8() -> String {
     out
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
