@@ -64,7 +64,10 @@ pub struct StagedPackage {
     pub staged_dir: PathBuf,
     pub verified: VerifiedPackage,
     pub source_dir: PathBuf,
-    cleanup_on_drop: bool,
+    pub(crate) policy: VerifyPolicy,
+    pub(crate) source: Option<harnix_plugin::LockSource>,
+    pub(crate) subdir: Option<String>,
+    pub(crate) cleanup_on_drop: bool,
 }
 
 impl StagedPackage {
@@ -271,6 +274,9 @@ impl Importer {
             staged_dir: entry.staged_dir,
             verified,
             source_dir: entry.source_dir,
+            policy,
+            source: None,
+            subdir: None,
             cleanup_on_drop: true,
         })
     }

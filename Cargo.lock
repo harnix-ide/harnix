@@ -518,6 +518,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "wit-parser",
 ]
 
@@ -571,6 +572,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "url",
 ]

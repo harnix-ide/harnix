@@ -8,8 +8,7 @@ use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harnix_plugin::{
-    CapabilityGrant, LOCK_FILE, LockEntry, LockSource, PackageRef, PluginLock, decode_lock,
-    encode_lock,
+    CapabilityGrant, LOCK_FILE, LockSource, PackageRef, PluginLock, decode_ledger,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +17,7 @@ use super::import::StagedPackage;
 use super::journal::sha256_hex;
 use super::verify::{VerifiedPackage, VerifyPolicy, verify_package};
 
+pub(crate) mod records;
 pub const PLUGINS_SUBDIR: &str = "plugins";
 pub const OBJECTS_SUBDIR: &str = "objects";
 pub const WORKSPACES_SUBDIR: &str = "workspaces";
@@ -145,7 +145,7 @@ impl Store {
         if lock_path.exists() {
             match fs::read(&lock_path) {
                 Ok(bytes) => {
-                    if let Err(diag) = decode_lock(&bytes) {
+                    if let Err(diag) = decode_ledger(&bytes) {
                         // 锁文件损坏时原样保留字节，进入只读降级，不覆盖不删除
                         corrupt_reason = Some(diag.to_string());
                     }
@@ -227,120 +227,6 @@ impl Store {
             ));
         }
         Ok(())
-    }
-
-    /// 读取当前锁文件快照；文件不存在返回空锁，锁损坏返回 `LOCK_CORRUPT`。
-    pub fn read_lock(&self) -> Result<PluginLock, PluginError> {
-        if let Some(reason) = self.lock_corrupt_reason() {
-            return Err(PluginError::new("LOCK_CORRUPT", reason));
-        }
-        let path = self.lock_path();
-        if !path.exists() {
-            return Ok(PluginLock::default());
-        }
-        let bytes = fs::read(&path)
-            .map_err(|e| PluginError::new("IO_ERROR", format!("读取锁文件失败: {e}")))?;
-        decode_lock(&bytes).map_err(|diag| {
-            *self.lock_corrupt.write().unwrap() = Some(diag.to_string());
-            PluginError::new("LOCK_CORRUPT", diag.to_string())
-        })
-    }
-
-    /// 将已确认暂存的插件包安装到不可变对象目录并更新 `plugins.lock.json`。
-    /// 同一包的重复安装复用同一 `PackageRef` 和同一份磁盘副本；同 ID 不同版本或来源拒绝替换。
-    pub fn install(&self, staged: StagedPackage) -> Result<PackageRef, PluginError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| PluginError::new("LOCK_POISONED", "存储写锁异常"))?;
-
-        let mut lock = self.read_lock()?;
-
-        let source_path = staged.source_dir.display().to_string();
-        let canonical_source = format!("local_copy:{source_path}");
-        let expected_digest = staged.verified.package.package_ref.content_sha256.clone();
-
-        // 写入对象前再次核验暂存包完整性
-        let mut policy = VerifyPolicy::third_party(&canonical_source);
-        policy.confirmed_source = Some(canonical_source.clone());
-        policy.confirmed_digest = Some(expected_digest.clone());
-        policy.expected_digest = Some(expected_digest.clone());
-        let re_verified = verify_package(&staged.staged_dir, &policy)?;
-        let plugin_id = re_verified.package.manifest.id.clone();
-        let version = re_verified.package.manifest.version.clone();
-        let digest = re_verified.package.package_ref.content_sha256.clone();
-        if digest != expected_digest {
-            return Err(PluginError::new(
-                "DIGEST_MISMATCH",
-                "暂存包内容摘要在落盘前发生变化",
-            ));
-        }
-
-        if let Some(existing) = lock.plugins.get(&plugin_id) {
-            let same_source = existing.source.kind == "local_copy"
-                && existing.source.path.as_deref() == Some(source_path.as_str());
-            if existing.version == version && existing.content_sha256 == digest && same_source {
-                // 确认对象副本完好；如缺失则从暂存重新写入一份，否则直接复用
-                let obj_dir = self.object_dir(&digest);
-                if !obj_dir.is_dir()
-                    || verify_installed_object(&obj_dir, &plugin_id, &version, &digest).is_err()
-                {
-                    self.write_immutable_object(&staged.staged_dir, &digest, &canonical_source)?;
-                }
-                return Ok(PackageRef {
-                    id: plugin_id,
-                    version,
-                    content_sha256: digest,
-                    source: canonical_source,
-                });
-            }
-            return Err(PluginError::new(
-                "PACKAGE_CONFLICT",
-                format!(
-                    "插件 `{plugin_id}` 已安装不同版本或来源（已装 {} / {}，新包 {} / {}），禁止静默替换",
-                    existing.version, existing.content_sha256, version, digest
-                ),
-            ));
-        }
-
-        #[cfg(test)]
-        self.check_fault(FaultPoint::BeforeObjectCopy)?;
-
-        self.write_immutable_object(&staged.staged_dir, &digest, &canonical_source)?;
-
-        #[cfg(test)]
-        self.check_fault(FaultPoint::AfterObjectCopy)?;
-
-        #[cfg(test)]
-        self.check_fault(FaultPoint::BeforeLockWrite)?;
-
-        let entry = LockEntry {
-            version: version.clone(),
-            source: LockSource {
-                kind: "local_copy".to_string(),
-                url: None,
-                git_ref: None,
-                commit: None,
-                path: Some(source_path.clone()),
-            },
-            content_sha256: digest.clone(),
-            signature_status: re_verified.signature_status.clone(),
-            installed_ms: now_unix_ms(),
-        };
-        lock.plugins.insert(plugin_id.clone(), entry);
-        let encoded = encode_lock(&lock)
-            .map_err(|d| PluginError::new("LOCK_ENCODE_FAILED", d.to_string()))?;
-        atomic_write_file(&self.lock_path(), &encoded)?;
-
-        #[cfg(test)]
-        self.check_fault(FaultPoint::AfterLockWrite)?;
-
-        Ok(PackageRef {
-            id: plugin_id,
-            version,
-            content_sha256: digest,
-            source: canonical_source,
-        })
     }
 
     fn write_immutable_object(
@@ -492,8 +378,8 @@ impl Store {
         let canon = root
             .canonicalize()
             .map_err(|e| PluginError::new("INVALID_WORKSPACE", format!("规范化工作区失败: {e}")))?;
-        let lock = self.read_lock()?;
         let enabled = self.read_workspace_enabled(&canon)?;
+        let lock = self.projected_lock(Some(&enabled))?;
 
         let mut verified = Vec::new();
         let mut suspended = Vec::new();
@@ -546,30 +432,26 @@ impl Store {
             .write_lock
             .lock()
             .map_err(|_| PluginError::new("LOCK_POISONED", "存储写锁异常"))?;
-        let lock = self.read_lock()?;
-
-        let mut referenced = BTreeSet::new();
-        for entry in lock.plugins.values() {
-            referenced.insert(entry.content_sha256.clone());
-        }
-
-        let ws_root = self.home.join(PLUGINS_SUBDIR).join(WORKSPACES_SUBDIR);
-        if ws_root.is_dir()
-            && let Ok(entries) = fs::read_dir(&ws_root)
+        let mut referenced: BTreeSet<_> = self
+            .read_ledger()?
+            .records
+            .into_values()
+            .map(|r| r.package.content_sha256)
+            .collect();
+        for entry in fs::read_dir(self.home.join(PLUGINS_SUBDIR).join(WORKSPACES_SUBDIR))
+            .map_err(records::storage)?
         {
-            for entry in entries.flatten() {
-                let enabled_path = entry.path().join(ENABLED_FILENAME);
-                if enabled_path.is_file()
-                    && let Ok(bytes) = fs::read(&enabled_path)
-                    && let Ok(rec) = serde_json::from_slice::<WorkspaceEnabledRecord>(&bytes)
-                {
-                    for sel in rec.enabled.values() {
-                        referenced.insert(sel.content_sha256.clone());
-                    }
-                }
+            let file = entry
+                .map_err(records::storage)?
+                .path()
+                .join(ENABLED_FILENAME);
+            if file.try_exists().map_err(records::storage)? {
+                let r: WorkspaceEnabledRecord =
+                    serde_json::from_slice(&fs::read(&file).map_err(records::storage)?)
+                        .map_err(|e| PluginError::new("INVALID_WORKSPACE", e.to_string()))?;
+                referenced.extend(r.enabled.into_values().map(|s| s.content_sha256));
             }
         }
-
         let mut removed = 0usize;
         if let Ok(entries) = fs::read_dir(self.objects_dir()) {
             for entry in entries.flatten() {

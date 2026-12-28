@@ -157,7 +157,7 @@ impl ScopeManager {
         expected_control_gen: u64,
         current_control_gen: &dyn Fn(&Path) -> u64,
     ) -> Result<u64, PluginError> {
-        let lock = self.store.read_lock()?;
+        let lock = self.store.workspace_lock(canon_root)?;
         let lock_entry = lock.plugins.get(plugin_id).ok_or_else(|| {
             PluginError::new(
                 "PLUGIN_NOT_INSTALLED",
@@ -316,7 +316,7 @@ impl ScopeManager {
         };
 
         next_enabled.enabled.remove(plugin_id);
-        let lock = match self.store.read_lock() {
+        let lock = match self.store.workspace_lock(canon_root) {
             Ok(l) => l,
             Err(e) => {
                 scope.lock().unwrap().disabling.remove(plugin_id);
@@ -433,7 +433,7 @@ fn recover_scope_state(store: &Store, canon_root: &Path) -> ScopeState {
         };
     }
 
-    let Ok(lock) = store.read_lock() else {
+    let Ok(lock) = store.workspace_lock(canon_root) else {
         return ScopeState {
             revision: 0,
             next_generation: 0,

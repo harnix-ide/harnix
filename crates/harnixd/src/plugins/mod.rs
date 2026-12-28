@@ -373,7 +373,7 @@ impl PluginHost {
                     PluginError::new("INVALID_REQUEST", "启用操作必须提供目标插件身份")
                 })?;
                 // 核对锁记录中的已安装身份，不允许请求方伪造摘要或版本
-                let lock = self.store.read_lock()?;
+                let lock = self.store.workspace_lock(&canon_root)?;
                 let entry = lock.plugins.get(&pkg.plugin_id).ok_or_else(|| {
                     PluginError::new(
                         "PLUGIN_NOT_INSTALLED",

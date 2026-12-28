@@ -31,3 +31,5 @@ pub use manifest::{
 pub use resolve::{LoadOrder, Package, PackageRef, ResolveError, resolve};
 pub use testing::{MockPluginHost, RecordedCall};
 pub use trust::{Origin, SourceKind, SourcePolicy, TrustDecision, Verification, evaluate_source};
+
+pub use lock::{InstallLedger, InstallRecord, LEDGER_SCHEMA_VERSION, decode_ledger, encode_ledger};

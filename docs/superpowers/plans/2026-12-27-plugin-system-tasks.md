@@ -1,8 +1,8 @@
 # 插件系统开发任务索引
 
-[插件需求](../../requirements/plugins.md) · [V2 架构](../../design/plugin-system-v2.md) · [落地方案](../specs/2026-12-27-plugin-system-rollout-design.md) · [16 个验收场景](../specs/2026-12-27-plugin-system-rollout-design.md#5-第一批怎样验收)
+[插件需求](../../requirements/plugins.md) · [V2 架构](../../design/plugin-system-v2.md) · [落地方案](../specs/2026-12-27-plugin-system-rollout-design.md) · [首批 16 个验收场景](../specs/2026-12-27-plugin-system-rollout-design.md#5-第一批怎样验收) · [P1b 升级场景](../specs/2026-12-27-plugin-system-rollout-design.md#71-用两个工作区验收一次升级)
 
-落地方案已通过评审。2026-12-28 已完成 P0 和 P1a 的代码实现。任务号可直接跳到对应步骤，执行进度只在两份计划中勾选。
+2026-12-28 已完成 P0 和 P1a 的代码实现。P1b 已写好计划，尚未开始实施。任务号可直接跳到对应步骤，执行进度只在各阶段计划中勾选。
 
 ## P0
 
@@ -32,8 +32,24 @@
 | [P1a-08 开放完整工作台的导入和调用入口](2026-12-27-plugin-p1a-declarative.md#p1a-08) | A03、A04、A08–A10 | 从工作台完成导入、启停和命令调用 |
 | [P1a-09 用干净目录重放，记录回退结果](2026-12-27-plugin-p1a-declarative.md#p1a-09) | A01–A10 | 记录双窗口、重启、旧端兼容和回退结果 |
 
+## P1b
+
+[分发与更新计划](2026-12-28-plugin-p1b-distribution.md)按 [Winc 调研](../../reports/winc-plugin-research.md)和 Harnix 的工作区隔离要求拆成 9 项。先让两个工作区可靠地使用不同版本，再开放分发入口。
+
+| 任务 | 验收编号 | 预期结果 |
+| --- | --- | --- |
+| [P1b-01 多版本记录与旧锁迁移](2026-12-28-plugin-p1b-distribution.md#task-1-p1b-01-多版本记录与旧锁迁移) | B01 | 旧工作区与旧格式可恢复，回收不误删 |
+| [P1b-02 按工作区切换和回退](2026-12-28-plugin-p1b-distribution.md#task-2-p1b-02-按工作区切换回退和回收) | B02 | A 升级不改变 B 的实例，失败只恢复完整批次 |
+| [P1b-03 Git、离线包和多插件来源](2026-12-28-plugin-p1b-distribution.md#task-3-p1b-03-git离线包和多插件来源) | B03 | 精确选择并复核目标包，拒绝路径冲突与超限 |
+| [P1b-04 静态索引与更新检查](2026-12-28-plugin-p1b-distribution.md#task-4-p1b-04-静态索引与精确更新检查) | B04 | 同仓库按子目录判断变化，不改安装证据 |
+| [P1b-05 确认票据、来源与撤销](2026-12-28-plugin-p1b-distribution.md#task-5-p1b-05-确认票据来源身份与可信撤销) | B05 | 控制权或发布者变化后旧确认失效，封禁跨重启保留 |
+| [P1b-06 开发链接和显式热重载](2026-12-28-plugin-p1b-distribution.md#task-6-p1b-06-开发链接和显式热重载) | B06 | 只加载已核验副本，失败保留可信旧版 |
+| [P1b-07 管理协议、CLI 和设置页](2026-12-28-plugin-p1b-distribution.md#task-7-p1b-07-统一管理协议cli-和设置页) | B07 | 两端共用权限和审计，旧客户端按工作区看到有效版本 |
+| [P1b-08 创建、检查与打包](2026-12-28-plugin-p1b-distribution.md#task-8-p1b-08-创建检查和可复现打包) | B08 | 作者工具不激活插件，重复打包字节一致 |
+| [P1b-09 双工作区验收与回退演练](2026-12-28-plugin-p1b-distribution.md#task-9-p1b-09-双工作区验收与回退演练) | B09 | 验证重启、异常中断、离线撤销与关闭新入口 |
+
 ## 后续阶段
 
-P1b 做分发与更新，P1c 做 Hook 和 MCP 隔离，P2 做声明式界面，P3 做 WASM 与内部 SDK，P4 做独立进程和 SVN。各阶段的依赖与验收条件见[落地方案第 1.2 节](../specs/2026-12-27-plugin-system-rollout-design.md#12-七个阶段如何衔接)。这些阶段在各自评审后再拆任务。
+P1c 做 Hook 和 MCP 隔离，P2 做声明式界面，P3 做 WASM 与内部 SDK，P4 做独立进程和 SVN。各阶段的依赖与验收条件见[落地方案第 1.2 节](../specs/2026-12-27-plugin-system-rollout-design.md#12-七个阶段如何衔接)。这些阶段在各自评审后再拆任务。
 
 自动化测试结果和未测范围见 [P0 验收报告](../../reports/plugin-p0.md)和 [P1a 验收报告](../../reports/plugin-p1a.md)。
