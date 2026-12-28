@@ -67,7 +67,7 @@ assert_eq!(corrupt_after, corrupt_before);
 
 **接口**　使用 B01 的 `Store::read_ledger`、`Store::register` 和现有 `resolve(packages: &[Package], host_api: &Version) -> Result<LoadOrder, ResolveError>`。定义 `WorkspaceBatch` 保存规范根、批次号、目录版本、ID 到记录号的映射、授权和上一批引用。定义 `SwitchPlan` 保存预期批次、账本版本、目标记录集、待登记候选的私有句柄、依赖和授权差异。新增 `PluginHost::switch_batch(&self, ctx: &RequestContext, plan: SwitchPlan) -> Result<u64, PluginError>`，返回新目录版本。
 
-- [ ] 写 `upgrade_a_keep_b`、`restart_before_broadcast`、`rollback_fresh_instance`、`busy_writer_holds_switch`、`dependency_group_is_atomic`。给对象写完、账本写完、指针替换前后和广播前各加一个测试故障点。另测卸载被依赖包时列出引用者。 故障点放在 `batch.rs` 的 `#[cfg(test)]` 单元测试里。集成测试用正式宿主接口，不依赖库的测试专用符号。
+- [x] 写 `upgrade_a_keep_b`、`restart_before_broadcast`、`rollback_fresh_instance`、`busy_writer_holds_switch`、`dependency_group_is_atomic`。给对象写完、账本写完、指针替换前后和广播前各加一个测试故障点。另测卸载被依赖包时列出引用者。 故障点放在 `batch.rs` 的 `#[cfg(test)]` 单元测试里。集成测试用正式宿主接口，不依赖库的测试专用符号。
 
 ```rust
 assert_eq!((a_version, b_version), ("1.1.0", "1.0.0"));
@@ -77,11 +77,11 @@ assert_eq!(after_restart_batch, committed_batch);
 assert_eq!(busy_result.unwrap_err().code, "SWITCH_BUSY");
 ```
 
-- [ ] 运行 `cargo test -p harnixd --test plugin_switch`，确认旧的单版本路径无法完成独立切换。
-- [ ] 实现 `Store::commit_batch(&self, root: &Path, expected: u64, next: &WorkspaceBatch) -> Result<(), PluginError>`。先写同一文件系统内的完整批次并同步，再原子替换 `current`。第一次没有指针时才读取 P1a 的 `enabled.json` 和 `grants.json`。指针指向坏记录时隔离并报告，不能读回过期授权。批次只保留上一次可回退选择，回退时按当前策略重新求值。
-- [ ] 实现 `switch_batch`。按目标工作区验证完整依赖集、权限、贡献冲突和帧大小。先挡住旧实例新请求，锁外等待写入退出。超时不切换。提交前复查控制权、授权和版本，成功后更新快照、取消旧句柄并广播。回退也走同一路径。停用、卸载和 `prune_unreferenced_objects` 核对所有批次、依赖和在途引用。
-- [ ] 运行 `cargo test -p harnixd --lib plugins::batch`，重跑定向用例及 `cargo test -p harnixd --test plugin_versions --test plugin_review`。确认所有故障点只恢复旧批或新批，目录与授权没有混用。
-- [ ] 执行全局检查，提交 `git commit -s -m "feat(harnixd): 按工作区切换和回退插件版本"`。
+- [x] 运行 `cargo test -p harnixd --test plugin_switch`，确认旧的单版本路径无法完成独立切换。
+- [x] 实现 `Store::commit_batch(&self, root: &Path, expected: u64, next: &WorkspaceBatch) -> Result<(), PluginError>`。先写同一文件系统内的完整批次并同步，再原子替换 `current`。第一次没有指针时才读取 P1a 的 `enabled.json` 和 `grants.json`。指针指向坏记录时隔离并报告，不能读回过期授权。批次只保留上一次可回退选择，回退时按当前策略重新求值。
+- [x] 实现 `switch_batch`。按目标工作区验证完整依赖集、权限、贡献冲突和帧大小。先挡住旧实例新请求，锁外等待写入退出。超时不切换。提交前复查控制权、授权和版本，成功后更新快照、取消旧句柄并广播。回退也走同一路径。停用、卸载和 `prune_unreferenced_objects` 核对所有批次、依赖和在途引用。
+- [x] 运行 `cargo test -p harnixd --lib plugins::batch`，重跑定向用例及 `cargo test -p harnixd --test plugin_versions --test plugin_review`。确认所有故障点只恢复旧批或新批，目录与授权没有混用。
+- [x] 执行全局检查，提交 `git commit -s -m "feat(harnixd): 按工作区切换和回退插件版本"`。
 
 ### Task 3 P1b-03 Git、离线包和多插件来源
 

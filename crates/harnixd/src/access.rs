@@ -275,6 +275,7 @@ impl Registry {
 }
 
 pub(crate) struct Write {
+    pub(crate) plugin_uses: Vec<crate::plugins::scope::UseLease>,
     access: Arc<Access>,
     id: u64,
     notify: bool,
@@ -459,6 +460,7 @@ impl Access {
         let id = reg.next;
         reg.writes.insert(id, (client, root));
         Ok(Write {
+            plugin_uses: Vec::new(),
             access: Arc::clone(self),
             id,
             notify,

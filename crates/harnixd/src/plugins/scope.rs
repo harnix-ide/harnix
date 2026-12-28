@@ -96,6 +96,7 @@ impl WorkspaceCatalog {
 
 /// 单个工作区作用域的可变状态。
 struct ScopeState {
+    uses: BTreeMap<String, usize>,
     revision: u64,
     next_generation: u64,
     catalog: Arc<WorkspaceCatalog>,
@@ -286,6 +287,9 @@ impl ScopeManager {
                     format!("插件 `{plugin_id}` 已处于停用状态"),
                 ));
             }
+            if guard.uses.contains_key(plugin_id) || guard.disabling.contains(plugin_id) {
+                return Err(PluginError::new("SWITCH_BUSY", "插件仍在使用"));
+            }
             // 先挡住新请求
             guard.disabling.insert(plugin_id.to_string());
             let enabled_rec = match self.store.read_workspace_enabled(canon_root) {
@@ -428,6 +432,7 @@ fn recover_scope_state(store: &Store, canon_root: &Path) -> ScopeState {
             revision: 0,
             next_generation: 0,
             catalog: Arc::new(WorkspaceCatalog::empty(canon_root.to_path_buf())),
+            uses: BTreeMap::new(),
             disabling: BTreeSet::new(),
             cancel_tokens: BTreeMap::new(),
         };
@@ -438,6 +443,7 @@ fn recover_scope_state(store: &Store, canon_root: &Path) -> ScopeState {
             revision: 0,
             next_generation: 0,
             catalog: Arc::new(WorkspaceCatalog::empty(canon_root.to_path_buf())),
+            uses: BTreeMap::new(),
             disabling: BTreeSet::new(),
             cancel_tokens: BTreeMap::new(),
         };
@@ -447,6 +453,7 @@ fn recover_scope_state(store: &Store, canon_root: &Path) -> ScopeState {
             revision: 0,
             next_generation: 0,
             catalog: Arc::new(WorkspaceCatalog::empty(canon_root.to_path_buf())),
+            uses: BTreeMap::new(),
             disabling: BTreeSet::new(),
             cancel_tokens: BTreeMap::new(),
         };
@@ -455,7 +462,11 @@ fn recover_scope_state(store: &Store, canon_root: &Path) -> ScopeState {
     let (catalog, _) = match build_workspace_catalog(
         store,
         canon_root,
-        0,
+        store
+            .current(canon_root)
+            .ok()
+            .flatten()
+            .map_or(0, |b| b.revision),
         &lock,
         &enabled,
         &BTreeMap::new(),
@@ -477,8 +488,9 @@ fn recover_scope_state(store: &Store, canon_root: &Path) -> ScopeState {
 
     ScopeState {
         revision: catalog.revision,
-        next_generation: 1,
+        next_generation: catalog.revision.max(1),
         catalog: Arc::new(catalog),
+        uses: BTreeMap::new(),
         disabling: BTreeSet::new(),
         cancel_tokens,
     }
@@ -545,7 +557,7 @@ fn build_workspace_catalog(
                         workspace: ws_str.clone(),
                         plugin_id: plugin_id.clone(),
                         instance_id: format!("inst-{}", random_hex_8()),
-                        generation: 1,
+                        generation: revision.max(1),
                     }
                 };
 
@@ -1127,6 +1139,122 @@ fn kind_to_wire(kind: ContributionKind) -> &'static str {
         ContributionKind::Highlight => "highlight",
         ContributionKind::Tool => "tool",
         ContributionKind::View => "view",
+    }
+}
+
+pub struct UseLease {
+    scope: Arc<Mutex<ScopeState>>,
+    id: String,
+}
+impl Drop for UseLease {
+    fn drop(&mut self) {
+        let mut s = self.scope.lock().unwrap();
+        if let Some(n) = s.uses.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                s.uses.remove(&self.id);
+            }
+        }
+    }
+}
+impl ScopeManager {
+    pub fn begin_use(&self, root: &Path, id: &str) -> Result<UseLease, PluginError> {
+        let scope = self.get_or_init_scope(root);
+        {
+            let mut state = scope.lock().unwrap();
+            if state.disabling.contains(id) {
+                return Err(PluginError::new("PLUGIN_STALE", "插件正在切换"));
+            }
+            *state.uses.entry(id.to_owned()).or_default() += 1;
+        }
+        Ok(UseLease {
+            scope,
+            id: id.to_owned(),
+        })
+    }
+    pub(super) fn replace_batch(
+        &self,
+        ctx: &super::RequestContext,
+        changed: &BTreeSet<String>,
+        enabled: &WorkspaceEnabledRecord,
+        lock: &harnix_plugin::PluginLock,
+        commit: impl FnOnce() -> Result<(), PluginError>,
+    ) -> Result<(), PluginError> {
+        let root = &ctx.workspace_root;
+        let scope = self.get_or_init_scope(root);
+        let old = self.snapshot(root);
+        if old.revision != ctx.catalog_revision {
+            return Err(super::batch::stale());
+        }
+        let mut keep = old.instances.clone();
+        keep.retain(|id, _| !changed.contains(id));
+        let (candidate, _) = build_workspace_catalog(
+            &self.store,
+            root,
+            old.revision + 1,
+            lock,
+            enabled,
+            &keep,
+            None,
+        )?;
+        if candidate
+            .instances
+            .iter()
+            .any(|(id, i)| changed.contains(id) && i.state == State::Suspended)
+        {
+            return Err(PluginError::new("PLUGIN_SUSPENDED", "无法切换到已隔离版本"));
+        }
+        for pkg in candidate.resources.values() {
+            ensure_declarative_supported(pkg)?;
+        }
+        candidate.check_frame_size()?;
+        {
+            let mut s = scope.lock().unwrap();
+            if s.revision != old.revision || !s.disabling.is_disjoint(changed) {
+                return Err(super::batch::stale());
+            }
+            s.disabling.extend(changed.iter().cloned());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while scope
+            .lock()
+            .unwrap()
+            .uses
+            .keys()
+            .any(|id| changed.contains(id))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut s = scope.lock().unwrap();
+        s.disabling.retain(|id| !changed.contains(id));
+        if s.uses.keys().any(|id| changed.contains(id)) {
+            return Err(PluginError::new(
+                "SWITCH_BUSY",
+                "旧任务仍在执行，未切换版本",
+            ));
+        }
+        if s.revision != old.revision {
+            return Err(super::batch::stale());
+        }
+        commit()?;
+        for id in changed {
+            if let Some(inst) = old.instances.get(id)
+                && let Some(token) = s.cancel_tokens.remove(&inst.reference.instance_id)
+            {
+                token.store(true, Ordering::Release)
+            }
+            if let Some(inst) = candidate.instances.get(id) {
+                s.cancel_tokens.insert(
+                    inst.reference.instance_id.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                );
+            }
+        }
+        s.revision = candidate.revision;
+        s.next_generation = s.next_generation.max(s.revision);
+        s.catalog = Arc::new(candidate);
+        Ok(())
     }
 }
 

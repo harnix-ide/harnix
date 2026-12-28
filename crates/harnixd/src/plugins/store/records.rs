@@ -55,7 +55,7 @@ impl Store {
             PluginError::new("LOCK_CORRUPT", diag.to_string())
         })
     }
-    pub(super) fn save_ledger(&self, l: &InstallLedger) -> Result<(), PluginError> {
+    pub(crate) fn save_ledger(&self, l: &InstallLedger) -> Result<(), PluginError> {
         let data =
             encode_ledger(l).map_err(|d| PluginError::new("LOCK_ENCODE_FAILED", d.to_string()))?;
         let path = self.lock_path();
@@ -102,6 +102,9 @@ impl Store {
         self.projected_lock(None)
     }
     pub(crate) fn workspace_lock(&self, root: &Path) -> Result<PluginLock, PluginError> {
+        if let Some(b) = self.current(root)? {
+            return Ok(b.view(&self.read_ledger()?)?.1);
+        }
         self.projected_lock(Some(&self.read_workspace_enabled(root)?))
     }
     pub fn register(

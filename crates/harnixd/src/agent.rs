@@ -1546,6 +1546,14 @@ impl AgentManager {
             ));
         }
 
+        let mut permit = permit;
+        for target in req.command.iter().chain(req.role.iter()) {
+            if let Some(i) = &target.instance {
+                permit
+                    .plugin_uses
+                    .push(host.scopes().begin_use(&canon, &i.plugin_id)?);
+            }
+        }
         let source = WorkspaceSource::new(Arc::clone(host), canon.clone());
         let cmd_key = match req.command.as_ref() {
             Some(target) => {

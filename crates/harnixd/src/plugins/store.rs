@@ -101,6 +101,8 @@ pub enum FaultPoint {
     BeforeEnabledWrite,
     AfterEnabledWrite,
     BeforeBroadcast,
+    BeforePointer,
+    AfterPointer,
 }
 
 /// 解析默认用户插件根目录（Unix `~/.harnix`，Windows `%USERPROFILE%\.harnix`）。
@@ -123,7 +125,7 @@ pub fn default_plugin_home() -> Result<PathBuf, PluginError> {
 /// 用户级插件持久化存储。
 pub struct Store {
     home: PathBuf,
-    write_lock: Mutex<()>,
+    pub(crate) write_lock: Mutex<()>,
     lock_corrupt: RwLock<Option<String>>,
     #[cfg(test)]
     fault: Mutex<Option<FaultPoint>>,
@@ -281,6 +283,9 @@ impl Store {
         &self,
         canon_root: &Path,
     ) -> Result<WorkspaceEnabledRecord, PluginError> {
+        if let Some(b) = self.current(canon_root)? {
+            return Ok(b.view(&self.read_ledger()?)?.0);
+        }
         let path = self.workspace_enabled_path(canon_root);
         if !path.exists() {
             return Ok(WorkspaceEnabledRecord::empty(canon_root));
@@ -322,6 +327,17 @@ impl Store {
         #[cfg(test)]
         self.check_fault(FaultPoint::BeforeEnabledWrite)?;
 
+        if let Some(mut b) = self.current(canon_root)? {
+            let expected = b.number;
+            b.previous = b.selected.clone();
+            b.replace_selection(record, &self.read_ledger()?)?;
+            b.grants
+                .grants
+                .retain(|id, _| b.selected.get(id) == b.previous.get(id));
+            b.number += 1;
+            b.revision += 1;
+            return self.publish_batch(canon_root, expected, &b, None);
+        }
         let dir = self.workspace_dir(canon_root);
         fs::create_dir_all(&dir)
             .map_err(|e| PluginError::new("IO_ERROR", format!("创建工作区状态目录失败: {e}")))?;
@@ -340,6 +356,9 @@ impl Store {
         &self,
         canon_root: &Path,
     ) -> Result<WorkspaceGrantsRecord, PluginError> {
+        if let Some(b) = self.current(canon_root)? {
+            return Ok(b.grants);
+        }
         let path = self.workspace_grants_path(canon_root);
         if !path.exists() {
             return Ok(WorkspaceGrantsRecord::empty(canon_root));
@@ -360,6 +379,12 @@ impl Store {
             .write_lock
             .lock()
             .map_err(|_| PluginError::new("LOCK_POISONED", "存储写锁异常"))?;
+        if let Some(mut b) = self.current(canon_root)? {
+            let expected = b.number;
+            b.number += 1;
+            b.grants = record.clone();
+            return self.publish_batch(canon_root, expected, &b, None);
+        }
         let dir = self.workspace_dir(canon_root);
         fs::create_dir_all(&dir)
             .map_err(|e| PluginError::new("IO_ERROR", format!("创建工作区授权目录失败: {e}")))?;
@@ -379,7 +404,7 @@ impl Store {
             .canonicalize()
             .map_err(|e| PluginError::new("INVALID_WORKSPACE", format!("规范化工作区失败: {e}")))?;
         let enabled = self.read_workspace_enabled(&canon)?;
-        let lock = self.projected_lock(Some(&enabled))?;
+        let lock = self.workspace_lock(&canon)?;
 
         let mut verified = Vec::new();
         let mut suspended = Vec::new();
@@ -432,19 +457,28 @@ impl Store {
             .write_lock
             .lock()
             .map_err(|_| PluginError::new("LOCK_POISONED", "存储写锁异常"))?;
-        let mut referenced: BTreeSet<_> = self
-            .read_ledger()?
+        let ledger = self.read_ledger()?;
+        let mut referenced: BTreeSet<_> = ledger
             .records
-            .into_values()
-            .map(|r| r.package.content_sha256)
+            .values()
+            .map(|r| r.package.content_sha256.clone())
             .collect();
         for entry in fs::read_dir(self.home.join(PLUGINS_SUBDIR).join(WORKSPACES_SUBDIR))
             .map_err(records::storage)?
         {
-            let file = entry
-                .map_err(records::storage)?
-                .path()
-                .join(ENABLED_FILENAME);
+            let dir = entry.map_err(records::storage)?.path();
+            if let Some(batch) = super::batch::read_current(&dir)? {
+                batch.view(&ledger)?;
+                if batch
+                    .previous
+                    .values()
+                    .any(|k| !ledger.records.contains_key(k))
+                {
+                    return Err(super::batch::invalid());
+                }
+                continue;
+            }
+            let file = dir.join(ENABLED_FILENAME);
             if file.try_exists().map_err(records::storage)? {
                 let r: WorkspaceEnabledRecord =
                     serde_json::from_slice(&fs::read(&file).map_err(records::storage)?)
@@ -1006,6 +1040,9 @@ mod tests {
 
             let reopened = PluginHost::open(&home).unwrap();
             match point {
+                FaultPoint::BeforePointer | FaultPoint::AfterPointer => {
+                    unreachable!("批次提交由 batch 模块单独测试")
+                }
                 FaultPoint::BeforeObjectCopy
                 | FaultPoint::AfterObjectCopy
                 | FaultPoint::BeforeLockWrite => {
