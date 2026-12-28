@@ -89,7 +89,7 @@ assert_eq!(busy_result.unwrap_err().code, "SWITCH_BUSY");
 
 **接口**　新增 `SourceSpec` 表示目录、Git 地址与 ref、离线文件。新增 `Candidate` 保存规范相对目录、固定来源与单包检查结果。使用现有 `ImportLimits`、`verify_package(staged: &Path, policy: &VerifyPolicy) -> Result<VerifiedPackage, VerifyError>`。新增 `Importer::discover(&self, source: &SourceSpec) -> Result<Vec<Candidate>, PluginError>` 和 `Importer::stage_candidate(&self, item: &Candidate, policy: &VerifyPolicy) -> Result<StagedPackage, PluginError>`。
 
-- [ ] 写 `only_selected_package`、`case_collision_rejected`、`source_limits`、`git_ref_is_pinned`、`links_and_escape_rejected`。生成两个有效包和一个清单损坏的包。分别构造单包、仓库、`plugins/`、归档、分支和标签。对全局上限逐项测边界和超出 1。
+- [x] 写 `only_selected_package`、`case_collision_rejected`、`source_limits`、`git_ref_is_pinned`、`links_and_escape_rejected`。生成两个有效包和一个清单损坏的包。分别构造单包、仓库、`plugins/`、归档、分支和标签。对全局上限逐项测边界和超出 1。
 
 ```rust
 assert_eq!(candidates.len(), 3);
@@ -99,12 +99,12 @@ assert!(case_collision.is_err() && escaped.is_err());
 assert_eq!(leftover_stages, 0);
 ```
 
-- [ ] 运行 `cargo test -p harnixd --test plugin_sources`，确认缺少多来源枚举与归档支持。
-- [ ] 在 `source.rs` 统一发现和选择。扫描约定层级，选中后才生成私有副本。对普通文件、重复路径和来源总量做检查。每个候选保留独立错误。所有路径必须经宿主确认所属机器和允许目录。本机沿用本地证明，远端拒绝未配置的目录。
-- [ ] 在 `source/git.rs` 实现 `resolve_git(url: &str, reference: &str) -> Result<String, PluginError>`。支持 `github:owner/repo#tag` 与 HTTPS Git URL，明确显示解析的 ref。通过参数数组调用宿主 Git，隔离用户与仓库配置、禁用交互、钩子和子模块。只读固定提交中的树和普通文件，不检出或执行脚本。对下载、枚举和文件读取设置预算和取消清理，测试用本地仓库适配器，不在正式入口开放本地 Git 协议。
-- [ ] 在 `source/archive.rs` 实现 `extract_package(input: &mut dyn Read, dest: &Path, limits: &ImportLimits) -> Result<(), PluginError>`。审查后通过 workspace 接入 `flate2` 和 `tar`。两种扩展名共用流式解包器，先检查条目类型、规范路径、大小和累计实际字节，再以新建模式写文件。按包内可执行位与实际内容复核摘要。取消、超限或校验失败时移除本次暂存。
-- [ ] 重跑定向命令及 `cargo test -p harnixd --lib plugins::import`。确认相同内容经三种来源得到同一内容摘要，来源身份仍不同。
-- [ ] 执行全局检查，提交 `git commit -s -m "feat(harnixd): 从 Git 和离线包选择并核验声明插件"`。
+- [x] 运行 `cargo test -p harnixd --test plugin_sources`，确认缺少多来源枚举与归档支持。
+- [x] 在 `source.rs` 统一发现和选择。扫描约定层级，选中后才生成私有副本。对普通文件、重复路径和来源总量做检查。每个候选保留独立错误。所有路径必须经宿主确认所属机器和允许目录。本机沿用本地证明，远端拒绝未配置的目录。
+- [x] 在 `source/git.rs` 实现 `resolve_git(url: &str, reference: &str) -> Result<String, PluginError>`。支持 `github:owner/repo#tag` 与 HTTPS Git URL，明确显示解析的 ref。通过参数数组调用宿主 Git，隔离用户与仓库配置、禁用交互、钩子和子模块。只读固定提交中的树和普通文件，不检出或执行脚本。对下载、枚举和文件读取设置预算和取消清理，测试用本地仓库适配器，不在正式入口开放本地 Git 协议。
+- [x] 在 `source/archive.rs` 实现 `extract_package(input: &mut dyn Read, dest: &Path, limits: &ImportLimits) -> Result<(), PluginError>`。审查后通过 workspace 接入 `flate2` 和 `tar`。两种扩展名共用流式解包器，先检查条目类型、规范路径、大小和累计实际字节，再以新建模式写文件。按包内可执行位与实际内容复核摘要。取消、超限或校验失败时移除本次暂存。
+- [x] 重跑定向命令及 `cargo test -p harnixd --lib plugins::import`。确认相同内容经三种来源得到同一内容摘要，来源身份仍不同。
+- [x] 执行全局检查，提交 `git commit -s -m "feat(harnixd): 从 Git 和离线包选择并核验声明插件"`。
 
 ### Task 4 P1b-04 静态索引与精确更新检查
 

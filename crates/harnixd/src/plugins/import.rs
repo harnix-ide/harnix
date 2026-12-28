@@ -109,8 +109,8 @@ fn system_now_ms() -> u64 {
 
 /// 管理本地目录复制暂存与一次性确认票据。
 pub struct Importer {
-    staging_root: PathBuf,
-    limits: ImportLimits,
+    pub(crate) staging_root: PathBuf,
+    pub(crate) limits: ImportLimits,
     clock: ClockFn,
     pending: Mutex<BTreeMap<String, PendingTicket>>,
 }
@@ -364,7 +364,7 @@ struct CopyState<'a> {
     seen: BTreeSet<String>,
 }
 
-fn copy_dir_safely(
+pub(crate) fn copy_dir_safely(
     canon_source: &Path,
     dest_root: &Path,
     limits: &ImportLimits,
@@ -435,7 +435,7 @@ fn copy_dir_rec(
                 format!("源目录禁止包含特殊文件 `{norm}`"),
             ));
         }
-        if !state.seen.insert(norm.clone()) {
+        if !state.seen.insert(norm.to_lowercase()) {
             return Err(PluginError::new(
                 "DUPLICATE_PATH",
                 format!("源目录存在重复规范路径 `{norm}`"),
@@ -509,7 +509,7 @@ fn copy_dir_rec(
             fs::create_dir_all(parent)
                 .map_err(|e| PluginError::new("IO_ERROR", format!("创建暂存子目录失败: {e}")))?;
         }
-        let mut dst_file = File::create(&dst_path)
+        let mut dst_file = File::create_new(&dst_path)
             .map_err(|e| PluginError::new("IO_ERROR", format!("创建暂存文件失败: {e}")))?;
         dst_file
             .write_all(&buf)
@@ -596,7 +596,7 @@ fn scan_dir_rec(
                 format!("源目录包含特殊文件 `{norm}`"),
             ));
         }
-        if !state.seen.insert(norm.clone()) {
+        if !state.seen.insert(norm.to_lowercase()) {
             return Err(PluginError::new(
                 "DUPLICATE_PATH",
                 format!("源目录存在重复路径 `{norm}`"),

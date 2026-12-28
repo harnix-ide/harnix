@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+flate2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 getrandom.workspace = true
 harnix-agent = { path = "../harnix-agent" }
 harnix-plugin = { path = "../harnix-plugin" }
@@ -23,6 +26,3 @@ url.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

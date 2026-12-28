@@ -22,6 +22,7 @@ pub mod import;
 pub mod journal;
 pub mod rpc;
 pub mod scope;
+pub mod source;
 pub mod store;
 pub mod switch;
 pub mod verify;
