@@ -66,6 +66,8 @@ pub struct StagedPackage {
     pub source_dir: PathBuf,
     pub(crate) policy: VerifyPolicy,
     pub(crate) source: Option<harnix_plugin::LockSource>,
+    pub(crate) owner_id: Option<String>,
+    pub(crate) repository_id: Option<String>,
     pub(crate) subdir: Option<String>,
     pub(crate) cleanup_on_drop: bool,
 }
@@ -277,6 +279,8 @@ impl Importer {
             policy,
             source: None,
             subdir: None,
+            owner_id: None,
+            repository_id: None,
             cleanup_on_drop: true,
         })
     }

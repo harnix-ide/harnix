@@ -112,7 +112,7 @@ assert_eq!(leftover_stages, 0);
 
 **接口**　用 B01 的 `InstallRecord` 和 B03 的 `SourceSpec`。新增 `IndexEntry` 对应第 7.4 节，`parse_index(bytes: &[u8]) -> Result<Vec<IndexEntry>, Diagnostic>`。新增 `UpdateOffer`，包含当前记录号、候选来源和版本、期望摘要、索引版本、状态及差异。新增 `PluginHost::check_updates(&self, ctx: &RequestContext, ids: &[String]) -> Result<Vec<UpdateOffer>, PluginError>`，空列表检查当前工作区全部已选记录。
 
-- [ ] 写 `sibling_only_change`、`template_changed_same_manifest`、`one_fetch_per_repo`、`registry_offline_keeps_lock`、`source_changed_during_check`。模拟索引缺失、重复条目、同版本变内容、标签移动和本地包自报更新 URL。
+- [x] 写 `sibling_only_change`、`template_changed_same_manifest`、`one_fetch_per_repo`、`registry_offline_keeps_lock`、`source_changed_during_check`。模拟索引缺失、重复条目、同版本变内容、标签移动和本地包自报更新 URL。
 
 ```rust
 assert_eq!(repository_fetches, 1);
@@ -122,11 +122,11 @@ assert_eq!(lock_before_check, lock_after_check);
 assert_eq!(local_copy_network_calls, 0);
 ```
 
-- [ ] 运行 `cargo test -p harnixd --test plugin_updates`，确认尚无索引和更新比较入口。
-- [ ] 在纯数据层验证版本、重复键、来源、规范路径、完整提交和内容摘要。索引只接受受支持的来源和状态。宿主用现有 workspace `reqwest` 拉取用户选择的 HTTPS 索引，限制大小、超时和跳转。按来源与访问身份分组，复用同一轮的下载，失败不切换到其他来源。
-- [ ] 按原 ref 和子目录树判断变化。固定提交不追分支。只缓存检查结果，清单可复用时仍检查其他文件。响应迟到时对照原安装记录，来源已变则丢弃。按 B02 的依赖组显示差异，选择更新时通过 B03 重新核实候选字节。
-- [ ] 重跑定向命令与 `cargo test -p harnixd --test plugin_sources`。同库两个包只下载一次，跳过一个独立包不阻塞另一个。
-- [ ] 执行全局检查，提交 `git commit -s -m "feat(plugin): 按原来源和插件子目录检查更新"`。
+- [x] 运行 `cargo test -p harnixd --test plugin_updates`，确认尚无索引和更新比较入口。
+- [x] 在纯数据层验证版本、重复键、来源、规范路径、完整提交和内容摘要。索引只接受受支持的来源和状态。宿主用现有 workspace `reqwest` 拉取用户选择的 HTTPS 索引，限制大小、超时和跳转。按来源与访问身份分组，复用同一轮的下载，失败不切换到其他来源。
+- [x] 按原 ref 和子目录树判断变化。固定提交不追分支。只缓存检查结果，清单可复用时仍检查其他文件。响应迟到时对照原安装记录，来源已变则丢弃。按 B02 的依赖组显示差异，选择更新时通过 B03 重新核实候选字节。
+- [x] 重跑定向命令与 `cargo test -p harnixd --test plugin_sources`。同库两个包只下载一次，跳过一个独立包不阻塞另一个。
+- [x] 执行全局检查，提交 `git commit -s -m "feat(plugin): 按原来源和插件子目录检查更新"`。
 
 ### Task 5 P1b-05 确认票据、来源身份与可信撤销
 

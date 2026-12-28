@@ -16,6 +16,7 @@ harnix-plugin = { path = "../harnix-plugin" }
 harnix-protocol = { path = "../harnix-protocol" }
 harnix-workspace = { path = "../harnix-workspace" }
 portable-pty.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
 ring.workspace = true
 semver.workspace = true
 serde.workspace = true

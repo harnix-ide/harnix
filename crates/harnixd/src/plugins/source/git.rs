@@ -51,6 +51,7 @@ pub fn parse_remote(url: &str, reference: &str) -> Result<(String, String), Plug
     }
     Ok((u.to_string(), r.into()))
 }
+type TreeObjects = std::collections::BTreeMap<String, String>;
 struct Repo {
     dir: TempDir,
     deadline: Instant,
@@ -180,7 +181,16 @@ impl Repo {
                 .to_owned();
         Ok((repo, commit))
     }
-    fn export(&self, commit: &str, dest: &Path) -> Result<(), PluginError> {
+    fn export(&self, commit: &str, dest: &Path) -> Result<TreeObjects, PluginError> {
+        let mut objects = TreeObjects::new();
+        let tree = self.run(&["rev-parse", &format!("{commit}^{{tree}}")], 128)?;
+        objects.insert(
+            String::new(),
+            String::from_utf8(tree)
+                .map_err(|_| invalid())?
+                .trim()
+                .to_string(),
+        );
         let data = self.run(&["ls-tree", "-r", "-t", "-l", "-z", commit], MAX_BYTES)?;
         let mut budget = Budget::default();
         for line in std::str::from_utf8(&data)
@@ -189,6 +199,14 @@ impl Repo {
         {
             let (heading, path) = line.split_once('\t').ok_or_else(invalid)?;
             let mut cols = heading.split_whitespace();
+            objects.insert(
+                path.to_string(),
+                heading
+                    .split_whitespace()
+                    .nth(2)
+                    .ok_or_else(invalid)?
+                    .into(),
+            );
             let mode = cols.next().ok_or_else(invalid)?;
             if mode == "040000" {
                 budget.add(path, 0)?;
@@ -207,24 +225,31 @@ impl Repo {
             let data = self.run(&["cat-file", "blob", hash], size)?;
             super::write_blob(&dest.join(path), mode == "100755", size, &mut &data[..])?;
         }
-        Ok(())
+        Ok(objects)
     }
 }
 pub fn resolve_git(url: &str, reference: &str) -> Result<String, PluginError> {
     let (url, r) = parse_remote(url, reference)?;
     Ok(Repo::fetch(&url, &r)?.1)
 }
-pub(super) fn snapshot(url: &str, reference: &str, dest: &Path) -> Result<LockSource, PluginError> {
+pub(super) fn snapshot(
+    url: &str,
+    reference: &str,
+    dest: &Path,
+) -> Result<(LockSource, TreeObjects), PluginError> {
     let (url, r) = parse_remote(url, reference)?;
     let (repo, commit) = Repo::fetch(&url, &r)?;
-    repo.export(&commit, dest)?;
-    Ok(LockSource {
-        kind: "git".into(),
-        url: Some(url),
-        git_ref: Some(r),
-        commit: Some(commit),
-        path: None,
-    })
+    let objects = repo.export(&commit, dest)?;
+    Ok((
+        LockSource {
+            kind: "git".into(),
+            url: Some(url),
+            git_ref: Some(r),
+            commit: Some(commit),
+            path: None,
+        },
+        objects,
+    ))
 }
 #[cfg(test)]
 mod tests {

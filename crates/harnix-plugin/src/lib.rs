@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod lifecycle;
 pub mod lock;
 pub mod manifest;
+pub mod registry;
 pub mod resolve;
 pub mod testing;
 pub mod trust;

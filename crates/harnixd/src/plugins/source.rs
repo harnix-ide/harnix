@@ -32,6 +32,8 @@ pub enum SourceSpec {
 }
 #[derive(Clone, Debug)]
 pub struct Candidate {
+    pub tree: Option<String>,
+    pub manifest_object: Option<String>,
     pub subdir: String,
     pub source: LockSource,
     pub summary: Result<(String, String), PluginError>,
@@ -156,6 +158,7 @@ impl Importer {
             commit: None,
         };
         let mut temp = None;
+        let mut objects = BTreeMap::new();
         let root = match source {
             SourceSpec::Directory(dir) => {
                 if fs::symlink_metadata(dir).map_err(storage)?.is_symlink() {
@@ -194,7 +197,7 @@ impl Importer {
                         )?;
                     }
                     SourceSpec::Git { url, reference } => {
-                        origin = git::snapshot(url, reference, &dest)?;
+                        (origin, objects) = git::snapshot(url, reference, &dest)?;
                     }
                     _ => unreachable!(),
                 }
@@ -232,6 +235,12 @@ impl Importer {
             .into_iter()
             .map(|(subdir, m)| Candidate {
                 summary: summary(&m),
+                tree: objects.get(&subdir).cloned(),
+                manifest_object: m.strip_prefix(&root).ok().and_then(|p| {
+                    objects
+                        .get(&p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+                        .cloned()
+                }),
                 subdir,
                 source: origin.clone(),
                 root: root.clone(),
@@ -277,6 +286,8 @@ impl Importer {
             verified,
             policy,
             source: Some(item.source.clone()),
+            owner_id: None,
+            repository_id: None,
             subdir: (!item.subdir.is_empty()).then(|| item.subdir.clone()),
             cleanup_on_drop: true,
         })
