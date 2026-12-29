@@ -18,6 +18,7 @@ use self::verify::VerifyError;
 
 pub mod agent;
 pub mod approval;
+pub mod author;
 pub mod batch;
 pub mod config;
 pub mod development;

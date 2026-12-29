@@ -12,6 +12,18 @@ use std::{
 };
 
 pub fn run_plugin_cli(args: &[String]) -> i32 {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("new" | "check" | "pack")
+    ) {
+        return match author_command(args) {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -66,7 +78,7 @@ async fn run(args: &[String]) -> Result<(), String> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     if matches!(command, "help" | "--help" | "-h") {
         println!(
-            "harnix plugin list|inspect|add|remove|update|rollback|enable|disable|reload|grant|revoke|dev|status [目标] --workspace <目录> [--check] [--confirm <摘要>]"
+            "harnix plugin new|check|pack|list|inspect|add|link|remove|update|rollback|enable|disable|reload|grant|revoke|dev|status [目标] --workspace <目录> [--check] [--confirm <摘要>]"
         );
         return Ok(());
     }
@@ -269,4 +281,25 @@ async fn run(args: &[String]) -> Result<(), String> {
             "{e}。可用 harnix plugin status {rid} --workspace {root} 查询，未自动再次提交"
         )),
     }
+}
+
+fn author_command(args: &[String]) -> Result<i32, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("安装目录无效")?;
+    let server = dir.join(if cfg!(windows) {
+        "harnixd.exe"
+    } else {
+        "harnixd"
+    });
+    let meta = std::fs::symlink_metadata(&server).map_err(|_| "安装目录中没有同版本的 harnixd")?;
+    if !meta.is_file() {
+        return Err("配套 harnixd 必须是普通文件".into());
+    }
+    let result = std::process::Command::new(server)
+        .arg("--plugin-author")
+        .arg(env!("CARGO_PKG_VERSION"))
+        .args(args)
+        .status()
+        .map_err(|e| e.to_string())?;
+    Ok(result.code().unwrap_or(1))
 }

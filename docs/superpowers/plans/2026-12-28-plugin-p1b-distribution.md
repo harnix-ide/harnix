@@ -216,7 +216,7 @@ assert_eq!((current_root, draft.as_str()), ("/b", "保留草稿"));
 
 **接口**　复用 B03 的发现、解包和实际文件校验。新增 `create_template(dir: &Path, id: &str) -> Result<(), PluginError>`、`check_dir(dir: &Path) -> Result<Vec<Diagnostic>, PluginError>`、`pack_dir(dir: &Path, output: &Path) -> Result<String, PluginError>`，打包返回内容摘要。由同版本 `harnixd` 二进制的本机一次性 `--plugin-author` 分支调用，避免给桌面正式依赖增加整个服务端。
 
-- [ ] 写 `new_check_pack_round_trip`、`pack_is_reproducible`、`check_matches_install`、`no_activation_or_side_effect`。打乱创建顺序、改变时间戳，加入未引用文件、隐藏凭据、指向包外的链接和带执行声明的样例。
+- [x] 写 `new_check_pack_round_trip`、`pack_is_reproducible`、`check_matches_install`、`no_activation_or_side_effect`。打乱创建顺序、改变时间戳，加入未引用文件、隐藏凭据、指向包外的链接和带执行声明的样例。
 
 ```rust
 assert_eq!(first_archive_bytes, second_archive_bytes);
@@ -225,11 +225,11 @@ assert_eq!(check_error_code, preview_error_code);
 assert_eq!((started_programs, network_calls, install_writes), (0, 0, 0));
 ```
 
-- [ ] 运行 `cargo test -p harnixd --test plugin_author`，确认缺少作者工具。
-- [ ] 在 B07 的 CLI 入口先分派 `new <dir> --id <id>`、`check <dir>`、`pack <dir> --out <file.hpx>`。通过安装目录内已验证的配套二进制传递参数，缺失时报告错误。服务端在启动守护进程之前返回。模板只创建新目录和最小声明命令，拒绝覆盖。检查逐包报告文件、字段、错误码和可用行列。无安装、授权和执行副作用。
-- [ ] 打包只接受单个声明包。按清单引用和允许的说明、许可证、独立签名收集文件。剔除宿主缓存和无关文件，拒绝链接、重名及包内输出路径。按规范路径排序，固定 tar、gzip 时间戳与所有者，保留规范可执行位。对实际打包目录再执行检查与验签，不能沿用剔除文件之前的签名结果。原子发布到未占用的输出路径。
-- [ ] 重跑作者用例和 `cargo test -p harnix-desktop --test plugin_cli`。构建两端后以新目录运行三条命令，用 B03 导入产物。确认作者命令退出后没有新增桌面窗口、守护进程或用户安装记录。
-- [ ] 执行全局检查，提交 `git commit -s -m "feat(plugin): 创建检查并可复现地打包声明插件"`。
+- [x] 运行 `cargo test -p harnixd --test plugin_author`，确认缺少作者工具。
+- [x] 在 B07 的 CLI 入口先分派 `new <dir> --id <id>`、`check <dir>`、`pack <dir> --out <file.hpx>`。通过安装目录内已验证的配套二进制传递参数，缺失时报告错误。服务端在启动守护进程之前返回。模板只创建新目录和最小声明命令，拒绝覆盖。检查逐包报告文件、字段、错误码和可用行列。无安装、授权和执行副作用。
+- [x] 打包只接受单个声明包。按清单引用和允许的说明、许可证、独立签名收集文件。剔除宿主缓存和无关文件，拒绝链接、重名及包内输出路径。按规范路径排序，固定 tar、gzip 时间戳与所有者，保留规范可执行位。对实际打包目录再执行检查与验签，不能沿用剔除文件之前的签名结果。原子发布到未占用的输出路径。
+- [x] 重跑作者用例和 `cargo test -p harnix-desktop --test plugin_cli`。构建两端后以新目录运行三条命令，用 B03 导入产物。确认作者命令退出后没有新增桌面窗口、守护进程或用户安装记录。
+- [x] 执行全局检查，提交 `git commit -s -m "feat(plugin): 创建检查并可复现地打包声明插件"`。
 
 ### Task 9 P1b-09 双工作区验收与回退演练
 

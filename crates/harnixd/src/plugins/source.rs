@@ -37,6 +37,8 @@ pub struct Candidate {
     pub manifest_object: Option<String>,
     pub subdir: String,
     pub source: LockSource,
+    pub(super) manifest_path: PathBuf,
+    pub(super) manifest_field: String,
     pub summary: Result<(String, String), PluginError>,
     root: PathBuf,
     _snapshot: Option<Arc<TempDir>>,
@@ -135,7 +137,7 @@ fn manifest(dir: &Path) -> Option<PathBuf> {
         .map(|f| dir.join(f))
         .find(|p| p.is_file())
 }
-fn summary(path: &Path) -> Result<(String, String), PluginError> {
+fn summary(path: &Path, field: &mut String) -> Result<(String, String), PluginError> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .map_err(storage)?
@@ -145,8 +147,10 @@ fn summary(path: &Path) -> Result<(String, String), PluginError> {
     if bytes.len() > 1024 * 1024 {
         return Err(invalid());
     }
-    let m = parse_manifest(&bytes)
-        .map_err(|d| PluginError::new("INVALID_MANIFEST", d[0].to_string()))?;
+    let m = parse_manifest(&bytes).map_err(|d| {
+        field.clone_from(&d[0].field);
+        PluginError::new("INVALID_MANIFEST", d[0].to_string())
+    })?;
     Ok((m.id, m.version))
 }
 impl Importer {
@@ -239,18 +243,23 @@ impl Importer {
         dirs.sort();
         Ok(dirs
             .into_iter()
-            .map(|(subdir, m)| Candidate {
-                summary: summary(&m),
-                tree: objects.get(&subdir).cloned(),
-                manifest_object: m.strip_prefix(&root).ok().and_then(|p| {
-                    objects
-                        .get(&p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
-                        .cloned()
-                }),
-                subdir,
-                source: origin.clone(),
-                root: root.clone(),
-                _snapshot: temp.clone(),
+            .map(|(subdir, m)| {
+                let mut manifest_field = "package".to_owned();
+                Candidate {
+                    summary: summary(&m, &mut manifest_field),
+                    manifest_field,
+                    manifest_path: m.clone(),
+                    tree: objects.get(&subdir).cloned(),
+                    manifest_object: m.strip_prefix(&root).ok().and_then(|p| {
+                        objects
+                            .get(&p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+                            .cloned()
+                    }),
+                    subdir,
+                    source: origin.clone(),
+                    root: root.clone(),
+                    _snapshot: temp.clone(),
+                }
             })
             .collect())
     }

@@ -27,3 +27,17 @@ fn missing_workspace_exits_before_desktop() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("--workspace"));
 }
+#[test]
+fn author_help_lists_offline_commands() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_harnix"))
+        .args(["plugin", "help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success()
+            && help.contains("new")
+            && help.contains("check")
+            && help.contains("pack")
+    )
+}

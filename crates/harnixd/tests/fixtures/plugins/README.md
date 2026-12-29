@@ -16,3 +16,25 @@
 cargo test -p harnixd --test plugin_access --test plugin_install --test plugin_review
 cargo test -p harnix-desktop --lib ui::tests_v3::plugins
 ```
+
+## 创建和检查插件
+
+把同版本的 `harnix` 和 `harnixd` 放在同一个目录。下面三条命令只处理本地文件，不需要先打开项目。用一个不存在的目录和一个未占用的输出路径。
+
+```sh
+harnix plugin new ./my-review --id acme.notes
+harnix plugin check ./my-review
+harnix plugin pack ./my-review --out ./notes.hpx
+```
+
+修改模板里的 `commands/review.md` 后可以再次检查。打包会过滤未引用文件，保留清单、引用的资源、说明和许可证。输出文件必须在插件目录之外。拿到包后，在有写权限的本机工作区运行以下命令。
+
+```sh
+harnix plugin add ./notes.hpx --workspace "$PWD"
+harnix plugin list --workspace "$PWD"
+harnix plugin inspect acme.notes --workspace "$PWD"
+```
+
+交互确认前先核对版本、文件、来源与权限。脚本第一次运行不会自动安装。复查输出后，在同一条命令后加 `--confirm <变更摘要>`。目录变化导致摘要不一致时需要重新预览。若确认后断线，用 `harnix plugin status <请求号> --workspace "$PWD"` 查结果。服务重启后查不到原请求时，先核对实际安装状态。
+
+开发插件时，先运行 `harnix plugin dev on --workspace "$PWD"`，再运行 `harnix plugin link ./my-review --workspace "$PWD"`。改完源文件后，用 `harnix plugin reload acme.notes --workspace "$PWD"` 预览并确认。关闭开发模式会停用开发链接。

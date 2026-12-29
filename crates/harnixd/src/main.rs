@@ -18,6 +18,13 @@ fn print_usage(bin: &str) {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--plugin-author") {
+        if let Err(e) = harnixd::plugins::author::run(&args[2..]) {
+            eprintln!("{e}");
+            process::exit(1)
+        }
+        return;
+    }
     let bin = args.first().map(String::as_str).unwrap_or("harnixd");
 
     let mut runtime_dir: Option<PathBuf> = None;
