@@ -184,7 +184,7 @@ impl ScopeManager {
             return Err(PluginError::new("DEV_DISABLED", "请使用开发链接入口"));
         }
         let verified_target = self.store.verify_entry(plugin_id, lock_entry, None)?;
-        ensure_declarative_supported(&verified_target)?;
+        ensure_runtime_supported(&verified_target, self.store.runtimes)?;
 
         let scope = self.get_or_init_scope(canon_root);
         let (base_rev, next_gen, mut next_enabled, existing_instances) = {
@@ -826,7 +826,7 @@ struct PluginThemeTextFile {
 }
 
 pub(crate) fn validate_declarations(pkg: &VerifiedPackage) -> Result<(), PluginError> {
-    ensure_declarative_supported(pkg)?;
+    ensure_runtime_supported(pkg, super::RuntimeCapabilities::declarative_only())?;
     parse_registered_agent_entries(pkg)?;
     let instance = InstanceRef {
         plugin_id: pkg.package.package_ref.id.clone(),
@@ -1198,23 +1198,11 @@ fn extract_skill_description(bytes: &[u8]) -> String {
     String::new()
 }
 
-fn ensure_declarative_supported(pkg: &VerifiedPackage) -> Result<(), PluginError> {
-    let m = &pkg.package.manifest;
-    if m.contributions.hooks.is_some()
-        || m.contributions.mcp_servers.is_some()
-        || !m.contributions.tools.is_empty()
-        || !m.contributions.views.is_empty()
-        || !m.contributions.palette_commands.is_empty()
-        || m.runtime
-            .as_ref()
-            .is_some_and(|r| r.wasm.is_some() || r.process.is_some())
-    {
-        return Err(PluginError::new(
-            "RUNTIME_UNAVAILABLE",
-            "当前版本（P1a）仅支持纯声明式插件，暂不支持外部运行时、Hook、MCP 或回调入口",
-        ));
-    }
-    Ok(())
+fn ensure_runtime_supported(
+    pkg: &VerifiedPackage,
+    runtimes: super::RuntimeCapabilities,
+) -> Result<(), PluginError> {
+    super::ensure_manifest_runtime_supported(&pkg.package.manifest, runtimes)
 }
 
 pub(crate) fn to_proto_instance(inst: &InstanceRef) -> PluginInstance {
@@ -1302,7 +1290,7 @@ impl ScopeManager {
             return Err(PluginError::new("PLUGIN_SUSPENDED", "无法切换到已隔离版本"));
         }
         for pkg in candidate.resources.values() {
-            ensure_declarative_supported(pkg)?;
+            ensure_runtime_supported(pkg, self.store.runtimes)?;
         }
         candidate.check_frame_size()?;
         {

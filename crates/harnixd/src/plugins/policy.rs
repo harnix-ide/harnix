@@ -230,6 +230,12 @@ impl super::PluginHost {
             self.store.policy.accept_signed(bytes, now)?
         };
         for (root, revision) in self.scopes.enforce_policy()? {
+            let snap = self.snapshot(&root);
+            for (pid, inst) in &snap.instances {
+                if inst.state == harnix_plugin::State::Suspended {
+                    self.stop_plugin_mcp(&root, pid);
+                }
+            }
             self.broadcast_catalog_changed(&root, revision)?;
             self.journal.record(
                 "plugin_revoke",

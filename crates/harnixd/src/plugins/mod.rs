@@ -22,11 +22,14 @@ pub mod author;
 pub mod batch;
 pub mod config;
 pub mod development;
+pub mod hooks;
 pub mod import;
 pub mod journal;
 mod management;
+pub mod mcp;
 pub mod policy;
 pub mod rpc;
+pub mod sandbox;
 pub mod scope;
 pub mod source;
 pub mod store;
@@ -94,15 +97,119 @@ pub fn current_host_user() -> String {
 type NotifyCatalogFn = Arc<dyn Fn(&Path, u64) + Send + Sync>;
 type ControlGenFn = Arc<dyn Fn(&Path) -> u64 + Send + Sync>;
 
+/// 宿主启用的插件运行阶段能力开关。默认值（`declarative_only`）保持 P0–P1b 行为。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeCapabilities {
+    pub hooks_mcp: bool,
+    pub declarative_ui: bool,
+    pub wasm: bool,
+    pub process: bool,
+}
+
+impl RuntimeCapabilities {
+    pub const fn declarative_only() -> Self {
+        Self {
+            hooks_mcp: false,
+            declarative_ui: false,
+            wasm: false,
+            process: false,
+        }
+    }
+
+    pub const fn p1c() -> Self {
+        Self {
+            hooks_mcp: true,
+            declarative_ui: false,
+            wasm: false,
+            process: false,
+        }
+    }
+
+    pub const fn all() -> Self {
+        Self {
+            hooks_mcp: true,
+            declarative_ui: true,
+            wasm: true,
+            process: true,
+        }
+    }
+}
+
+/// 核对清单中声明的运行入口是否都被当前宿主的 `RuntimeCapabilities` 允许。
+pub fn ensure_manifest_runtime_supported(
+    m: &harnix_plugin::Manifest,
+    runtimes: RuntimeCapabilities,
+) -> Result<(), PluginError> {
+    if (m.contributions.hooks.is_some() || m.contributions.mcp_servers.is_some())
+        && !runtimes.hooks_mcp
+    {
+        return Err(PluginError::new(
+            "RUNTIME_UNAVAILABLE",
+            "当前宿主未启用命令型 Hook 或插件托管 MCP",
+        ));
+    }
+    let needs_wasm = m.runtime.as_ref().is_some_and(|r| r.wasm.is_some())
+        || m.contributions
+            .tools
+            .iter()
+            .any(|t| t.handler == Some(harnix_plugin::HandlerKind::Wasm))
+        || m.contributions
+            .views
+            .iter()
+            .any(|v| v.handler == Some(harnix_plugin::HandlerKind::Wasm))
+        || m.contributions
+            .palette_commands
+            .iter()
+            .any(|c| c.handler == Some(harnix_plugin::HandlerKind::Wasm));
+    if needs_wasm && !runtimes.wasm {
+        return Err(PluginError::new(
+            "RUNTIME_UNAVAILABLE",
+            "当前宿主未启用 L2 WASM 运行时",
+        ));
+    }
+    let needs_process = m.runtime.as_ref().is_some_and(|r| r.process.is_some())
+        || m.contributions
+            .tools
+            .iter()
+            .any(|t| t.handler == Some(harnix_plugin::HandlerKind::Process))
+        || m.contributions
+            .views
+            .iter()
+            .any(|v| v.handler == Some(harnix_plugin::HandlerKind::Process))
+        || m.contributions
+            .palette_commands
+            .iter()
+            .any(|c| c.handler == Some(harnix_plugin::HandlerKind::Process));
+    if needs_process && !runtimes.process {
+        return Err(PluginError::new(
+            "RUNTIME_UNAVAILABLE",
+            "当前宿主未启用 L3 独立进程运行时",
+        ));
+    }
+    if !m.contributions.views.is_empty()
+        && !runtimes.declarative_ui
+        && !runtimes.wasm
+        && !runtimes.process
+    {
+        return Err(PluginError::new(
+            "RUNTIME_UNAVAILABLE",
+            "当前宿主未启用声明式插件 UI",
+        ));
+    }
+    Ok(())
+}
+
 /// `harnixd` 持有的用户级插件宿主：串联导入预览、不可变存储、工作区目录与防篡改审计。
 pub struct PluginHost {
     pub(crate) distribution_enabled: bool,
+    pub(crate) runtimes: RuntimeCapabilities,
     approvals: std::sync::Mutex<std::collections::BTreeMap<String, approval::Pending>>,
     store: Arc<Store>,
     importer: Arc<Importer>,
     journal: Arc<AuditJournal>,
     requests: Arc<RequestLog>,
     scopes: Arc<ScopeManager>,
+    mcp_processes: Arc<std::sync::Mutex<mcp::ManagedMcpRegistry>>,
     notify_catalog: RwLock<Option<NotifyCatalogFn>>,
     control_gen: RwLock<Option<ControlGenFn>>,
     import_proof: RwLock<Option<String>>,
@@ -111,7 +218,15 @@ pub struct PluginHost {
 impl PluginHost {
     /// 以显式插件根目录初始化宿主（正式服务传用户主目录下 `.harnix`，测试传临时目录）。
     pub fn open(home: &Path) -> Result<Self, PluginError> {
-        let store = Arc::new(Store::open(home)?);
+        Self::open_with_runtimes(home, RuntimeCapabilities::declarative_only())
+    }
+
+    /// 按显式运行阶段能力打开插件宿主。
+    pub fn open_with_runtimes(
+        home: &Path,
+        runtimes: RuntimeCapabilities,
+    ) -> Result<Self, PluginError> {
+        let store = Arc::new(Store::open_with_runtimes(home, runtimes)?);
         let importer = Arc::new(Importer::new(store.staging_dir()));
         let journal = Arc::new(AuditJournal::open(home)?);
         let requests = Arc::new(RequestLog::new());
@@ -119,16 +234,22 @@ impl PluginHost {
         Ok(Self {
             // 停用分发只影响下次启动的协商，保留原目录和风险记录。
             distribution_enabled: matches!(std::fs::symlink_metadata(home.join("plugins/disable-distribution")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            runtimes,
             approvals: Default::default(),
             store,
             importer,
             journal,
             requests,
             scopes,
+            mcp_processes: Arc::new(std::sync::Mutex::new(mcp::ManagedMcpRegistry::default())),
             notify_catalog: RwLock::new(None),
             control_gen: RwLock::new(None),
             import_proof: RwLock::new(None),
         })
+    }
+
+    pub fn runtimes(&self) -> RuntimeCapabilities {
+        self.runtimes
     }
 
     pub fn store(&self) -> &Arc<Store> {

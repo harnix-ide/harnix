@@ -273,6 +273,18 @@ impl Importer {
         item: &Candidate,
         policy: &VerifyPolicy,
     ) -> Result<StagedPackage, PluginError> {
+        self.stage_candidate_with_runtimes(
+            item,
+            policy,
+            super::RuntimeCapabilities::declarative_only(),
+        )
+    }
+    pub fn stage_candidate_with_runtimes(
+        &self,
+        item: &Candidate,
+        policy: &VerifyPolicy,
+        runtimes: super::RuntimeCapabilities,
+    ) -> Result<StagedPackage, PluginError> {
         #[cfg(not(unix))]
         if item.has_executable_files {
             return Err(invalid());
@@ -298,12 +310,10 @@ impl Importer {
             serde_json::to_string(&(&item.source, &item.subdir)).map_err(|_| invalid())?;
         let verified = verify_package(dir.path(), &policy)?;
         let p = &verified.package.package_ref;
-        if p.id != expected.0
-            || p.version != expected.1
-            || verified.package.manifest.has_executable_entries()
-        {
+        if p.id != expected.0 || p.version != expected.1 {
             return Err(invalid());
         }
+        super::ensure_manifest_runtime_supported(&verified.package.manifest, runtimes)?;
         Ok(StagedPackage {
             staged_dir: dir.keep(),
             source_dir,

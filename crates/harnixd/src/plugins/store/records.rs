@@ -147,8 +147,8 @@ impl Store {
         policy.expected_digest = Some(p.content_sha256.clone());
         policy.confirmed_digest = policy.expected_digest.clone();
         let verified = verify_package(&staged.staged_dir, &policy)?;
+        super::super::ensure_manifest_runtime_supported(&verified.package.manifest, self.runtimes)?;
         if verified.package.package_ref != *p
-            || verified.package.manifest.has_executable_entries()
             || verified.signature_status != record.signature_status
         {
             return Err(PluginError::new(

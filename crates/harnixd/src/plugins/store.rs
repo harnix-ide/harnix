@@ -129,6 +129,7 @@ pub fn default_plugin_home() -> Result<PathBuf, PluginError> {
 /// 用户级插件持久化存储。
 pub struct Store {
     pub policy: super::policy::PolicyStore,
+    pub(crate) runtimes: super::RuntimeCapabilities,
     home: PathBuf,
     pub(crate) write_lock: Mutex<()>,
     lock_corrupt: RwLock<Option<String>>,
@@ -139,6 +140,14 @@ pub struct Store {
 impl Store {
     /// 打开或初始化显式指定的插件用户目录（测试传入临时目录）。
     pub fn open(home: &Path) -> Result<Self, PluginError> {
+        Self::open_with_runtimes(home, super::RuntimeCapabilities::declarative_only())
+    }
+
+    /// 按显式运行阶段能力打开存储。
+    pub fn open_with_runtimes(
+        home: &Path,
+        runtimes: super::RuntimeCapabilities,
+    ) -> Result<Self, PluginError> {
         let plugins_dir = home.join(PLUGINS_SUBDIR);
         fs::create_dir_all(plugins_dir.join(OBJECTS_SUBDIR))
             .map_err(|e| PluginError::new("IO_ERROR", format!("创建插件对象目录失败: {e}")))?;
@@ -167,6 +176,7 @@ impl Store {
 
         Ok(Self {
             policy: super::policy::PolicyStore::open(home)?,
+            runtimes,
             home: home.to_path_buf(),
             write_lock: Mutex::new(()),
             lock_corrupt: RwLock::new(corrupt_reason),
