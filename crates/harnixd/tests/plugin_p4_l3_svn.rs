@@ -781,13 +781,7 @@ fn svn_in_flight_cancel_kills_running_process() {
     });
     let t0 = std::time::Instant::now();
     let err = client
-        .call(
-            "svn.exec_cancel_probe",
-            r#"{"args":["status"]}"#,
-            5000,
-            true,
-            Some(&cancel),
-        )
+        .call("svn.status", "{}", 5000, false, Some(&cancel))
         .unwrap_err();
     assert_eq!(err.code, "RESULT_UNKNOWN");
     assert!(
@@ -796,4 +790,82 @@ fn svn_in_flight_cancel_kills_running_process() {
         t0.elapsed()
     );
     client.shutdown();
+}
+
+#[test]
+fn for_first_party_vcs_rejects_workspace_overlapping_protected_paths() {
+    let package = TempDir::new("p4-vcs-ov-pkg");
+    let priv_dir = TempDir::new("p4-vcs-ov-priv");
+    let ws = TempDir::new("p4-vcs-ov-ws");
+    let home = TempDir::new("p4-vcs-ov-home");
+    let mut policy = PluginSandboxPolicy::for_first_party_vcs(
+        package.0.clone(),
+        priv_dir.0.clone(),
+        &ws.0,
+        &home.0,
+    );
+    policy.deny_read_paths.push(ws.0.clone());
+    assert_eq!(
+        harnixd::plugins::sandbox::PluginSandbox::check_isolation(&policy, false)
+            .unwrap_err()
+            .code,
+        "INVALID_SANDBOX_POLICY"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn l3_supervisor_status_does_not_block_during_inflight_call() {
+    use harnixd::plugins::process::L3Supervisor;
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_harnix-svn-plugin"));
+    let package = TempDir::new("p4-lock-pkg");
+    let copy = package.0.join(bin.file_name().unwrap());
+    fs::copy(bin, &copy).unwrap();
+    let priv_dir = TempDir::new("p4-lock-priv");
+    let ws = TempDir::new("p4-lock-ws");
+    let home = TempDir::new("p4-lock-home");
+    let policy =
+        PluginSandboxPolicy::for_plugin(package.0.clone(), priv_dir.0.clone(), &ws.0, &home.0);
+    let args = vec!["--protocol".into(), "protobuf-v1".into(), "--mock".into()];
+
+    let sup = Arc::new(L3Supervisor::new());
+    sup.ensure_running_sandboxed(
+        &ws.0,
+        "harnix.svn",
+        &copy.to_string_lossy(),
+        &args,
+        &policy,
+        L3Protocol::ProtobufV1,
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+
+    let sup_bg = Arc::clone(&sup);
+    let ws_bg = ws.0.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let caller = std::thread::spawn(move || {
+        let _ = sup_bg.call_plugin(
+            &ws_bg,
+            "harnix.svn",
+            "test.slow",
+            "{}",
+            3000,
+            false,
+            Some(&cancel_bg),
+        );
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let t0 = std::time::Instant::now();
+    let st = sup.status(&ws.0, "harnix.svn");
+    assert!(st.running);
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "status() blocked for {:?}",
+        t0.elapsed()
+    );
+    cancel.store(true, Ordering::Release);
+    caller.join().unwrap();
 }

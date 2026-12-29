@@ -1144,14 +1144,24 @@ fn plugin_drafts_persist_across_rebind_and_isolate_workspaces() {
     s.plugins.save_drafts().unwrap();
     assert!(draft_file.is_file());
 
+    // 在 /ws-beta 保存草稿不能抹掉 /ws-alpha 已保存的记录
+    s.plugins.bind(2, "/ws-beta");
+    assert_eq!(s.plugins.management.original, None);
+    s.plugins.management.original = Some("req-beta-1".into());
+    s.plugins.save_drafts().unwrap();
+
+    // 重新绑定回 /ws-alpha 时仍能恢复自己的未决请求号
     let mut s2 = state();
     s2.plugins.drafts_path = Some(draft_file);
-    s2.plugins.bind(2, "/ws-beta");
-    assert_eq!(s2.plugins.management.original, None);
     s2.plugins.bind(3, "/ws-alpha");
     assert_eq!(
         s2.plugins.management.original.as_deref(),
         Some("req-persist-1")
+    );
+    s2.plugins.bind(4, "/ws-beta");
+    assert_eq!(
+        s2.plugins.management.original.as_deref(),
+        Some("req-beta-1")
     );
 }
 

@@ -19,6 +19,7 @@ pub(super) struct PluginUi {
     pub(super) commands: DynamicCommands,
     pub(super) accent: Option<harnix_theme::Rgba>,
     pub(super) drafts_path: Option<std::path::PathBuf>,
+    pub(super) restored_view_inputs: HashMap<String, String>,
 }
 
 /// 重启桌面端后恢复的未提交插件草稿与未决请求号（不自动重发，仅恢复到本地待处理）。
@@ -45,7 +46,7 @@ impl PluginUi {
         let Some(path) = self.drafts_path.clone().or_else(Self::default_drafts_path) else {
             return Ok(());
         };
-        let mut data = DesktopPluginDrafts::default();
+        let mut data = self.load_drafts();
         if !self.root.is_empty() {
             let mut inputs = HashMap::new();
             for ((p, v, name), input) in &self.views.inputs {
@@ -53,12 +54,16 @@ impl PluginUi {
                     inputs.insert(format!("{p}:{v}:{name}"), input.edit.text.clone());
                 }
             }
-            if !inputs.is_empty() {
+            if inputs.is_empty() {
+                data.view_inputs.remove(&self.root);
+            } else {
                 data.view_inputs.insert(self.root.clone(), inputs);
             }
             if let Some(orig) = &self.management.original {
                 data.management_original
                     .insert(self.root.clone(), orig.clone());
+            } else {
+                data.management_original.remove(&self.root);
             }
             let prompts: Vec<String> = self
                 .failed
@@ -66,7 +71,9 @@ impl PluginUi {
                 .filter(|d| d.root == self.root)
                 .map(|d| d.prompt.clone())
                 .collect();
-            if !prompts.is_empty() {
+            if prompts.is_empty() {
+                data.failed_prompts.remove(&self.root);
+            } else {
                 data.failed_prompts.insert(self.root.clone(), prompts);
             }
         }
@@ -97,11 +104,17 @@ impl PluginUi {
     pub(super) fn bind(&mut self, epoch: u64, root: &str) {
         if self.epoch != epoch || self.root != root {
             let drafts_path = self.drafts_path.clone();
-            let restored = if !root.is_empty() && self.management.original.is_none() {
-                self.load_drafts().management_original.remove(root)
+            let mut disk_drafts = if !root.is_empty() {
+                self.load_drafts()
+            } else {
+                DesktopPluginDrafts::default()
+            };
+            let restored = if !root.is_empty() {
+                disk_drafts.management_original.remove(root)
             } else {
                 None
             };
+            let restored_view_inputs = disk_drafts.view_inputs.remove(root).unwrap_or_default();
             let mut management = self.management.rebind(&self.root, root);
             if management.original.is_none() {
                 management.original = restored;
@@ -116,6 +129,7 @@ impl PluginUi {
                 pinned: self.pinned.take(),
                 role: self.role.take(),
                 drafts_path,
+                restored_view_inputs,
                 ..Default::default()
             };
         }

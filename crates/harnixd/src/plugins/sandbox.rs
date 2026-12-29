@@ -240,8 +240,16 @@ fn checked_policy(policy: &PluginSandboxPolicy) -> Result<PluginSandboxPolicy, P
             return Err(invalid_policy("第三方插件不能直接挂载工作区读写权限"));
         }
         let canon_ws = root(ws)?;
-        if overlaps(&checked.plugin_root, &canon_ws) || overlaps(&checked.private_dir, &canon_ws) {
-            return Err(invalid_policy("插件包、私有目录和工作副本目录不能重叠"));
+        if overlaps(&checked.plugin_root, &canon_ws)
+            || overlaps(&checked.private_dir, &canon_ws)
+            || checked
+                .deny_read_paths
+                .iter()
+                .any(|path| overlaps(&canon_ws, &canon_best_effort(path)))
+        {
+            return Err(invalid_policy(
+                "插件包、私有目录、工作副本和受保护目录不能重叠",
+            ));
         }
         checked.allowed_workspace_rw = Some(canon_ws);
     }
@@ -304,6 +312,7 @@ pub fn build_linux_bwrap_args(
             .deny_read_paths
             .iter()
             .chain([&policy.private_dir, &policy.plugin_root])
+            .chain(policy.allowed_workspace_rw.iter())
             .any(|path| overlaps(&canon_best_effort(path), &root))
         {
             return Err(invalid_policy("系统运行库与插件或受保护目录重叠"));

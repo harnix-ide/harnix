@@ -68,40 +68,54 @@ impl AgentRuntime {
         let mut current_args = args.clone();
         let mut args_modified = false;
         let mut extra_contexts: Vec<String> = Vec::new();
-        if let Ok(Some(plugin_hook)) = self
+        match self
             .contribution_source()
             .run_plugin_hooks("PreToolUse", &payload_json)
             .await
         {
-            if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
-                let reason = plugin_hook
-                    .reason
-                    .unwrap_or_else(|| "插件 Hook 拒绝执行".to_string());
+            Ok(Some(plugin_hook)) => {
+                if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
+                    let reason = plugin_hook
+                        .reason
+                        .unwrap_or_else(|| "插件 Hook 拒绝执行".to_string());
+                    return PreToolHookOutcome::Blocked(ToolExecutionRecord {
+                        call_id: call_id.to_string(),
+                        tool_name: tool_name.to_string(),
+                        arguments: args.clone(),
+                        output: format!(
+                            "插件 PreToolUse Hook {}（{}）：{}",
+                            if plugin_hook.decision == "ask" {
+                                "要求确认"
+                            } else {
+                                "已拦截"
+                            },
+                            plugin_hook.decision,
+                            reason
+                        ),
+                        is_error: true,
+                        sandbox_backend: Some("plugin-hook".into()),
+                        exit_code: None,
+                    });
+                }
+                if let Some(updated) = plugin_hook.updated_input {
+                    current_args = updated;
+                    args_modified = true;
+                }
+                if let Some(ctx) = plugin_hook.additional_context {
+                    extra_contexts.push(format!("[插件 PreToolUse Hook 提示] {ctx}"));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
                 return PreToolHookOutcome::Blocked(ToolExecutionRecord {
                     call_id: call_id.to_string(),
                     tool_name: tool_name.to_string(),
                     arguments: args.clone(),
-                    output: format!(
-                        "插件 PreToolUse Hook {}（{}）：{}",
-                        if plugin_hook.decision == "ask" {
-                            "要求确认"
-                        } else {
-                            "已拦截"
-                        },
-                        plugin_hook.decision,
-                        reason
-                    ),
+                    output: format!("插件 PreToolUse Hook 执行异常，按安全默认拦截：{err}"),
                     is_error: true,
                     sandbox_backend: Some("plugin-hook".into()),
                     exit_code: None,
                 });
-            }
-            if let Some(updated) = plugin_hook.updated_input {
-                current_args = updated;
-                args_modified = true;
-            }
-            if let Some(ctx) = plugin_hook.additional_context {
-                extra_contexts.push(format!("[插件 PreToolUse Hook 提示] {ctx}"));
             }
         }
 
@@ -438,22 +452,32 @@ impl AgentRuntime {
             for (k, v) in placeholders {
                 payload.insert(k.trim_matches(['$', '{', '}']).to_string(), json!(v));
             }
-            if let Ok(Some(plugin_hook)) = self
+            match self
                 .contribution_source()
                 .run_plugin_hooks(ev, &Value::Object(payload).to_string())
                 .await
             {
-                if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
-                    let reason = plugin_hook
-                        .reason
-                        .unwrap_or_else(|| "插件 Hook 未通过".to_string());
-                    failures.push(format!(
-                        "[插件 {ev} Hook `{}`]\n{reason}",
-                        plugin_hook.decision
-                    ));
+                Ok(Some(plugin_hook)) => {
+                    if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
+                        let reason = plugin_hook
+                            .reason
+                            .unwrap_or_else(|| "插件 Hook 未通过".to_string());
+                        failures.push(format!(
+                            "[插件 {ev} Hook `{}`]\n{reason}",
+                            plugin_hook.decision
+                        ));
+                    }
+                    if let Some(ctx) = plugin_hook.additional_context {
+                        contexts.push(format!("[插件 {ev} Hook 补充上下文] {ctx}"));
+                    }
                 }
-                if let Some(ctx) = plugin_hook.additional_context {
-                    contexts.push(format!("[插件 {ev} Hook 补充上下文] {ctx}"));
+                Ok(None) => {}
+                Err(err) => {
+                    if ev == "UserPromptSubmit" {
+                        failures.push(format!("[插件 {ev} Hook 执行异常，按安全默认拦截]\n{err}"));
+                    } else {
+                        contexts.push(format!("[插件 {ev} Hook 执行异常] {err}"));
+                    }
                 }
             }
         }
@@ -727,21 +751,27 @@ impl AgentRuntime {
             "session_id": session_id.unwrap_or(""),
         })
         .to_string();
-        if let Ok(Some(plugin_hook)) = self
+        match self
             .contribution_source()
             .run_plugin_hooks("PostToolUse", &plugin_payload)
             .await
         {
-            if let Some(ctx) = plugin_hook.additional_context {
-                sections.push(format!("\n[插件 PostToolUse Hook 提示]\n{ctx}"));
-            } else if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
-                let reason = plugin_hook
-                    .reason
-                    .unwrap_or_else(|| "插件后置 Hook 提示异常".to_string());
-                sections.push(format!(
-                    "\n[插件 PostToolUse Hook `{}`]\n{reason}",
-                    plugin_hook.decision
-                ));
+            Ok(Some(plugin_hook)) => {
+                if let Some(ctx) = plugin_hook.additional_context {
+                    sections.push(format!("\n[插件 PostToolUse Hook 提示]\n{ctx}"));
+                } else if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
+                    let reason = plugin_hook
+                        .reason
+                        .unwrap_or_else(|| "插件后置 Hook 提示异常".to_string());
+                    sections.push(format!(
+                        "\n[插件 PostToolUse Hook `{}`]\n{reason}",
+                        plugin_hook.decision
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                sections.push(format!("\n[插件 PostToolUse Hook 执行异常]\n{err}"));
             }
         }
         let hooks = load_post_tool_use_hooks_merged(

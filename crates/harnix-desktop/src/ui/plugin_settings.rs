@@ -169,6 +169,7 @@ impl DesktopState {
                     && !matches!(e.code.as_str(), "RESULT_UNKNOWN" | "PLUGIN_STALE")
                 {
                     self.plugins.management.original = None;
+                    let _ = self.plugins.save_drafts();
                 }
                 self.status_notice = e.message;
                 return;
@@ -232,6 +233,8 @@ impl DesktopState {
                     m.original = None;
                     m.detail.clear();
                     m.offers.clear();
+                    let _ = m;
+                    let _ = self.plugins.save_drafts();
                     self.refresh_plugins();
                     self.list_management()
                 } else {

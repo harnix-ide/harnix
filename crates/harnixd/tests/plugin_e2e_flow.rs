@@ -1026,3 +1026,205 @@ async fn e2e_daemon_background_events_and_ui_coalesced_push() {
     assert!(expanded.contains("ctx-from-wasm"));
     assert!(expanded.contains("@src/lib.rs:1-2"));
 }
+
+#[tokio::test]
+async fn e2e_security_review_regressions() {
+    use harnix_plugin_wasm::HostBackend;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let home = TempDir::new("e2e-sec-home");
+    let ws = TempDir::new("e2e-sec-ws");
+    let outside = TempDir::new("e2e-sec-out");
+    let pkg_dir = TempDir::new("e2e-sec-pkg");
+    let ws_canon = ws.0.canonicalize().unwrap();
+    let ws_str = ws_canon.to_string_lossy().into_owned();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside.0, ws_canon.join("linkdir")).unwrap();
+
+    let wasm = wat::parse_str(e2e_component_wat()).unwrap();
+    fs::write(pkg_dir.0.join("plugin.wasm"), wasm).unwrap();
+    let manifest = json!({
+        "schema_version": 1,
+        "id": "acme.sec",
+        "name": "Sec Reg",
+        "version": "1.0.0",
+        "api_version": "^1.0.0",
+        "activation_events": ["onStartupFinished"],
+        "capabilities": [
+            { "resource": "fs", "action": "write", "scope": ["**"] },
+            { "resource": "proc", "action": "exec", "scope": ["/bin/echo"], "args_allow": ["allowed"] },
+            { "resource": "net", "action": "fetch", "scope": ["127.0.0.1", "localhost"] }
+        ],
+        "contributions": {},
+        "runtime": { "wasm": { "entry": "plugin.wasm", "memory_limit_mb": 16, "timeout_ms": 2000 } }
+    });
+    fs::write(
+        pkg_dir.0.join(harnix_plugin::MANIFEST_FILE),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let host =
+        Arc::new(PluginHost::open_with_runtimes(&home.0, RuntimeCapabilities::all()).unwrap());
+    let ctx = RequestContext {
+        user_id: harnixd::plugins::current_host_user(),
+        client_id: 1,
+        workspace_root: ws_canon.clone(),
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let prev = host.preview(&ctx, &pkg_dir.0).unwrap();
+    host.apply(
+        &ctx,
+        &PluginApplyReq {
+            workspace_root: ws_str.clone(),
+            action: "install_enable".into(),
+            ticket: prev.ticket,
+            package: None,
+            expected_revision: Some(0),
+            request_id: "sec-inst".into(),
+            local_proof: String::new(),
+        },
+    )
+    .unwrap();
+    let snap = host.snapshot(&ws_canon);
+    let installed_ref = snap
+        .resources
+        .get("acme.sec")
+        .unwrap()
+        .package
+        .package_ref
+        .clone();
+    let mut batch = host.store().batch(&ws_canon).unwrap();
+    let grant = |res: &str, act: &str, scope: Vec<&str>| CapabilityGrant {
+        user_id: ctx.user_id.clone(),
+        workspace: ws_str.clone(),
+        source: installed_ref.source.clone(),
+        plugin_id: "acme.sec".into(),
+        content_sha256: installed_ref.content_sha256.clone(),
+        resource: res.into(),
+        action: act.into(),
+        scope: scope.into_iter().map(str::to_owned).collect(),
+        effect: GrantEffect::Allow,
+        revoked: false,
+    };
+    batch.grants.grants.insert(
+        "acme.sec".into(),
+        vec![
+            grant("fs", "write", vec!["**"]),
+            grant("proc", "exec", vec!["/bin/echo"]),
+            grant("net", "fetch", vec!["127.0.0.1", "localhost"]),
+        ],
+    );
+    host.store()
+        .write_workspace_grants(&ws_canon, &batch.grants)
+        .unwrap();
+    let ctx_live = RequestContext {
+        catalog_revision: snap.revision,
+        ..ctx.clone()
+    };
+    let backend = host
+        .wasm_backend(&ctx_live, "acme.sec", true, true)
+        .unwrap();
+
+    // 1. propose_edit 必须拒绝父目录是符号链接的不存在目标文件
+    #[cfg(unix)]
+    {
+        let err = backend
+            .propose_edit("linkdir/new.txt".into(), "escape".into(), "test".into())
+            .await
+            .unwrap_err();
+        assert!(err.contains("符号链接"), "unexpected err: {err}");
+    }
+
+    // 2. run_allowed_command 校验 args_allow 并拒绝显式 cwd
+    let arg_err = backend
+        .run_allowed_command("/bin/echo".into(), vec!["forbidden".into()], None)
+        .await
+        .unwrap_err();
+    assert!(arg_err.contains("允许列表"), "unexpected err: {arg_err}");
+    let cwd_err = backend
+        .run_allowed_command(
+            "/bin/echo".into(),
+            vec!["allowed".into()],
+            Some("sub".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(cwd_err.contains("私有目录"), "unexpected err: {cwd_err}");
+
+    // 3. http_fetch 拒绝 URL userinfo
+    let cred_err = backend
+        .http_fetch(
+            "GET".into(),
+            "http://user:pass@127.0.0.1:1/".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(cred_err.contains("凭据"), "unexpected err: {cred_err}");
+
+    // 4. http_fetch 跨源重定向必须剥离 Authorization 头
+    let dst = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst_port = dst.local_addr().unwrap().port();
+    let src = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let src_port = src.local_addr().unwrap().port();
+    let src_task = tokio::spawn(async move {
+        let (mut sock, _) = src.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{dst_port}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+    let dst_task = tokio::spawn(async move {
+        let (mut sock, _) = dst.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+        assert!(
+            !req_text.contains("authorization:") && !req_text.contains("cookie:"),
+            "cross-origin redirect leaked credentials: {req_text}"
+        );
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let (status, body) = backend
+        .http_fetch(
+            "GET".into(),
+            format!("http://127.0.0.1:{src_port}/start"),
+            vec![
+                ("Authorization".into(), "Bearer secret".into()),
+                ("Cookie".into(), "sid=abc".into()),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"ok");
+    src_task.await.unwrap();
+    dst_task.await.unwrap();
+
+    // 5. http_fetch 拒绝超过上限的响应体
+    let big = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let big_addr = big.local_addr().unwrap();
+    let big_task = tokio::spawn(async move {
+        let (mut sock, _) = big.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+    let big_err = backend
+        .http_fetch("GET".into(), format!("http://{big_addr}/big"), vec![], None)
+        .await
+        .unwrap_err();
+    assert!(big_err.contains("上限"), "unexpected err: {big_err}");
+    big_task.await.unwrap();
+}

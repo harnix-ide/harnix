@@ -82,6 +82,21 @@
 | 5. L1 预算监控与重编译清单 | [modules.rs](../../crates/harnix-workspace/src/modules.rs) 统计模块调用耗时，超预算记录告警，连续 3 次超预算暂时限流 5s，并提供 `recompile_manifest` 与 Markdown 清单导出。 |
 | 6. 开发期运行时开关 | [mod.rs](../../crates/harnixd/src/plugins/mod.rs) 新增 `RuntimeCapabilities::parse_csv`，[main.rs](../../crates/harnixd/src/main.rs) 支持 `--plugin-runtimes` / `HARNIX_PLUGIN_RUNTIMES`（未设置时仍默认 `declarative_only()`）。 |
 
+## 自审修复（10 项安全、并发与持久化问题）
+
+在 `2ba4f67` 与 `3997c31` 之后，自审又查出 10 项实际问题并逐一修复、补齐回归测试：
+
+1. **`propose_edit` 父目录符号链接绕过**（[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：目标文件尚不存在时，逐级用 `symlink_metadata()` 检查所有祖先目录，阻断符号链接逃逸。
+2. **`http_fetch` DNS 重绑定、跨源泄密与流式上限**（[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：拒绝 URL 内嵌凭据；逐跳通过 `.resolve(&host, addrs[0]).no_proxy()` 固定已核验 IP 并禁用代理；跨源重定向剥离 `Authorization`、`Proxy-Authorization`、`Cookie`；先查 `Content-Length` 再用 `chunk()` 增量累计并硬截断响应体。
+3. **`run_allowed_command` 参数与工作目录收口**（[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：补充 `allows_command` 检查 `args_allow`，并明确拒绝非空 `cwd`。
+4. **L3 视图动作返回值归属与授权校验**（[mod.rs](../../crates/harnixd/src/plugins/mod.rs)）：`handle_ui_action_async` 对 `HandlerKind::Process` 返回的 `snapshot_json` 逐项核对工作区、插件、实例、代次、`client_id`、清单声明以及 `ui.panel`/`ui.statusbar` 授权后再注册视图。
+5. **第一方 VCS 沙箱重叠校验**（[sandbox.rs](../../crates/harnixd/src/plugins/sandbox.rs)）：`checked_policy` 与 `build_linux_bwrap_args` 新增 `allowed_workspace_rw` 与受保护目录及系统运行库目录的重叠检查。
+6. **`L3Supervisor` 锁粒度拆分**（[process.rs](../../crates/harnixd/src/plugins/process.rs)）：改为按插件持有独立 `Arc<Mutex<SupervisedEntry>>`，避免单插件阻塞调用或探活锁住全局表，`status()` 与 `probe_all()` 使用 `try_lock`。
+7. **SVN 在途取消透传到全部命令**（[svn.rs](../../crates/harnixd/src/plugins/svn.rs)）：把 `cancel` 透传到全部 13 条真实 `svn.*` 方法的 `exec_cancellable`，不再只覆盖探测方法。
+8. **拦截型插件 Hook 异常改为默认拒绝**（[runtime/hooks.rs](../../crates/harnix-agent/src/runtime/hooks.rs)）：`PreToolUse` 和 `UserPromptSubmit` 调用插件 Hook 出错时 fail-closed 拦截；`PreCompact`、`Stop`、`PostToolUse` 出错时追加告警上下文。
+9. **桌面草稿多工作区合并与恢复**（[plugins.rs](../../crates/harnix-desktop/src/ui/plugins.rs)、[plugin_settings.rs](../../crates/harnix-desktop/src/ui/plugin_settings.rs)、[plugin_views.rs](../../crates/harnix-desktop/src/ui/plugin_views.rs)）：`save_drafts()` 先读盘合并仅更新当前工作区条目；完成或明确失败清理 `original` 后同步落盘；`bind()` 始终读取目标工作区的草稿；快照挂载时一次性恢复 `restored_view_inputs`。
+10. **后台 WASM 视图更新主动推送**（[mod.rs](../../crates/harnixd/src/plugins/mod.rs)、[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：抽出 `UiPushCoordinator` 注入 `LiveInstance`，让后台 `publish_view` 和 `update_statusbar` 也走 33ms 合并推送。
+
 ## 本次验证
 
 在 macOS x86_64 上跑全量自动化测试（插件沙箱使用真实 Seatbelt，双窗口和 L3 传输使用本地 Unix 套接字，WASM 使用真实 WAT 编译组件，HTTP 重定向使用本机回环服务，SVN 在途取消使用模拟脚本）；Linux 隔离与第一方 VCS 沙箱在 Lima `harnix-test` 虚拟机中实测通过；Windows 仅完成交叉编译与静态检查。
@@ -98,7 +113,7 @@
 | `cargo clippy --offline --workspace --all-targets -- -D warnings` | 通过（0 警告） |
 | `cargo check --offline --locked -p harnixd --no-default-features` | 通过（0 警告） |
 | `cargo check` / `clippy -- -D warnings` (`x86_64-pc-windows-msvc`, `harnix-win-sandbox --tests`) | 通过（0 警告） |
-| Linux 虚拟机 `harnix-test`：`plugin_p1c` + `plugin_p4_l3_svn` | 26 个通过（10 + 16），0 个失败 |
-| macOS `cargo test --offline --workspace --all-features` | 681 个通过，0 个失败，1 个按仓库标记跳过（`m2_services::lsp_real_rust_analyzer_nfr_p6_cached_goto` 在 `--test-threads=2` 并行时与同文件 `rust-analyzer` 用例争用 CPU 超时 5 秒，单独重跑 7.92s 通过） |
+| Linux 虚拟机 `harnix-test`：`plugin_p1c` + `plugin_p4_l3_svn` | 28 个通过（10 + 18），0 个失败 |
+| macOS `cargo test --offline --workspace --all-features` | 684 个通过，0 个失败，1 个按仓库标记跳过（`m2_services::lsp_real_rust_analyzer_nfr_p6_cached_goto` 在 `--test-threads=2` 并行时与同文件 `rust-analyzer` 用例争用 CPU 超时 5 秒，单独重跑 8.70s 通过） |
 
-全量测试中，桌面和服务端的 18 个 `tests/plugin_*.rs` 文件共 117 个用例全部通过（含 `plugin_e2e_flow.rs` 4 项、`plugin_p4_l3_svn.rs` 16 项）；桌面单元测试 `tests_v3::plugins` 21 项通过。
+全量测试中，桌面和服务端的 18 个 `tests/plugin_*.rs` 文件共 120 个用例全部通过（含 `plugin_e2e_flow.rs` 5 项、`plugin_p4_l3_svn.rs` 18 项）；桌面单元测试 `tests_v3::plugins` 21 项通过。

@@ -289,6 +289,88 @@ pub struct PluginEditProposal {
 pub(crate) type EditProposalMap =
     std::sync::Mutex<std::collections::BTreeMap<String, PluginEditProposal>>;
 
+/// 跨窗口声明式 UI 推送协调器（支持 33ms 合并窗口，同时供后台 WASM 实例共享）。
+#[derive(Default)]
+pub(crate) struct UiPushCoordinator {
+    notify_ui: RwLock<Option<NotifyCatalogFn>>,
+    ui_revisions: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>>,
+    last_ui_push: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Instant>>,
+    pending_ui_push: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Instant>>,
+}
+
+impl UiPushCoordinator {
+    pub(crate) fn bind(&self, notify_ui: NotifyCatalogFn) {
+        *self.notify_ui.write().unwrap() = Some(notify_ui);
+    }
+
+    pub(crate) fn notify_view_updated(
+        &self,
+        ui: &ui::PluginUiHost,
+        workspace_root: &Path,
+        plugin_id: &str,
+        view_id: &str,
+        now: std::time::Instant,
+    ) {
+        let window = std::time::Duration::from_millis(33);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let recently_pushed = self
+            .last_ui_push
+            .lock()
+            .unwrap()
+            .get(workspace_root)
+            .is_some_and(|last| now.saturating_duration_since(*last) < window);
+        if recently_pushed || ui.should_coalesce(workspace_root, plugin_id, view_id, now_ms) {
+            self.pending_ui_push
+                .lock()
+                .unwrap()
+                .entry(workspace_root.to_path_buf())
+                .or_insert(now);
+            return;
+        }
+        self.last_ui_push
+            .lock()
+            .unwrap()
+            .insert(workspace_root.to_path_buf(), now);
+        self.push_revision(workspace_root);
+    }
+
+    fn push_revision(&self, workspace_root: &Path) {
+        let rev = {
+            let mut revs = self.ui_revisions.lock().unwrap();
+            let entry = revs.entry(workspace_root.to_path_buf()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if let Some(cb) = self.notify_ui.read().unwrap().as_ref() {
+            cb(workspace_root, rev);
+        }
+    }
+
+    pub(crate) fn flush_coalesced(&self, now: std::time::Instant) -> usize {
+        let window = std::time::Duration::from_millis(33);
+        let ready: Vec<PathBuf> = {
+            let mut pending = self.pending_ui_push.lock().unwrap();
+            let keys: Vec<PathBuf> = pending
+                .iter()
+                .filter(|(_, first)| now.saturating_duration_since(**first) >= window)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &keys {
+                pending.remove(k);
+            }
+            keys
+        };
+        for ws in &ready {
+            self.last_ui_push.lock().unwrap().insert(ws.clone(), now);
+            self.push_revision(ws);
+        }
+        ready.len()
+    }
+}
+
 /// `harnixd` 持有的用户级插件宿主：串联导入预览、不可变存储、工作区目录与防篡改审计。
 pub struct PluginHost {
     pub(crate) distribution_enabled: bool,
@@ -300,6 +382,7 @@ pub struct PluginHost {
     requests: Arc<RequestLog>,
     scopes: Arc<ScopeManager>,
     ui: Arc<ui::PluginUiHost>,
+    ui_push: Arc<UiPushCoordinator>,
     #[cfg(feature = "wasm-plugins")]
     wasm_runtime: Arc<wasm::WasmRuntimeHost>,
     l3_supervisor: Arc<process::L3Supervisor>,
@@ -307,10 +390,6 @@ pub struct PluginHost {
     lsp: RwLock<Option<Arc<crate::lsp::LspManager>>>,
     edit_proposals: Arc<EditProposalMap>,
     notify_catalog: RwLock<Option<NotifyCatalogFn>>,
-    notify_ui: RwLock<Option<NotifyCatalogFn>>,
-    ui_revisions: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>>,
-    last_ui_push: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Instant>>,
-    pending_ui_push: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Instant>>,
     control_gen: RwLock<Option<ControlGenFn>>,
     import_proof: RwLock<Option<String>>,
 }
@@ -344,6 +423,7 @@ impl PluginHost {
             requests,
             scopes,
             ui: Arc::new(ui::PluginUiHost::new()),
+            ui_push: Arc::new(UiPushCoordinator::default()),
             #[cfg(feature = "wasm-plugins")]
             wasm_runtime: Arc::new(wasm::WasmRuntimeHost::new()),
             l3_supervisor: Arc::new(process::L3Supervisor::new()),
@@ -351,10 +431,6 @@ impl PluginHost {
             lsp: RwLock::new(None),
             edit_proposals: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             notify_catalog: RwLock::new(None),
-            notify_ui: RwLock::new(None),
-            ui_revisions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-            last_ui_push: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-            pending_ui_push: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             control_gen: RwLock::new(None),
             import_proof: RwLock::new(None),
         })
@@ -372,7 +448,7 @@ impl PluginHost {
 
     /// 绑定声明式 UI 跨窗口变更推送回调。
     pub fn bind_ui_notify(&self, notify_ui: NotifyCatalogFn) {
-        *self.notify_ui.write().unwrap() = Some(notify_ui);
+        self.ui_push.bind(notify_ui);
     }
 
     /// 列出某工作区下由 WASM 插件提交的待审批修改提议。
@@ -448,68 +524,13 @@ impl PluginHost {
         view_id: &str,
         now: std::time::Instant,
     ) {
-        let window = std::time::Duration::from_millis(33);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let recently_pushed = self
-            .last_ui_push
-            .lock()
-            .unwrap()
-            .get(workspace_root)
-            .is_some_and(|last| now.saturating_duration_since(*last) < window);
-        if recently_pushed
-            || self
-                .ui
-                .should_coalesce(workspace_root, plugin_id, view_id, now_ms)
-        {
-            self.pending_ui_push
-                .lock()
-                .unwrap()
-                .entry(workspace_root.to_path_buf())
-                .or_insert(now);
-            return;
-        }
-        self.last_ui_push
-            .lock()
-            .unwrap()
-            .insert(workspace_root.to_path_buf(), now);
-        self.push_ui_revision(workspace_root);
-    }
-
-    fn push_ui_revision(&self, workspace_root: &Path) {
-        let rev = {
-            let mut revs = self.ui_revisions.lock().unwrap();
-            let entry = revs.entry(workspace_root.to_path_buf()).or_insert(0);
-            *entry = entry.saturating_add(1);
-            *entry
-        };
-        if let Some(cb) = self.notify_ui.read().unwrap().as_ref() {
-            cb(workspace_root, rev);
-        }
+        self.ui_push
+            .notify_view_updated(&self.ui, workspace_root, plugin_id, view_id, now);
     }
 
     /// 冲刷达到 33ms 合并窗口的跨窗口 UI 更新推送。
     pub fn flush_coalesced_ui_pushes(&self, now: std::time::Instant) -> usize {
-        let window = std::time::Duration::from_millis(33);
-        let ready: Vec<PathBuf> = {
-            let mut pending = self.pending_ui_push.lock().unwrap();
-            let keys: Vec<PathBuf> = pending
-                .iter()
-                .filter(|(_, first)| now.saturating_duration_since(**first) >= window)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in &keys {
-                pending.remove(k);
-            }
-            keys
-        };
-        for ws in &ready {
-            self.last_ui_push.lock().unwrap().insert(ws.clone(), now);
-            self.push_ui_revision(ws);
-        }
-        ready.len()
+        self.ui_push.flush_coalesced(now)
     }
 
     pub fn runtimes(&self) -> RuntimeCapabilities {
@@ -986,6 +1007,76 @@ impl PluginHost {
                                 harnix_plugin::ui::parse_snapshot_json(raw_snap).map_err(|e| {
                                     PluginError::new("UI_INVALID_SNAPSHOT", e.to_string())
                                 })?;
+                            let slot_str = match parsed.slot {
+                                harnix_plugin::ui::UiSlot::ModalForm => "modal_form",
+                                harnix_plugin::ui::UiSlot::DrawerTab => "drawer_tab",
+                                harnix_plugin::ui::UiSlot::SidebarSection => "sidebar_section",
+                                harnix_plugin::ui::UiSlot::StatusbarItem => "statusbar_item",
+                                harnix_plugin::ui::UiSlot::AgentToolCard => "agent_tool_card",
+                                harnix_plugin::ui::UiSlot::Toast => "toast",
+                            };
+                            let expected_client = parsed.slot.is_private().then_some(ctx.client_id);
+                            let declared_ok =
+                                pkg.package.manifest.contributions.views.iter().any(|v| {
+                                    v.slot == slot_str
+                                        && v.id == parsed.identity.view_id
+                                        && v.handler == Some(harnix_plugin::HandlerKind::Process)
+                                });
+                            if parsed.identity.workspace_id != active.reference.workspace
+                                || parsed.identity.plugin_id != action.identity.plugin_id
+                                || parsed.identity.instance_id != active.reference.instance_id
+                                || parsed.identity.generation != active.reference.generation
+                                || parsed.identity.client_id != expected_client
+                                || !declared_ok
+                            {
+                                return Err(PluginError::new(
+                                    "UI_INVALID_SNAPSHOT",
+                                    "L3 返回的视图快照不属于当前实例或未在清单中声明",
+                                ));
+                            }
+                            let batch = self.store.batch(&ctx.workspace_root)?;
+                            let cap_ctx = harnix_plugin::CallContext {
+                                user_id: ctx.user_id.clone(),
+                                workspace: active.reference.workspace.clone(),
+                                package: pkg.package.package_ref.clone(),
+                                target_instance: active.reference.clone(),
+                                active_instance: Some(active.reference.clone()),
+                                has_workspace_access: true,
+                                has_write_control: true,
+                                manifest_capabilities: pkg.package.manifest.capabilities.clone(),
+                                grants: batch
+                                    .grants
+                                    .grants
+                                    .get(&action.identity.plugin_id)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                host_policy_denies: Vec::new(),
+                                caller_allows: true,
+                                agent_limits: harnix_plugin::AgentLimits::default(),
+                                interactive: false,
+                            };
+                            let ui_action_name =
+                                if parsed.slot == harnix_plugin::ui::UiSlot::StatusbarItem {
+                                    "statusbar"
+                                } else {
+                                    "panel"
+                                };
+                            let (dec, reason) = harnix_plugin::decide_with_reason(
+                                &cap_ctx,
+                                &harnix_plugin::Action {
+                                    resource: "ui".into(),
+                                    action: ui_action_name.into(),
+                                    target: format!("{slot_str}:{}", parsed.identity.view_id),
+                                    requires_write_control: false,
+                                    is_text_declaration_only: false,
+                                },
+                            );
+                            if dec != harnix_plugin::Decision::Allow {
+                                return Err(PluginError::new(
+                                    "CAPABILITY_DENIED",
+                                    format!("L3 视图能力受限：{reason}"),
+                                ));
+                            }
                             self.ui.register_view(&ctx.workspace_root, parsed)?;
                             snapshot_json = raw_snap.to_owned();
                         }

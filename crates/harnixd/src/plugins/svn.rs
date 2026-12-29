@@ -545,8 +545,15 @@ impl<B: SvnBackend> SvnService<B> {
         self.backend.probe()
     }
 
-    fn run_ok(&self, ws: &Path, args: Vec<String>) -> Result<SvnRawOutput, SvnError> {
-        let out = self.backend.exec(ws, &args, self.timeout)?;
+    fn run_ok_with_cancel(
+        &self,
+        ws: &Path,
+        args: Vec<String>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SvnRawOutput, SvnError> {
+        let out = self
+            .backend
+            .exec_cancellable(ws, &args, self.timeout, cancel)?;
         if out.exit_code != 0 {
             return Err(SvnError::CommandFailed {
                 code: out.exit_code,
@@ -556,11 +563,12 @@ impl<B: SvnBackend> SvnService<B> {
         Ok(out)
     }
 
-    fn read_target(
+    fn read_target_with_cancel(
         &self,
         ws: &Path,
         mut args: Vec<String>,
         target: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SvnRawOutput, SvnError> {
         if let Some(path) = target {
             // info、log 和 ls 也能查询仓库地址，工作副本路径则只能指向工作区内。
@@ -574,17 +582,36 @@ impl<B: SvnBackend> SvnService<B> {
             args.push("--".into());
             args.push(path.into());
         }
-        self.run_ok(ws, args)
+        self.run_ok_with_cancel(ws, args, cancel)
     }
 
     pub fn status(&self, ws: &Path, path: Option<&str>) -> Result<Vec<SvnStatusEntry>, SvnError> {
-        let out = self.read_target(ws, vec!["status".into(), "--xml".into()], path)?;
+        self.status_with_cancel(ws, path, None)
+    }
+
+    fn status_with_cancel(
+        &self,
+        ws: &Path,
+        path: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SvnStatusEntry>, SvnError> {
+        let out =
+            self.read_target_with_cancel(ws, vec!["status".into(), "--xml".into()], path, cancel)?;
         parse_status_xml(&out.stdout)
     }
 
     pub fn info(&self, ws: &Path, target: Option<&str>) -> Result<SvnInfo, SvnError> {
+        self.info_with_cancel(ws, target, None)
+    }
+
+    fn info_with_cancel(
+        &self,
+        ws: &Path,
+        target: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SvnInfo, SvnError> {
         let args = vec!["info".into(), "--xml".into()];
-        let out = self.read_target(ws, args, target)?;
+        let out = self.read_target_with_cancel(ws, args, target, cancel)?;
         parse_info_xml(&out.stdout)
     }
 
@@ -594,18 +621,37 @@ impl<B: SvnBackend> SvnService<B> {
         target: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<SvnLogEntry>, SvnError> {
+        self.log_with_cancel(ws, target, limit, None)
+    }
+
+    fn log_with_cancel(
+        &self,
+        ws: &Path,
+        target: Option<&str>,
+        limit: Option<u32>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SvnLogEntry>, SvnError> {
         let mut args = vec!["log".into(), "--xml".into()];
         if let Some(l) = limit {
             args.push("-l".into());
             args.push(l.max(1).to_string());
         }
-        let out = self.read_target(ws, args, target)?;
+        let out = self.read_target_with_cancel(ws, args, target, cancel)?;
         parse_log_xml(&out.stdout)
     }
 
     pub fn ls(&self, ws: &Path, target: Option<&str>) -> Result<Vec<SvnListEntry>, SvnError> {
+        self.ls_with_cancel(ws, target, None)
+    }
+
+    fn ls_with_cancel(
+        &self,
+        ws: &Path,
+        target: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SvnListEntry>, SvnError> {
         let args = vec!["ls".into(), "--xml".into()];
-        let out = self.read_target(ws, args, target)?;
+        let out = self.read_target_with_cancel(ws, args, target, cancel)?;
         parse_ls_xml(&out.stdout)
     }
 
@@ -614,8 +660,17 @@ impl<B: SvnBackend> SvnService<B> {
         ws: &Path,
         target: Option<&str>,
     ) -> Result<Vec<SvnDiffSummaryEntry>, SvnError> {
+        self.diff_summarize_with_cancel(ws, target, None)
+    }
+
+    fn diff_summarize_with_cancel(
+        &self,
+        ws: &Path,
+        target: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SvnDiffSummaryEntry>, SvnError> {
         let args = vec!["diff".into(), "--summarize".into(), "--xml".into()];
-        let out = self.read_target(ws, args, target)?;
+        let out = self.read_target_with_cancel(ws, args, target, cancel)?;
         parse_diff_summarize_xml(&out.stdout)
     }
 
@@ -624,18 +679,28 @@ impl<B: SvnBackend> SvnService<B> {
         ws: &Path,
         target: Option<&str>,
     ) -> Result<(String, Vec<SvnFileDiff>), SvnError> {
+        self.diff_with_cancel(ws, target, None)
+    }
+
+    fn diff_with_cancel(
+        &self,
+        ws: &Path,
+        target: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(String, Vec<SvnFileDiff>), SvnError> {
         let args = vec!["diff".into()];
-        let out = self.read_target(ws, args, target)?;
+        let out = self.read_target_with_cancel(ws, args, target, cancel)?;
         let parsed = parse_unified_diff(&out.stdout);
         Ok((out.stdout, parsed))
     }
 
-    fn run_write_and_verify(
+    fn run_write_and_verify_with_cancel(
         &self,
         ws: &Path,
         action: &str,
         options: &[&str],
         paths: &[String],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SvnWriteResult, SvnError> {
         let mut args = vec![action.to_owned()];
         args.extend(options.iter().map(|s| (*s).to_owned()));
@@ -646,20 +711,23 @@ impl<B: SvnBackend> SvnService<B> {
                 args.push(path.clone());
             }
         }
-        self.write_then_status(ws, action, args, None)
+        self.write_then_status_with_cancel(ws, action, args, None, cancel)
     }
 
-    fn write_then_status(
+    fn write_then_status_with_cancel(
         &self,
         ws: &Path,
         action: &str,
         args: Vec<String>,
         check_target: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SvnWriteResult, SvnError> {
-        let out = self.run_ok(ws, args)?;
-        let verified_status = self.status(ws, check_target).map_err(|e| {
-            SvnError::OutcomeUnknown(format!("{action} 已返回成功，但无法回查工作副本：{e}"))
-        })?;
+        let out = self.run_ok_with_cancel(ws, args, cancel)?;
+        let verified_status = self
+            .status_with_cancel(ws, check_target, cancel)
+            .map_err(|e| {
+                SvnError::OutcomeUnknown(format!("{action} 已返回成功，但无法回查工作副本：{e}"))
+            })?;
         Ok(SvnWriteResult {
             action: action.into(),
             exit_code: out.exit_code,
@@ -673,6 +741,16 @@ impl<B: SvnBackend> SvnService<B> {
         url: &str,
         dir: Option<&str>,
     ) -> Result<SvnWriteResult, SvnError> {
+        self.checkout_with_cancel(ws, url, dir, None)
+    }
+
+    fn checkout_with_cancel(
+        &self,
+        ws: &Path,
+        url: &str,
+        dir: Option<&str>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SvnWriteResult, SvnError> {
         if url.trim().is_empty() {
             return Err(SvnError::InvalidArgument("checkout 缺少 url".into()));
         }
@@ -685,11 +763,11 @@ impl<B: SvnBackend> SvnService<B> {
         });
         check_local_path(ws, destination)?;
         args.push(destination.into());
-        self.write_then_status(ws, "checkout", args, Some(destination))
+        self.write_then_status_with_cancel(ws, "checkout", args, Some(destination), cancel)
     }
 
     pub fn update(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
-        self.run_write_and_verify(ws, "update", &[], paths)
+        self.run_write_and_verify_with_cancel(ws, "update", &[], paths, None)
     }
 
     pub fn commit(
@@ -701,14 +779,14 @@ impl<B: SvnBackend> SvnService<B> {
         if message.trim().is_empty() {
             return Err(SvnError::InvalidArgument("commit 缺少提交说明".into()));
         }
-        self.run_write_and_verify(ws, "commit", &["-m", message], paths)
+        self.run_write_and_verify_with_cancel(ws, "commit", &["-m", message], paths, None)
     }
 
     pub fn revert(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
         if paths.is_empty() {
             return Err(SvnError::InvalidArgument("revert 至少需要一个路径".into()));
         }
-        self.run_write_and_verify(ws, "revert", &[], paths)
+        self.run_write_and_verify_with_cancel(ws, "revert", &[], paths, None)
     }
 
     pub fn resolve(
@@ -722,28 +800,28 @@ impl<B: SvnBackend> SvnService<B> {
                 "resolve 需要 accept 与至少一个路径".into(),
             ));
         }
-        self.run_write_and_verify(ws, "resolve", &["--accept", accept], paths)
+        self.run_write_and_verify_with_cancel(ws, "resolve", &["--accept", accept], paths, None)
     }
 
     pub fn add(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
         if paths.is_empty() {
             return Err(SvnError::InvalidArgument("add 至少需要一个路径".into()));
         }
-        self.run_write_and_verify(ws, "add", &[], paths)
+        self.run_write_and_verify_with_cancel(ws, "add", &[], paths, None)
     }
 
     pub fn delete(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
         if paths.is_empty() {
             return Err(SvnError::InvalidArgument("delete 至少需要一个路径".into()));
         }
-        self.run_write_and_verify(ws, "delete", &[], paths)
+        self.run_write_and_verify_with_cancel(ws, "delete", &[], paths, None)
     }
 
     pub fn mv(&self, ws: &Path, src: &str, dst: &str) -> Result<SvnWriteResult, SvnError> {
         if src.trim().is_empty() || dst.trim().is_empty() {
             return Err(SvnError::InvalidArgument("move 需要 src 和 dst".into()));
         }
-        self.run_write_and_verify(ws, "move", &[], &[src.into(), dst.into()])
+        self.run_write_and_verify_with_cancel(ws, "move", &[], &[src.into(), dst.into()], None)
     }
 
     pub fn dispatch(
@@ -808,14 +886,14 @@ impl<B: SvnBackend> SvnService<B> {
                 Ok((serde_json::to_string(&info).unwrap(), None))
             }
             "svn.status" => {
-                let entries = self.status(ws, target)?;
+                let entries = self.status_with_cancel(ws, target, cancel)?;
                 Ok((
                     serde_json::to_string(&json!({ "entries": entries })).unwrap(),
                     None,
                 ))
             }
             "svn.info" => {
-                let info = self.info(ws, target)?;
+                let info = self.info_with_cancel(ws, target, cancel)?;
                 Ok((serde_json::to_string(&info).unwrap(), None))
             }
             "svn.log" => {
@@ -831,28 +909,28 @@ impl<B: SvnBackend> SvnService<B> {
                             })
                     })
                     .transpose()?;
-                let entries = self.log(ws, target, limit)?;
+                let entries = self.log_with_cancel(ws, target, limit, cancel)?;
                 Ok((
                     serde_json::to_string(&json!({ "entries": entries })).unwrap(),
                     None,
                 ))
             }
             "svn.ls" => {
-                let entries = self.ls(ws, target)?;
+                let entries = self.ls_with_cancel(ws, target, cancel)?;
                 Ok((
                     serde_json::to_string(&json!({ "entries": entries })).unwrap(),
                     None,
                 ))
             }
             "svn.diff_summarize" => {
-                let entries = self.diff_summarize(ws, target)?;
+                let entries = self.diff_summarize_with_cancel(ws, target, cancel)?;
                 Ok((
                     serde_json::to_string(&json!({ "entries": entries })).unwrap(),
                     None,
                 ))
             }
             "svn.diff" => {
-                let (raw, files) = self.diff(ws, target)?;
+                let (raw, files) = self.diff_with_cancel(ws, target, cancel)?;
                 Ok((
                     serde_json::to_string(&json!({ "files": files })).unwrap(),
                     Some(raw.into_bytes()),
@@ -861,39 +939,80 @@ impl<B: SvnBackend> SvnService<B> {
             "svn.checkout" => {
                 let url = params.get("url").and_then(Value::as_str).unwrap_or("");
                 let dir = optional_text("dir")?;
-                let res = self.checkout(ws, url, dir)?;
+                let res = self.checkout_with_cancel(ws, url, dir, cancel)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.update" => {
-                let res = self.update(ws, &paths)?;
+                let res =
+                    self.run_write_and_verify_with_cancel(ws, "update", &[], &paths, cancel)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.commit" => {
                 let msg = params.get("message").and_then(Value::as_str).unwrap_or("");
-                let res = self.commit(ws, msg, &paths)?;
+                if msg.trim().is_empty() {
+                    return Err(SvnError::InvalidArgument("commit 缺少提交说明".into()));
+                }
+                let res = self.run_write_and_verify_with_cancel(
+                    ws,
+                    "commit",
+                    &["-m", msg],
+                    &paths,
+                    cancel,
+                )?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.revert" => {
-                let res = self.revert(ws, &paths)?;
+                if paths.is_empty() {
+                    return Err(SvnError::InvalidArgument("revert 至少需要一个路径".into()));
+                }
+                let res =
+                    self.run_write_and_verify_with_cancel(ws, "revert", &[], &paths, cancel)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.resolve" => {
                 let accept = params.get("accept").and_then(Value::as_str).unwrap_or("");
-                let res = self.resolve(ws, accept, &paths)?;
+                if paths.is_empty() || accept.trim().is_empty() {
+                    return Err(SvnError::InvalidArgument(
+                        "resolve 需要 accept 与至少一个路径".into(),
+                    ));
+                }
+                let res = self.run_write_and_verify_with_cancel(
+                    ws,
+                    "resolve",
+                    &["--accept", accept],
+                    &paths,
+                    cancel,
+                )?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.add" => {
-                let res = self.add(ws, &paths)?;
+                if paths.is_empty() {
+                    return Err(SvnError::InvalidArgument("add 至少需要一个路径".into()));
+                }
+                let res = self.run_write_and_verify_with_cancel(ws, "add", &[], &paths, cancel)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.delete" => {
-                let res = self.delete(ws, &paths)?;
+                if paths.is_empty() {
+                    return Err(SvnError::InvalidArgument("delete 至少需要一个路径".into()));
+                }
+                let res =
+                    self.run_write_and_verify_with_cancel(ws, "delete", &[], &paths, cancel)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.move" => {
                 let src = params.get("src").and_then(Value::as_str).unwrap_or("");
                 let dst = params.get("dst").and_then(Value::as_str).unwrap_or("");
-                let res = self.mv(ws, src, dst)?;
+                if src.trim().is_empty() || dst.trim().is_empty() {
+                    return Err(SvnError::InvalidArgument("move 需要 src 和 dst".into()));
+                }
+                let res = self.run_write_and_verify_with_cancel(
+                    ws,
+                    "move",
+                    &[],
+                    &[src.into(), dst.into()],
+                    cancel,
+                )?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.merge" => Err(SvnError::UnsupportedInV2FirstRelease("merge".into())),

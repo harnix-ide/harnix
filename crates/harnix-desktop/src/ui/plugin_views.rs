@@ -295,6 +295,16 @@ impl DesktopState {
         views
             .inputs
             .retain(|(p, v, _), _| seen.contains(&(p.clone(), v.clone())));
+        if !self.plugins.restored_view_inputs.is_empty() {
+            for ((p, v, name), input) in &mut views.inputs {
+                let key = format!("{p}:{v}:{name}");
+                if let Some(saved) = self.plugins.restored_view_inputs.remove(&key)
+                    && input.edit.text.is_empty()
+                {
+                    input.edit = TextEdit::new(saved);
+                }
+            }
+        }
     }
 
     pub(super) fn receive_plugin_ui_action(

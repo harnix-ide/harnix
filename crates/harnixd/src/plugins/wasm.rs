@@ -139,6 +139,7 @@ struct LiveInstance {
     edit_proposals: Option<Arc<super::EditProposalMap>>,
     plugin_root: Option<PathBuf>,
     plugin_home: Option<PathBuf>,
+    ui_push: Option<Arc<super::UiPushCoordinator>>,
 }
 
 struct LiveWasmEntry {
@@ -402,6 +403,7 @@ impl super::PluginHost {
             edit_proposals: Some(Arc::clone(&self.edit_proposals)),
             plugin_root: Some(self.store.object_dir(&pkg.package_ref.content_sha256)),
             plugin_home: Some(self.store.home().to_path_buf()),
+            ui_push: Some(Arc::clone(&self.ui_push)),
         });
         Ok(backend)
     }
@@ -937,7 +939,17 @@ impl DaemonHostBackend {
         )?;
         self.ui
             .register_view(&self.workspace_root, snap)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(coord) = live.ui_push.as_ref() {
+            coord.notify_view_updated(
+                &self.ui,
+                &self.workspace_root,
+                &self.package.id,
+                id,
+                Instant::now(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1061,6 +1073,19 @@ impl HostBackend for DaemonHostBackend {
                 .workspace_root
                 .canonicalize()
                 .map_err(|e| e.to_string())?;
+            let mut prefix = canon_root.clone();
+            for comp in Path::new(&norm).components() {
+                prefix.push(comp);
+                match prefix.symlink_metadata() {
+                    Ok(meta) if meta.is_symlink() => {
+                        return Err("禁止通过符号链接提议修改工作区外文件".into());
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e.to_string());
+                    }
+                    _ => {}
+                }
+            }
             let target = canon_root.join(&norm);
             let old_content = match target.symlink_metadata() {
                 Ok(meta) if meta.is_file() => {
@@ -1225,8 +1250,18 @@ impl HostBackend for DaemonHostBackend {
     ) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
             self.check_cap("proc", "exec", &program, true)?;
+            if !harnix_plugin::capability::allows_command(
+                &self.manifest_capabilities,
+                &program,
+                &args,
+            ) {
+                return Err("命令参数不在插件声明允许列表中".into());
+            }
             if program.trim().is_empty() || program.contains('\0') || program.contains("..") {
                 return Err("命令程序名非法".into());
+            }
+            if cwd.as_deref().is_some_and(|s| !s.is_empty()) {
+                return Err("沙箱命令仅允许在插件私有目录运行，不支持切换工作目录".into());
             }
             let Some(live) = self.live.as_ref() else {
                 return Err("未绑定工作区实例".into());
@@ -1235,21 +1270,6 @@ impl HostBackend for DaemonHostBackend {
             else {
                 return Err("缺少插件沙箱目录信息".into());
             };
-            if let Some(rel_cwd) = cwd.as_deref().filter(|s| !s.is_empty()) {
-                let norm = harnix_plugin::normalize_rel_path(rel_cwd)
-                    .ok_or_else(|| "命令工作目录非法".to_string())?;
-                let target_cwd = self.workspace_root.join(norm);
-                let canon_root = self
-                    .workspace_root
-                    .canonicalize()
-                    .map_err(|e| e.to_string())?;
-                let canon_cwd = target_cwd
-                    .canonicalize()
-                    .map_err(|e| format!("无法解析工作目录: {e}"))?;
-                if !canon_cwd.starts_with(&canon_root) || !canon_cwd.is_dir() {
-                    return Err("命令工作目录逃逸出工作区".into());
-                }
-            }
             let mut policy = super::sandbox::PluginSandboxPolicy::for_plugin(
                 plugin_root.clone(),
                 self.private_dir.clone(),
@@ -1304,24 +1324,37 @@ impl HostBackend for DaemonHostBackend {
         Box::pin(async move {
             let parsed_method = reqwest::Method::from_bytes(method.trim().as_bytes())
                 .map_err(|_| "HTTP 方法无效".to_string())?;
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
             let max_body = WasmLimits::default().max_response_bytes;
             let mut cur_url = url;
             let mut cur_method = parsed_method;
             let mut cur_body = body;
+            let mut cur_headers = headers;
+            let mut initial_origin: Option<(String, String, u16)> = None;
             for hop in 0..=5u8 {
                 let parsed = url::Url::parse(&cur_url).map_err(|_| "地址无效".to_string())?;
                 if !matches!(parsed.scheme(), "http" | "https") {
                     return Err("只允许 http/https 协议".into());
                 }
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err("禁止在 HTTP URL 中携带凭据".into());
+                }
                 let host = parsed
                     .host_str()
                     .ok_or_else(|| "缺少主机名".to_string())?
                     .to_string();
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let this_origin = (parsed.scheme().to_string(), host.to_ascii_lowercase(), port);
+                if let Some(ref orig) = initial_origin {
+                    if *orig != this_origin {
+                        cur_headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("proxy-authorization")
+                                && !k.eq_ignore_ascii_case("cookie")
+                        });
+                    }
+                } else {
+                    initial_origin = Some(this_origin);
+                }
                 self.check_cap("net", "fetch", &host, false)?;
                 let is_loop = is_loopback_url(&cur_url);
                 if self.local_only && !is_loop {
@@ -1335,7 +1368,6 @@ impl HostBackend for DaemonHostBackend {
                     );
                     return Err("D60 LocalOnly 模式下禁止访问非本机网络地址".into());
                 }
-                let port = parsed.port_or_known_default().unwrap_or(80);
                 let host_for_dns = host.trim_matches(['[', ']']).to_string();
                 let addrs: Vec<std::net::SocketAddr> =
                     tokio::net::lookup_host((host_for_dns.as_str(), port))
@@ -1358,8 +1390,16 @@ impl HostBackend for DaemonHostBackend {
                         return Err(format!("禁止访问受保护网络地址: {}", addr.ip()));
                     }
                 }
+                // 绑定到已核验 IP 并禁用代理，防止 DNS 重绑定和代理绕过。
+                let client = reqwest::Client::builder()
+                    .resolve(&host_for_dns, addrs[0])
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
                 let mut req = client.request(cur_method.clone(), parsed.clone());
-                for (k, v) in &headers {
+                for (k, v) in &cur_headers {
                     if !k.eq_ignore_ascii_case("host") {
                         req = req.header(k.as_str(), v.as_str());
                     }
@@ -1367,7 +1407,7 @@ impl HostBackend for DaemonHostBackend {
                 if let Some(ref payload) = cur_body {
                     req = req.body(payload.clone());
                 }
-                let resp = req
+                let mut resp = req
                     .send()
                     .await
                     .map_err(|e| format!("HTTP 请求失败: {e}"))?;
@@ -1395,12 +1435,19 @@ impl HostBackend for DaemonHostBackend {
                     }
                     continue;
                 }
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("读取响应失败: {e}"))?;
-                if bytes.len() > max_body {
+                if resp.content_length().is_some_and(|n| n as usize > max_body) {
                     return Err("HTTP 响应体超过上限".into());
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("读取响应失败: {e}"))?
+                {
+                    if bytes.len() + chunk.len() > max_body {
+                        return Err("HTTP 响应体超过上限".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
                 let _ = self.journal.record(
                     "wasm_http_fetch",
@@ -1415,7 +1462,7 @@ impl HostBackend for DaemonHostBackend {
                         "hops": hop,
                     }),
                 );
-                return Ok((status.as_u16(), bytes.to_vec()));
+                return Ok((status.as_u16(), bytes));
             }
             Err("HTTP 重定向超出限制".into())
         })
@@ -1493,7 +1540,17 @@ impl HostBackend for DaemonHostBackend {
             validate_snapshot(&snap).map_err(|e| e.to_string())?;
             self.ui
                 .register_view(&self.workspace_root, snap)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            if let Some(coord) = live.ui_push.as_ref() {
+                coord.notify_view_updated(
+                    &self.ui,
+                    &self.workspace_root,
+                    &self.package.id,
+                    &item_id,
+                    Instant::now(),
+                );
+            }
+            Ok(())
         })
     }
 
