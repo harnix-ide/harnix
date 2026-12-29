@@ -11,6 +11,24 @@ use std::{
     time::Duration,
 };
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CLI_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_request_id() -> String {
+    let seq = CLI_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand = [0u8; 4];
+    let _ = getrandom::fill(&mut rand);
+    format!(
+        "cli-{}-{seq}-{:02x}{:02x}{:02x}{:02x}",
+        std::process::id(),
+        rand[0],
+        rand[1],
+        rand[2],
+        rand[3]
+    )
+}
+
 pub fn run_plugin_cli(args: &[String]) -> i32 {
     if matches!(
         args.first().map(String::as_str),
@@ -80,6 +98,16 @@ async fn run(args: &[String]) -> Result<(), String> {
         println!(
             "harnix plugin new|check|pack|list|inspect|add|link|remove|update|rollback|enable|disable|reload|grant|revoke|dev|status [目标] --workspace <目录> [--check] [--scope <范围>] [--trust-key <发布者>=<公钥hex>] [--confirm <摘要>]（update 不带目标时仅检查更新）"
         );
+        println!("示例:");
+        println!(
+            "  harnix plugin add github:owner/repo#v1.0.0 --subdir plugins/review --workspace ."
+        );
+        println!("  harnix plugin update --check --workspace .");
+        println!("  harnix plugin rollback acme.review --workspace . --confirm <摘要>");
+        println!(
+            "  harnix plugin grant acme.review --capability fs.read --scope workspace/src/** --workspace . --confirm <摘要>"
+        );
+        println!("  harnix plugin pack ./pkg --out ./pkg.hpx --trust-key acme=<64位公钥hex>");
         return Ok(());
     }
     let target = args
@@ -265,14 +293,7 @@ async fn run(args: &[String]) -> Result<(), String> {
         .await?;
         return Err("已取消。非交互执行需要 --confirm <变更摘要>".into());
     }
-    let rid = format!(
-        "cli-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
+    let rid = next_request_id();
     println!("请求号 {rid}");
     let result = call(&mut ctrl, &mut id, confirm_request(&root, &rid, &preview)).await;
     match result {

@@ -132,6 +132,13 @@ impl ModuleHost {
     pub fn module_count(&self) -> usize {
         self.modules.len()
     }
+
+    pub fn summaries(&self) -> Vec<(&'static str, &'static str, u64)> {
+        self.modules
+            .iter()
+            .map(|m| (m.id(), m.name(), m.hot_path_budget_us()))
+            .collect()
+    }
 }
 
 #[cfg(test)]

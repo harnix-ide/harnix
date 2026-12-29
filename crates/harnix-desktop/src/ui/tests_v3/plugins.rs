@@ -557,3 +557,105 @@ fn settings_renders_non_available_offers_and_clears_original_on_error() {
     });
     assert!(s.plugins.management.original.is_none());
 }
+
+#[test]
+fn settings_supports_multi_source_config_editor_and_l1_modules() {
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.mode = crate::ui::AppMode::FullWorkspace;
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.snapshot.distribution = true;
+    s.snapshot.sftp_only = false;
+    s.plugins.bind(1, "/a");
+    s.plugins.accept_catalog(1, "/a", catalog(2));
+
+    // 本机与远端都允许发起多来源 Discover 请求
+    for remote in [false, true] {
+        s.snapshot.is_remote = remote;
+        s.plugins.management.source_input.text = "github:acme/plugins#v1.0.0".into();
+        s.discover_source_management();
+        let Some(PluginRequest::Manage(disc_req)) = commands.next_plugin() else {
+            panic!("expected discover req for remote={remote}");
+        };
+        assert_eq!(disc_req.op, harnix_protocol::ManageOp::Discover as i32);
+        s.receive_management(PluginReply {
+            epoch: 1,
+            root: "/a".into(),
+            id: disc_req.request_id,
+            result: Ok(P::PluginManageResp(harnix_protocol::PluginManageResp {
+                op: harnix_protocol::ManageOp::Discover as i32,
+                revision: 2,
+                items: vec![
+                    serde_json::json!({"subdir": "plugins/review", "package": {"Ok": ["acme.review", "1.0.0"]}}).to_string(),
+                    serde_json::json!({"index": "h1", "entry": {"id": "acme.notes", "version": "1.2.0"}}).to_string(),
+                ],
+                ..Default::default()
+            })),
+        });
+        assert_eq!(s.plugins.management.discovered.len(), 2);
+    }
+
+    s.install_source_management(
+        "github:acme/plugins#v1.0.0".into(),
+        "plugins/review".into(),
+        String::new(),
+    );
+    let Some(PluginRequest::Manage(inst_req)) = commands.next_plugin() else {
+        panic!("expected preview install req");
+    };
+    assert_eq!(inst_req.op, harnix_protocol::ManageOp::Preview as i32);
+    assert_eq!(inst_req.change, harnix_protocol::ChangeOp::Install as i32);
+
+    // Inspect 回填配置编辑栏并保存
+    s.list_management();
+    let Some(PluginRequest::Manage(list_req)) = commands.next_plugin() else {
+        panic!("expected list req");
+    };
+    s.receive_management(PluginReply {
+        epoch: 1,
+        root: "/a".into(),
+        id: list_req.request_id,
+        result: Ok(P::PluginManageResp(harnix_protocol::PluginManageResp {
+            op: harnix_protocol::ManageOp::Inspect as i32,
+            revision: 2,
+            items: vec![
+                serde_json::json!({"id": "acme.review", "config": {"depth": 3}}).to_string(),
+            ],
+            ..Default::default()
+        })),
+    });
+    assert_eq!(s.plugins.management.config_target, "acme.review");
+    assert!(s.plugins.management.config_input.text.contains("\"depth\""));
+    s.plugins.management.config_input.text = r#"{"depth":5}"#.into();
+    s.save_config_management();
+    let Some(PluginRequest::Manage(cfg_req)) = commands.next_plugin() else {
+        panic!("expected preview config req");
+    };
+    assert_eq!(cfg_req.op, harnix_protocol::ManageOp::Preview as i32);
+    assert_eq!(cfg_req.change, harnix_protocol::ChangeOp::Config as i32);
+    assert_eq!(cfg_req.argument, r#"{"depth":5}"#);
+
+    // 内置 L1 模块可见，且设置页中英文都能正常渲染
+    assert!(
+        s.module_host
+            .summaries()
+            .iter()
+            .any(|(id, _, _)| *id == "harnix.module.word_stats")
+    );
+    let palette = crate::ui::Palette::from_tokens(
+        harnix_theme::ThemeTokens::for_kind(harnix_theme::ThemeKind::Dark),
+        crate::ui::WorkbenchLayout::default(),
+    );
+    s.locale = harnix_workspace::Locale::ZhCn;
+    let _ = crate::ui::plugin_settings::build_plugin_settings(&s, &palette);
+    s.locale = harnix_workspace::Locale::EnUs;
+    let _ = crate::ui::plugin_settings::build_plugin_settings(&s, &palette);
+
+    // 请求号连续生成无碰撞
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..16 {
+        assert!(ids.insert(crate::ui::plugin_settings::next_dist_request_id()));
+    }
+}

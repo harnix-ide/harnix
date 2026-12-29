@@ -5,10 +5,28 @@ use harnix_protocol::{
     control_envelope::Payload as P,
 };
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DIST_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_dist_request_id() -> String {
+    let seq = DIST_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand = [0u8; 4];
+    let _ = getrandom::fill(&mut rand);
+    format!(
+        "dist-{seq}-{:02x}{:02x}{:02x}{:02x}",
+        rand[0], rand[1], rand[2], rand[3]
+    )
+}
 #[derive(Default)]
 pub(super) struct Management {
     pub(super) preview: Option<Resp>,
     pub(super) original: Option<String>,
+    pub(super) source_input: TextEdit,
+    pub(super) subdir_input: TextEdit,
+    pub(super) config_input: TextEdit,
+    pub(super) config_target: String,
+    pub(super) discovered: Vec<Value>,
     unfinished: std::collections::BTreeMap<String, String>,
     rows: Vec<Value>,
     offers: Vec<Value>,
@@ -54,13 +72,7 @@ impl DesktopState {
         let Some(client) = &self.client else { return };
         r.workspace_root = self.plugins.root.clone();
         if r.request_id.is_empty() {
-            r.request_id = format!(
-                "dist-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            )
+            r.request_id = next_dist_request_id();
         }
         if r.op == Op::Preview as i32 {
             r.expected_revision = Some(self.plugins.catalog.revision)
@@ -81,6 +93,50 @@ impl DesktopState {
     pub(super) fn check_updates_management(&mut self) {
         self.send_management(Req {
             op: Op::CheckUpdates as i32,
+            ..Default::default()
+        })
+    }
+    pub(super) fn discover_source_management(&mut self) {
+        let source = self.plugins.management.source_input.text.trim().to_string();
+        if source.is_empty() {
+            return;
+        }
+        self.plugins.management.discovered.clear();
+        self.send_management(Req {
+            op: Op::Discover as i32,
+            source,
+            ..Default::default()
+        })
+    }
+    pub(super) fn install_source_management(
+        &mut self,
+        source: String,
+        subdir: String,
+        target: String,
+    ) {
+        if source.trim().is_empty() {
+            return;
+        }
+        self.send_management(Req {
+            op: Op::Preview as i32,
+            change: Act::Install as i32,
+            source: source.trim().to_string(),
+            subdir: subdir.trim().to_string(),
+            target: target.trim().to_string(),
+            ..Default::default()
+        })
+    }
+    pub(super) fn save_config_management(&mut self) {
+        let target = self.plugins.management.config_target.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let argument = self.plugins.management.config_input.text.trim().to_string();
+        self.send_management(Req {
+            op: Op::Preview as i32,
+            change: Act::Config as i32,
+            target,
+            argument,
             ..Default::default()
         })
     }
@@ -129,7 +185,33 @@ impl DesktopState {
                 );
                 m.next = response.next_cursor;
             }
-            Op::Inspect | Op::Discover => m.detail = response.items,
+            Op::Inspect => {
+                if let Some(first) = response
+                    .items
+                    .first()
+                    .and_then(|x| serde_json::from_str::<Value>(x).ok())
+                {
+                    if let Some(id) = first["id"].as_str() {
+                        m.config_target = id.to_string();
+                    }
+                    let cfg = if first["config"].is_object() {
+                        serde_json::to_string_pretty(&first["config"])
+                            .unwrap_or_else(|_| "{}".into())
+                    } else {
+                        "{}".into()
+                    };
+                    m.config_input.text = cfg;
+                }
+                m.detail = response.items;
+            }
+            Op::Discover => {
+                m.discovered = response
+                    .items
+                    .iter()
+                    .filter_map(|x| serde_json::from_str::<Value>(x).ok())
+                    .collect();
+                m.detail = response.items;
+            }
             Op::CheckUpdates => {
                 m.offers = response
                     .items
@@ -305,6 +387,91 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
         }
     }
     view = view.child(actions);
+    if s.whole_workspace() {
+        let field_style = ui_text(12., 400., 16.);
+        let mut src_bar = row().w_full().gap(6.).center_y();
+        src_bar = src_bar
+            .child(
+                el().grow(1.)
+                    .min_w(0.).h(28.).px(6.).fill(p.panel).border(1., p.border_subtle).radius(p.tokens.layout.radius_sm).child(
+                    single_line_field(
+                        &m.source_input,
+                        field_style,
+                        "dist-source-input",
+                        s.tr(
+                            "来源：github:owner/repo#tag、registry:https://...、离线包或宿主允许目录",
+                            "Source: github:owner/repo#tag, registry:https://..., archive, or allowed host path",
+                        ),
+                        p,
+                        |s| &mut s.plugins.management.source_input,
+                    ),
+                ),
+            )
+            .child(
+                el().w(160.).h(28.).px(6.).fill(p.panel).border(1., p.border_subtle).radius(p.tokens.layout.radius_sm).child(
+                    single_line_field(
+                        &m.subdir_input,
+                        field_style,
+                        "dist-subdir-input",
+                        s.tr("子目录或插件 ID", "Subdir or plugin ID"),
+                        p,
+                        |s| &mut s.plugins.management.subdir_input,
+                    ),
+                ),
+            )
+            .child(button(
+                "dist-discover".into(),
+                s.tr("发现候选", "Discover"),
+                p,
+                |s, _| s.discover_source_management(),
+            ))
+            .child(button(
+                "dist-install-source".into(),
+                s.tr("安装", "Install"),
+                p,
+                |s, _| {
+                    let src = s.plugins.management.source_input.text.clone();
+                    let sub = s.plugins.management.subdir_input.text.clone();
+                    let (subdir, target) = if src.trim().starts_with("registry:") {
+                        (String::new(), sub)
+                    } else {
+                        (sub, String::new())
+                    };
+                    s.install_source_management(src, subdir, target);
+                },
+            ));
+        view = view.child(src_bar);
+        for (i, cand) in m.discovered.iter().enumerate() {
+            let src_val = m.source_input.text.clone();
+            let (desc, subdir, target) = if cand["entry"].is_object() {
+                let id = cand["entry"]["id"].as_str().unwrap_or_default().to_string();
+                let ver = cand["entry"]["version"].as_str().unwrap_or_default();
+                (format!("{id}  {ver}"), String::new(), id)
+            } else {
+                let sub = cand["subdir"].as_str().unwrap_or_default().to_string();
+                let pkg = cand["package"]["Ok"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let err = cand["package"]["Err"].as_str().unwrap_or_default();
+                let title = if !err.is_empty() {
+                    format!("{}  ·  {err}", if sub.is_empty() { "." } else { &sub })
+                } else {
+                    format!("{}  {pkg}", if sub.is_empty() { "." } else { &sub })
+                };
+                (title, sub, String::new())
+            };
+            view = view.child(row().w_full().gap(8.).child(label(desc)).child(button(
+                format!("dist-cand-{i}"),
+                s.tr("安装", "Install"),
+                p,
+                move |s, _| {
+                    s.install_source_management(src_val.clone(), subdir.clone(), target.clone())
+                },
+            )));
+        }
+    }
     if let Some(preview) = &m.preview {
         view = view.child(label(s.tr("确认以下变化", "Review changes").into()));
         for line in &preview.items {
@@ -481,6 +648,43 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
             }
         }
     }
+    if s.whole_workspace() && !m.config_target.is_empty() {
+        let field_style = ui_text(12., 400., 16.);
+        view = view.child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(label(format!(
+                    "{} ({})",
+                    s.tr("配置", "Config"),
+                    m.config_target
+                )))
+                .child(
+                    el().grow(1.)
+                        .min_w(0.)
+                        .h(28.)
+                        .px(6.)
+                        .fill(p.panel)
+                        .border(1., p.border_subtle)
+                        .radius(p.tokens.layout.radius_sm)
+                        .child(single_line_field(
+                            &m.config_input,
+                            field_style,
+                            "dist-config-input",
+                            "{}",
+                            p,
+                            |s| &mut s.plugins.management.config_input,
+                        )),
+                )
+                .child(button(
+                    "dist-config-save".into(),
+                    s.tr("保存配置", "Save config"),
+                    p,
+                    |s, _| s.save_config_management(),
+                )),
+        );
+    }
     for (group, title) in [
         (0, s.tr("当前工作区", "Enabled here")),
         (1, s.tr("可更新", "Updates")),
@@ -604,6 +808,15 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                 })
             },
         ))
+    }
+    let builtins = s.module_host.summaries();
+    if !builtins.is_empty() {
+        view = view.child(label(s.tr("内置 L1 模块", "Built-in L1 modules").into()));
+        for (id, name, budget_us) in builtins {
+            view = view.child(label(format!(
+                "{id}  ·  {name}  ·  client/L1  ·  budget {budget_us}µs"
+            )));
+        }
     }
     view
 }

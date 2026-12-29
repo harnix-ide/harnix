@@ -3,7 +3,7 @@ use super::{
     PluginError, PluginHost, RequestContext,
     approval::ChangePreview,
     batch::{invalid, stale},
-    config::{ConfigInput, resolve_plugin_config},
+    config::{load_plugin_config_layers, resolve_plugin_config},
     journal::{RequestKey, RequestState},
     source::SourceSpec,
     switch::SwitchPlan,
@@ -333,14 +333,14 @@ impl PluginHost {
                             .bytes,
                     )
                     .map_err(|_| bad())?;
-                    let config = resolve_plugin_config(
-                        &schema,
-                        &[ConfigInput {
-                            level: "workspace".into(),
-                            path: path.into(),
-                            config: serde_json::from_str(&r.argument).map_err(|_| bad())?,
-                        }],
+                    let ws_cfg = serde_json::from_str(&r.argument).map_err(|_| bad())?;
+                    let layers = load_plugin_config_layers(
+                        self.store.home(),
+                        &ctx.workspace_root,
+                        id,
+                        Some(ws_cfg),
                     )?;
+                    let config = resolve_plugin_config(&schema, &layers)?;
                     plan.next.config.insert(id.clone(), config);
                 } else {
                     let (cap_key, scope_arg) = match r.argument.split_once('@') {

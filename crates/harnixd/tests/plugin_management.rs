@@ -449,3 +449,121 @@ async fn grant_and_revoke_support_narrowed_scope_and_reject_widening() {
     );
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn config_action_merges_user_project_workspace_and_rejects_project_policy() {
+    let mut h = H::start("cfg-layers", &[C.into(), D.into()]).await;
+    let (_a, _) = H::watch(&h.mux_a, &h.workspace_a, true).await;
+    let proof = std::fs::read_to_string(h.runtime_dir.join("plugin-import.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let dir = h.root.join("cfg-pkg");
+    fixture::package(&dir, "1.0.0");
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "depth": {"type": "integer"},
+            "mode": {"type": "string"},
+            "tag": {"type": "string"}
+        }
+    });
+    std::fs::write(dir.join("config.schema.json"), schema.to_string()).unwrap();
+    let mpath = dir.join("harnix-plugin.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
+    m["contributions"]["config_schema"] = "config.schema.json".into();
+    std::fs::write(&mpath, m.to_string()).unwrap();
+
+    let rev = h.catalog().await.revision;
+    let p = response(
+        h.send(P::PluginManageReq(Req {
+            change: ChangeOp::Install as i32,
+            source: dir.display().to_string(),
+            local_proof: proof,
+            expected_revision: Some(rev),
+            ..req(&h, ManageOp::Preview)
+        }))
+        .await,
+    );
+    let r = response(
+        h.send(P::PluginManageReq(Req {
+            ticket: p.ticket,
+            digest: p.digest,
+            request_id: "inst-cfg".into(),
+            ..req(&h, ManageOp::Confirm)
+        }))
+        .await,
+    );
+    assert_eq!(r.state, "completed");
+
+    let user_cfg = h.runtime_dir.join("plugin-home/plugins/config.json");
+    std::fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &user_cfg,
+        serde_json::json!({"acme.review": {"depth": 2, "mode": "fast"}}).to_string(),
+    )
+    .unwrap();
+    let proj_cfg = h.workspace_a.join(".harnix/plugins.json");
+    std::fs::create_dir_all(proj_cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &proj_cfg,
+        serde_json::json!({"config": {"acme.review": {"depth": 4}}}).to_string(),
+    )
+    .unwrap();
+
+    let rev = h.catalog().await.revision;
+    let cp = response(
+        h.send(P::PluginManageReq(Req {
+            change: ChangeOp::Config as i32,
+            target: "acme.review".into(),
+            argument: r#"{"tag":"ci"}"#.into(),
+            expected_revision: Some(rev),
+            ..req(&h, ManageOp::Preview)
+        }))
+        .await,
+    );
+    let cr = response(
+        h.send(P::PluginManageReq(Req {
+            ticket: cp.ticket,
+            digest: cp.digest,
+            request_id: "cfg-merge".into(),
+            ..req(&h, ManageOp::Confirm)
+        }))
+        .await,
+    );
+    assert_eq!(cr.state, "completed");
+    let info = response(
+        h.send(P::PluginManageReq(Req {
+            target: "acme.review".into(),
+            ..req(&h, ManageOp::Inspect)
+        }))
+        .await,
+    );
+    let detail: serde_json::Value = serde_json::from_str(&info.items[0]).unwrap();
+    assert_eq!(
+        detail["config"],
+        serde_json::json!({"depth": 4, "mode": "fast", "tag": "ci"})
+    );
+
+    // 项目层尝试塞入策略字段时必须被拒绝
+    std::fs::write(
+        &proj_cfg,
+        serde_json::json!({"config": {"acme.review": {"dev": true}}}).to_string(),
+    )
+    .unwrap();
+    let rev = h.catalog().await.revision;
+    let bad = h
+        .send(P::PluginManageReq(Req {
+            change: ChangeOp::Config as i32,
+            target: "acme.review".into(),
+            argument: r#"{"tag":"x"}"#.into(),
+            expected_revision: Some(rev),
+            ..req(&h, ManageOp::Preview)
+        }))
+        .await;
+    match bad {
+        P::Error(e) => assert_eq!(e.code, "INVALID_CONFIG"),
+        other => panic!("expected INVALID_CONFIG, got {other:?}"),
+    }
+    h.shutdown().await;
+}

@@ -1,11 +1,75 @@
 //! 仅解析插件自己的配置。宿主信任、权限和凭据不进入这些文件。
 use super::PluginError;
 use serde_json::{Value, json};
+use std::{fs, path::Path};
 #[derive(Clone)]
 pub struct ConfigInput {
     pub level: String,
     pub path: String,
     pub config: Value,
+}
+fn read_json_object(file: &Path, label: &str) -> Result<Option<Value>, PluginError> {
+    let bytes = match fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(invalid(format!("{label} 读取失败: {e}"))),
+    };
+    harnix_plugin::manifest::check_json_duplicate_keys(&bytes, label)
+        .map_err(|d| invalid(format!("{label} 存在重复键: {}", d[0])))?;
+    let val: Value =
+        serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{label} JSON 无效: {e}")))?;
+    if !val.is_object() {
+        return Err(invalid(format!("{label} 顶层必须是 JSON 对象")));
+    }
+    Ok(Some(val))
+}
+/// 读取用户级、项目级与可选工作区级配置层，供 `resolve_plugin_config` 统一校验与合并。
+pub fn load_plugin_config_layers(
+    home: &Path,
+    workspace_root: &Path,
+    plugin_id: &str,
+    workspace_override: Option<Value>,
+) -> Result<Vec<ConfigInput>, PluginError> {
+    let mut layers = Vec::new();
+    let user_file = home.join("plugins/config.json");
+    if let Some(root) = read_json_object(&user_file, "user plugins/config.json")?
+        && let Some(cfg) = root.get(plugin_id)
+    {
+        layers.push(ConfigInput {
+            level: "user".into(),
+            path: user_file.display().to_string(),
+            config: cfg.clone(),
+        });
+    }
+    let proj_file = workspace_root.join(".harnix/plugins.json");
+    if proj_file.try_exists().unwrap_or(false) {
+        let canon_ws = workspace_root
+            .canonicalize()
+            .map_err(|e| invalid(format!("无法解析工作区目录: {e}")))?;
+        let canon_proj = proj_file
+            .canonicalize()
+            .map_err(|e| invalid(format!("无法解析项目配置文件: {e}")))?;
+        if !canon_proj.starts_with(&canon_ws) {
+            return Err(invalid("project .harnix/plugins.json 不允许指向工作区外"));
+        }
+        if let Some(root) = read_json_object(&canon_proj, "project .harnix/plugins.json")?
+            && let Some(cfg) = root.get("config").and_then(|c| c.get(plugin_id))
+        {
+            layers.push(ConfigInput {
+                level: "project".into(),
+                path: proj_file.display().to_string(),
+                config: cfg.clone(),
+            });
+        }
+    }
+    if let Some(cfg) = workspace_override {
+        layers.push(ConfigInput {
+            level: "workspace".into(),
+            path: "workspace".into(),
+            config: cfg,
+        });
+    }
+    Ok(layers)
 }
 fn invalid(message: impl Into<String>) -> PluginError {
     PluginError::new("INVALID_CONFIG", message)

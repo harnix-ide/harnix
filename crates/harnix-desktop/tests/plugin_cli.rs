@@ -39,5 +39,14 @@ fn author_help_lists_offline_commands() {
             && help.contains("new")
             && help.contains("check")
             && help.contains("pack")
+            && help.contains("--trust-key")
+            && help.contains("update --check")
     )
+}
+#[test]
+fn cli_request_ids_are_unique() {
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..16 {
+        assert!(ids.insert(harnix_desktop::plugin_cli::next_request_id()));
+    }
 }

@@ -16,6 +16,7 @@ harnix-editor = { path = "../harnix-editor" }
 harnix-protocol = { path = "../harnix-protocol" }
 harnix-theme = { path = "../harnix-theme" }
 harnix-workspace = { path = "../harnix-workspace" }
+getrandom.workspace = true
 rune.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

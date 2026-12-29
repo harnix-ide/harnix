@@ -1184,7 +1184,7 @@ impl DesktopState {
             .collect()
     }
 
-    fn text_inputs_focused(&self) -> bool {
+    pub fn text_inputs_focused(&self) -> bool {
         self.palette_input.focused
             || self.rename.input.focused
             || self.inline_edit_input.focused
@@ -1213,6 +1213,9 @@ impl DesktopState {
             || self.mcp_draft_capabilities.focused
             || self.agent_role_binding_inputs.values().any(|t| t.focused)
             || self.agent_role_fallback_inputs.values().any(|t| t.focused)
+            || self.plugins.management.source_input.focused
+            || self.plugins.management.subdir_input.focused
+            || self.plugins.management.config_input.focused
     }
 
     fn blur_text_inputs(&mut self, tx: Option<&mut Tx>) {
@@ -1250,6 +1253,9 @@ impl DesktopState {
         for te in self.agent_role_fallback_inputs.values_mut() {
             te.focused = false;
         }
+        self.plugins.management.source_input.focused = false;
+        self.plugins.management.subdir_input.focused = false;
+        self.plugins.management.config_input.focused = false;
         self.preedit.clear();
         if let Some(tx) = tx {
             tx.blur();

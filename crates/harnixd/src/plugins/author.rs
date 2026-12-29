@@ -96,22 +96,32 @@ fn included(m: &Manifest, path: &str) -> bool {
         return false;
     }
     let c = &m.contributions;
-    c.commands
-        .iter()
-        .chain(&c.skills)
-        .chain(&c.agents)
-        .any(|p| {
-            p == path
-                || path
-                    .strip_prefix(p.trim_end_matches('/'))
-                    .is_some_and(|s| s.starts_with('/') && s.ends_with(".md"))
-        })
-        || c.highlights
-            .values()
-            .chain(&c.themes)
-            .chain(&c.roles)
-            .chain(&c.config_schema)
-            .any(|p| p == path)
+    let skill_ok = |s: &str| {
+        s.ends_with(".md")
+            || s.ends_with(".txt")
+            || s.ends_with(".json")
+            || s.ends_with(".yaml")
+            || s.ends_with(".yml")
+            || s.ends_with(".toml")
+            || s.ends_with(".csv")
+    };
+    c.commands.iter().chain(&c.agents).any(|p| {
+        p == path
+            || path
+                .strip_prefix(p.trim_end_matches('/'))
+                .is_some_and(|s| s.starts_with('/') && s.ends_with(".md"))
+    }) || c.skills.iter().any(|p| {
+        p == path
+            || path
+                .strip_prefix(p.trim_end_matches('/'))
+                .is_some_and(|s| s.starts_with('/') && skill_ok(s))
+    }) || c
+        .highlights
+        .values()
+        .chain(&c.themes)
+        .chain(&c.roles)
+        .chain(&c.config_schema)
+        .any(|p| p == path)
 }
 pub fn pack_dir(dir: &Path, output: &Path) -> Result<String, PluginError> {
     pack_dir_with_keys(dir, output, &BTreeMap::new())

@@ -215,3 +215,39 @@ fn author_run_accepts_trust_key_before_out() {
         .is_err()
     );
 }
+
+#[test]
+fn pack_preserves_skill_text_references_and_skips_hidden() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("pkg");
+    create_template(&dir, "acme.notes").unwrap();
+    let mpath = dir.join("harnix-plugin.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&mpath).unwrap()).unwrap();
+    m["contributions"]["skills"] = serde_json::json!(["skills/"]);
+    fs::write(&mpath, m.to_string()).unwrap();
+    fs::create_dir_all(dir.join("skills/impact")).unwrap();
+    fs::write(dir.join("skills/impact/SKILL.md"), "# Impact\n").unwrap();
+    fs::write(dir.join("skills/impact/notes.txt"), "ref").unwrap();
+    fs::write(dir.join("skills/impact/schema.json"), "{}").unwrap();
+    fs::write(dir.join("skills/impact/.secret.txt"), "nope").unwrap();
+    fs::write(dir.join("commands/notes.txt"), "ignored").unwrap();
+
+    let output = t.path().join("skills.hpx");
+    pack_dir(&dir, &output).unwrap();
+    let i = Importer::new(t.path().join("private"));
+    let c = i.discover(&SourceSpec::Archive(output)).unwrap().remove(0);
+    let staged = i
+        .stage_candidate(&c, &VerifyPolicy::third_party(""))
+        .unwrap();
+    let paths: Vec<&str> = staged
+        .verified
+        .files
+        .iter()
+        .map(|f| f.fact.path.as_str())
+        .collect();
+    assert!(paths.contains(&"skills/impact/SKILL.md"));
+    assert!(paths.contains(&"skills/impact/notes.txt"));
+    assert!(paths.contains(&"skills/impact/schema.json"));
+    assert!(!paths.contains(&"skills/impact/.secret.txt"));
+    assert!(!paths.contains(&"commands/notes.txt"));
+}
