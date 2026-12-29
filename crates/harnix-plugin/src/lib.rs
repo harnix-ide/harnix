@@ -9,6 +9,7 @@ pub mod registry;
 pub mod resolve;
 pub mod testing;
 pub mod trust;
+pub mod ui;
 
 pub use capability::{
     Action, AgentLimits, CallContext, CapabilityGrant, Decision, GrantEffect, decide,

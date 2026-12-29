@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 harnix-core = { path = "../harnix-core" }
 harnix-editor = { path = "../harnix-editor" }
+harnix-plugin = { path = "../harnix-plugin" }
 harnix-protocol = { path = "../harnix-protocol" }
 harnix-theme = { path = "../harnix-theme" }
 harnix-workspace = { path = "../harnix-workspace" }

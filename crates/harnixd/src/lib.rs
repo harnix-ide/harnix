@@ -156,6 +156,22 @@ pub async fn run_daemon_until(
     ready_tx: Option<tokio::sync::oneshot::Sender<RuntimeInfo>>,
     external_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> io::Result<()> {
+    run_daemon_until_with_runtimes(
+        config,
+        plugins::RuntimeCapabilities::declarative_only(),
+        ready_tx,
+        external_shutdown,
+    )
+    .await
+}
+
+/// 启动 `harnixd` 并显式指定插件运行阶段能力（用于 P1c/P2/P3/P4 启用与测试）。
+pub async fn run_daemon_until_with_runtimes(
+    config: DaemonConfig,
+    runtimes: plugins::RuntimeCapabilities,
+    ready_tx: Option<tokio::sync::oneshot::Sender<RuntimeInfo>>,
+    external_shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> io::Result<()> {
     ensure_secure_dir(&config.runtime_dir)?;
 
     let token_path = config.runtime_dir.join(TOKEN_FILENAME);
@@ -175,7 +191,7 @@ pub async fn run_daemon_until(
         _ => Some(config.runtime_dir.join("plugin-home")),
     };
     let plugins_host = plugin_home
-        .and_then(|home| plugins::PluginHost::open(&home).ok())
+        .and_then(|home| plugins::PluginHost::open_with_runtimes(&home, runtimes).ok())
         .map(Arc::new);
     if let Some(host) = &plugins_host {
         host.set_import_proof(import_token);
@@ -473,6 +489,13 @@ where
                             features
                                 .retain(|f| f != harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
                         }
+                        if st
+                            .plugins
+                            .as_ref()
+                            .is_some_and(|host| !host.runtimes().declarative_ui)
+                        {
+                            features.retain(|f| f != harnix_protocol::FEATURE_PLUGIN_UI_V1);
+                        }
                         features
                     },
                 },
@@ -484,6 +507,11 @@ where
                     .features
                     .iter()
                     .any(|f| f == harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
+            let plugin_ui = accepted
+                && resp
+                    .features
+                    .iter()
+                    .any(|f| f == harnix_protocol::FEATURE_PLUGIN_UI_V1);
             let stream_plugin_negotiated =
                 accepted && resp.features.iter().any(|f| f == FEATURE_PLUGIN_CATALOG_V1);
             if accepted {
@@ -514,6 +542,7 @@ where
                     conn_id,
                     stream_plugin_negotiated,
                     distribution,
+                    plugin_ui,
                     env.payload,
                 )
                 .await;
@@ -636,6 +665,7 @@ async fn dispatch_control_payload(
     conn_id: u64,
     plugin_negotiated: bool,
     distribution: bool,
+    plugin_ui: bool,
     payload: Option<control_envelope::Payload>,
 ) -> DispatchReply {
     let Some(p) = payload else {
@@ -648,6 +678,17 @@ async fn dispatch_control_payload(
         return DispatchReply::Send(Box::new(error_payload(
             "PLUGIN_NOT_NEGOTIATED",
             "当前控制流未协商插件分发",
+        )));
+    }
+    if matches!(
+        p,
+        control_envelope::Payload::PluginUiSnapshotReq(_)
+            | control_envelope::Payload::PluginUiActionReq(_)
+    ) && !plugin_ui
+    {
+        return DispatchReply::Send(Box::new(error_payload(
+            "PLUGIN_NOT_NEGOTIATED",
+            "当前控制流未协商声明式插件 UI",
         )));
     }
     if crate::plugins::rpc::classify(&p).is_some() {

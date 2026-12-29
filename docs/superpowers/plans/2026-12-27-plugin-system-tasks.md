@@ -50,6 +50,6 @@
 
 ## 后续阶段
 
-P1c（Hook、MCP 与插件专用沙箱）已完成本机实现与 macOS 隔离实测，见 [P1c 验收报告](../../reports/plugin-p1c.md)。P2 做声明式界面，P3 做 WASM 与内部 SDK，P4 做独立进程和 SVN。各阶段的依赖与验收条件见[落地方案第 1.2 节](../specs/2026-12-27-plugin-system-rollout-design.md#12-七个阶段如何衔接)。
+P1c（Hook、MCP 与插件专用沙箱）已完成本机实现与 macOS 隔离实测，见 [P1c 验收报告](../../reports/plugin-p1c.md)。P2（声明式界面、协议、服务端宿主与桌面原生渲染）已完成本机实现与自动化验收，见 [P2 验收报告](../../reports/plugin-p2.md)。P3 做 WASM 与内部 SDK，P4 做独立进程和 SVN。各阶段的依赖与验收条件见[落地方案第 1.2 节](../specs/2026-12-27-plugin-system-rollout-design.md#12-七个阶段如何衔接)。
 
 自动化测试结果和未测范围见 [P0 验收报告](../../reports/plugin-p0.md)和 [P1a 验收报告](../../reports/plugin-p1a.md)。

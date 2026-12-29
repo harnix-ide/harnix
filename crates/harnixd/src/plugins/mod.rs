@@ -34,6 +34,7 @@ pub mod scope;
 pub mod source;
 pub mod store;
 pub mod switch;
+pub mod ui;
 pub mod updates;
 pub mod verify;
 
@@ -125,6 +126,15 @@ impl RuntimeCapabilities {
         }
     }
 
+    pub const fn p2() -> Self {
+        Self {
+            hooks_mcp: true,
+            declarative_ui: true,
+            wasm: false,
+            process: false,
+        }
+    }
+
     pub const fn all() -> Self {
         Self {
             hooks_mcp: true,
@@ -209,6 +219,7 @@ pub struct PluginHost {
     journal: Arc<AuditJournal>,
     requests: Arc<RequestLog>,
     scopes: Arc<ScopeManager>,
+    ui: Arc<ui::PluginUiHost>,
     mcp_processes: Arc<std::sync::Mutex<mcp::ManagedMcpRegistry>>,
     notify_catalog: RwLock<Option<NotifyCatalogFn>>,
     control_gen: RwLock<Option<ControlGenFn>>,
@@ -241,6 +252,7 @@ impl PluginHost {
             journal,
             requests,
             scopes,
+            ui: Arc::new(ui::PluginUiHost::new()),
             mcp_processes: Arc::new(std::sync::Mutex::new(mcp::ManagedMcpRegistry::default())),
             notify_catalog: RwLock::new(None),
             control_gen: RwLock::new(None),
@@ -266,6 +278,10 @@ impl PluginHost {
 
     pub fn scopes(&self) -> &Arc<ScopeManager> {
         &self.scopes
+    }
+
+    pub fn ui(&self) -> &Arc<ui::PluginUiHost> {
+        &self.ui
     }
 
     /// 绑定工作区控制器的目录变更通知与控制权代次查询回调。
@@ -383,6 +399,7 @@ impl PluginHost {
     /// 连接断开时清理该连接残留的未确认预览票据与暂存目录。
     pub fn cleanup_client(&self, client: u64) {
         self.importer.cleanup_for_client(client);
+        self.ui.cleanup_client(client);
         self.approvals
             .lock()
             .unwrap()

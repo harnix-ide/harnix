@@ -57,6 +57,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct ConnectionSnapshot {
     pub distribution: bool,
+    pub plugin_ui: bool,
     pub plugins: bool,
     pub connecting: bool,
     pub reconnecting: bool,
@@ -83,6 +84,7 @@ impl Default for ConnectionSnapshot {
     fn default() -> Self {
         Self {
             distribution: false,
+            plugin_ui: false,
             plugins: false,
             connecting: true,
             reconnecting: false,
@@ -1111,6 +1113,10 @@ async fn establish_local_conn(
         .features
         .iter()
         .any(|f| f == harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
+    snapshot.plugin_ui = hello
+        .features
+        .iter()
+        .any(|f| f == harnix_protocol::FEATURE_PLUGIN_UI_V1);
     snapshot.plugins = hello
         .features
         .iter()
@@ -1178,6 +1184,10 @@ async fn establish_remote_conn(
         .features
         .iter()
         .any(|f| f == harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
+    snapshot.plugin_ui = hello
+        .features
+        .iter()
+        .any(|f| f == harnix_protocol::FEATURE_PLUGIN_UI_V1);
     snapshot.plugins = hello
         .features
         .iter()
@@ -2914,6 +2924,7 @@ async fn try_connect_existing(
             &[
                 harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into(),
                 harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1.into(),
+                harnix_protocol::FEATURE_PLUGIN_UI_V1.into(),
             ],
         )
         .await

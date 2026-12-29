@@ -607,8 +607,10 @@ dependencies = [
 name = "harnix-desktop"
 version = "0.3.2"
 dependencies = [
+ "getrandom 0.3.4",
  "harnix-core",
  "harnix-editor",
+ "harnix-plugin",
  "harnix-protocol",
  "harnix-theme",
  "harnix-workspace",

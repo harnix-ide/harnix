@@ -659,3 +659,419 @@ fn settings_supports_multi_source_config_editor_and_l1_modules() {
         assert!(ids.insert(crate::ui::plugin_settings::next_dist_request_id()));
     }
 }
+
+#[test]
+fn p2_plugin_views_render_all_slots_themes_debounce_ime_and_patch_recovery() {
+    use harnix_plugin::ui::{
+        DiffLineKind, SemanticTone, StackDirection, UiButtonAction, UiDiffLine, UiFaultInfo,
+        UiNode, UiPatchOp, UiPrimitive, UiSelectOption, UiSlot, UiTableColumn, UiTableRow,
+        UiTreeItem, UiViewIdentity, UiViewPatch, UiViewSnapshot,
+    };
+    use std::time::{Duration, Instant};
+
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.mode = crate::ui::AppMode::FullWorkspace;
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.snapshot.plugin_ui = true;
+    s.plugins.bind(1, "/a");
+
+    let id = |view_id: &str, rev: u64, client_id: Option<u64>| UiViewIdentity {
+        workspace_id: "/a".into(),
+        plugin_id: "builtin.ui_demo".into(),
+        instance_id: "inst-1".into(),
+        generation: 1,
+        view_id: view_id.into(),
+        revision: rev,
+        client_id,
+    };
+
+    // 1. 构造涵盖全部 14 种原语的 DrawerTab 快照及另外 4 类槽位
+    let drawer = UiViewSnapshot {
+        identity: id("drawer", 1, None),
+        slot: UiSlot::DrawerTab,
+        title: "插件面板".into(),
+        degraded: None,
+        root: UiNode {
+            key: "scroll".into(),
+            visible: true,
+            primitive: UiPrimitive::Scroll {
+                max_height: Some(360),
+                children: vec![UiNode {
+                    key: "stack".into(),
+                    visible: true,
+                    primitive: UiPrimitive::Stack {
+                        direction: StackDirection::Vertical,
+                        gap: 6,
+                        children: vec![
+                            UiNode {
+                                key: "card".into(),
+                                visible: true,
+                                primitive: UiPrimitive::Card {
+                                    title: Some("摘要".into()),
+                                    tone: SemanticTone::Accent,
+                                    children: vec![
+                                        UiNode {
+                                            key: "txt".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Text {
+                                                value: "计数：0".into(),
+                                                tone: SemanticTone::Primary,
+                                                bold: true,
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "badge".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Badge {
+                                                label: "OK".into(),
+                                                tone: SemanticTone::Success,
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                            UiNode {
+                                key: "sec".into(),
+                                visible: true,
+                                primitive: UiPrimitive::Section {
+                                    title: "详情".into(),
+                                    collapsible: true,
+                                    collapsed: false,
+                                    children: vec![
+                                        UiNode {
+                                            key: "md".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Markdown {
+                                                source: "正文".into(),
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "diff".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::CodeDiff {
+                                                title: Some("a.rs".into()),
+                                                lines: vec![
+                                                    UiDiffLine {
+                                                        kind: DiffLineKind::Added,
+                                                        old_line: None,
+                                                        new_line: Some(1),
+                                                        text: "let x = 1;".into(),
+                                                    },
+                                                    UiDiffLine {
+                                                        kind: DiffLineKind::Removed,
+                                                        old_line: Some(1),
+                                                        new_line: None,
+                                                        text: "let x = 0;".into(),
+                                                    },
+                                                ],
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "tree".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Tree {
+                                                items: vec![UiTreeItem {
+                                                    id: "src".into(),
+                                                    label: "src".into(),
+                                                    badge: Some("1".into()),
+                                                    tone: SemanticTone::Muted,
+                                                    expanded: true,
+                                                    children: vec![],
+                                                }],
+                                                selected_id: Some("src".into()),
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "table".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Table {
+                                                columns: vec![UiTableColumn {
+                                                    id: "c1".into(),
+                                                    title: "列".into(),
+                                                }],
+                                                rows: vec![UiTableRow {
+                                                    id: "r1".into(),
+                                                    cells: vec!["值".into()],
+                                                    tone: SemanticTone::Mono,
+                                                }],
+                                                selected_id: Some("r1".into()),
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "btn".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Button {
+                                                label: "动作".into(),
+                                                action_id: "inc".into(),
+                                                tone: SemanticTone::Accent,
+                                                disabled: false,
+                                                semantics: UiButtonAction::Emit,
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "inp".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Input {
+                                                name: "query".into(),
+                                                value: "init".into(),
+                                                placeholder: "搜索".into(),
+                                                search_debounce: true,
+                                                disabled: false,
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "tgl".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Toggle {
+                                                name: "strict".into(),
+                                                label: "严格".into(),
+                                                checked: true,
+                                                disabled: false,
+                                            },
+                                        },
+                                        UiNode {
+                                            key: "sel".into(),
+                                            visible: true,
+                                            primitive: UiPrimitive::Select {
+                                                name: "mode".into(),
+                                                label: "模式".into(),
+                                                value: "fast".into(),
+                                                options: vec![UiSelectOption {
+                                                    value: "fast".into(),
+                                                    label: "快速".into(),
+                                                }],
+                                                disabled: false,
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                        ],
+                    },
+                }],
+            },
+        },
+    };
+    let sidebar = UiViewSnapshot {
+        identity: id("sidebar", 1, None),
+        slot: UiSlot::SidebarSection,
+        title: "摘要".into(),
+        degraded: None,
+        root: UiNode {
+            key: "sb".into(),
+            visible: true,
+            primitive: UiPrimitive::Text {
+                value: "OK".into(),
+                tone: SemanticTone::Primary,
+                bold: false,
+            },
+        },
+    };
+    let statusbar = UiViewSnapshot {
+        identity: id("status", 1, None),
+        slot: UiSlot::StatusbarItem,
+        title: "状态".into(),
+        degraded: None,
+        root: UiNode {
+            key: "st".into(),
+            visible: true,
+            primitive: UiPrimitive::Badge {
+                label: "UI:0".into(),
+                tone: SemanticTone::Success,
+            },
+        },
+    };
+    let tool_card = UiViewSnapshot {
+        identity: id("card_view", 1, None),
+        slot: UiSlot::AgentToolCard,
+        title: "卡片".into(),
+        degraded: None,
+        root: UiNode {
+            key: "tc".into(),
+            visible: true,
+            primitive: UiPrimitive::Card {
+                title: Some("结果".into()),
+                tone: SemanticTone::Muted,
+                children: vec![UiNode {
+                    key: "tct".into(),
+                    visible: true,
+                    primitive: UiPrimitive::Text {
+                        value: "完成".into(),
+                        tone: SemanticTone::Primary,
+                        bold: false,
+                    },
+                }],
+            },
+        },
+    };
+    let modal = UiViewSnapshot {
+        identity: id("modal", 1, Some(9)),
+        slot: UiSlot::ModalForm,
+        title: "私有表单".into(),
+        degraded: None,
+        root: UiNode {
+            key: "m".into(),
+            visible: true,
+            primitive: UiPrimitive::Input {
+                name: "note".into(),
+                value: "".into(),
+                placeholder: "备注".into(),
+                search_debounce: false,
+                disabled: false,
+            },
+        },
+    };
+    let toast = UiViewSnapshot {
+        identity: id("toast", 1, Some(9)),
+        slot: UiSlot::Toast,
+        title: "通知".into(),
+        degraded: None,
+        root: UiNode {
+            key: "to".into(),
+            visible: true,
+            primitive: UiPrimitive::Badge {
+                label: "已保存".into(),
+                tone: SemanticTone::Success,
+            },
+        },
+    };
+
+    for snap in [drawer.clone(), sidebar, statusbar, tool_card, modal, toast] {
+        assert!(s.plugins.views.apply_snapshot(snap));
+    }
+
+    // 深色与浅色两套主题下全部 5 个槽位均可无 panic 构建
+    for kind in [
+        harnix_theme::ThemeKind::Dark,
+        harnix_theme::ThemeKind::Light,
+    ] {
+        let p = crate::ui::Palette::from_tokens(
+            harnix_theme::ThemeTokens::for_kind(kind),
+            crate::ui::WorkbenchLayout::default(),
+        );
+        assert!(crate::ui::plugin_views::build_plugin_drawer_panels(&s, &p).is_some());
+        assert!(crate::ui::plugin_views::build_plugin_sidebar_sections(&s, &p).is_some());
+        assert!(crate::ui::plugin_views::build_plugin_statusbar_items(&s, &p).is_some());
+        assert!(crate::ui::plugin_views::build_plugin_tool_cards(&s, &p).is_some());
+        assert!(crate::ui::plugin_views::build_plugin_modal_and_toast(&s, &p).is_some());
+    }
+
+    // 2. IME 组词保护：组词中的 Input 不被刷新覆盖，其它节点正常更新
+    s.plugins
+        .views
+        .begin_ime_composition("builtin.ui_demo", "drawer", "query");
+    let t0 = Instant::now();
+    s.plugins.views.set_input_text(
+        "builtin.ui_demo",
+        "drawer",
+        "query",
+        "zhongwen".into(),
+        true,
+        t0,
+    );
+    let patch_ok = UiViewPatch {
+        identity: id("drawer", 2, None),
+        base_revision: 1,
+        ops: vec![
+            UiPatchOp::UpdateText {
+                key: "txt".into(),
+                value: "计数：1".into(),
+            },
+            UiPatchOp::UpdateText {
+                key: "inp".into(),
+                value: "server_overwrite".into(),
+            },
+        ],
+    };
+    assert!(s.plugins.views.apply_patch(patch_ok));
+    assert_eq!(
+        s.plugins
+            .views
+            .local_inputs
+            .get(&("builtin.ui_demo".into(), "drawer".into(), "query".into()))
+            .map(String::as_str),
+        Some("zhongwen")
+    );
+    s.plugins.views.end_ime_composition();
+
+    // 3. 300ms 搜索防抖
+    assert!(
+        s.plugins
+            .views
+            .poll_debounced_searches(t0 + Duration::from_millis(299))
+            .is_empty()
+    );
+    let flushed = s
+        .plugins
+        .views
+        .poll_debounced_searches(t0 + Duration::from_millis(300));
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].1, "zhongwen");
+
+    // 4. 补丁缺口拒绝脏合并，并触发重拉全量快照
+    let gap = UiViewPatch {
+        identity: id("drawer", 6, None),
+        base_revision: 5,
+        ops: vec![],
+    };
+    let gap_json = serde_json::to_string(&gap).unwrap();
+    s.receive_plugin_ui_action(&gap_json, "", "", "", "");
+    assert!(
+        s.plugins
+            .views
+            .needs_resync
+            .contains(&("builtin.ui_demo".into(), "drawer".into()))
+    );
+    assert!(matches!(
+        commands.next_plugin(),
+        Some(PluginRequest::UiSnapshot(_))
+    ));
+
+    // 过期补丁同样拒绝
+    let ooo = UiViewPatch {
+        identity: id("drawer", 2, None),
+        base_revision: 1,
+        ops: vec![],
+    };
+    assert!(!s.plugins.views.apply_patch(ooo));
+
+    // 5. 单槽位故障卡片 + 受控语义动作 + 拦截危险命令
+    let mut faulted = drawer;
+    faulted.identity.revision = 3;
+    faulted.degraded = Some(UiFaultInfo {
+        code: "VIEW_TRAP".into(),
+        summary: "面板异常".into(),
+        detail: "boom".into(),
+        can_reload: true,
+    });
+    assert!(s.plugins.views.apply_snapshot(faulted));
+    let p_dark = crate::ui::Palette::from_tokens(
+        harnix_theme::ThemeTokens::for_kind(harnix_theme::ThemeKind::Dark),
+        crate::ui::WorkbenchLayout::default(),
+    );
+    assert!(crate::ui::plugin_views::build_plugin_drawer_panels(&s, &p_dark).is_some());
+
+    s.handle_plugin_client_effect(UiButtonAction::CopyText {
+        text: "hello".into(),
+    });
+    assert_eq!(s.plugins.views.last_copied_text.as_deref(), Some("hello"));
+    s.handle_plugin_client_effect(UiButtonAction::OpenFile {
+        path: "src/lib.rs".into(),
+        line: Some(12),
+    });
+    assert_eq!(
+        s.plugins.views.last_opened_file,
+        Some(("src/lib.rs".into(), Some(12)))
+    );
+    s.handle_plugin_client_effect(UiButtonAction::SendToAgent {
+        prompt: "总结改动".into(),
+    });
+    assert_eq!(s.agent_prompt_input.text, "总结改动");
+    s.handle_plugin_client_effect(UiButtonAction::RunCommand {
+        command: "plugin.install evil".into(),
+    });
+    assert!(s.status_notice.contains("拦截"));
+}

@@ -2395,7 +2395,7 @@ pub struct ControlEnvelope {
     pub id: u64,
     #[prost(
         oneof = "control_envelope::Payload",
-        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121"
+        tags = "10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125"
     )]
     pub payload: Option<control_envelope::Payload>,
 }
@@ -2645,6 +2645,14 @@ pub mod control_envelope {
         PluginManageReq(super::PluginManageReq),
         #[prost(message, tag = "121")]
         PluginManageResp(super::PluginManageResp),
+        #[prost(message, tag = "122")]
+        PluginUiSnapshotReq(super::PluginUiSnapshotReq),
+        #[prost(message, tag = "123")]
+        PluginUiSnapshotResp(super::PluginUiSnapshotResp),
+        #[prost(message, tag = "124")]
+        PluginUiActionReq(super::PluginUiActionReq),
+        #[prost(message, tag = "125")]
+        PluginUiActionResp(super::PluginUiActionResp),
     }
 }
 
@@ -2991,6 +2999,29 @@ mod v2_tests {
                 }),
                 error_code: String::new(),
                 error_message: String::new(),
+            }),
+            control_envelope::Payload::PluginUiSnapshotReq(PluginUiSnapshotReq {
+                workspace_root: "/ws/a".into(),
+                plugin_id: "builtin.ui_demo".into(),
+                view_id: "drawer_inspector".into(),
+                known_revision: Some(2),
+            }),
+            control_envelope::Payload::PluginUiSnapshotResp(PluginUiSnapshotResp {
+                revision: 3,
+                snapshots_json: vec!["{}".into()],
+            }),
+            control_envelope::Payload::PluginUiActionReq(PluginUiActionReq {
+                workspace_root: "/ws/a".into(),
+                request_id: "ui-req-1".into(),
+                action_json: "{}".into(),
+            }),
+            control_envelope::Payload::PluginUiActionResp(PluginUiActionResp {
+                accepted: true,
+                snapshot_json: "{}".into(),
+                patch_json: String::new(),
+                private_modal_json: String::new(),
+                private_toast_json: String::new(),
+                client_effect_json: String::new(),
             }),
         ];
 

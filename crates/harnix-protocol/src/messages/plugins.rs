@@ -21,6 +21,9 @@ pub fn negotiate_plugins(offered: &[String], enabled: bool) -> Vec<String> {
     if !out.is_empty() && offered.iter().any(|f| f == FEATURE_PLUGIN_DISTRIBUTION_V1) {
         out.push(FEATURE_PLUGIN_DISTRIBUTION_V1.into())
     }
+    if !out.is_empty() && offered.iter().any(|f| f == FEATURE_PLUGIN_UI_V1) {
+        out.push(FEATURE_PLUGIN_UI_V1.into())
+    }
     out
 }
 
@@ -417,4 +420,70 @@ pub struct PluginManageResp {
     pub state: String,
     #[prost(enumeration = "ManageOp", tag = "8")]
     pub op: i32,
+}
+
+/// 声明式插件 UI 协议能力名（依赖 `plugin_catalog_v1`）。
+pub const FEATURE_PLUGIN_UI_V1: &str = "plugin_ui_v1";
+
+/// 查询工作区插件 UI 视图快照（tag 122）。
+#[derive(Clone, PartialEq, Message)]
+pub struct PluginUiSnapshotReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub plugin_id: String,
+    #[prost(string, tag = "3")]
+    pub view_id: String,
+    #[prost(uint64, optional, tag = "4")]
+    pub known_revision: Option<u64>,
+}
+
+/// 插件 UI 视图快照响应（tag 123）。
+#[derive(Clone, PartialEq, Message)]
+pub struct PluginUiSnapshotResp {
+    #[prost(uint64, tag = "1")]
+    pub revision: u64,
+    #[prost(string, repeated, tag = "2")]
+    pub snapshots_json: Vec<String>,
+}
+
+/// 提交声明式插件 UI 交互动作（tag 124）。
+#[derive(Clone, PartialEq, Message)]
+pub struct PluginUiActionReq {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(string, tag = "2")]
+    pub request_id: String,
+    #[prost(string, tag = "3")]
+    pub action_json: String,
+}
+
+/// 插件 UI 交互动作响应（tag 125）。
+#[derive(Clone, PartialEq, Message)]
+pub struct PluginUiActionResp {
+    #[prost(bool, tag = "1")]
+    pub accepted: bool,
+    #[prost(string, tag = "2")]
+    pub snapshot_json: String,
+    #[prost(string, tag = "3")]
+    pub patch_json: String,
+    #[prost(string, tag = "4")]
+    pub private_modal_json: String,
+    #[prost(string, tag = "5")]
+    pub private_toast_json: String,
+    #[prost(string, tag = "6")]
+    pub client_effect_json: String,
+}
+
+#[cfg(test)]
+#[test]
+fn ui_needs_catalog() {
+    let c = FEATURE_PLUGIN_CATALOG_V1.to_string();
+    let u = FEATURE_PLUGIN_UI_V1.to_string();
+    assert!(negotiate_plugins(std::slice::from_ref(&u), true).is_empty());
+    assert!(negotiate_plugins(&[c.clone(), u.clone()], false).is_empty());
+    assert_eq!(
+        negotiate_plugins(&[u.clone(), c.clone(), u.clone()], true),
+        [c, u]
+    );
 }

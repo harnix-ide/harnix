@@ -619,7 +619,11 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
             if !layout.maximized {
                 drawer = drawer.child(drawer_header(s, p));
             }
-            main = main.child(drawer.child(inner));
+            drawer = drawer.child(inner);
+            if let Some(plugin_panels) = plugin_views::build_plugin_drawer_panels(s, p) {
+                drawer = drawer.child(line(p)).child(plugin_panels);
+            }
+            main = main.child(drawer);
         }
         if layout.rail && layout.overlay {
             main = main
@@ -744,6 +748,8 @@ pub(super) fn view(s: &DesktopState, cx: &mut Cx<DesktopState>) -> El {
         ));
     } else if let Some(view) = workspaces::new_project_modal(s, p) {
         root = root.child(view);
+    } else if let Some(overlay) = plugin_views::build_plugin_modal_and_toast(s, p) {
+        root = root.child(overlay);
     }
     for layer in popover::layers(s, p) {
         root = root.child(layer);
@@ -1237,7 +1243,7 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
                 .child(hint(count.to_string(), p.fg_muted)),
         )
         .child(sessions);
-    col()
+    let mut rail_out = col()
         .key("left-rail")
         .w(if overlay {
             p.layout.width.min(284.)
@@ -1251,19 +1257,21 @@ fn rail(s: &DesktopState, p: &Palette) -> El {
         .child(el().h(8.))
         .child(search)
         .child(el().h(8.))
-        .child(list)
-        .child(line(p))
-        .child(
-            el().w_full().px(8.).py(7.).child(
-                nav(&i::SETTINGS, s.tr("设置", "Settings"), "rail-settings")
-                    .child(el().grow(1.))
-                    .child(kbd(p, "⌘,"))
-                    .on_press(|s: &mut DesktopState, tx: &mut Tx| {
-                        s.blur_text_inputs(Some(tx));
-                        s.open_settings(s.settings_section);
-                    }),
-            ),
-        )
+        .child(list);
+    if let Some(plugin_sb) = plugin_views::build_plugin_sidebar_sections(s, p) {
+        rail_out = rail_out.child(plugin_sb).child(line(p));
+    }
+    rail_out.child(line(p)).child(
+        el().w_full().px(8.).py(7.).child(
+            nav(&i::SETTINGS, s.tr("设置", "Settings"), "rail-settings")
+                .child(el().grow(1.))
+                .child(kbd(p, "⌘,"))
+                .on_press(|s: &mut DesktopState, tx: &mut Tx| {
+                    s.blur_text_inputs(Some(tx));
+                    s.open_settings(s.settings_section);
+                }),
+        ),
+    )
 }
 impl DrawerTab {
     fn meta(self, s: &DesktopState) -> (&'static Icon, &'static str, &'static str, &'static str) {
@@ -1971,6 +1979,9 @@ fn statusbar(s: &DesktopState, p: &Palette) -> El {
                     .child(hint(format!("LSP {}", s.lsp_diagnostics.len()), p.advisor)),
             );
         }
+    }
+    if let Some(plugin_st) = plugin_views::build_plugin_statusbar_items(s, p) {
+        bar = bar.child(plugin_st);
     }
     bar = bar.child(
         hint(s.status_notice.clone(), p.fg_secondary)

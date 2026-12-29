@@ -34,9 +34,11 @@ pub fn classify(p: &control_envelope::Payload) -> Option<PluginAccess> {
             Some(PluginAccess::Read)
         }
         P::PluginManageReq(_) => Some(PluginAccess::Manage),
-        P::PluginCatalogReq(_) | P::PluginRequestStatusReq(_) => Some(PluginAccess::Read),
+        P::PluginCatalogReq(_) | P::PluginRequestStatusReq(_) | P::PluginUiSnapshotReq(_) => {
+            Some(PluginAccess::Read)
+        }
         P::PluginPreviewReq(_) | P::PluginApplyReq(_) => Some(PluginAccess::Manage),
-        P::PluginInvokeReq(_) => Some(PluginAccess::Invoke),
+        P::PluginInvokeReq(_) | P::PluginUiActionReq(_) => Some(PluginAccess::Invoke),
         _ => None,
     }
 }
@@ -51,6 +53,8 @@ pub fn workspace_root_of(p: &control_envelope::Payload) -> Option<&str> {
         P::PluginApplyReq(r) => Some(&r.workspace_root),
         P::PluginInvokeReq(r) => Some(&r.workspace_root),
         P::PluginRequestStatusReq(r) => Some(&r.workspace_root),
+        P::PluginUiSnapshotReq(r) => Some(&r.workspace_root),
+        P::PluginUiActionReq(r) => Some(&r.workspace_root),
         _ => None,
     }
 }
@@ -157,6 +161,24 @@ pub(crate) async fn handle_plugin_payload_async(
         P::PluginCatalogReq(req) => {
             P::PluginCatalogResp(host.catalog_proto(canon_root, req.known_revision))
         }
+        P::PluginUiSnapshotReq(req) => match host.ui().query_snapshots(&ctx, &req, host.store()) {
+            Ok(resp) => P::PluginUiSnapshotResp(resp),
+            Err(err) => plugin_err_payload(err),
+        },
+        P::PluginUiActionReq(req) => match host.ui().handle_action(&ctx, &req) {
+            Ok(resp) => {
+                let _ = host.journal().record(
+                    "plugin_ui_action",
+                    &ctx.user_id,
+                    canon_root,
+                    "",
+                    "ok",
+                    serde_json::json!({ "request_id": req.request_id, "accepted": resp.accepted }),
+                );
+                P::PluginUiActionResp(resp)
+            }
+            Err(err) => plugin_err_payload(err),
+        },
         P::PluginRequestStatusReq(req) => {
             let key = RequestKey {
                 user_id,

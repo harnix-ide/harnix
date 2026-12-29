@@ -6,6 +6,7 @@ use harnix_workspace::{CommandExecutionSide, CommandOwner, DynamicCommand, Dynam
 #[derive(Default)]
 pub(super) struct PluginUi {
     pub(super) management: super::plugin_settings::Management,
+    pub(super) views: super::plugin_views::PluginViewStore,
     pub(super) preview: Option<(u64, PluginPreviewResp)>,
     pinned: Option<(String, PluginTarget)>,
     role: Option<PluginTarget>,
@@ -139,6 +140,9 @@ impl DesktopState {
         if first && self.snapshot.distribution {
             self.recheck_management()
         }
+        if first && self.snapshot.plugin_ui {
+            self.refresh_plugin_views();
+        }
         if first || revision.is_some_and(|n| n > self.plugins.catalog.revision) {
             self.refresh_plugins();
         }
@@ -171,6 +175,33 @@ impl DesktopState {
     pub(super) fn receive_plugin(&mut self, r: PluginReply) {
         if r.epoch != self.plugins.epoch || r.root != self.plugins.root || !self.snapshot.connected
         {
+            return;
+        }
+        if r.id.starts_with("pui-") || matches!(&r.result, Ok(P::PluginUiActionResp(_))) {
+            match r.result {
+                Ok(P::PluginUiActionResp(resp)) => {
+                    self.receive_plugin_ui_action(
+                        &resp.patch_json,
+                        &resp.snapshot_json,
+                        &resp.private_modal_json,
+                        &resp.private_toast_json,
+                        &resp.client_effect_json,
+                    );
+                }
+                Err(err) => {
+                    self.status_notice = err.message;
+                    if err.code == "PLUGIN_STALE" {
+                        self.refresh_plugin_views();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(&r.result, Ok(P::PluginUiSnapshotResp(_))) {
+            if let Ok(P::PluginUiSnapshotResp(resp)) = r.result {
+                self.receive_plugin_ui_snapshot(resp.snapshots_json);
+            }
             return;
         }
         if r.id.starts_with("dist-") || matches!(&r.result, Ok(P::PluginManageResp(_))) {

@@ -57,6 +57,7 @@ use lsp::build_drawer_lsp;
 mod model_settings;
 mod palette;
 mod plugin_settings;
+mod plugin_views;
 mod plugins;
 mod popover;
 mod provider_check;
@@ -8602,6 +8603,9 @@ fn build_center_agent(
         composer_dock = composer_dock.child(q_bar);
     }
 
+    if let Some(plugin_cards) = plugin_views::build_plugin_tool_cards(s, p) {
+        composer_dock = composer_dock.child(plugin_cards);
+    }
     composer_dock = composer_dock.child(conversation::composer(s, p));
     let mut stage = col()
         .key("agent-stage")

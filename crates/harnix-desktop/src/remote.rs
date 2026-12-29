@@ -562,6 +562,7 @@ where
             &[
                 harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into(),
                 harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1.into(),
+                harnix_protocol::FEATURE_PLUGIN_UI_V1.into(),
             ],
         )
         .await

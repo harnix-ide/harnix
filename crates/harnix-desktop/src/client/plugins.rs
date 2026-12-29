@@ -1,7 +1,7 @@
 use super::*;
 use harnix_protocol::{
     ErrorResp, PluginApplyReq, PluginCatalogReq, PluginInvokeReq, PluginPreviewReq,
-    PluginRequestStatusReq, control_envelope::Payload as P,
+    PluginRequestStatusReq, PluginUiActionReq, PluginUiSnapshotReq, control_envelope::Payload as P,
 };
 #[derive(Debug, Clone)]
 pub enum PluginRequest {
@@ -11,6 +11,8 @@ pub enum PluginRequest {
     Apply(PluginApplyReq),
     Invoke(PluginInvokeReq),
     Status(PluginRequestStatusReq),
+    UiSnapshot(PluginUiSnapshotReq),
+    UiAction(PluginUiActionReq),
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,8 @@ impl PluginRequest {
             Self::Apply(r) => (&r.workspace_root, &r.request_id),
             Self::Invoke(r) => (&r.workspace_root, &r.request_id),
             Self::Status(r) => (&r.workspace_root, &r.request_id),
+            Self::UiSnapshot(r) => (&r.workspace_root, ""),
+            Self::UiAction(r) => (&r.workspace_root, &r.request_id),
         }
     }
     fn prepare(self, c: &ActiveConn) -> Result<P, ErrorResp> {
@@ -76,6 +80,8 @@ impl PluginRequest {
             }
             Self::Invoke(r) => P::PluginInvokeReq(r),
             Self::Status(r) => P::PluginRequestStatusReq(r),
+            Self::UiSnapshot(r) => P::PluginUiSnapshotReq(r),
+            Self::UiAction(r) => P::PluginUiActionReq(r),
         })
     }
 }
