@@ -1,6 +1,7 @@
 //! 控制权跟随已鉴权的传输连接。路径按服务端文件系统归一化。
 use harnix_protocol::{
-    MuxStream, PluginCatalogChanged, WorkspaceAccess, WorkspaceRequest, read_frame, write_frame,
+    MuxStream, PluginCatalogChanged, PluginUiChanged, WorkspaceAccess, WorkspaceRequest,
+    read_frame, write_frame,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -25,6 +26,7 @@ struct Registry {
     watches: BTreeMap<(u64, PathBuf), usize>,
     control_generations: BTreeMap<PathBuf, u64>,
     plugin_revisions: BTreeMap<PathBuf, u64>,
+    plugin_ui_revisions: BTreeMap<PathBuf, u64>,
     plugin_negotiated_conns: HashSet<u64>,
     next: u64,
     writes: BTreeMap<u64, (u64, PathBuf)>,
@@ -155,15 +157,23 @@ impl Registry {
         watch_plugins: bool,
     ) -> Result<WorkspaceAccess, String> {
         let mut state = self.snapshot(client, root)?;
-        if watch_plugins
-            && self.plugin_negotiated_conns.contains(&client)
-            && let Some(&plugin_rev) = self.plugin_revisions.get(root)
-            && plugin_rev > 0
-        {
-            state.plugin_catalog_changed = Some(PluginCatalogChanged {
-                workspace_root: root.display().to_string(),
-                revision: plugin_rev,
-            });
+        if watch_plugins && self.plugin_negotiated_conns.contains(&client) {
+            if let Some(&plugin_rev) = self.plugin_revisions.get(root)
+                && plugin_rev > 0
+            {
+                state.plugin_catalog_changed = Some(PluginCatalogChanged {
+                    workspace_root: root.display().to_string(),
+                    revision: plugin_rev,
+                });
+            }
+            if let Some(&ui_rev) = self.plugin_ui_revisions.get(root)
+                && ui_rev > 0
+            {
+                state.plugin_ui_changed = Some(PluginUiChanged {
+                    workspace_root: root.display().to_string(),
+                    revision: ui_rev,
+                });
+            }
         }
         Ok(state)
     }
@@ -409,6 +419,14 @@ impl Access {
         let mut reg = self.registry.lock().unwrap();
         reg.plugin_revisions
             .insert(root.to_path_buf(), plugin_revision);
+        drop(reg);
+        self.updated.send_replace(());
+    }
+
+    pub fn notify_plugin_ui_changed(&self, root: &Path, ui_revision: u64) {
+        let mut reg = self.registry.lock().unwrap();
+        reg.plugin_ui_revisions
+            .insert(root.to_path_buf(), ui_revision);
         drop(reg);
         self.updated.send_replace(());
     }

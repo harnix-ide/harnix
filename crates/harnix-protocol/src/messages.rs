@@ -2720,6 +2720,8 @@ pub struct WorkspaceAccess {
     pub error: String,
     #[prost(message, optional, tag = "10")]
     pub plugin_catalog_changed: Option<PluginCatalogChanged>,
+    #[prost(message, optional, tag = "11")]
+    pub plugin_ui_changed: Option<PluginUiChanged>,
 }
 #[cfg(test)]
 mod v2_tests {
@@ -3054,6 +3056,10 @@ mod v2_tests {
             plugin_catalog_changed: Some(PluginCatalogChanged {
                 workspace_root: "/ws/a".into(),
                 revision: 7,
+            }),
+            plugin_ui_changed: Some(PluginUiChanged {
+                workspace_root: "/ws/a".into(),
+                revision: 12,
             }),
             ..Default::default()
         };

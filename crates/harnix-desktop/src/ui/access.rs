@@ -131,6 +131,14 @@ impl DesktopState {
             &state.canonical_root,
             state.plugin_catalog_changed.as_ref().map(|n| n.revision),
         );
+        if self.snapshot.plugin_ui
+            && let Some(ui_note) = &state.plugin_ui_changed
+            && ui_note.workspace_root == state.canonical_root
+            && ui_note.revision > self.plugins.last_ui_push_rev
+        {
+            self.plugins.last_ui_push_rev = ui_note.revision;
+            self.refresh_plugin_views();
+        }
         let previous = self.access.state.replace(state.clone());
         if let Some(old) = &previous {
             if old.writer_id != state.writer_id {

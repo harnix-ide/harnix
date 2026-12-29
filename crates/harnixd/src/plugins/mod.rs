@@ -160,6 +160,58 @@ impl RuntimeCapabilities {
             process: true,
         }
     }
+
+    /// 解析逗号分隔的运行时能力开关（`declarative`、`all` 或 `hooks_mcp,declarative_ui,wasm,process`）。
+    pub fn parse_csv(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed == "declarative" {
+            return Ok(Self::declarative_only());
+        }
+        if trimmed == "all" {
+            return Ok(Self::all());
+        }
+        let mut caps = Self::declarative_only();
+        for tok in trimmed.split(',') {
+            match tok.trim() {
+                "" | "declarative" => {}
+                "hooks_mcp" => caps.hooks_mcp = true,
+                "declarative_ui" => caps.declarative_ui = true,
+                "wasm" => caps.wasm = true,
+                "process" => caps.process = true,
+                "all" => return Ok(Self::all()),
+                other => {
+                    return Err(format!(
+                        "未知插件运行时能力 `{other}`（可选: declarative, hooks_mcp, declarative_ui, wasm, process, all）"
+                    ));
+                }
+            }
+        }
+        Ok(caps)
+    }
+}
+
+#[cfg(test)]
+mod runtime_caps_tests {
+    use super::RuntimeCapabilities;
+
+    #[test]
+    fn parse_csv_handles_default_all_partial_and_invalid() {
+        assert_eq!(
+            RuntimeCapabilities::parse_csv("").unwrap(),
+            RuntimeCapabilities::declarative_only()
+        );
+        assert_eq!(
+            RuntimeCapabilities::parse_csv("declarative").unwrap(),
+            RuntimeCapabilities::declarative_only()
+        );
+        assert_eq!(
+            RuntimeCapabilities::parse_csv("all").unwrap(),
+            RuntimeCapabilities::all()
+        );
+        let partial = RuntimeCapabilities::parse_csv("hooks_mcp, wasm").unwrap();
+        assert!(partial.hooks_mcp && partial.wasm && !partial.declarative_ui && !partial.process);
+        assert!(RuntimeCapabilities::parse_csv("unknown_rt").is_err());
+    }
 }
 
 /// 核对清单中声明的运行入口是否都被当前宿主的 `RuntimeCapabilities` 允许。
@@ -222,6 +274,21 @@ pub fn ensure_manifest_runtime_supported(
     Ok(())
 }
 
+/// WASM 插件提交的待审批修改提议（不直接写入工作区文件）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginEditProposal {
+    pub proposal_id: String,
+    pub workspace_root: PathBuf,
+    pub plugin_id: String,
+    pub path: String,
+    pub new_content: String,
+    pub summary: String,
+    pub diff: String,
+}
+
+pub(crate) type EditProposalMap =
+    std::sync::Mutex<std::collections::BTreeMap<String, PluginEditProposal>>;
+
 /// `harnixd` 持有的用户级插件宿主：串联导入预览、不可变存储、工作区目录与防篡改审计。
 pub struct PluginHost {
     pub(crate) distribution_enabled: bool,
@@ -235,8 +302,15 @@ pub struct PluginHost {
     ui: Arc<ui::PluginUiHost>,
     #[cfg(feature = "wasm-plugins")]
     wasm_runtime: Arc<wasm::WasmRuntimeHost>,
+    l3_supervisor: Arc<process::L3Supervisor>,
     mcp_processes: Arc<std::sync::Mutex<mcp::ManagedMcpRegistry>>,
+    lsp: RwLock<Option<Arc<crate::lsp::LspManager>>>,
+    edit_proposals: Arc<EditProposalMap>,
     notify_catalog: RwLock<Option<NotifyCatalogFn>>,
+    notify_ui: RwLock<Option<NotifyCatalogFn>>,
+    ui_revisions: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u64>>,
+    last_ui_push: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Instant>>,
+    pending_ui_push: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::time::Instant>>,
     control_gen: RwLock<Option<ControlGenFn>>,
     import_proof: RwLock<Option<String>>,
 }
@@ -272,11 +346,170 @@ impl PluginHost {
             ui: Arc::new(ui::PluginUiHost::new()),
             #[cfg(feature = "wasm-plugins")]
             wasm_runtime: Arc::new(wasm::WasmRuntimeHost::new()),
+            l3_supervisor: Arc::new(process::L3Supervisor::new()),
             mcp_processes: Arc::new(std::sync::Mutex::new(mcp::ManagedMcpRegistry::default())),
+            lsp: RwLock::new(None),
+            edit_proposals: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             notify_catalog: RwLock::new(None),
+            notify_ui: RwLock::new(None),
+            ui_revisions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            last_ui_push: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            pending_ui_push: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             control_gen: RwLock::new(None),
             import_proof: RwLock::new(None),
         })
+    }
+
+    /// 返回 L3 独立进程统一监管调度器。
+    pub fn l3_supervisor(&self) -> &Arc<process::L3Supervisor> {
+        &self.l3_supervisor
+    }
+
+    /// 绑定工作区 LSP 管理器，供 WASM `query_diagnostics_batch` 查询诊断。
+    pub fn bind_lsp(&self, lsp: Arc<crate::lsp::LspManager>) {
+        *self.lsp.write().unwrap() = Some(lsp);
+    }
+
+    /// 绑定声明式 UI 跨窗口变更推送回调。
+    pub fn bind_ui_notify(&self, notify_ui: NotifyCatalogFn) {
+        *self.notify_ui.write().unwrap() = Some(notify_ui);
+    }
+
+    /// 列出某工作区下由 WASM 插件提交的待审批修改提议。
+    pub fn pending_edit_proposals(&self, workspace_root: &Path) -> Vec<PluginEditProposal> {
+        let canon = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        self.edit_proposals
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.workspace_root == canon)
+            .cloned()
+            .collect()
+    }
+
+    /// 取出并消费指定修改提议（审批流使用）。
+    pub fn take_edit_proposal(&self, proposal_id: &str) -> Option<PluginEditProposal> {
+        self.edit_proposals.lock().unwrap().remove(proposal_id)
+    }
+
+    /// 向工作区所有已启用的 WASM 插件事件队列投递一条宿主事件（150ms 去抖批处理）。
+    pub fn emit_workspace_event(&self, workspace_root: &Path, kind: &str, payload_json: &str) {
+        #[cfg(feature = "wasm-plugins")]
+        if self.runtimes.wasm {
+            let canon = workspace_root
+                .canonicalize()
+                .unwrap_or_else(|_| workspace_root.to_path_buf());
+            let snap = self.snapshot(&canon);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            for (pid, inst) in &snap.instances {
+                if matches!(
+                    inst.state,
+                    harnix_plugin::State::Loaded | harnix_plugin::State::Active
+                ) && snap.resources.get(pid).is_some_and(|p| {
+                    p.package
+                        .manifest
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| r.wasm.is_some())
+                }) {
+                    self.wasm_runtime.event_batcher.enqueue(
+                        wasm::EventScopeKey {
+                            workspace_root: canon.clone(),
+                            plugin_id: pid.clone(),
+                            instance_id: inst.reference.instance_id.clone(),
+                            generation: inst.reference.generation,
+                        },
+                        wasm::PendingHostEvent {
+                            kind: kind.to_owned(),
+                            timestamp_ms: ts,
+                            payload_json: payload_json.to_owned(),
+                        },
+                        std::time::Instant::now(),
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "wasm-plugins"))]
+        {
+            let _ = (workspace_root, kind, payload_json);
+        }
+    }
+
+    /// 触发或按 33ms 窗口合并跨窗口声明式 UI 更新推送。
+    pub fn notify_ui_view_updated(
+        &self,
+        workspace_root: &Path,
+        plugin_id: &str,
+        view_id: &str,
+        now: std::time::Instant,
+    ) {
+        let window = std::time::Duration::from_millis(33);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let recently_pushed = self
+            .last_ui_push
+            .lock()
+            .unwrap()
+            .get(workspace_root)
+            .is_some_and(|last| now.saturating_duration_since(*last) < window);
+        if recently_pushed
+            || self
+                .ui
+                .should_coalesce(workspace_root, plugin_id, view_id, now_ms)
+        {
+            self.pending_ui_push
+                .lock()
+                .unwrap()
+                .entry(workspace_root.to_path_buf())
+                .or_insert(now);
+            return;
+        }
+        self.last_ui_push
+            .lock()
+            .unwrap()
+            .insert(workspace_root.to_path_buf(), now);
+        self.push_ui_revision(workspace_root);
+    }
+
+    fn push_ui_revision(&self, workspace_root: &Path) {
+        let rev = {
+            let mut revs = self.ui_revisions.lock().unwrap();
+            let entry = revs.entry(workspace_root.to_path_buf()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if let Some(cb) = self.notify_ui.read().unwrap().as_ref() {
+            cb(workspace_root, rev);
+        }
+    }
+
+    /// 冲刷达到 33ms 合并窗口的跨窗口 UI 更新推送。
+    pub fn flush_coalesced_ui_pushes(&self, now: std::time::Instant) -> usize {
+        let window = std::time::Duration::from_millis(33);
+        let ready: Vec<PathBuf> = {
+            let mut pending = self.pending_ui_push.lock().unwrap();
+            let keys: Vec<PathBuf> = pending
+                .iter()
+                .filter(|(_, first)| now.saturating_duration_since(**first) >= window)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &keys {
+                pending.remove(k);
+            }
+            keys
+        };
+        for ws in &ready {
+            self.last_ui_push.lock().unwrap().insert(ws.clone(), now);
+            self.push_ui_revision(ws);
+        }
+        ready.len()
     }
 
     pub fn runtimes(&self) -> RuntimeCapabilities {
@@ -679,7 +912,17 @@ impl PluginHost {
         req: &harnix_protocol::PluginUiActionReq,
     ) -> Result<harnix_protocol::PluginUiActionResp, PluginError> {
         match self.ui.prepare_action(ctx, req)? {
-            ui::PreparedUiAction::Done(resp) => Ok(resp),
+            ui::PreparedUiAction::Done(resp) => {
+                if let Ok(action) = harnix_plugin::ui::parse_action_json(&req.action_json) {
+                    self.notify_ui_view_updated(
+                        &ctx.workspace_root,
+                        &action.identity.plugin_id,
+                        &action.identity.view_id,
+                        std::time::Instant::now(),
+                    );
+                }
+                Ok(resp)
+            }
             ui::PreparedUiAction::External {
                 action,
                 dedup_key,
@@ -714,42 +957,96 @@ impl PluginHost {
                     .iter()
                     .find(|v| v.id == action.identity.view_id)
                     .ok_or_else(|| PluginError::new("PLUGIN_STALE", "插件视图声明不存在"))?;
-                if view_decl.handler != Some(harnix_plugin::HandlerKind::Wasm)
-                    || !self.runtimes.wasm
-                {
-                    return Err(PluginError::new(
+                match view_decl.handler {
+                    Some(harnix_plugin::HandlerKind::Process) if self.runtimes.process => {
+                        let params_json = serde_json::to_string(&*action)
+                            .map_err(|e| PluginError::new("UI_INVALID_ACTION", e.to_string()))?;
+                        let ws = ctx.workspace_root.clone();
+                        let pid = action.identity.plugin_id.clone();
+                        let sup = Arc::clone(&self.l3_supervisor);
+                        let res = tokio::task::spawn_blocking(move || {
+                            sup.call_plugin(
+                                &ws,
+                                &pid,
+                                "views.on_ui_action",
+                                &params_json,
+                                5_000,
+                                true,
+                                None,
+                            )
+                        })
+                        .await
+                        .map_err(|e| PluginError::new("L3_JOIN_ERROR", e.to_string()))??;
+                        let mut snapshot_json = String::new();
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&res.result_json)
+                            && let Some(raw_snap) =
+                                val.get("snapshot_json").and_then(|v| v.as_str())
+                        {
+                            let parsed =
+                                harnix_plugin::ui::parse_snapshot_json(raw_snap).map_err(|e| {
+                                    PluginError::new("UI_INVALID_SNAPSHOT", e.to_string())
+                                })?;
+                            self.ui.register_view(&ctx.workspace_root, parsed)?;
+                            snapshot_json = raw_snap.to_owned();
+                        }
+                        let resp = harnix_protocol::PluginUiActionResp {
+                            accepted: true,
+                            snapshot_json,
+                            patch_json: String::new(),
+                            private_modal_json: String::new(),
+                            private_toast_json: String::new(),
+                            client_effect_json: String::new(),
+                        };
+                        self.ui.complete_external_action(dedup_key, digest, &resp);
+                        self.notify_ui_view_updated(
+                            &ctx.workspace_root,
+                            &action.identity.plugin_id,
+                            &action.identity.view_id,
+                            std::time::Instant::now(),
+                        );
+                        Ok(resp)
+                    }
+                    Some(harnix_plugin::HandlerKind::Wasm) if self.runtimes.wasm => {
+                        #[cfg(feature = "wasm-plugins")]
+                        {
+                            let updated = self
+                                .dispatch_wasm_ui_action(ctx, &action, true, true)
+                                .await?;
+                            let snapshot_json = updated
+                                .map(|s| serde_json::to_string(&s))
+                                .transpose()
+                                .map_err(|e| PluginError::new("UI_ENCODE_ERROR", e.to_string()))?
+                                .unwrap_or_default();
+                            let resp = harnix_protocol::PluginUiActionResp {
+                                accepted: true,
+                                snapshot_json,
+                                patch_json: String::new(),
+                                private_modal_json: String::new(),
+                                private_toast_json: String::new(),
+                                client_effect_json: String::new(),
+                            };
+                            self.ui.complete_external_action(dedup_key, digest, &resp);
+                            self.notify_ui_view_updated(
+                                &ctx.workspace_root,
+                                &action.identity.plugin_id,
+                                &action.identity.view_id,
+                                std::time::Instant::now(),
+                            );
+                            Ok(resp)
+                        }
+                        #[cfg(not(feature = "wasm-plugins"))]
+                        {
+                            let _ = (dedup_key, digest);
+                            Err(PluginError::new(
+                                "RUNTIME_UNAVAILABLE",
+                                "当前构建未包含 WASM 运行时",
+                            ))
+                        }
+                    }
+                    _ => Err(PluginError::new(
                         "RUNTIME_UNAVAILABLE",
                         "此插件尚未接入视图动作处理器",
-                    ));
-                }
-                #[cfg(feature = "wasm-plugins")]
-                {
-                    let updated = self
-                        .dispatch_wasm_ui_action(ctx, &action, true, true)
-                        .await?;
-                    let snapshot_json = updated
-                        .map(|s| serde_json::to_string(&s))
-                        .transpose()
-                        .map_err(|e| PluginError::new("UI_ENCODE_ERROR", e.to_string()))?
-                        .unwrap_or_default();
-                    let resp = harnix_protocol::PluginUiActionResp {
-                        accepted: true,
-                        snapshot_json,
-                        patch_json: String::new(),
-                        private_modal_json: String::new(),
-                        private_toast_json: String::new(),
-                        client_effect_json: String::new(),
-                    };
-                    self.ui.complete_external_action(dedup_key, digest, &resp);
-                    Ok(resp)
-                }
-                #[cfg(not(feature = "wasm-plugins"))]
-                {
-                    let _ = (dedup_key, digest);
-                    Err(PluginError::new(
-                        "RUNTIME_UNAVAILABLE",
-                        "当前构建未包含 WASM 运行时",
-                    ))
+                    )),
                 }
             }
         }
@@ -764,8 +1061,10 @@ impl PluginHost {
         let catalog = self.snapshot(canon_root);
         #[cfg(feature = "wasm-plugins")]
         self.wasm_runtime.sync_catalog(&catalog);
+        self.l3_supervisor.sync_catalog(&catalog);
         if self.runtimes.declarative_ui {
             self.ui.catalog_changed(&catalog);
+            self.notify_ui_view_updated(canon_root, "*", "*", std::time::Instant::now());
         }
         #[cfg(test)]
         self.store.check_fault(store::FaultPoint::BeforeBroadcast)?;

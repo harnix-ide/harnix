@@ -27,6 +27,8 @@ pub struct PluginSandboxPolicy {
     pub deny_read_paths: Vec<PathBuf>,
     pub allow_network: bool,
     pub allow_subprocess: bool,
+    pub allowed_workspace_rw: Option<PathBuf>,
+    first_party_vcs: bool,
     pub timeout: Duration,
 }
 
@@ -54,8 +56,27 @@ impl PluginSandboxPolicy {
             deny_read_paths,
             allow_network: false,
             allow_subprocess: false,
+            allowed_workspace_rw: None,
+            first_party_vcs: false,
             timeout: Duration::from_secs(5),
         }
+    }
+
+    /// 仅供已核验的第一方 VCS 插件（如 SVN）使用的受控沙箱策略：
+    /// 放行指定工作副本读写与本地 CLI 子进程，但保持禁网与敏感目录拒绝。
+    pub fn for_first_party_vcs(
+        plugin_root: PathBuf,
+        private_dir: PathBuf,
+        workspace_root: &Path,
+        plugin_home: &Path,
+    ) -> Self {
+        let mut policy = Self::for_plugin(plugin_root, private_dir, workspace_root, plugin_home);
+        policy.deny_read_paths.retain(|p| p != workspace_root);
+        policy.allowed_workspace_rw = Some(workspace_root.to_path_buf());
+        policy.allow_subprocess = true;
+        policy.allow_network = false;
+        policy.first_party_vcs = true;
+        policy
     }
 }
 
@@ -161,6 +182,13 @@ pub fn build_macos_plugin_sbpl(
          (allow file-write* (subpath (param \"PRIVATE_DIR\")))\n\
          (allow file-write-data (require-all (path \"/dev/null\") (vnode-type CHARACTER-DEVICE)))\n",
     );
+    if let Some(ws) = &policy.allowed_workspace_rw {
+        params.push(("WORKSPACE_RW".to_string(), canon_best_effort(ws)));
+        sbpl.push_str(
+            "(allow file-read* (subpath (param \"WORKSPACE_RW\")))\n\
+             (allow file-write* (subpath (param \"WORKSPACE_RW\")))\n",
+        );
+    }
     if policy.allow_subprocess {
         sbpl.push_str("(allow process-fork)\n");
     }
@@ -190,7 +218,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 fn checked_policy(policy: &PluginSandboxPolicy) -> Result<PluginSandboxPolicy, PluginError> {
-    if policy.allow_network || policy.allow_subprocess {
+    if policy.allow_network || (policy.allow_subprocess && !policy.first_party_vcs) {
         return Err(invalid_policy("插件进程不能直接联网或创建子进程"));
     }
     let root = |dir: &Path| {
@@ -207,6 +235,16 @@ fn checked_policy(policy: &PluginSandboxPolicy) -> Result<PluginSandboxPolicy, P
     let mut checked = policy.clone();
     checked.plugin_root = root(&policy.plugin_root)?;
     checked.private_dir = root(&policy.private_dir)?;
+    if let Some(ws) = &policy.allowed_workspace_rw {
+        if !policy.first_party_vcs {
+            return Err(invalid_policy("第三方插件不能直接挂载工作区读写权限"));
+        }
+        let canon_ws = root(ws)?;
+        if overlaps(&checked.plugin_root, &canon_ws) || overlaps(&checked.private_dir, &canon_ws) {
+            return Err(invalid_policy("插件包、私有目录和工作副本目录不能重叠"));
+        }
+        checked.allowed_workspace_rw = Some(canon_ws);
+    }
     if overlaps(&checked.plugin_root, &checked.private_dir)
         || checked.deny_read_paths.iter().any(|path| {
             let deny = canon_best_effort(path);
@@ -237,7 +275,7 @@ pub fn build_linux_bwrap_args(
     if !policy.plugin_root.is_absolute()
         || !policy.private_dir.is_absolute()
         || policy.allow_network
-        || policy.allow_subprocess
+        || (policy.allow_subprocess && !policy.first_party_vcs)
     {
         return Err(invalid_policy(
             "Linux 插件沙箱要求绝对路径、禁网络和禁子进程",
@@ -280,6 +318,12 @@ pub fn build_linux_bwrap_args(
         .plugin_root
         .to_str()
         .ok_or_else(|| invalid_policy("插件目录不是 UTF-8"))?;
+    if let Some(ws) = &policy.allowed_workspace_rw {
+        let ws_str = ws
+            .to_str()
+            .ok_or_else(|| invalid_policy("工作副本目录不是 UTF-8"))?;
+        out.extend(["--bind".into(), ws_str.into(), ws_str.into()]);
+    }
     out.extend(
         [
             "--ro-bind",

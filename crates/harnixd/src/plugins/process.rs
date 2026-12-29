@@ -188,6 +188,8 @@ pub struct L3ProcessClient {
     max_message_bytes: usize,
     stopping: Arc<AtomicBool>,
     child: Option<SandboxChild>,
+    #[cfg(unix)]
+    unix_handle: Option<std::os::unix::net::UnixStream>,
     stdin: Option<Box<dyn Write + Send>>,
     rx: mpsc::Receiver<Result<L3Message, String>>,
     stderr_ring: Arc<Mutex<RedactedLogRing>>,
@@ -196,9 +198,190 @@ pub struct L3ProcessClient {
 }
 
 impl L3ProcessClient {
-    /// 启动子进程（可选使用 `PluginSandbox::spawn_stdio`），并完成显式协议握手。
+    /// 在强制插件沙箱内启动 L3 子进程并完成显式协议握手（生产代码唯一入口）。
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_and_handshake(
+    pub fn spawn_sandboxed(
+        program: &str,
+        args: &[String],
+        sandbox_policy: &PluginSandboxPolicy,
+        protocol: L3Protocol,
+        workspace_id: &str,
+        plugin_id: &str,
+        generation: u64,
+        handshake_timeout: Duration,
+    ) -> Result<Self, PluginError> {
+        Self::spawn_inner(
+            program,
+            args,
+            Some(sandbox_policy),
+            protocol,
+            workspace_id,
+            plugin_id,
+            generation,
+            handshake_timeout,
+        )
+    }
+
+    /// 仅供无沙箱单元测试使用，禁止从第三方插件加载路径调用。
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_unsandboxed_for_test(
+        program: &str,
+        args: &[String],
+        protocol: L3Protocol,
+        workspace_id: &str,
+        plugin_id: &str,
+        generation: u64,
+        handshake_timeout: Duration,
+    ) -> Result<Self, PluginError> {
+        Self::spawn_inner(
+            program,
+            args,
+            None,
+            protocol,
+            workspace_id,
+            plugin_id,
+            generation,
+            handshake_timeout,
+        )
+    }
+
+    /// 通过本地 Unix 域套接字连接 L3 服务并复用相同的握手、分块与取消协议。
+    #[cfg(unix)]
+    pub fn connect_unix_socket(
+        socket_path: &std::path::Path,
+        protocol: L3Protocol,
+        workspace_id: &str,
+        plugin_id: &str,
+        generation: u64,
+        handshake_timeout: Duration,
+    ) -> Result<Self, PluginError> {
+        let t0 = Instant::now();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|e| {
+            PluginError::new("L3_SOCKET_FAILED", format!("连接 L3 Unix 套接字失败：{e}"))
+        })?;
+        let mut read_stream = stream.try_clone().map_err(|e| {
+            PluginError::new("L3_SOCKET_FAILED", format!("克隆 Unix 套接字失败：{e}"))
+        })?;
+        let unix_handle = stream.try_clone().ok();
+        let stdin: Option<Box<dyn Write + Send>> = Some(Box::new(stream));
+        let stderr_ring = Arc::new(Mutex::new(RedactedLogRing::default()));
+        let (tx, rx) = mpsc::sync_channel(8);
+        let stop_bg = Arc::clone(&stopping);
+        let reader_thread = std::thread::spawn(move || {
+            let mut limit = MAX_L3_MESSAGE_BYTES;
+            let mut first = true;
+            let mut raw_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match read_stream.read(&mut chunk) {
+                    Ok(0) => {
+                        if !stop_bg.load(Ordering::Acquire) {
+                            let _ = tx.send(Err("Unix 套接字已关闭 (EOF)".into()));
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        raw_buf.extend_from_slice(&chunk[..n]);
+                        loop {
+                            match try_decode_frame(protocol, &mut raw_buf, limit) {
+                                Ok(Some(msg)) => {
+                                    if first {
+                                        if let L3Message::HandshakeResp(resp) = &msg {
+                                            limit = limit.min(resp.max_message_bytes as usize);
+                                        }
+                                        first = false;
+                                    }
+                                    if tx.send(Ok(msg)).is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    let _ = tx.send(Err(e.to_string()));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !stop_bg.load(Ordering::Acquire) {
+                            let _ = tx.send(Err(format!("读取 Unix 套接字失败：{e}")));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        let instance_id = fresh_l3_instance_id(plugin_id);
+        let mut client = Self {
+            protocol,
+            instance_id: instance_id.clone(),
+            generation,
+            cold_start_ms: 0.0,
+            max_message_bytes: MAX_L3_MESSAGE_BYTES,
+            stopping,
+            child: None,
+            #[cfg(unix)]
+            unix_handle,
+            stdin,
+            rx,
+            stderr_ring,
+            reader_thread: Some(reader_thread),
+            stderr_thread: None,
+        };
+        let hs = L3Message::HandshakeReq(L3HandshakeReq {
+            protocol_version: L3_PROTOCOL_VERSION,
+            host_api_version: "1.0.0".into(),
+            workspace_id: workspace_id.into(),
+            plugin_id: plugin_id.into(),
+            instance_id,
+            generation,
+            max_message_bytes: MAX_L3_MESSAGE_BYTES as u32,
+        });
+        if let Err(err) = client.send(&hs, t0 + handshake_timeout) {
+            client.shutdown();
+            return Err(err);
+        }
+        match client
+            .rx
+            .recv_timeout(handshake_timeout.saturating_sub(t0.elapsed()))
+        {
+            Ok(Ok(L3Message::HandshakeResp(resp))) if resp.accepted => {
+                if resp.protocol_version != L3_PROTOCOL_VERSION
+                    || !semver::Version::parse(&resp.api_version).is_ok_and(|v| v.major == 1)
+                    || resp.interfaces.is_empty()
+                    || resp.max_message_bytes < 1024
+                {
+                    client.shutdown();
+                    return Err(PluginError::new(
+                        "L3_HANDSHAKE_INVALID",
+                        "协议、接口、API 版本或帧大小不兼容",
+                    ));
+                }
+                client.max_message_bytes =
+                    (resp.max_message_bytes as usize).min(MAX_L3_MESSAGE_BYTES);
+                client.cold_start_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                Ok(client)
+            }
+            Ok(Ok(L3Message::HandshakeResp(resp))) => {
+                client.shutdown();
+                Err(PluginError::new("L3_HANDSHAKE_REJECTED", resp.error))
+            }
+            Ok(Err(e)) => {
+                client.shutdown();
+                Err(PluginError::new("L3_HANDSHAKE_FAILED", e))
+            }
+            _ => {
+                client.shutdown();
+                Err(PluginError::new("L3_HANDSHAKE_TIMEOUT", "L3 握手超时"))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_inner(
         program: &str,
         args: &[String],
         sandbox_policy: Option<&PluginSandboxPolicy>,
@@ -324,6 +507,8 @@ impl L3ProcessClient {
             max_message_bytes: MAX_L3_MESSAGE_BYTES,
             stopping,
             child: Some(child),
+            #[cfg(unix)]
+            unix_handle: None,
             stdin,
             rx,
             stderr_ring,
@@ -585,6 +770,10 @@ impl L3ProcessClient {
     /// 安全终止并回收子进程及读取线程。
     pub fn shutdown(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(sock) = self.unix_handle.take() {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
         self.stdin.take();
         // 先断开有界队列，让等待发送的读取线程退出，再回收线程。
         self.rx = mpsc::channel().1;
@@ -604,5 +793,225 @@ impl L3ProcessClient {
 impl Drop for L3ProcessClient {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// 单个受监管 L3 插件的运行状态快照（供设置页与诊断接口展示）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct L3RuntimeStatus {
+    pub running: bool,
+    pub faulted: bool,
+    pub restart_count: u64,
+    pub redacted_log: String,
+}
+
+struct SupervisedEntry {
+    breaker: CrashSupervisorState,
+    client: Option<L3ProcessClient>,
+    restart_after: Option<Instant>,
+    last_probe: Instant,
+    restart_count: u64,
+    last_log: String,
+    started_once: bool,
+}
+
+/// 按 `(workspace_root, plugin_id)` 托管 L3 独立进程的统一监管调度器：
+/// 负责受控启动、15 秒探活、1/3/10s 退避、60 秒 3 次崩溃熔断与 4 KiB 脱敏日志。
+#[derive(Default)]
+pub struct L3Supervisor {
+    entries: Mutex<std::collections::BTreeMap<(std::path::PathBuf, String), SupervisedEntry>>,
+}
+
+impl L3Supervisor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_running_sandboxed(
+        &self,
+        workspace_root: &std::path::Path,
+        plugin_id: &str,
+        program: &str,
+        args: &[String],
+        policy: &PluginSandboxPolicy,
+        protocol: L3Protocol,
+        generation: u64,
+        handshake_timeout: Duration,
+    ) -> Result<String, PluginError> {
+        let key = (workspace_root.to_path_buf(), plugin_id.to_owned());
+        let now = Instant::now();
+        {
+            let entries = self.entries.lock().unwrap();
+            if let Some(entry) = entries.get(&key) {
+                if let Some(client) = &entry.client {
+                    return Ok(client.instance_id().to_owned());
+                }
+                if entry.breaker.is_faulted() {
+                    return Err(PluginError::new(
+                        "L3_CIRCUIT_OPEN",
+                        format!("插件 `{plugin_id}` 60 秒内崩溃过多，已触发熔断"),
+                    ));
+                }
+                if let Some(after) = entry.restart_after
+                    && now < after
+                {
+                    return Err(PluginError::new(
+                        "L3_BACKOFF",
+                        format!(
+                            "插件 `{plugin_id}` 正在退避重启（剩余 {}ms）",
+                            after.saturating_duration_since(now).as_millis()
+                        ),
+                    ));
+                }
+            }
+        }
+        let ws_str = workspace_root.to_string_lossy().into_owned();
+        let client = L3ProcessClient::spawn_sandboxed(
+            program,
+            args,
+            policy,
+            protocol,
+            &ws_str,
+            plugin_id,
+            generation,
+            handshake_timeout,
+        )?;
+        let inst_id = client.instance_id().to_owned();
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.entry(key).or_insert_with(|| SupervisedEntry {
+            breaker: CrashSupervisorState::new(generation),
+            client: None,
+            restart_after: None,
+            last_probe: now,
+            restart_count: 0,
+            last_log: String::new(),
+            started_once: false,
+        });
+        if entry.started_once {
+            entry.restart_count += 1;
+        }
+        entry.started_once = true;
+        entry.restart_after = None;
+        entry.last_probe = now;
+        entry.client = Some(client);
+        Ok(inst_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_plugin(
+        &self,
+        workspace_root: &std::path::Path,
+        plugin_id: &str,
+        method: &str,
+        params_json: &str,
+        deadline_ms: u64,
+        side_effectful: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<L3CallResult, PluginError> {
+        let key = (workspace_root.to_path_buf(), plugin_id.to_owned());
+        let mut entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(&key) else {
+            return Err(PluginError::new(
+                "L3_NOT_RUNNING",
+                format!("插件 `{plugin_id}` L3 进程未启动"),
+            ));
+        };
+        if entry.breaker.is_faulted() {
+            return Err(PluginError::new(
+                "L3_CIRCUIT_OPEN",
+                format!("插件 `{plugin_id}` 已熔断"),
+            ));
+        }
+        let Some(client) = entry.client.as_mut() else {
+            return Err(PluginError::new(
+                "L3_NOT_RUNNING",
+                format!("插件 `{plugin_id}` L3 进程未就绪"),
+            ));
+        };
+        let res = client.call(method, params_json, deadline_ms, side_effectful, cancel);
+        entry.last_log = client.recent_stderr();
+        if let Err(ref err) = res
+            && matches!(
+                err.code.as_str(),
+                "L3_PROCESS_CRASHED"
+                    | "L3_DISCONNECTED"
+                    | "L3_WRITE_FAILED"
+                    | "L3_TIMEOUT"
+                    | "RESULT_UNKNOWN"
+            )
+        {
+            let _ = entry.client.take();
+            match entry.breaker.record_crash(Instant::now()) {
+                CrashAction::RestartAfter(wait) => {
+                    entry.restart_after = Some(Instant::now() + wait);
+                }
+                CrashAction::TripCircuitBreaker => {
+                    entry.restart_after = None;
+                }
+            }
+        }
+        res
+    }
+
+    pub fn probe_all(&self, now: Instant) -> usize {
+        let mut probed = 0usize;
+        let mut entries = self.entries.lock().unwrap();
+        for entry in entries.values_mut() {
+            if now.saturating_duration_since(entry.last_probe) < HEALTH_PROBE_INTERVAL {
+                continue;
+            }
+            let Some(client) = entry.client.as_mut() else {
+                continue;
+            };
+            entry.last_probe = now;
+            probed += 1;
+            let res = client.health_ping(Duration::from_secs(2));
+            entry.last_log = client.recent_stderr();
+            if res.is_err() {
+                let _ = entry.client.take();
+                match entry.breaker.record_crash(now) {
+                    CrashAction::RestartAfter(wait) => entry.restart_after = Some(now + wait),
+                    CrashAction::TripCircuitBreaker => entry.restart_after = None,
+                }
+            }
+        }
+        probed
+    }
+
+    pub fn sync_catalog(&self, catalog: &super::scope::WorkspaceCatalog) {
+        let ws = &catalog.workspace_root;
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|(root, pid), _| {
+            if root != ws {
+                return true;
+            }
+            catalog.instances.get(pid).is_some_and(|cur| {
+                matches!(
+                    cur.state,
+                    harnix_plugin::State::Loaded | harnix_plugin::State::Active
+                )
+            })
+        });
+    }
+
+    pub fn status(&self, workspace_root: &std::path::Path, plugin_id: &str) -> L3RuntimeStatus {
+        let key = (workspace_root.to_path_buf(), plugin_id.to_owned());
+        let entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.get(&key) else {
+            return L3RuntimeStatus::default();
+        };
+        let log = entry
+            .client
+            .as_ref()
+            .map(L3ProcessClient::recent_stderr)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.last_log.clone());
+        L3RuntimeStatus {
+            running: entry.client.is_some(),
+            faulted: entry.breaker.is_faulted(),
+            restart_count: entry.restart_count,
+            redacted_log: log,
+        }
     }
 }

@@ -105,9 +105,16 @@ impl ManagedMcpRegistry {
             .retain(|(r, p, _), _| r != root || p != plugin_id);
         before - self.running.len()
     }
-    pub(super) fn reap_cancelled(&mut self) {
+    pub(crate) fn reap_cancelled(&mut self) {
         self.running
             .retain(|_, process| !process.cancel.load(Ordering::Acquire));
+    }
+    pub(crate) fn running_count(&mut self, root: &Path, plugin_id: &str) -> usize {
+        self.reap_cancelled();
+        self.running
+            .keys()
+            .filter(|(r, p, _)| r == root && p == plugin_id)
+            .count()
     }
 }
 

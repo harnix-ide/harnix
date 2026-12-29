@@ -151,6 +151,22 @@ impl PluginHost {
                                     .find(|p| p.plugin_id == *id)
                                     .map(|p| &p.error_message)
                             );
+                            #[cfg(feature = "wasm-plugins")]
+                            let (wasm_loaded, wasm_faulted) = self.wasm_runtime.status(root, id);
+                            #[cfg(not(feature = "wasm-plugins"))]
+                            let (wasm_loaded, wasm_faulted) = (false, false);
+                            let l3 = self.l3_supervisor.status(root, id);
+                            let mcp_running =
+                                self.mcp_processes.lock().unwrap().running_count(root, id);
+                            item["runtime"] = json!({
+                                "wasm_loaded": wasm_loaded,
+                                "wasm_faulted": wasm_faulted,
+                                "l3_running": l3.running,
+                                "l3_faulted": l3.faulted,
+                                "l3_restarts": l3.restart_count,
+                                "l3_log": l3.redacted_log,
+                                "mcp_running": mcp_running,
+                            });
                         }
                     }
                     items.push(item.to_string());

@@ -155,6 +155,15 @@ pub struct PluginHookOutcome {
     pub additional_context: Option<String>,
 }
 
+/// 插件托管 MCP 服务摘要（随目录快照与授权校验同步）。
+#[derive(Debug, Clone)]
+pub struct PluginMcpServerInfo {
+    pub plugin_id: String,
+    pub server_name: String,
+    pub fingerprint: String,
+    pub config: crate::mcp::McpServerConfig,
+}
+
 /// 服务端插件贡献来源接口（所有方法均借用 `&self`，线程安全且与当前工作区快照同步）。
 pub trait ContributionSource: Send + Sync {
     fn snapshot(&self) -> Arc<ContributionSnapshot>;
@@ -228,6 +237,11 @@ pub trait ContributionSource: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// 判断工作区是否启用了支持上下文解析的指定插件。
+    fn has_context_plugin(&self, _plugin_id: &str) -> bool {
+        false
+    }
+
     /// 调用指定插件的上下文解析接口。
     fn resolve_plugin_context(
         &self,
@@ -241,6 +255,30 @@ pub trait ContributionSource: Send + Sync {
             Err(ContributionError::new(
                 "NOT_FOUND",
                 format!("插件 `{pid}` 未提供上下文解析"),
+            ))
+        })
+    }
+
+    /// 列出工作区已启用插件声明的 MCP 服务及 D46 指纹（不自动启动进程）。
+    fn plugin_mcp_servers(&self) -> Vec<PluginMcpServerInfo> {
+        Vec::new()
+    }
+
+    /// 向插件托管的 stdio MCP 服务发送一行 JSON-RPC 请求并读取一行响应（每次校验授权与实例）。
+    fn invoke_plugin_mcp_line(
+        &self,
+        plugin_id: &str,
+        server_name: &str,
+        _request_line: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, ContributionError>> + Send + '_>,
+    > {
+        let pid = plugin_id.to_owned();
+        let srv = server_name.to_owned();
+        Box::pin(async move {
+            Err(ContributionError::new(
+                "MCP_NOT_FOUND",
+                format!("插件 MCP `{pid}:{srv}` 不可用"),
             ))
         })
     }

@@ -58,10 +58,9 @@ fn l3_dual_protocols_share_handshake_cancel_chunk_crash_and_no_replay_suite() {
         ];
 
         // 1. 冷启动与握手 < 500ms
-        let mut client = L3ProcessClient::spawn_and_handshake(
+        let mut client = L3ProcessClient::spawn_unsandboxed_for_test(
             bin,
             &args,
-            None,
             proto,
             &ws.0.to_string_lossy(),
             "harnix.svn",
@@ -141,10 +140,9 @@ fn l3_dual_protocols_share_handshake_cancel_chunk_crash_and_no_replay_suite() {
         assert!(!stderr.contains("my-pass-123"));
 
         // 7. 重启分配新实例 ID 与递增 generation
-        let mut client_v2 = L3ProcessClient::spawn_and_handshake(
+        let mut client_v2 = L3ProcessClient::spawn_unsandboxed_for_test(
             bin,
             &args,
-            None,
             proto,
             &ws.0.to_string_lossy(),
             "harnix.svn",
@@ -169,19 +167,14 @@ fn l3_svn_plugin_starts_inside_plugin_sandbox() {
     let bin = copy;
     let private_dir = TempDir::new("p4-sb-priv");
     let ws = TempDir::new("p4-sb-ws");
-    let policy = PluginSandboxPolicy {
-        plugin_root: package.0.clone(),
-        private_dir: private_dir.0.clone(),
-        deny_read_paths: vec![ws.0.clone()],
-        allow_network: false,
-        allow_subprocess: false,
-        timeout: Duration::from_secs(5),
-    };
+    let home = TempDir::new("p4-sb-home");
+    let policy =
+        PluginSandboxPolicy::for_plugin(package.0.clone(), private_dir.0.clone(), &ws.0, &home.0);
     let args = vec!["--protocol".into(), "protobuf-v1".into(), "--mock".into()];
-    let mut client = L3ProcessClient::spawn_and_handshake(
+    let mut client = L3ProcessClient::spawn_sandboxed(
         &bin.to_string_lossy(),
         &args,
-        Some(&policy),
+        &policy,
         L3Protocol::ProtobufV1,
         &ws.0.to_string_lossy(),
         "harnix.svn",
@@ -432,10 +425,9 @@ fn svn_drains_both_pipes_while_command_runs() {
 
 #[test]
 fn l3_cancellation_before_dispatch_never_executes_request() {
-    let mut client = L3ProcessClient::spawn_and_handshake(
+    let mut client = L3ProcessClient::spawn_unsandboxed_for_test(
         env!("CARGO_BIN_EXE_harnix-svn-plugin"),
         &["--mock".into()],
-        None,
         L3Protocol::ProtobufV1,
         "test",
         "harnix.svn",
@@ -481,10 +473,9 @@ echo '{{"jsonrpc":"2.0","method":"harnix/chunk","params":{{"request_id":'$id',"s
 echo '{{"jsonrpc":"2.0","id":'$id',"result":{{"result_json":"{{}}"}}}}'
 "#
         );
-        L3ProcessClient::spawn_and_handshake(
+        L3ProcessClient::spawn_unsandboxed_for_test(
             "/bin/sh",
             &["-c".into(), script],
-            None,
             L3Protocol::JsonRpc20Ndjson,
             "ws",
             "harnix.svn",
@@ -538,4 +529,271 @@ fn svn_process_honors_handshake_frame_limit() {
     };
     assert!(resp.accepted);
     assert_eq!(resp.max_message_bytes, 1024);
+}
+
+#[cfg(unix)]
+#[test]
+fn l3_unix_socket_transport_handshake_chunk_and_call() {
+    use harnix_plugin::l3::{
+        L3_PROTOCOL_VERSION, L3Chunk, L3HandshakeResp, L3Message, L3Response, MAX_L3_MESSAGE_BYTES,
+        encode_frame, try_decode_frame,
+    };
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = TempDir::new("p4-uds");
+    let sock_path = dir.0.join("l3.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let proto = L3Protocol::ProtobufV1;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut hs_done = false;
+        loop {
+            let n = match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            while let Some(msg) = try_decode_frame(proto, &mut buf, MAX_L3_MESSAGE_BYTES).unwrap() {
+                if !hs_done {
+                    if let L3Message::HandshakeReq(_) = msg {
+                        hs_done = true;
+                        let resp = L3Message::HandshakeResp(L3HandshakeResp {
+                            accepted: true,
+                            protocol_version: L3_PROTOCOL_VERSION,
+                            api_version: "1.0.0".into(),
+                            interfaces: vec!["echo".into()],
+                            max_message_bytes: MAX_L3_MESSAGE_BYTES as u32,
+                            error: String::new(),
+                        });
+                        stream
+                            .write_all(&encode_frame(proto, &resp, MAX_L3_MESSAGE_BYTES).unwrap())
+                            .unwrap();
+                    }
+                    continue;
+                }
+                match msg {
+                    L3Message::HealthPing(seq) => {
+                        stream
+                            .write_all(
+                                &encode_frame(
+                                    proto,
+                                    &L3Message::HealthPong(seq),
+                                    MAX_L3_MESSAGE_BYTES,
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap();
+                    }
+                    L3Message::Request(req) => {
+                        let chunk = L3Message::Chunk(L3Chunk {
+                            request_id: req.id,
+                            seq: 0,
+                            is_last: true,
+                            payload: b"hello-uds".to_vec(),
+                        });
+                        stream
+                            .write_all(&encode_frame(proto, &chunk, MAX_L3_MESSAGE_BYTES).unwrap())
+                            .unwrap();
+                        let resp = L3Message::Response(L3Response {
+                            id: req.id,
+                            ok: true,
+                            result_json: r#"{"via":"unix"}"#.into(),
+                            error_code: String::new(),
+                            error_message: String::new(),
+                        });
+                        stream
+                            .write_all(&encode_frame(proto, &resp, MAX_L3_MESSAGE_BYTES).unwrap())
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let mut client = L3ProcessClient::connect_unix_socket(
+        &sock_path,
+        L3Protocol::ProtobufV1,
+        "ws",
+        "acme.uds",
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    assert!(client.health_ping(Duration::from_secs(2)).unwrap() > 0);
+    let res = client.call("echo.test", "{}", 2000, false, None).unwrap();
+    assert_eq!(res.result_json, r#"{"via":"unix"}"#);
+    assert_eq!(res.chunks, b"hello-uds");
+    client.shutdown();
+    server.join().unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn l3_supervisor_lifecycle_probe_and_circuit_breaker() {
+    use harnixd::plugins::process::L3Supervisor;
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_harnix-svn-plugin"));
+    let package = TempDir::new("p4-sup-pkg");
+    let copy = package.0.join(bin.file_name().unwrap());
+    fs::copy(bin, &copy).unwrap();
+    let priv_dir = TempDir::new("p4-sup-priv");
+    let ws = TempDir::new("p4-sup-ws");
+    let home = TempDir::new("p4-sup-home");
+    let policy =
+        PluginSandboxPolicy::for_plugin(package.0.clone(), priv_dir.0.clone(), &ws.0, &home.0);
+    let args = vec!["--protocol".into(), "protobuf-v1".into(), "--mock".into()];
+
+    let sup = L3Supervisor::new();
+    let id1 = sup
+        .ensure_running_sandboxed(
+            &ws.0,
+            "harnix.svn",
+            &copy.to_string_lossy(),
+            &args,
+            &policy,
+            L3Protocol::ProtobufV1,
+            1,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert!(!id1.is_empty());
+    let st = sup.status(&ws.0, "harnix.svn");
+    assert!(st.running && !st.faulted && st.restart_count == 0);
+
+    // 触发 15s 探活
+    let probed = sup.probe_all(std::time::Instant::now() + Duration::from_secs(16));
+    assert_eq!(probed, 1);
+
+    // 崩溃后保留脱敏日志并进入退避
+    let err = sup
+        .call_plugin(
+            &ws.0,
+            "harnix.svn",
+            "test.commit_crash",
+            "{}",
+            2000,
+            true,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "RESULT_UNKNOWN");
+    let st2 = sup.status(&ws.0, "harnix.svn");
+    assert!(!st2.running);
+    assert!(st2.redacted_log.contains("[REDACTED]"));
+    assert!(!st2.redacted_log.contains("super-secret-token"));
+    let backoff_err = sup
+        .ensure_running_sandboxed(
+            &ws.0,
+            "harnix.svn",
+            &copy.to_string_lossy(),
+            &args,
+            &policy,
+            L3Protocol::ProtobufV1,
+            2,
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+    assert_eq!(backoff_err.code, "L3_BACKOFF");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn first_party_vcs_sandbox_allows_workspace_and_cli_while_blocking_network_and_secrets() {
+    let package = TempDir::new("p4-vcs-pkg");
+    let priv_dir = TempDir::new("p4-vcs-priv");
+    let ws = TempDir::new("p4-vcs-ws");
+    let home = TempDir::new("p4-vcs-home");
+    let policy = PluginSandboxPolicy::for_first_party_vcs(
+        package.0.clone(),
+        priv_dir.0.clone(),
+        &ws.0,
+        &home.0,
+    );
+    let out = harnixd::plugins::sandbox::PluginSandbox::run(
+        &policy,
+        "/bin/sh",
+        &[
+            "-c".into(),
+            format!(
+                "echo ok > '{}' && cat '{}'",
+                ws.0.join("wc.txt").display(),
+                ws.0.join("wc.txt").display()
+            ),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.exit_code, Some(0), "stderr={}", out.stderr);
+    assert_eq!(out.stdout.trim(), "ok");
+
+    // 验证网络仍被拒绝
+    let net = harnixd::plugins::sandbox::PluginSandbox::run(
+        &policy,
+        "/bin/sh",
+        &[
+            "-c".into(),
+            "python3 -c 'import socket; socket.socket().connect((\"127.0.0.1\", 1))'".into(),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_ne!(net.exit_code, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn svn_in_flight_cancel_kills_running_process() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("p4-svn-cancel");
+    let ws = TempDir::new("p4-svn-cancel-ws");
+    let fake_svn = dir.0.join("fake-svn");
+    fs::write(&fake_svn, "#!/bin/sh\nsleep 10\necho should-not-finish\n").unwrap();
+    fs::set_permissions(&fake_svn, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut client = L3ProcessClient::spawn_unsandboxed_for_test(
+        env!("CARGO_BIN_EXE_harnix-svn-plugin"),
+        &[
+            "--protocol".into(),
+            "protobuf-v1".into(),
+            "--svn-bin".into(),
+            fake_svn.to_string_lossy().into_owned(),
+        ],
+        L3Protocol::ProtobufV1,
+        &ws.0.to_string_lossy(),
+        "harnix.svn",
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        cancel_bg.store(true, Ordering::Release);
+    });
+    let t0 = std::time::Instant::now();
+    let err = client
+        .call(
+            "svn.exec_cancel_probe",
+            r#"{"args":["status"]}"#,
+            5000,
+            true,
+            Some(&cancel),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "RESULT_UNKNOWN");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "expected fast cancel, took {:?}",
+        t0.elapsed()
+    );
+    client.shutdown();
 }

@@ -487,19 +487,67 @@ impl ContributionSource for WorkspaceSource {
         Box::pin(async move {
             let snap = self.host.snapshot(&self.workspace_root);
             let control_gen = self.host.current_control_gen_fn(0)(&self.workspace_root);
+            let user_id = super::current_host_user();
             let ctx = super::RequestContext {
-                user_id: super::current_host_user(),
+                user_id: user_id.clone(),
                 client_id: 0,
                 workspace_root: self.workspace_root.clone(),
                 catalog_revision: snap.revision,
                 control_generation: control_gen,
             };
-            #[cfg_attr(not(feature = "wasm-plugins"), allow(unused_mut))]
             let mut has_ask: Option<String> = None;
-            #[cfg_attr(not(feature = "wasm-plugins"), allow(unused_mut))]
+            let mut updated_input: Option<serde_json::Value> = None;
             let mut extra_ctx: Vec<String> = Vec::new();
-            #[cfg(not(feature = "wasm-plugins"))]
-            let _ = (&event, &payload_json);
+
+            if self.host.runtimes().hooks_mcp {
+                let hook_plugin_ids: Vec<String> = snap
+                    .resources
+                    .iter()
+                    .filter(|(pid, pkg)| {
+                        snap.instances.contains_key(*pid)
+                            && pkg.package.manifest.contributions.hooks.is_some()
+                    })
+                    .map(|(pid, _)| pid.clone())
+                    .collect();
+                let payload_val: serde_json::Value =
+                    serde_json::from_str(&payload_json).unwrap_or_else(|_| serde_json::json!({}));
+                for pid in hook_plugin_ids {
+                    let host = Arc::clone(&self.host);
+                    let root = self.workspace_root.clone();
+                    let uid = user_id.clone();
+                    let ev = event.clone();
+                    let pv = payload_val.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        host.run_plugin_hooks(&root, &uid, &pid, &ev, &pv, true)
+                    })
+                    .await
+                    .map_err(|e| ContributionError::new("HOOK_JOIN_ERROR", e.to_string()))?
+                    .map_err(|e| ContributionError::new(e.code, e.message))?;
+                    if let Some(c) = outcome.additional_context
+                        && !c.is_empty()
+                    {
+                        extra_ctx.push(c);
+                    }
+                    if let Some(u) = outcome.updated_input {
+                        updated_input = Some(u);
+                    }
+                    match outcome.decision.as_str() {
+                        "deny" | "block" => {
+                            return Ok(Some(PluginHookOutcome {
+                                decision: "deny".into(),
+                                reason: Some(outcome.reason),
+                                updated_input: None,
+                                additional_context: (!extra_ctx.is_empty())
+                                    .then(|| extra_ctx.join("\n")),
+                            }));
+                        }
+                        "ask" => {
+                            has_ask = Some(outcome.reason);
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
             #[cfg(feature = "wasm-plugins")]
             if self.host.runtimes().wasm {
@@ -511,6 +559,12 @@ impl ContributionSource for WorkspaceSource {
                 for dec in decisions {
                     if let Some(c) = dec.additional_context {
                         extra_ctx.push(c);
+                    }
+                    if updated_input.is_none()
+                        && let Some(raw_in) = dec.updated_input_json
+                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_in)
+                    {
+                        updated_input = Some(parsed);
                     }
                     match dec.decision.as_str() {
                         "deny" | "block" => {
@@ -534,21 +588,38 @@ impl ContributionSource for WorkspaceSource {
                 return Ok(Some(PluginHookOutcome {
                     decision: "ask".into(),
                     reason: Some(reason),
-                    updated_input: None,
+                    updated_input,
                     additional_context: (!extra_ctx.is_empty()).then(|| extra_ctx.join("\n")),
                 }));
             }
-            if !extra_ctx.is_empty() {
+            if !extra_ctx.is_empty() || updated_input.is_some() {
                 return Ok(Some(PluginHookOutcome {
                     decision: "allow".into(),
                     reason: None,
-                    updated_input: None,
-                    additional_context: Some(extra_ctx.join("\n")),
+                    updated_input,
+                    additional_context: (!extra_ctx.is_empty()).then(|| extra_ctx.join("\n")),
                 }));
             }
             let _ = &ctx;
             Ok(None)
         })
+    }
+
+    fn has_context_plugin(&self, plugin_id: &str) -> bool {
+        if !self.host.runtimes().wasm {
+            return false;
+        }
+        let snap = self.host.snapshot(&self.workspace_root);
+        snap.instances
+            .get(plugin_id)
+            .is_some_and(|i| matches!(i.state, State::Loaded | State::Active))
+            && snap.resources.get(plugin_id).is_some_and(|p| {
+                p.package
+                    .manifest
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.wasm.is_some())
+            })
     }
 
     fn resolve_plugin_context(
@@ -588,45 +659,82 @@ impl ContributionSource for WorkspaceSource {
         })
     }
 
-    fn emit_host_event(&self, kind: &str, payload_json: &str) {
-        #[cfg(feature = "wasm-plugins")]
-        if self.host.runtimes().wasm {
-            let snap = self.host.snapshot(&self.workspace_root);
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            for (pid, inst) in &snap.instances {
-                if matches!(inst.state, State::Loaded | State::Active)
-                    && snap.resources.get(pid).is_some_and(|p| {
-                        p.package
-                            .manifest
-                            .runtime
-                            .as_ref()
-                            .is_some_and(|r| r.wasm.is_some())
-                    })
-                {
-                    self.host.wasm_runtime().event_batcher.enqueue(
-                        super::wasm::EventScopeKey {
-                            workspace_root: self.workspace_root.clone(),
-                            plugin_id: pid.clone(),
-                            instance_id: inst.reference.instance_id.clone(),
-                            generation: inst.reference.generation,
-                        },
-                        super::wasm::PendingHostEvent {
-                            kind: kind.to_owned(),
-                            timestamp_ms: ts,
-                            payload_json: payload_json.to_owned(),
-                        },
-                        std::time::Instant::now(),
-                    );
+    fn plugin_mcp_servers(&self) -> Vec<harnix_agent::PluginMcpServerInfo> {
+        if !self.host.runtimes().hooks_mcp {
+            return Vec::new();
+        }
+        let snap = self.host.snapshot(&self.workspace_root);
+        let mut out = Vec::new();
+        for (pid, inst) in &snap.instances {
+            if !matches!(inst.state, State::Loaded | State::Active) {
+                continue;
+            }
+            if let Ok(list) = self
+                .host
+                .resolve_plugin_mcp_servers(&self.workspace_root, pid)
+            {
+                for item in list {
+                    out.push(harnix_agent::PluginMcpServerInfo {
+                        plugin_id: pid.clone(),
+                        server_name: item.server_name,
+                        fingerprint: item.fingerprint,
+                        config: item.config,
+                    });
                 }
             }
         }
-        #[cfg(not(feature = "wasm-plugins"))]
-        {
-            let _ = (kind, payload_json);
-        }
+        out
+    }
+
+    fn invoke_plugin_mcp_line(
+        &self,
+        plugin_id: &str,
+        server_name: &str,
+        request_line: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, ContributionError>> + Send + '_>,
+    > {
+        let pid = plugin_id.to_owned();
+        let srv = server_name.to_owned();
+        let req_line = request_line.to_owned();
+        Box::pin(async move {
+            let host = Arc::clone(&self.host);
+            let root = self.workspace_root.clone();
+            let user_id = super::current_host_user();
+            let control_gen_before = host.current_control_gen_fn(0)(&root);
+            tokio::task::spawn_blocking(move || {
+                if !host.is_plugin_mcp_running(&root, &pid, &srv) {
+                    let server = host
+                        .resolve_plugin_mcp_servers(&root, &pid)
+                        .map_err(|e| ContributionError::new(e.code, e.message))?
+                        .into_iter()
+                        .find(|s| s.server_name == srv)
+                        .ok_or_else(|| {
+                            ContributionError::new(
+                                "MCP_NOT_FOUND",
+                                format!("找不到插件 MCP `{pid}:{srv}`"),
+                            )
+                        })?;
+                    host.start_plugin_mcp_stdio(&root, &user_id, &pid, &srv, &server.fingerprint)
+                        .map_err(|e| ContributionError::new(e.code, e.message))?;
+                }
+                if host.current_control_gen_fn(0)(&root) != control_gen_before {
+                    return Err(ContributionError::new(
+                        "WORKSPACE_READ_ONLY",
+                        "控制权代次已变更，已中止本次插件 MCP 调用",
+                    ));
+                }
+                host.exchange_plugin_mcp_line(&root, &pid, &srv, &req_line)
+                    .map_err(|e| ContributionError::new(e.code, e.message))
+            })
+            .await
+            .map_err(|e| ContributionError::new("MCP_JOIN_ERROR", e.to_string()))?
+        })
+    }
+
+    fn emit_host_event(&self, kind: &str, payload_json: &str) {
+        self.host
+            .emit_workspace_event(&self.workspace_root, kind, payload_json);
     }
 }
 

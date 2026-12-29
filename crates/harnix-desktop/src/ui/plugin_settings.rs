@@ -25,6 +25,7 @@ pub(super) struct Management {
     pub(super) source_input: TextEdit,
     pub(super) subdir_input: TextEdit,
     pub(super) config_input: TextEdit,
+    pub(super) scope_input: TextEdit,
     pub(super) config_target: String,
     pub(super) discovered: Vec<Value>,
     unfinished: std::collections::BTreeMap<String, String>,
@@ -35,6 +36,11 @@ pub(super) struct Management {
     next: Option<u32>,
 }
 impl Management {
+    #[cfg(test)]
+    pub(super) fn receive_detail_for_test(&mut self, value: Value) {
+        self.detail = vec![value.to_string()];
+    }
+
     pub(super) fn rebind(&mut self, old: &str, new: &str) -> Self {
         let mut unfinished = std::mem::take(&mut self.unfinished);
         if let Some(id) = self.original.take() {
@@ -78,7 +84,8 @@ impl DesktopState {
             r.expected_revision = Some(self.plugins.catalog.revision)
         }
         if r.op == Op::Confirm as i32 {
-            self.plugins.management.original = Some(r.request_id.clone())
+            self.plugins.management.original = Some(r.request_id.clone());
+            let _ = self.plugins.save_drafts();
         }
         self.plugins.management.last = r.request_id.clone();
         client.request_plugin(self.plugins.epoch, PluginRequest::Manage(r));
@@ -602,6 +609,7 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                 ("dependencies", s.tr("依赖", "Dependencies")),
                 ("config", s.tr("配置", "Configuration")),
                 ("grants", s.tr("授权", "Grants")),
+                ("runtime", s.tr("运行状态", "Runtime")),
                 ("log", s.tr("运行记录", "Log")),
                 ("files", s.tr("文件数", "Files")),
                 ("bytes", s.tr("已加载字节", "Loaded bytes")),
@@ -609,6 +617,33 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                 if !detail[key].is_null() {
                     view = view.child(label(format!("{name}  {}", detail[key])));
                 }
+            }
+            if detail["capabilities"].is_array() {
+                let field_style = ui_text(12., 400., 16.);
+                view = view.child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .center_y()
+                        .child(label(s.tr("授权范围（可选）", "Scope (optional)").into()))
+                        .child(
+                            el().grow(1.)
+                                .min_w(0.)
+                                .h(26.)
+                                .px(6.)
+                                .fill(p.panel)
+                                .border(1., p.border_subtle)
+                                .radius(p.tokens.layout.radius_sm)
+                                .child(single_line_field(
+                                    &m.scope_input,
+                                    field_style,
+                                    "dist-scope-input",
+                                    "src/**,docs/**",
+                                    p,
+                                    |s| &mut s.plugins.management.scope_input,
+                                )),
+                        ),
+                );
             }
             for (i, cap) in detail["capabilities"]
                 .as_array()
@@ -622,13 +657,18 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                     cap["resource"].as_str().unwrap_or_default(),
                     cap["action"].as_str().unwrap_or_default()
                 );
+                let scope_val = m.scope_input.text.trim().to_string();
                 let mut caprow = row().gap(8.).child(label(name.clone()));
                 for (change, title) in [
                     (Act::Grant, s.tr("授权", "Grant")),
                     (Act::Revoke, s.tr("撤销", "Revoke")),
                 ] {
                     let id = id.clone();
-                    let arg = name.clone();
+                    let arg = if scope_val.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}@{scope_val}")
+                    };
                     caprow = caprow.child(button(
                         format!("dist-cap-{i}-{change:?}"),
                         title,

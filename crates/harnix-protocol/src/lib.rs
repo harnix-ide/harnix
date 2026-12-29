@@ -44,7 +44,7 @@ pub use messages::{
     PluginKeybindingProto, PluginManageReq, PluginManageResp, PluginPackageIdentityProto,
     PluginPackageStatusProto, PluginPreviewCapabilityProto, PluginPreviewContributionProto,
     PluginPreviewReq, PluginPreviewResp, PluginRequestStatusReq, PluginRequestStatusResp,
-    PluginTarget, PluginThemeOverlayProto, PluginUiActionReq, PluginUiActionResp,
+    PluginTarget, PluginThemeOverlayProto, PluginUiActionReq, PluginUiActionResp, PluginUiChanged,
     PluginUiSnapshotReq, PluginUiSnapshotResp, PongResp, PortForwardOpenReq, PortForwardOpenResp,
     PortForwardReq, PortForwardResp, PortForwardSpec, ProviderCheckReq, ProviderCheckResp,
     PtyFrame, PtyKillReq, PtyKillResp, PtyListReq, PtyListResp, PtyOpenReq, PtyOpenResp, PtyResize,

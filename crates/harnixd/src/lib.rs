@@ -195,12 +195,17 @@ pub async fn run_daemon_until_with_runtimes(
         .map(Arc::new);
     if let Some(host) = &plugins_host {
         host.set_import_proof(import_token);
+        host.bind_lsp(Arc::clone(&lsp));
         let acc_notify = Arc::clone(&access);
+        let acc_ui = Arc::clone(&access);
         let acc_gen = Arc::clone(&access);
         host.bind_access_hooks(
             Arc::new(move |root, rev| acc_notify.notify_plugin_catalog_changed(root, rev)),
             Arc::new(move |root| acc_gen.control_generation(root)),
         );
+        host.bind_ui_notify(Arc::new(move |root, rev| {
+            acc_ui.notify_plugin_ui_changed(root, rev)
+        }));
     }
 
     let state = Arc::new(ServerState {
@@ -268,6 +273,30 @@ pub async fn run_daemon_until_with_runtimes(
 
     let (cron_shutdown_tx, cron_shutdown_rx) = tokio::sync::watch::channel(false);
     let cron_handle = cron::spawn_cron_scheduler(config.runtime_dir.clone(), cron_shutdown_rx);
+    let plugin_ticker = state.plugins.clone().map(|host| {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(35));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u64 = 0;
+            loop {
+                interval.tick().await;
+                ticks = ticks.wrapping_add(1);
+                let now = Instant::now();
+                host.flush_coalesced_ui_pushes(now);
+                #[cfg(feature = "wasm-plugins")]
+                if host.runtimes().wasm && ticks.is_multiple_of(2) {
+                    let _ = host.flush_all_ready_events(now).await;
+                }
+                if host.runtimes().process && ticks.is_multiple_of(428) {
+                    let h = Arc::clone(&host);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        h.l3_supervisor().probe_all(Instant::now())
+                    })
+                    .await;
+                }
+            }
+        })
+    });
 
     let mut ext_rx = external_shutdown;
     loop {
@@ -304,6 +333,9 @@ pub async fn run_daemon_until_with_runtimes(
 
     let _ = cron_shutdown_tx.send(true);
     cron_handle.abort();
+    if let Some(h) = plugin_ticker {
+        h.abort();
+    }
     state.pty.shutdown_all();
     state.lsp.shutdown_all().await;
     state.forwards.shutdown_all();
@@ -763,7 +795,17 @@ async fn dispatch_non_plugin_control_payload(
             Err(msg) => error_payload("GIT_DIFF_FAILED", msg),
         },
         Some(control_envelope::Payload::GitActionReq(req)) => match handle_git_action(&req).await {
-            Ok(resp) => control_envelope::Payload::GitActionResp(resp),
+            Ok(resp) => {
+                if let Some(host) = &st.plugins {
+                    let payload = serde_json::json!({ "action": req.action }).to_string();
+                    host.emit_workspace_event(
+                        Path::new(&req.workspace_root),
+                        "git_head_changed",
+                        &payload,
+                    );
+                }
+                control_envelope::Payload::GitActionResp(resp)
+            }
             Err(msg) => error_payload("GIT_ACTION_FAILED", msg),
         },
         Some(control_envelope::Payload::LspEnsureReq(req)) => match st.lsp.ensure(&req).await {
@@ -771,11 +813,33 @@ async fn dispatch_non_plugin_control_payload(
             Err(msg) => error_payload("LSP_ENSURE_FAILED", msg),
         },
         Some(control_envelope::Payload::LspDocSyncReq(req)) => match st.lsp.doc_sync(&req).await {
-            Ok(resp) => control_envelope::Payload::LspDocSyncResp(resp),
+            Ok(resp) => {
+                if let Some(host) = &st.plugins {
+                    let payload = serde_json::json!({ "path": req.file_path }).to_string();
+                    host.emit_workspace_event(
+                        Path::new(&req.workspace_root),
+                        "diagnostics_updated",
+                        &payload,
+                    );
+                }
+                control_envelope::Payload::LspDocSyncResp(resp)
+            }
             Err(msg) => error_payload("LSP_SYNC_FAILED", msg),
         },
         Some(control_envelope::Payload::LspQueryReq(req)) => match st.lsp.query(&req).await {
-            Ok(resp) => control_envelope::Payload::LspQueryResp(resp),
+            Ok(resp) => {
+                if req.kind == "diagnostics"
+                    && let Some(host) = &st.plugins
+                {
+                    let payload = serde_json::json!({ "path": req.file_path }).to_string();
+                    host.emit_workspace_event(
+                        Path::new(&req.workspace_root),
+                        "diagnostics_updated",
+                        &payload,
+                    );
+                }
+                control_envelope::Payload::LspQueryResp(resp)
+            }
             Err(msg) => error_payload("LSP_QUERY_FAILED", msg),
         },
         Some(control_envelope::Payload::PtyListReq(PtyListReq { workspace_root })) => {
@@ -799,7 +863,17 @@ async fn dispatch_non_plugin_control_payload(
         },
         Some(control_envelope::Payload::FsWriteReq(req)) => {
             match handle_fs_write(&req, &st.events) {
-                Ok(resp) => control_envelope::Payload::FsWriteResp(resp),
+                Ok(resp) => {
+                    if let Some(host) = &st.plugins {
+                        let payload = serde_json::json!({ "path": req.rel_path }).to_string();
+                        host.emit_workspace_event(
+                            Path::new(&req.workspace_root),
+                            "file_saved",
+                            &payload,
+                        );
+                    }
+                    control_envelope::Payload::FsWriteResp(resp)
+                }
                 Err(msg) => error_payload("FS_WRITE_FAILED", msg),
             }
         }

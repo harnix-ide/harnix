@@ -444,6 +444,14 @@ pub(super) enum ConfigAction {
     SaveRoles,
     RefreshModels,
 }
+#[derive(Debug, Clone, Default)]
+pub struct SvnPanelState {
+    pub detected: bool,
+    pub last_refresh: Option<Instant>,
+    pub refresh_count: u64,
+    pub summary: String,
+}
+
 pub struct DesktopState {
     access: access::Access,
     assist: assist::Assist,
@@ -541,6 +549,7 @@ pub struct DesktopState {
     pub git_signoff: bool,
     pub git_commits: Vec<GitCommitSummary>,
     pub git_show_log: bool,
+    pub svn_panel: SvnPanelState,
     pub pty_session_id: Option<u64>,
     pub pty_pid: u32,
     pub pty_attached: bool,
@@ -891,6 +900,7 @@ impl DesktopState {
             git_signoff: true,
             git_commits: Vec::new(),
             git_show_log: false,
+            svn_panel: SvnPanelState::default(),
             pty_session_id: None,
             pty_pid: 0,
             pty_attached: false,
@@ -2077,14 +2087,55 @@ impl DesktopState {
         }
     }
 
-    fn trigger_git_status(&self) {
+    fn trigger_git_status(&mut self) {
         if self.no_project {
             return;
         }
+        self.refresh_svn_status();
         if let Some(client) = &self.client {
             let root = self.workspace_root_str();
             client.request_git_status(root.clone());
             client.request_git_diff(root, String::new(), false);
+        }
+    }
+
+    pub(crate) fn refresh_svn_status(&mut self) {
+        if self.no_project {
+            self.svn_panel = SvnPanelState::default();
+            return;
+        }
+        let root = std::path::PathBuf::from(self.workspace_root_str());
+        let detected = root.join(".svn").is_dir();
+        self.svn_panel.detected = detected;
+        self.svn_panel.last_refresh = Some(Instant::now());
+        if detected {
+            self.svn_panel.refresh_count = self.svn_panel.refresh_count.saturating_add(1);
+            self.svn_panel.summary = if self.snapshot.plugins && !self.snapshot.sftp_only {
+                self.tr(
+                    "检测到 SVN 工作副本（需启用第一方 SVN L3 插件执行命令）",
+                    "SVN working copy detected (enable first-party SVN L3 plugin)",
+                )
+                .into()
+            } else {
+                self.tr("检测到 SVN 工作副本", "SVN working copy detected")
+                    .into()
+            };
+        } else {
+            self.svn_panel.summary.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn maybe_refresh_svn_background(&mut self, now: Instant) {
+        if !self.svn_panel.detected {
+            return;
+        }
+        let due = self
+            .svn_panel
+            .last_refresh
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30));
+        if due {
+            self.refresh_svn_status();
         }
     }
 
@@ -10250,79 +10301,113 @@ fn build_drawer_git(
                                 .child(text("刷新").font(style_xs).color(p.fg_primary)),
                         ),
                 ),
-        )
-        .child(
+        );
+    if s.svn_panel.detected {
+        panel = panel.child(
             row()
+                .key("drawer-svn-banner")
                 .w_full()
-                .gap(6.0)
+                .px(8.0)
+                .py(6.0)
+                .justify_between()
                 .center_y()
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.elevated)
+                .border(1.0, p.border_subtle)
                 .child(
-                    el().key("git-commit-box")
-                        .grow(1.0)
-                        .h(26.0)
-                        .px(8.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.canvas)
-                        .border(1.0, p.border_strong)
-                        .child(single_line_field(
-                            &s.git_commit_input,
-                            style_xs,
-                            "git-commit-input",
-                            "Git 提交说明",
-                            p,
-                            |s: &mut DesktopState| &mut s.git_commit_input,
-                        )),
+                    text(s.svn_panel.summary.clone())
+                        .font(style_xs)
+                        .color(p.fg_secondary),
                 )
                 .child(
-                    el().key("git-ai-draft-btn")
+                    el().key("svn-refresh-btn")
                         .px(6.0)
-                        .py(4.0)
+                        .py(2.0)
                         .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .hover_fill(p.hover)
+                        .fill(p.panel)
                         .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                            s.trigger_git_draft();
+                            s.refresh_svn_status();
                         })
                         .child(
-                            text(if s.git_draft_loading {
-                                "生成中…"
-                            } else {
-                                "AI 草稿"
-                            })
-                            .font(style_xs)
-                            .color(p.fg_primary),
+                            text(s.tr("刷新 SVN", "Refresh SVN"))
+                                .font(style_xs)
+                                .color(p.fg_primary),
                         ),
-                )
-                .child(
-                    el().key("git-stage-all-btn")
-                        .px(6.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.elevated)
-                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                            s.trigger_git_action("stage", Vec::new(), String::new());
-                        })
-                        .child(text("全暂存").font(style_xs).color(p.fg_primary)),
-                )
-                .child(
-                    el().key("git-commit-btn")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(p.tokens.layout.radius_sm)
-                        .fill(p.blue)
-                        .hover_fill(c(p.tokens.colors.action.primary_hover))
-                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
-                            let msg = s.git_commit_input.text.clone();
-                            let action = if s.git_signoff {
-                                "commit_signed"
-                            } else {
-                                "commit"
-                            };
-                            s.trigger_git_action(action, Vec::new(), msg);
-                        })
-                        .child(text("提交").font(style_xs).color(Color::WHITE)),
                 ),
         );
+    }
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                el().key("git-commit-box")
+                    .grow(1.0)
+                    .h(26.0)
+                    .px(8.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.canvas)
+                    .border(1.0, p.border_strong)
+                    .child(single_line_field(
+                        &s.git_commit_input,
+                        style_xs,
+                        "git-commit-input",
+                        "Git 提交说明",
+                        p,
+                        |s: &mut DesktopState| &mut s.git_commit_input,
+                    )),
+            )
+            .child(
+                el().key("git-ai-draft-btn")
+                    .px(6.0)
+                    .py(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.elevated)
+                    .hover_fill(p.hover)
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.trigger_git_draft();
+                    })
+                    .child(
+                        text(if s.git_draft_loading {
+                            "生成中…"
+                        } else {
+                            "AI 草稿"
+                        })
+                        .font(style_xs)
+                        .color(p.fg_primary),
+                    ),
+            )
+            .child(
+                el().key("git-stage-all-btn")
+                    .px(6.0)
+                    .py(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.elevated)
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        s.trigger_git_action("stage", Vec::new(), String::new());
+                    })
+                    .child(text("全暂存").font(style_xs).color(p.fg_primary)),
+            )
+            .child(
+                el().key("git-commit-btn")
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(p.tokens.layout.radius_sm)
+                    .fill(p.blue)
+                    .hover_fill(c(p.tokens.colors.action.primary_hover))
+                    .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                        let msg = s.git_commit_input.text.clone();
+                        let action = if s.git_signoff {
+                            "commit_signed"
+                        } else {
+                            "commit"
+                        };
+                        s.trigger_git_action(action, Vec::new(), msg);
+                    })
+                    .child(text("提交").font(style_xs).color(Color::WHITE)),
+            ),
+    );
 
     if !s.git_message.is_empty() {
         panel = panel.child(

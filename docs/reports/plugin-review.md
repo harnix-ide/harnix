@@ -69,23 +69,36 @@
 | Agent 与插件 UI 实链打通 | [contributions.rs](../../crates/harnix-agent/src/contributions.rs)、[runtime.rs](../../crates/harnix-agent/src/runtime.rs)、[hooks.rs](../../crates/harnix-agent/src/runtime/hooks.rs) 与 [agent.rs](../../crates/harnixd/src/plugins/agent.rs) 接通 `ToolSearch` 懒加载、`invoke_plugin_tool`、`PreToolUse` Hook（拒绝优先）、`resolve_plugin_context` 与 150ms 事件去抖投递。[ui.rs](../../crates/harnixd/src/plugins/ui.rs)、[mod.rs](../../crates/harnixd/src/plugins/mod.rs) 与 [rpc.rs](../../crates/harnixd/src/plugins/rpc.rs) 接通 `handle_ui_action_async`，将外部 `wasm` 视图动作分发给 `views.on-ui-action` 并写入去重缓存。 |
 | 端到端回归测试 | 新增 [plugin_e2e_flow.rs](../../crates/harnixd/tests/plugin_e2e_flow.rs)（2 项）：覆盖默认拒绝、安装启用、授权、`ToolSearch`、真实 WAT 组件读工作区文件与写私有 KV、上下文解析、Hook 拦截、150ms 事件批处理、动态撤权、停用返回 `PLUGIN_STALE`，以及双窗口外部 WASM UI 动作分发与控制权交接。 |
 
+## 本机可做的 6 块收尾（2026-12-29）
+
+在保留默认 `RuntimeCapabilities::declarative_only()` 不变的前提下，本轮把此前列出的本机可做 6 块全部补齐：
+
+| 模块 | 改动与测试 |
+| --- | --- |
+| 1. Agent 全生命周期接入 | [agent.rs](../../crates/harnixd/src/plugins/agent.rs) 与 [runtime/hooks.rs](../../crates/harnix-agent/src/runtime/hooks.rs) 合并命令型 Hook 与 WASM Hook（拒绝优先，透传 `updated_input` 和 `additional_context`），覆盖 `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`PreCompact`/`Stop`；[runtime.rs](../../crates/harnix-agent/src/runtime.rs) 接通 `@<plugin_id>:<query>` 上下文展开（不误伤 `@file:line`）、插件托管 MCP 列表与逐次鉴权调用、`session_started`/`session_ended` 事件；[lib.rs](../../crates/harnixd/src/lib.rs) 在 `FsWrite`/`GitAction`/`LspDocSync`/`LspQuery(diagnostics)` 后投递真实事件，并由后台定时任务每 ~70ms 冲刷达到 150ms 窗口的事件批次。 |
+| 2. WASM 剩余回调与激活 | [wasm.rs](../../crates/harnixd/src/plugins/wasm.rs) 实现 `propose_edit`（生成 unified diff 并入审批队列，不直接改工作区文件）、`query_diagnostics_batch`（接入 `LspManager`）、`run_allowed_command`（走 `PluginSandbox::run`）、`http_fetch`（DNS SSRF 拦截 + 最多 5 跳逐跳重查授权/D60/IP + 响应体限额），并新增 `activate_matching_plugins`（`activation_events`）与 `run_wasm_command`（`palette_commands`）。 |
+| 3. UI 跨窗口推送、L3 动作与设置页 | 协议新增可选字段 `WorkspaceAccess.plugin_ui_changed`（tag 11），服务端通过 33ms 合并窗口主动推送变更，桌面端 [access.rs](../../crates/harnix-desktop/src/ui/access.rs) 收到后自动刷新快照；`handle_ui_action_async` 支持分发 `HandlerKind::Process` 到 `L3Supervisor`；`Op::Inspect` 返回 `runtime` 运行态（WASM/L3/MCP 状态、重启次数与 4 KiB 脱敏日志）；[plugin_settings.rs](../../crates/harnix-desktop/src/ui/plugin_settings.rs) 支持输入授权范围（`cap@scope`）并展示运行态；[plugins.rs](../../crates/harnix-desktop/src/ui/plugins.rs) 支持桌面草稿与未决请求号持久化（Unix `0600`）并在 `bind()` 按工作区恢复。 |
+| 4. L3 监管调度、Unix Socket 与 SVN | [process.rs](../../crates/harnixd/src/plugins/process.rs) 收口无沙箱启动为 `#[doc(hidden)] spawn_unsandboxed_for_test`（生产入口 `spawn_sandboxed` 强制沙箱），新增 `L3Supervisor`（受控启动、15s 定期探活、1/3/10s 退避、60s 3 次崩溃熔断、4 KiB 脱敏日志、目录变更回收）和 `connect_unix_socket` 本地 Unix 域套接字传输；[sandbox.rs](../../crates/harnixd/src/plugins/sandbox.rs) 与 [linux.rs](../../crates/harnixd/src/plugins/sandbox/linux.rs) 新增私有 `first_party_vcs` 受控策略 `for_first_party_vcs`（仅放行第一方 VCS 工作副本读写与 CLI 子进程，保持禁网与敏感目录拒绝，第三方 `for_plugin` 仍禁止子进程）；[svn.rs](../../crates/harnixd/src/plugins/svn.rs) 与 [harnix-svn-plugin.rs](../../crates/harnixd/src/bin/harnix-svn-plugin.rs) 改为工作线程执行并接通 `L3Cancel` 在途杀进程；桌面端 [ui.rs](../../crates/harnix-desktop/src/ui.rs) 增加 `.svn` 工作副本检测、刷新按钮与 30s 后台刷新。 |
+| 5. L1 预算监控与重编译清单 | [modules.rs](../../crates/harnix-workspace/src/modules.rs) 统计模块调用耗时，超预算记录告警，连续 3 次超预算暂时限流 5s，并提供 `recompile_manifest` 与 Markdown 清单导出。 |
+| 6. 开发期运行时开关 | [mod.rs](../../crates/harnixd/src/plugins/mod.rs) 新增 `RuntimeCapabilities::parse_csv`，[main.rs](../../crates/harnixd/src/main.rs) 支持 `--plugin-runtimes` / `HARNIX_PLUGIN_RUNTIMES`（未设置时仍默认 `declarative_only()`）。 |
+
 ## 本次验证
 
-在 macOS x86_64 上跑全量自动化测试（插件沙箱使用真实 Seatbelt，双窗口使用本地 Unix 套接字，WASM 使用真实 WAT 编译组件，SVN 使用模拟后端与临时进程）；Linux 隔离在 Lima `harnix-test` 虚拟机中实测通过；Windows 仅完成交叉编译与静态检查。
+在 macOS x86_64 上跑全量自动化测试（插件沙箱使用真实 Seatbelt，双窗口和 L3 传输使用本地 Unix 套接字，WASM 使用真实 WAT 编译组件，HTTP 重定向使用本机回环服务，SVN 在途取消使用模拟脚本）；Linux 隔离与第一方 VCS 沙箱在 Lima `harnix-test` 虚拟机中实测通过；Windows 仅完成交叉编译与静态检查。
 
 仍未实测项：
 - 在真实 Windows 系统上运行 `spawn_plugin` 与 `plugin_tests`。
-- 本机无 `svn`/`svnadmin`，未验证真实 SVN 命令行与远程仓库。
+- 本机未安装 `svn`/`svnadmin`，未验证真实 SVN 命令行与远程仓库。
 - 未手动操作 GPU 桌面窗口或测量滚动帧率。
 - 未在真实 SSH 远端主机上复测插件流程。
 
 | 检查 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 通过 |
-| `cargo clippy --offline --workspace --all-targets -- -D warnings` | 通过 |
+| `cargo clippy --offline --workspace --all-targets -- -D warnings` | 通过（0 警告） |
 | `cargo check --offline --locked -p harnixd --no-default-features` | 通过（0 警告） |
 | `cargo check` / `clippy -- -D warnings` (`x86_64-pc-windows-msvc`, `harnix-win-sandbox --tests`) | 通过（0 警告） |
-| Linux 虚拟机 `harnix-test`：`plugin_p1c` + `plugin_p4_l3_svn` | 22 个通过（10 + 12），0 个失败 |
-| macOS `cargo test --offline --workspace --all-features` | 670 个通过，0 个失败，1 个按仓库标记跳过（`m2_services::lsp_real_rust_analyzer_nfr_p6_cached_goto` 初次与虚拟机编译争用 CPU 超时 5 秒，空闲后单独重跑通过） |
+| Linux 虚拟机 `harnix-test`：`plugin_p1c` + `plugin_p4_l3_svn` | 26 个通过（10 + 16），0 个失败 |
+| macOS `cargo test --offline --workspace --all-features` | 681 个通过，0 个失败，1 个按仓库标记跳过（`m2_services::lsp_real_rust_analyzer_nfr_p6_cached_goto` 在 `--test-threads=2` 并行时与同文件 `rust-analyzer` 用例争用 CPU 超时 5 秒，单独重跑 7.92s 通过） |
 
-全量测试中，桌面和服务端的 18 个 `tests/plugin_*.rs` 文件共 111 个用例全部通过（含新增的 `plugin_e2e_flow.rs` 2 项）；这个数不含插件契约、WASM 组件和桌面单元测试。
+全量测试中，桌面和服务端的 18 个 `tests/plugin_*.rs` 文件共 117 个用例全部通过（含 `plugin_e2e_flow.rs` 4 项、`plugin_p4_l3_svn.rs` 16 项）；桌面单元测试 `tests_v3::plugins` 21 项通过。

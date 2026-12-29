@@ -1132,3 +1132,70 @@ fn plugin_open_file_navigates_to_requested_file() {
     });
     assert_eq!(s.active_tab_ref().map(|t| &t.path), Some(&file));
 }
+
+#[test]
+fn plugin_drafts_persist_across_rebind_and_isolate_workspaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let draft_file = tmp.path().join("drafts.json");
+    let mut s = state();
+    s.plugins.drafts_path = Some(draft_file.clone());
+    s.plugins.bind(1, "/ws-alpha");
+    s.plugins.management.original = Some("req-persist-1".into());
+    s.plugins.save_drafts().unwrap();
+    assert!(draft_file.is_file());
+
+    let mut s2 = state();
+    s2.plugins.drafts_path = Some(draft_file);
+    s2.plugins.bind(2, "/ws-beta");
+    assert_eq!(s2.plugins.management.original, None);
+    s2.plugins.bind(3, "/ws-alpha");
+    assert_eq!(
+        s2.plugins.management.original.as_deref(),
+        Some("req-persist-1")
+    );
+}
+
+#[test]
+fn svn_panel_detects_working_copy_and_refreshes_on_background_interval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    let mut s = state();
+    s.workspace_root = ws.clone();
+    s.no_project = false;
+
+    s.refresh_svn_status();
+    assert!(!s.svn_panel.detected);
+
+    std::fs::create_dir(ws.join(".svn")).unwrap();
+    s.refresh_svn_status();
+    assert!(s.svn_panel.detected);
+    assert_eq!(s.svn_panel.refresh_count, 1);
+
+    // 30 秒内不重复刷新
+    let now = s.svn_panel.last_refresh.unwrap();
+    s.maybe_refresh_svn_background(now + std::time::Duration::from_secs(10));
+    assert_eq!(s.svn_panel.refresh_count, 1);
+
+    // 超过 30 秒自动刷新
+    s.maybe_refresh_svn_background(now + std::time::Duration::from_secs(31));
+    assert_eq!(s.svn_panel.refresh_count, 2);
+}
+
+#[test]
+fn plugin_settings_renders_runtime_telemetry_and_scope_input() {
+    let mut s = state();
+    let p = crate::ui::Palette::from_tokens(
+        harnix_theme::ThemeTokens::for_kind(harnix_theme::ThemeKind::Dark),
+        crate::ui::WorkbenchLayout::default(),
+    );
+    s.plugins.root = "/ws".into();
+    s.plugins.management.scope_input = crate::ui::TextEdit::new("src/**");
+    s.plugins
+        .management
+        .receive_detail_for_test(serde_json::json!({
+            "id": "acme.e2e",
+            "capabilities": [{"resource": "fs", "action": "read"}],
+            "runtime": {"wasm_loaded": true, "l3_running": false, "l3_restarts": 2}
+        }));
+    let _tree = crate::ui::plugin_settings::build_plugin_settings(&s, &p);
+}

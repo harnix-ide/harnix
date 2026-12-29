@@ -1,8 +1,10 @@
 //! 第一方 L3 独立进程 SVN 插件二进制（支持显式 `protobuf-v1` / `jsonrpc-2.0` 双协议）。
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use harnix_plugin::l3::{
@@ -36,6 +38,19 @@ impl SvnBackend for AnyBackend {
         match self {
             Self::Mock(m) => m.exec(workspace_root, args, timeout),
             Self::System(s) => s.exec(workspace_root, args, timeout),
+        }
+    }
+
+    fn exec_cancellable(
+        &self,
+        workspace_root: &std::path::Path,
+        args: &[String],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<harnixd::plugins::svn::SvnRawOutput, harnixd::plugins::svn::SvnError> {
+        match self {
+            Self::Mock(m) => m.exec_cancellable(workspace_root, args, timeout, cancel),
+            Self::System(s) => s.exec_cancellable(workspace_root, args, timeout, cancel),
         }
     }
 }
@@ -115,7 +130,7 @@ fn main() {
         }
     });
 
-    let mut stdout = io::stdout().lock();
+    let mut stdout = io::stdout();
     let (ws, limit) = match rx.recv() {
         Ok(L3Message::HandshakeReq(req)) => {
             let accepted = req.protocol_version == L3_PROTOCOL_VERSION
@@ -147,13 +162,21 @@ fn main() {
     } else {
         AnyBackend::System(SystemSvnBackend::new(svn_bin))
     };
-    let svc = SvnService::new(backend);
+    let svc = Arc::new(SvnService::new(backend));
+    let out_shared = Arc::new(Mutex::new(stdout));
+    let inflight: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
 
     while let Ok(msg) = rx.recv() {
         match msg {
             L3Message::HealthPing(seq) => {
-                if write_msg(&mut stdout, proto, limit, &L3Message::HealthPong(seq)).is_err() {
+                let mut out = out_shared.lock().unwrap();
+                if write_msg(&mut *out, proto, limit, &L3Message::HealthPong(seq)).is_err() {
                     return;
+                }
+            }
+            L3Message::Cancel(c) => {
+                if let Some(flag) = inflight.lock().unwrap().get(&c.target_id) {
+                    flag.store(true, Ordering::Release);
                 }
             }
             L3Message::Request(req) => {
@@ -184,7 +207,8 @@ fn main() {
                             error_message: String::new(),
                         }
                     };
-                    if write_msg(&mut stdout, proto, limit, &L3Message::Response(resp)).is_err() {
+                    let mut out = out_shared.lock().unwrap();
+                    if write_msg(&mut *out, proto, limit, &L3Message::Response(resp)).is_err() {
                         return;
                     }
                     continue;
@@ -198,78 +222,83 @@ fn main() {
                     std::process::exit(17);
                 }
 
-                let params: Value = serde_json::from_str(&req.params_json).unwrap_or(Value::Null);
-                let resp = match svc.dispatch(&ws, &req.method, &params) {
-                    Ok((result_json, maybe_bytes)) => {
-                        if let Some(bytes) = maybe_bytes {
-                            // 以分块流发送完整 diff 字节
-                            // 给 JSON 编码后的字节数组和分块头留空间。
-                            let parts = bytes.chunks((limit / 8).min(64 * 1024));
-                            let count = parts.len();
-                            for (idx, part) in parts.enumerate() {
-                                if write_msg(
-                                    &mut stdout,
-                                    proto,
-                                    limit,
-                                    &L3Message::Chunk(L3Chunk {
-                                        request_id: req.id,
-                                        seq: idx as u32,
-                                        is_last: idx + 1 == count,
-                                        payload: part.to_vec(),
-                                    }),
-                                )
-                                .is_err()
-                                {
-                                    return;
+                let flag = Arc::new(AtomicBool::new(false));
+                inflight.lock().unwrap().insert(req.id, Arc::clone(&flag));
+                let svc_bg = Arc::clone(&svc);
+                let out_bg = Arc::clone(&out_shared);
+                let inflight_bg = Arc::clone(&inflight);
+                let ws_bg = ws.clone();
+                std::thread::spawn(move || {
+                    let params: Value =
+                        serde_json::from_str(&req.params_json).unwrap_or(Value::Null);
+                    let res =
+                        svc_bg.dispatch_with_cancel(&ws_bg, &req.method, &params, Some(&flag));
+                    inflight_bg.lock().unwrap().remove(&req.id);
+                    let mut out = out_bg.lock().unwrap();
+                    let resp = match res {
+                        Ok((result_json, maybe_bytes)) => {
+                            if let Some(bytes) = maybe_bytes {
+                                let parts = bytes.chunks((limit / 8).min(64 * 1024));
+                                let count = parts.len();
+                                for (idx, part) in parts.enumerate() {
+                                    if write_msg(
+                                        &mut *out,
+                                        proto,
+                                        limit,
+                                        &L3Message::Chunk(L3Chunk {
+                                            request_id: req.id,
+                                            seq: idx as u32,
+                                            is_last: idx + 1 == count,
+                                            payload: part.to_vec(),
+                                        }),
+                                    )
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
                             }
+                            L3Response {
+                                id: req.id,
+                                ok: true,
+                                result_json,
+                                error_code: String::new(),
+                                error_message: String::new(),
+                            }
                         }
-                        L3Response {
-                            id: req.id,
-                            ok: true,
-                            result_json,
-                            error_code: String::new(),
-                            error_message: String::new(),
-                        }
-                    }
-                    Err(e) => L3Response {
-                        id: req.id,
-                        ok: false,
-                        result_json: String::new(),
-                        error_code: e.code().into(),
-                        error_message: e.to_string(),
-                    },
-                };
-                let response = L3Message::Response(resp);
-                let frame = match encode_frame(proto, &response, limit) {
-                    Ok(frame) => frame,
-                    Err(harnix_plugin::l3::L3CodecError::MessageTooLarge { .. }) => {
-                        let error = L3Message::Response(L3Response {
+                        Err(e) => L3Response {
                             id: req.id,
                             ok: false,
                             result_json: String::new(),
-                            error_code: if req.side_effectful {
-                                "RESULT_UNKNOWN"
-                            } else {
-                                "RESULT_TOO_LARGE"
-                            }
-                            .into(),
-                            error_message: "SVN 响应过大，请缩小查询范围或核对写入结果".into(),
-                        });
-                        let Ok(frame) = encode_frame(proto, &error, limit) else {
-                            return;
-                        };
-                        frame
-                    }
-                    Err(_) => return,
-                };
-                if stdout
-                    .write_all(&frame)
-                    .and_then(|_| stdout.flush())
-                    .is_err()
-                {
-                    return;
-                }
+                            error_code: e.code().into(),
+                            error_message: e.to_string(),
+                        },
+                    };
+                    let response = L3Message::Response(resp);
+                    let frame = match encode_frame(proto, &response, limit) {
+                        Ok(frame) => frame,
+                        Err(harnix_plugin::l3::L3CodecError::MessageTooLarge { .. }) => {
+                            let error = L3Message::Response(L3Response {
+                                id: req.id,
+                                ok: false,
+                                result_json: String::new(),
+                                error_code: if req.side_effectful {
+                                    "RESULT_UNKNOWN"
+                                } else {
+                                    "RESULT_TOO_LARGE"
+                                }
+                                .into(),
+                                error_message: "SVN 响应过大，请缩小查询范围或核对写入结果".into(),
+                            });
+                            let Ok(frame) = encode_frame(proto, &error, limit) else {
+                                return;
+                            };
+                            frame
+                        }
+                        Err(_) => return,
+                    };
+                    let _ = out.write_all(&frame).and_then(|_| out.flush());
+                });
             }
             _ => {}
         }

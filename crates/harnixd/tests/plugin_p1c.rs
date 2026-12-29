@@ -498,10 +498,9 @@ fn plugin_managed_mcp_checks_grants_fingerprint_egress_and_stops_on_revoke() {
 
     // 超时场景验证
     fs::create_dir(home.join("priv")).unwrap();
-    let timeout_policy = PluginSandboxPolicy {
-        timeout: Duration::from_millis(120),
-        ..PluginSandboxPolicy::for_plugin(dir.clone(), home.join("priv"), root, &home)
-    };
+    let mut timeout_policy =
+        PluginSandboxPolicy::for_plugin(dir.clone(), home.join("priv"), root, &home);
+    timeout_policy.timeout = Duration::from_millis(120);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = fs::create_dir_all(&timeout_policy.private_dir);
@@ -715,28 +714,17 @@ fn plugin_sandbox_rejects_shared_roots_and_privilege_expansion() {
         fs::create_dir(dir).unwrap();
     }
     let policy = PluginSandboxPolicy::for_plugin(package, private, &ws, &base);
-    for invalid in [
-        PluginSandboxPolicy {
-            allow_network: true,
-            ..policy.clone()
-        },
-        PluginSandboxPolicy {
-            allow_subprocess: true,
-            ..policy.clone()
-        },
-        PluginSandboxPolicy {
-            private_dir: ws.clone(),
-            ..policy.clone()
-        },
-        PluginSandboxPolicy {
-            plugin_root: base.clone(),
-            ..policy.clone()
-        },
-        PluginSandboxPolicy {
-            private_dir: policy.plugin_root.clone(),
-            ..policy.clone()
-        },
-    ] {
+    let mut bad_net = policy.clone();
+    bad_net.allow_network = true;
+    let mut bad_sub = policy.clone();
+    bad_sub.allow_subprocess = true;
+    let mut bad_priv_ws = policy.clone();
+    bad_priv_ws.private_dir = ws.clone();
+    let mut bad_root_base = policy.clone();
+    bad_root_base.plugin_root = base.clone();
+    let mut bad_priv_root = policy.clone();
+    bad_priv_root.private_dir = policy.plugin_root.clone();
+    for invalid in [bad_net, bad_sub, bad_priv_ws, bad_root_base, bad_priv_root] {
         assert_eq!(
             PluginSandbox::check_isolation(&invalid, false)
                 .unwrap_err()
@@ -748,10 +736,8 @@ fn plugin_sandbox_rejects_shared_roots_and_privilege_expansion() {
     {
         let link = base.join("redirected");
         std::os::unix::fs::symlink(&ws, &link).unwrap();
-        let invalid = PluginSandboxPolicy {
-            private_dir: link,
-            ..policy
-        };
+        let mut invalid = policy;
+        invalid.private_dir = link;
         assert_eq!(
             PluginSandbox::check_isolation(&invalid, false)
                 .unwrap_err()

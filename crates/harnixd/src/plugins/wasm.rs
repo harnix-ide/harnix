@@ -135,6 +135,10 @@ struct LiveInstance {
     control: super::ControlGenFn,
     views: Vec<harnix_plugin::manifest::ViewDecl>,
     store: Option<Arc<Store>>,
+    lsp: Option<Arc<crate::lsp::LspManager>>,
+    edit_proposals: Option<Arc<super::EditProposalMap>>,
+    plugin_root: Option<PathBuf>,
+    plugin_home: Option<PathBuf>,
 }
 
 struct LiveWasmEntry {
@@ -179,6 +183,19 @@ impl WasmRuntimeHost {
             map.entry((ws.to_path_buf(), plugin_id.to_owned()))
                 .or_insert_with(|| Arc::new(Mutex::new(FaultCircuitBreaker::default()))),
         )
+    }
+
+    /// 返回 `(loaded, faulted)` 供管理详情页展示。
+    pub fn status(&self, ws: &Path, plugin_id: &str) -> (bool, bool) {
+        let key = (ws.to_path_buf(), plugin_id.to_owned());
+        let loaded = self.instances.lock().unwrap().contains_key(&key);
+        let faulted = self
+            .breakers
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|b| b.lock().unwrap().is_faulted());
+        (loaded, faulted)
     }
 
     /// 目录变更（停用、切换、热重载、撤销）时驱逐失效实例并清空旧事件队列。
@@ -381,6 +398,10 @@ impl super::PluginHost {
             control: self.current_control_gen_fn(ctx.control_generation),
             views: pkg.manifest.contributions.views.clone(),
             store: Some(Arc::clone(&self.store)),
+            lsp: self.lsp.read().unwrap().clone(),
+            edit_proposals: Some(Arc::clone(&self.edit_proposals)),
+            plugin_root: Some(self.store.object_dir(&pkg.package_ref.content_sha256)),
+            plugin_home: Some(self.store.home().to_path_buf()),
         });
         Ok(backend)
     }
@@ -594,6 +615,135 @@ impl super::PluginHost {
         }
         Ok(delivered)
     }
+
+    /// 跨工作区冲刷达到 150ms 去抖窗口的插件事件批次（供后台定时任务调用）。
+    pub async fn flush_all_ready_events(&self, now: Instant) -> usize {
+        if !self.runtimes.wasm {
+            return 0;
+        }
+        let ready = self.wasm_runtime.event_batcher.take_ready(now);
+        let mut delivered = 0usize;
+        for (scope, events) in ready {
+            let snap = self.snapshot(&scope.workspace_root);
+            let Some(active) = snap.instances.get(&scope.plugin_id) else {
+                continue;
+            };
+            if active.reference.instance_id != scope.instance_id
+                || active.reference.generation != scope.generation
+            {
+                continue;
+            }
+            let ctx = super::RequestContext {
+                user_id: super::current_host_user(),
+                client_id: 0,
+                workspace_root: scope.workspace_root.clone(),
+                catalog_revision: snap.revision,
+                control_generation: self.current_control_gen_fn(0)(&scope.workspace_root),
+            };
+            let Ok(inst) = self
+                .wasm_runtime
+                .ensure_instance(self, &ctx, &scope.plugin_id, true, true)
+                .await
+            else {
+                continue;
+            };
+            let batch: Vec<HostEvent> = events
+                .into_iter()
+                .map(|e| HostEvent {
+                    kind: e.kind,
+                    timestamp_ms: e.timestamp_ms,
+                    payload_json: e.payload_json,
+                })
+                .collect();
+            let count = batch.len();
+            if inst.on_events_batch(&batch).await.is_ok() {
+                delivered += count;
+            }
+        }
+        delivered
+    }
+
+    /// 按 `activation_events`（`*`、`onStartupFinished` 或精确匹配 `event`）自动激活 WASM 插件。
+    pub async fn activate_matching_plugins(
+        &self,
+        ctx: &super::RequestContext,
+        event: &str,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<Vec<String>, PluginError> {
+        if !self.runtimes.wasm {
+            return Ok(Vec::new());
+        }
+        let snap = self.snapshot(&ctx.workspace_root);
+        let targets: Vec<String> = snap
+            .resources
+            .iter()
+            .filter(|(pid, pkg)| {
+                snap.instances.contains_key(*pid)
+                    && pkg
+                        .package
+                        .manifest
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| r.wasm.is_some())
+                    && pkg
+                        .package
+                        .manifest
+                        .activation_events
+                        .iter()
+                        .any(|ev| ev == "*" || ev == "onStartupFinished" || ev == event)
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        let mut activated = Vec::new();
+        for pid in targets {
+            self.wasm_runtime
+                .ensure_instance(self, ctx, &pid, has_write_control, local_only)
+                .await?;
+            activated.push(pid);
+        }
+        Ok(activated)
+    }
+
+    /// 调用已启用 WASM 插件在 `contributions.palette_commands` 中声明的命令。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_wasm_command(
+        &self,
+        ctx: &super::RequestContext,
+        plugin_id: &str,
+        command_id: &str,
+        args_json: &str,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<String, PluginError> {
+        let snap = self.snapshot(&ctx.workspace_root);
+        let pkg = snap.resources.get(plugin_id).ok_or_else(|| {
+            PluginError::new(
+                "PLUGIN_STALE",
+                format!("插件 `{plugin_id}` 未在当前工作区启用"),
+            )
+        })?;
+        let declared = pkg
+            .package
+            .manifest
+            .contributions
+            .palette_commands
+            .iter()
+            .any(|c| c.id == command_id && c.handler == Some(HandlerKind::Wasm));
+        if !declared {
+            return Err(PluginError::new(
+                "NOT_FOUND",
+                format!("插件 `{plugin_id}` 未声明 WASM 命令 `{command_id}`"),
+            ));
+        }
+        let inst = self
+            .wasm_runtime
+            .ensure_instance(self, ctx, plugin_id, has_write_control, local_only)
+            .await?;
+        inst.run_command(command_id, args_json)
+            .await
+            .map_err(|e| PluginError::new("WASM_COMMAND_FAILED", e.to_string()))
+    }
 }
 
 impl DaemonHostBackend {
@@ -801,6 +951,55 @@ fn is_loopback_url(raw: &str) -> bool {
     )
 }
 
+fn is_forbidden_ssrf_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return !allow_loopback;
+            }
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn build_simple_unified_diff(rel_path: &str, old: &str, new: &str) -> String {
+    let mut out = format!("--- a/{rel_path}\n+++ b/{rel_path}\n");
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    out.push_str(&format!(
+        "@@ -1,{} +1,{} @@\n",
+        old_lines.len(),
+        new_lines.len()
+    ));
+    for line in old_lines.iter().take(200) {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in new_lines.iter().take(200) {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 impl HostBackend for DaemonHostBackend {
     fn workspace_root_name(&self) -> BoxFuture<'_, String> {
         let name = self
@@ -848,12 +1047,82 @@ impl HostBackend for DaemonHostBackend {
     fn propose_edit(
         &self,
         path: String,
-        _new_content: String,
-        _summary: String,
+        new_content: String,
+        summary: String,
     ) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
             self.check_cap("fs", "write", &path, true)?;
-            Err("WASM 插件提议修改需走审批流".into())
+            let norm = harnix_plugin::normalize_rel_path(&path)
+                .ok_or_else(|| "提议修改路径非法，只允许工作区相对路径".to_string())?;
+            if new_content.len() > 256 * 1024 {
+                return Err("提议修改内容超过 256 KiB 上限".into());
+            }
+            let canon_root = self
+                .workspace_root
+                .canonicalize()
+                .map_err(|e| e.to_string())?;
+            let target = canon_root.join(&norm);
+            let old_content = match target.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    let canon = target.canonicalize().map_err(|e| e.to_string())?;
+                    if canon != target {
+                        return Err("禁止通过符号链接提议修改工作区外文件".into());
+                    }
+                    fs::read_to_string(canon).unwrap_or_default()
+                }
+                Ok(_) => return Err("提议目标不是普通文件".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.to_string()),
+            };
+            let diff = build_simple_unified_diff(&norm, &old_content, &new_content);
+            let mut rand = [0u8; 6];
+            let _ = getrandom::fill(&mut rand);
+            let proposal_id = format!(
+                "edit-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                rand[0], rand[1], rand[2], rand[3], rand[4], rand[5]
+            );
+            if let Some(store) = self.live.as_ref().and_then(|l| l.edit_proposals.as_ref()) {
+                let mut map = store.lock().unwrap();
+                let ws_count = map
+                    .values()
+                    .filter(|p| p.workspace_root == canon_root)
+                    .count();
+                if ws_count >= 64 {
+                    return Err("待审批修改提议已达上限（64 条）".into());
+                }
+                map.insert(
+                    proposal_id.clone(),
+                    super::PluginEditProposal {
+                        proposal_id: proposal_id.clone(),
+                        workspace_root: canon_root,
+                        plugin_id: self.package.id.clone(),
+                        path: norm.clone(),
+                        new_content,
+                        summary: summary.clone(),
+                        diff: diff.clone(),
+                    },
+                );
+            }
+            let _ = self.journal.record(
+                "wasm_propose_edit",
+                &self.user_id,
+                &self.workspace_root,
+                &self.package.id,
+                "pending_approval",
+                json!({
+                    "proposal_id": proposal_id,
+                    "path": norm,
+                    "summary": summary,
+                }),
+            );
+            serde_json::to_string(&json!({
+                "proposal_id": proposal_id,
+                "status": "pending_approval",
+                "path": norm,
+                "summary": summary,
+                "diff": diff,
+            }))
+            .map_err(|e| e.to_string())
         })
     }
 
@@ -889,48 +1158,266 @@ impl HostBackend for DaemonHostBackend {
 
     fn query_diagnostics_batch(&self, paths: Vec<String>) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
+            let limits = WasmLimits::default();
+            if paths.len() > limits.max_batch_items {
+                return Err("诊断查询数量超过批次上限".into());
+            }
             for p in &paths {
                 self.check_cap("lsp", "query", p, false)?;
             }
-            Err("当前宿主未接入诊断查询".into())
+            let Some(lsp) = self.live.as_ref().and_then(|l| l.lsp.clone()) else {
+                return serde_json::to_string(&json!({ "items": [] })).map_err(|e| e.to_string());
+            };
+            let ws_str = self.workspace_root.to_string_lossy().into_owned();
+            let mut items = Vec::with_capacity(paths.len());
+            for p in paths {
+                let lang = match Path::new(&p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                {
+                    "rs" => "rust",
+                    "go" => "go",
+                    "ts" | "tsx" => "typescript",
+                    "js" | "jsx" => "javascript",
+                    "py" => "python",
+                    _ => {
+                        items.push(json!({ "path": p, "diagnostics": [] }));
+                        continue;
+                    }
+                };
+                let req = harnix_protocol::LspQueryReq {
+                    workspace_root: ws_str.clone(),
+                    language: lang.into(),
+                    kind: "diagnostics".into(),
+                    file_path: p.clone(),
+                    line: 0,
+                    col_utf16: 0,
+                    query: String::new(),
+                };
+                let diags = match lsp.query(&req).await {
+                    Ok(resp) => resp
+                        .diagnostics
+                        .into_iter()
+                        .map(|d| {
+                            json!({
+                                "line": d.line,
+                                "col_utf16": d.col_utf16,
+                                "severity": d.severity,
+                                "message": d.message,
+                                "source": d.source,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(_) => Vec::new(),
+                };
+                items.push(json!({ "path": p, "diagnostics": diags }));
+            }
+            serde_json::to_string(&json!({ "items": items })).map_err(|e| e.to_string())
         })
     }
 
     fn run_allowed_command(
         &self,
         program: String,
-        _args: Vec<String>,
-        _cwd: Option<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
     ) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
             self.check_cap("proc", "exec", &program, true)?;
-            Err("请使用受控命令执行器运行外部命令".into())
+            if program.trim().is_empty() || program.contains('\0') || program.contains("..") {
+                return Err("命令程序名非法".into());
+            }
+            let Some(live) = self.live.as_ref() else {
+                return Err("未绑定工作区实例".into());
+            };
+            let (Some(plugin_root), Some(plugin_home)) = (&live.plugin_root, &live.plugin_home)
+            else {
+                return Err("缺少插件沙箱目录信息".into());
+            };
+            if let Some(rel_cwd) = cwd.as_deref().filter(|s| !s.is_empty()) {
+                let norm = harnix_plugin::normalize_rel_path(rel_cwd)
+                    .ok_or_else(|| "命令工作目录非法".to_string())?;
+                let target_cwd = self.workspace_root.join(norm);
+                let canon_root = self
+                    .workspace_root
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?;
+                let canon_cwd = target_cwd
+                    .canonicalize()
+                    .map_err(|e| format!("无法解析工作目录: {e}"))?;
+                if !canon_cwd.starts_with(&canon_root) || !canon_cwd.is_dir() {
+                    return Err("命令工作目录逃逸出工作区".into());
+                }
+            }
+            let mut policy = super::sandbox::PluginSandboxPolicy::for_plugin(
+                plugin_root.clone(),
+                self.private_dir.clone(),
+                &self.workspace_root,
+                plugin_home,
+            );
+            policy.allow_network = false;
+            policy.allow_subprocess = false;
+            policy.timeout = Duration::from_secs(5);
+            let prog = program.clone();
+            let args_owned = args.clone();
+            let token = Arc::clone(&live.token);
+            let out = tokio::task::spawn_blocking(move || {
+                super::sandbox::PluginSandbox::run(&policy, &prog, &args_owned, &[], Some(&token))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            let _ = self.journal.record(
+                "wasm_run_command",
+                &self.user_id,
+                &self.workspace_root,
+                &self.package.id,
+                if out.exit_code == Some(0) {
+                    "ok"
+                } else {
+                    "failed"
+                },
+                json!({
+                    "program": program,
+                    "exit_code": out.exit_code,
+                    "timed_out": out.timed_out,
+                }),
+            );
+            serde_json::to_string(&json!({
+                "exit_code": out.exit_code,
+                "stdout": out.stdout,
+                "stderr": out.stderr,
+                "timed_out": out.timed_out,
+            }))
+            .map_err(|e| e.to_string())
         })
     }
 
     fn http_fetch(
         &self,
-        _method: String,
+        method: String,
         url: String,
-        _headers: Vec<(String, String)>,
-        _body: Option<Vec<u8>>,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
     ) -> BoxFuture<'_, Result<(u16, Vec<u8>), String>> {
         Box::pin(async move {
-            let parsed = url::Url::parse(&url).map_err(|_| "地址无效")?;
-            let host = parsed.host_str().ok_or("缺少主机名")?;
-            self.check_cap("net", "fetch", host, false)?;
-            if self.local_only && !is_loopback_url(&url) {
+            let parsed_method = reqwest::Method::from_bytes(method.trim().as_bytes())
+                .map_err(|_| "HTTP 方法无效".to_string())?;
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
+            let max_body = WasmLimits::default().max_response_bytes;
+            let mut cur_url = url;
+            let mut cur_method = parsed_method;
+            let mut cur_body = body;
+            for hop in 0..=5u8 {
+                let parsed = url::Url::parse(&cur_url).map_err(|_| "地址无效".to_string())?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err("只允许 http/https 协议".into());
+                }
+                let host = parsed
+                    .host_str()
+                    .ok_or_else(|| "缺少主机名".to_string())?
+                    .to_string();
+                self.check_cap("net", "fetch", &host, false)?;
+                let is_loop = is_loopback_url(&cur_url);
+                if self.local_only && !is_loop {
+                    let _ = self.journal.record(
+                        "wasm_egress_blocked",
+                        &self.user_id,
+                        &self.workspace_root,
+                        &self.package.id,
+                        "blocked",
+                        json!({ "host": host, "reason": "D60 LocalOnly", "hop": hop }),
+                    );
+                    return Err("D60 LocalOnly 模式下禁止访问非本机网络地址".into());
+                }
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let host_for_dns = host.trim_matches(['[', ']']).to_string();
+                let addrs: Vec<std::net::SocketAddr> =
+                    tokio::net::lookup_host((host_for_dns.as_str(), port))
+                        .await
+                        .map_err(|e| format!("域名解析失败: {e}"))?
+                        .collect();
+                if addrs.is_empty() {
+                    return Err("域名无解析结果".into());
+                }
+                for addr in &addrs {
+                    if is_forbidden_ssrf_ip(addr.ip(), is_loop) {
+                        let _ = self.journal.record(
+                            "wasm_egress_blocked",
+                            &self.user_id,
+                            &self.workspace_root,
+                            &self.package.id,
+                            "blocked",
+                            json!({ "host": host, "ip": addr.ip().to_string(), "reason": "SSRF" }),
+                        );
+                        return Err(format!("禁止访问受保护网络地址: {}", addr.ip()));
+                    }
+                }
+                let mut req = client.request(cur_method.clone(), parsed.clone());
+                for (k, v) in &headers {
+                    if !k.eq_ignore_ascii_case("host") {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                }
+                if let Some(ref payload) = cur_body {
+                    req = req.body(payload.clone());
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("HTTP 请求失败: {e}"))?;
+                let status = resp.status();
+                if status.is_redirection() {
+                    if hop >= 5 {
+                        return Err("HTTP 重定向次数超过上限（5 次）".into());
+                    }
+                    let loc = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| "重定向响应缺少 Location 头".to_string())?;
+                    cur_url = parsed
+                        .join(loc)
+                        .map_err(|_| "重定向地址无效".to_string())?
+                        .to_string();
+                    if status == reqwest::StatusCode::SEE_OTHER
+                        || ((status == reqwest::StatusCode::MOVED_PERMANENTLY
+                            || status == reqwest::StatusCode::FOUND)
+                            && cur_method == reqwest::Method::POST)
+                    {
+                        cur_method = reqwest::Method::GET;
+                        cur_body = None;
+                    }
+                    continue;
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("读取响应失败: {e}"))?;
+                if bytes.len() > max_body {
+                    return Err("HTTP 响应体超过上限".into());
+                }
                 let _ = self.journal.record(
-                    "wasm_egress_blocked",
+                    "wasm_http_fetch",
                     &self.user_id,
                     &self.workspace_root,
                     &self.package.id,
-                    "blocked",
-                    json!({ "host": host, "reason": "D60 LocalOnly" }),
+                    "ok",
+                    json!({
+                        "host": host,
+                        "status": status.as_u16(),
+                        "bytes": bytes.len(),
+                        "hops": hop,
+                    }),
                 );
-                return Err("D60 LocalOnly 模式下禁止访问非本机网络地址".into());
+                return Ok((status.as_u16(), bytes.to_vec()));
             }
-            Err("离线宿主未启用出网 HTTP 请求".into())
+            Err("HTTP 重定向超出限制".into())
         })
     }
 

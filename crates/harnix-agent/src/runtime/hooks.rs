@@ -65,36 +65,47 @@ impl AgentRuntime {
             "session_id": session_id.unwrap_or(""),
         })
         .to_string();
+        let mut current_args = args.clone();
+        let mut args_modified = false;
+        let mut extra_contexts: Vec<String> = Vec::new();
         if let Ok(Some(plugin_hook)) = self
             .contribution_source()
             .run_plugin_hooks("PreToolUse", &payload_json)
             .await
-            && matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask")
         {
-            let reason = plugin_hook
-                .reason
-                .unwrap_or_else(|| "插件 Hook 拒绝执行".to_string());
-            return PreToolHookOutcome::Blocked(ToolExecutionRecord {
-                call_id: call_id.to_string(),
-                tool_name: tool_name.to_string(),
-                arguments: args.clone(),
-                output: format!(
-                    "插件 PreToolUse Hook {}（{}）：{}",
-                    if plugin_hook.decision == "ask" {
-                        "要求确认"
-                    } else {
-                        "已拦截"
-                    },
-                    plugin_hook.decision,
-                    reason
-                ),
-                is_error: true,
-                sandbox_backend: Some("plugin-hook".into()),
-                exit_code: None,
-            });
+            if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
+                let reason = plugin_hook
+                    .reason
+                    .unwrap_or_else(|| "插件 Hook 拒绝执行".to_string());
+                return PreToolHookOutcome::Blocked(ToolExecutionRecord {
+                    call_id: call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                    arguments: args.clone(),
+                    output: format!(
+                        "插件 PreToolUse Hook {}（{}）：{}",
+                        if plugin_hook.decision == "ask" {
+                            "要求确认"
+                        } else {
+                            "已拦截"
+                        },
+                        plugin_hook.decision,
+                        reason
+                    ),
+                    is_error: true,
+                    sandbox_backend: Some("plugin-hook".into()),
+                    exit_code: None,
+                });
+            }
+            if let Some(updated) = plugin_hook.updated_input {
+                current_args = updated;
+                args_modified = true;
+            }
+            if let Some(ctx) = plugin_hook.additional_context {
+                extra_contexts.push(format!("[插件 PreToolUse Hook 提示] {ctx}"));
+            }
         }
 
-        let target_paths = extract_write_tool_paths(tool_name, args);
+        let target_paths = extract_write_tool_paths(tool_name, &current_args);
         let matching: Vec<_> = load_pre_tool_use_hooks_merged(
             &self.workspace_canon,
             cfg.user_config_dir.as_deref(),
@@ -106,15 +117,12 @@ impl AgentRuntime {
         .collect();
         if matching.is_empty() {
             return PreToolHookOutcome::Proceed {
-                updated_args: None,
-                additional_context: None,
+                updated_args: args_modified.then_some(current_args),
+                additional_context: (!extra_contexts.is_empty()).then(|| extra_contexts.join("\n")),
             };
         }
         let first_file = target_paths.first().map(String::as_str).unwrap_or_default();
         let ws_str = self.workspace_canon.display().to_string();
-        let mut current_args = args.clone();
-        let mut args_modified = false;
-        let mut extra_contexts: Vec<String> = Vec::new();
 
         for (idx, hook) in matching.iter().enumerate() {
             let target_prog = current_args
@@ -415,6 +423,40 @@ impl AgentRuntime {
         cfg: &AgentRuntimeConfig,
         proxy_port: Option<u16>,
     ) -> (Option<String>, Vec<String>) {
+        let mut failures = Vec::new();
+        let mut contexts = Vec::new();
+        let plugin_event = match event {
+            "user_prompt_submit" => Some("UserPromptSubmit"),
+            "pre_compact" => Some("PreCompact"),
+            "stop" => Some("Stop"),
+            _ => None,
+        };
+        if let Some(ev) = plugin_event {
+            let mut payload = serde_json::Map::new();
+            payload.insert("event".into(), json!(ev));
+            payload.insert("session_id".into(), json!(session_id.unwrap_or("")));
+            for (k, v) in placeholders {
+                payload.insert(k.trim_matches(['$', '{', '}']).to_string(), json!(v));
+            }
+            if let Ok(Some(plugin_hook)) = self
+                .contribution_source()
+                .run_plugin_hooks(ev, &Value::Object(payload).to_string())
+                .await
+            {
+                if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
+                    let reason = plugin_hook
+                        .reason
+                        .unwrap_or_else(|| "插件 Hook 未通过".to_string());
+                    failures.push(format!(
+                        "[插件 {ev} Hook `{}`]\n{reason}",
+                        plugin_hook.decision
+                    ));
+                }
+                if let Some(ctx) = plugin_hook.additional_context {
+                    contexts.push(format!("[插件 {ev} Hook 补充上下文] {ctx}"));
+                }
+            }
+        }
         let hooks: Vec<_> = load_lifecycle_hooks_merged(
             &self.workspace_canon,
             cfg.user_config_dir.as_deref(),
@@ -425,11 +467,17 @@ impl AgentRuntime {
         .take(3)
         .collect();
         if hooks.is_empty() {
-            return (None, Vec::new());
+            let feedback = if failures.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "[{event} Hook 门禁未通过] 请先处理以下检查问题后再继续：\n{}",
+                    failures.join("\n\n")
+                ))
+            };
+            return (feedback, contexts);
         }
         let ws_str = self.workspace_canon.display().to_string();
-        let mut failures = Vec::new();
-        let mut contexts = Vec::new();
 
         for (idx, hook) in hooks.iter().enumerate() {
             let expanded_args: Vec<String> = hook
@@ -672,6 +720,30 @@ impl AgentRuntime {
         cfg: &AgentRuntimeConfig,
         proxy_port: Option<u16>,
     ) -> String {
+        let mut sections = Vec::new();
+        let plugin_payload = json!({
+            "tool": tool_name,
+            "paths": changed_paths,
+            "session_id": session_id.unwrap_or(""),
+        })
+        .to_string();
+        if let Ok(Some(plugin_hook)) = self
+            .contribution_source()
+            .run_plugin_hooks("PostToolUse", &plugin_payload)
+            .await
+        {
+            if let Some(ctx) = plugin_hook.additional_context {
+                sections.push(format!("\n[插件 PostToolUse Hook 提示]\n{ctx}"));
+            } else if matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask") {
+                let reason = plugin_hook
+                    .reason
+                    .unwrap_or_else(|| "插件后置 Hook 提示异常".to_string());
+                sections.push(format!(
+                    "\n[插件 PostToolUse Hook `{}`]\n{reason}",
+                    plugin_hook.decision
+                ));
+            }
+        }
         let hooks = load_post_tool_use_hooks_merged(
             &self.workspace_canon,
             cfg.user_config_dir.as_deref(),
@@ -683,7 +755,7 @@ impl AgentRuntime {
             .take(3)
             .collect();
         if matching.is_empty() {
-            return String::new();
+            return sections.join("");
         }
         let first_file = changed_paths
             .first()
@@ -691,7 +763,6 @@ impl AgentRuntime {
             .unwrap_or_default();
         let joined_files = changed_paths.join(" ");
         let ws_str = self.workspace_canon.display().to_string();
-        let mut sections = Vec::with_capacity(matching.len());
 
         for (idx, hook) in matching.iter().enumerate() {
             let expanded_args: Vec<String> = hook

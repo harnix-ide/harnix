@@ -18,10 +18,9 @@ fn unavailable(err: impl std::fmt::Display) -> PluginError {
     )
 }
 
-fn filter() -> Result<BpfProgram, PluginError> {
+fn filter(allow_subprocess: bool) -> Result<BpfProgram, PluginError> {
     let mut rules = BTreeMap::new();
     for nr in [
-        libc::SYS_clone3,
         libc::SYS_socket,
         libc::SYS_io_uring_setup,
         libc::SYS_unshare,
@@ -29,25 +28,32 @@ fn filter() -> Result<BpfProgram, PluginError> {
         libc::SYS_mount,
         libc::SYS_ptrace,
         libc::SYS_bpf,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_fork,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_vfork,
     ] {
         rules.insert(nr, Vec::new());
     }
-    // 组件自己的线程可以继续运行。clone3 的参数在指针后，返回 ENOSYS 让 libc 用 clone。
-    let new_process = SeccompCondition::new(
-        0,
-        SeccompCmpArgLen::Dword,
-        SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
-        0,
-    )
-    .map_err(unavailable)?;
-    rules.insert(
-        libc::SYS_clone,
-        vec![SeccompRule::new(vec![new_process]).map_err(unavailable)?],
-    );
+    if !allow_subprocess {
+        for nr in [
+            libc::SYS_clone3,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_fork,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_vfork,
+        ] {
+            rules.insert(nr, Vec::new());
+        }
+        // 组件自己的线程可以继续运行。clone3 的参数在指针后，返回 ENOSYS 让 libc 用 clone。
+        let new_process = SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
+            0,
+        )
+        .map_err(unavailable)?;
+        rules.insert(
+            libc::SYS_clone,
+            vec![SeccompRule::new(vec![new_process]).map_err(unavailable)?],
+        );
+    }
     #[cfg(target_arch = "x86_64")]
     for (nr, rule) in rules.clone() {
         // x32 与 x86_64 共用审计架构标记。
@@ -72,7 +78,7 @@ pub(super) fn command(
 ) -> Result<Command, PluginError> {
     let mut file = tempfile::tempfile().map_err(unavailable)?;
     // bwrap 读取本机字节序的 sock_filter 数组。逐字段写入，无需转换裸指针。
-    for insn in filter()? {
+    for insn in filter(policy.allow_subprocess)? {
         file.write_all(&insn.code.to_ne_bytes())
             .and_then(|_| file.write_all(&[insn.jt, insn.jf]))
             .and_then(|_| file.write_all(&insn.k.to_ne_bytes()))

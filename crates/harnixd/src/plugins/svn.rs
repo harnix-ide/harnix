@@ -85,6 +85,17 @@ pub trait SvnBackend: Send + Sync {
         args: &[String],
         timeout: Duration,
     ) -> Result<SvnRawOutput, SvnError>;
+
+    /// 支持在途取消的执行入口（默认回退到 `exec`）。
+    fn exec_cancellable(
+        &self,
+        workspace_root: &Path,
+        args: &[String],
+        timeout: Duration,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SvnRawOutput, SvnError> {
+        self.exec(workspace_root, args, timeout)
+    }
 }
 
 /// 系统 `svn` CLI 后端（支持用户指定自定义路径）。
@@ -129,6 +140,16 @@ impl SvnBackend for SystemSvnBackend {
         args: &[String],
         timeout: Duration,
     ) -> Result<SvnRawOutput, SvnError> {
+        self.exec_cancellable(workspace_root, args, timeout, None)
+    }
+
+    fn exec_cancellable(
+        &self,
+        workspace_root: &Path,
+        args: &[String],
+        timeout: Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SvnRawOutput, SvnError> {
         let bin = self.bin();
         let child = Command::new(&bin)
             .arg("--non-interactive")
@@ -144,10 +165,13 @@ impl SvnBackend for SystemSvnBackend {
             harnix_agent::sandbox::policy::SandboxChild::Std(child),
             &[],
             timeout,
-            None,
+            cancel,
             32 * 1024 * 1024,
         )
         .map_err(|e| SvnError::OutcomeUnknown(e.message))?;
+        if out.cancelled {
+            return Err(SvnError::OutcomeUnknown("SVN 命令已被取消".into()));
+        }
         let code = out
             .exit_code
             .ok_or_else(|| SvnError::OutcomeUnknown("命令超时或意外终止".into()))?;
@@ -728,8 +752,39 @@ impl<B: SvnBackend> SvnService<B> {
         method: &str,
         params: &Value,
     ) -> Result<(String, Option<Vec<u8>>), SvnError> {
+        self.dispatch_with_cancel(ws, method, params, None)
+    }
+
+    pub fn dispatch_with_cancel(
+        &self,
+        ws: &Path,
+        method: &str,
+        params: &Value,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(String, Option<Vec<u8>>), SvnError> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(SvnError::OutcomeUnknown("SVN 请求在启动前已取消".into()));
+        }
         if !params.is_object() {
             return Err(SvnError::InvalidArgument("请求参数必须是对象".into()));
+        }
+        if method == "svn.exec_cancel_probe" {
+            let args: Vec<String> = params
+                .get("args")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let out = self
+                .backend
+                .exec_cancellable(ws, &args, self.timeout, cancel)?;
+            return Ok((
+                serde_json::to_string(&json!({
+                    "exit_code": out.exit_code,
+                    "stdout": out.stdout,
+                    "stderr": out.stderr,
+                }))
+                .unwrap(),
+                None,
+            ));
         }
         let paths: Vec<String> = match params.get("paths") {
             None => vec![],

@@ -746,3 +746,283 @@ async fn e2e_dual_window_external_wasm_ui_action_and_handover() {
     let _ = stop_tx.send(());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn e2e_wasm_host_callbacks_propose_edit_diagnostics_command_and_http_redirect() {
+    use harnix_plugin_wasm::HostBackend;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let home = TempDir::new("e2e-cb-home");
+    let ws = TempDir::new("e2e-cb-ws");
+    let pkg_dir = TempDir::new("e2e-cb-pkg");
+    fs::write(ws.0.join("src_a.rs"), "fn main() { println!(\"old\"); }\n").unwrap();
+    fs::write(pkg_dir.0.join("schemas").join("noop.txt"), "ok").ok();
+    fs::create_dir_all(pkg_dir.0.join("schemas")).unwrap();
+    let wasm = wat::parse_str(e2e_component_wat()).unwrap();
+    fs::write(pkg_dir.0.join("plugin.wasm"), wasm).unwrap();
+    let manifest = json!({
+        "schema_version": 1,
+        "id": "acme.cb",
+        "name": "CB Test",
+        "version": "1.0.0",
+        "api_version": "^1.0.0",
+        "activation_events": ["onStartupFinished"],
+        "capabilities": [
+            { "resource": "fs", "action": "write", "scope": ["src_a.rs"] },
+            { "resource": "lsp", "action": "query", "scope": ["src_a.rs"] },
+            { "resource": "proc", "action": "exec", "scope": ["/bin/echo"] },
+            { "resource": "net", "action": "fetch", "scope": ["127.0.0.1", "example.com"] }
+        ],
+        "contributions": {
+            "palette_commands": [
+                { "id": "run", "title": "Run CB", "handler": "wasm" }
+            ]
+        },
+        "runtime": { "wasm": { "entry": "plugin.wasm", "memory_limit_mb": 16, "timeout_ms": 2000 } }
+    });
+    fs::write(
+        pkg_dir.0.join(harnix_plugin::MANIFEST_FILE),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let host =
+        Arc::new(PluginHost::open_with_runtimes(&home.0, RuntimeCapabilities::all()).unwrap());
+    let ws_canon = ws.0.canonicalize().unwrap();
+    let ws_str = ws_canon.to_string_lossy().into_owned();
+    let ctx = RequestContext {
+        user_id: harnixd::plugins::current_host_user(),
+        client_id: 1,
+        workspace_root: ws_canon.clone(),
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let prev = host.preview(&ctx, &pkg_dir.0).unwrap();
+    host.apply(
+        &ctx,
+        &PluginApplyReq {
+            workspace_root: ws_str.clone(),
+            action: "install_enable".into(),
+            ticket: prev.ticket,
+            package: None,
+            expected_revision: Some(0),
+            request_id: "cb-inst-1".into(),
+            local_proof: String::new(),
+        },
+    )
+    .unwrap();
+    let snap = host.snapshot(&ws_canon);
+    let installed_ref = snap
+        .resources
+        .get("acme.cb")
+        .unwrap()
+        .package
+        .package_ref
+        .clone();
+    let mut batch = host.store().batch(&ws_canon).unwrap();
+    let grant = |res: &str, act: &str, scope: Vec<&str>| CapabilityGrant {
+        user_id: ctx.user_id.clone(),
+        workspace: ws_str.clone(),
+        source: installed_ref.source.clone(),
+        plugin_id: "acme.cb".into(),
+        content_sha256: installed_ref.content_sha256.clone(),
+        resource: res.into(),
+        action: act.into(),
+        scope: scope.into_iter().map(str::to_owned).collect(),
+        effect: GrantEffect::Allow,
+        revoked: false,
+    };
+    batch.grants.grants.insert(
+        "acme.cb".into(),
+        vec![
+            grant("fs", "write", vec!["src_a.rs"]),
+            grant("lsp", "query", vec!["src_a.rs"]),
+            grant("proc", "exec", vec!["/bin/echo"]),
+            grant("net", "fetch", vec!["127.0.0.1", "example.com"]),
+        ],
+    );
+    host.store()
+        .write_workspace_grants(&ws_canon, &batch.grants)
+        .unwrap();
+
+    let ctx_live = RequestContext {
+        catalog_revision: snap.revision,
+        ..ctx.clone()
+    };
+
+    // activation_events 自动激活 & palette_commands 调用
+    let activated = host
+        .activate_matching_plugins(&ctx_live, "onStartupFinished", true, true)
+        .await
+        .unwrap();
+    assert_eq!(activated, vec!["acme.cb"]);
+    let cmd_out = host
+        .run_wasm_command(&ctx_live, "acme.cb", "run", "{}", true, true)
+        .await
+        .unwrap();
+    assert_eq!(cmd_out, "e2e_ok");
+
+    let backend = host.wasm_backend(&ctx_live, "acme.cb", true, true).unwrap();
+
+    // 1. propose_edit: 生成 diff 并入审批队列，绝不直接改工作区文件
+    let prop_json = backend
+        .propose_edit(
+            "src_a.rs".into(),
+            "fn main() { println!(\"new\"); }\n".into(),
+            "update".into(),
+        )
+        .await
+        .unwrap();
+    let prop_val: serde_json::Value = serde_json::from_str(&prop_json).unwrap();
+    assert_eq!(prop_val["status"], "pending_approval");
+    assert!(
+        prop_val["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+fn main() { println!(\"new\"); }")
+    );
+    assert!(
+        fs::read_to_string(ws_canon.join("src_a.rs"))
+            .unwrap()
+            .contains("old")
+    );
+    let proposals = host.pending_edit_proposals(&ws_canon);
+    assert_eq!(proposals.len(), 1);
+    assert!(host.take_edit_proposal(&proposals[0].proposal_id).is_some());
+
+    // 2. query_diagnostics_batch: 未绑定 LSP 时安全返回空列表
+    let diag_json = backend
+        .query_diagnostics_batch(vec!["src_a.rs".into()])
+        .await
+        .unwrap();
+    assert_eq!(diag_json, r#"{"items":[]}"#);
+
+    // 3. run_allowed_command: 在真实插件沙箱里执行 /bin/echo
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let cmd_res = backend
+            .run_allowed_command("/bin/echo".into(), vec!["sandbox-ok".into()], None)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&cmd_res).unwrap();
+        assert_eq!(val["exit_code"], 0);
+        assert_eq!(val["stdout"].as_str().unwrap().trim(), "sandbox-ok");
+    }
+
+    // 4. http_fetch: 真实本机回环 HTTP 重定向 + D60 阻断外网
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("GET /r1 ") {
+                "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nloop-ok"
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+    let (status, body) = backend
+        .http_fetch("GET".into(), format!("http://{addr}/r1"), vec![], None)
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, b"loop-ok");
+    http_srv.await.unwrap();
+
+    let blocked = backend
+        .http_fetch("GET".into(), "https://example.com/".into(), vec![], None)
+        .await
+        .unwrap_err();
+    assert!(blocked.contains("LocalOnly"), "got: {blocked}");
+}
+
+#[tokio::test]
+async fn e2e_daemon_background_events_and_ui_coalesced_push() {
+    let home = TempDir::new("e2e-push-home");
+    let ws = TempDir::new("e2e-push-ws");
+    let pkg_dir = TempDir::new("e2e-push-pkg");
+    write_e2e_plugin_package(&pkg_dir.0);
+    let ws_canon = ws.0.canonicalize().unwrap();
+    let ws_str = ws_canon.to_string_lossy().into_owned();
+
+    let host =
+        Arc::new(PluginHost::open_with_runtimes(&home.0, RuntimeCapabilities::all()).unwrap());
+    let pushed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pushed_cb = Arc::clone(&pushed);
+    host.bind_ui_notify(Arc::new(move |_, _| {
+        pushed_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // 首次推送立即发出；33ms 内重复变更合并，33ms 后 flush 发出
+    let t0 = Instant::now();
+    host.notify_ui_view_updated(&ws_canon, "acme.e2e", "main_panel", t0);
+    assert_eq!(pushed.load(Ordering::SeqCst), 1);
+    host.notify_ui_view_updated(
+        &ws_canon,
+        "acme.e2e",
+        "main_panel",
+        t0 + Duration::from_millis(5),
+    );
+    assert_eq!(
+        host.flush_coalesced_ui_pushes(t0 + Duration::from_millis(10)),
+        0
+    );
+    assert_eq!(
+        host.flush_coalesced_ui_pushes(t0 + Duration::from_millis(45)),
+        1
+    );
+    assert_eq!(pushed.load(Ordering::SeqCst), 2);
+
+    // 安装启用插件后验证后台事件冲刷
+    let ctx = RequestContext {
+        user_id: harnixd::plugins::current_host_user(),
+        client_id: 1,
+        workspace_root: ws_canon.clone(),
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let prev = host.preview(&ctx, &pkg_dir.0).unwrap();
+    host.apply(
+        &ctx,
+        &PluginApplyReq {
+            workspace_root: ws_str,
+            action: "install_enable".into(),
+            ticket: prev.ticket,
+            package: None,
+            expected_revision: Some(0),
+            request_id: "bg-ev-inst".into(),
+            local_proof: String::new(),
+        },
+    )
+    .unwrap();
+    host.emit_workspace_event(&ws_canon, "file_saved", r#"{"path":"a.rs"}"#);
+    host.emit_workspace_event(&ws_canon, "git_head_changed", r#"{"action":"commit"}"#);
+    let delivered = host
+        .flush_all_ready_events(Instant::now() + Duration::from_millis(200))
+        .await;
+    assert_eq!(delivered, 2);
+
+    // AgentRuntime @plugin:query 仅匹配启用了上下文插件的 ID，不误伤普通 @file:line
+    let rt_dir = TempDir::new("e2e-agent-ctx");
+    let source = Arc::new(WorkspaceSource::new(Arc::clone(&host), ws_canon.clone()));
+    let agent_rt = harnix_agent::AgentRuntime::open(
+        ws_canon.clone(),
+        rt_dir.0.join("state"),
+        rt_dir.0.join("checkpoint.json"),
+        harnix_agent::AgentRuntimeConfig::default(),
+    )
+    .unwrap();
+    agent_rt.set_contribution_source(source).unwrap();
+    let (expanded, keys) = agent_rt
+        .expand_plugin_context_mentions("请看 @acme.e2e:hello 和 @src/lib.rs:1-2")
+        .await;
+    assert_eq!(keys, vec!["plugin:acme.e2e:hello"]);
+    assert!(expanded.contains("ctx-from-wasm"));
+    assert!(expanded.contains("@src/lib.rs:1-2"));
+}

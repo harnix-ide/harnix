@@ -58,6 +58,15 @@ pub struct PluginCatalogChanged {
     pub revision: u64,
 }
 
+/// 工作区声明式插件 UI 视图变更通知（随已协商的 `WorkspaceAccess` 推送，33ms 合并）。
+#[derive(Clone, PartialEq, Message)]
+pub struct PluginUiChanged {
+    #[prost(string, tag = "1")]
+    pub workspace_root: String,
+    #[prost(uint64, tag = "2")]
+    pub revision: u64,
+}
+
 /// 插件快捷键建议传输结构。
 #[derive(Clone, PartialEq, Message)]
 pub struct PluginKeybindingProto {

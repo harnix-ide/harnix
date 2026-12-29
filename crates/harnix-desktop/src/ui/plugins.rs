@@ -14,23 +14,108 @@ pub(super) struct PluginUi {
     failed: Vec<PluginDraft>,
     pub(super) epoch: u64,
     pub(super) root: String,
+    pub(super) last_ui_push_rev: u64,
     pub(super) catalog: PluginCatalogResp,
     pub(super) commands: DynamicCommands,
     pub(super) accent: Option<harnix_theme::Rgba>,
+    pub(super) drafts_path: Option<std::path::PathBuf>,
+}
+
+/// 重启桌面端后恢复的未提交插件草稿与未决请求号（不自动重发，仅恢复到本地待处理）。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct DesktopPluginDrafts {
+    #[serde(default)]
+    pub(super) view_inputs: HashMap<String, HashMap<String, String>>,
+    #[serde(default)]
+    pub(super) management_original: HashMap<String, String>,
+    #[serde(default)]
+    pub(super) failed_prompts: HashMap<String, Vec<String>>,
 }
 
 impl PluginUi {
+    pub(super) fn default_drafts_path() -> Option<std::path::PathBuf> {
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        home.map(|h| h.join(".harnix").join("desktop-plugin-drafts.json"))
+    }
+
+    pub(super) fn save_drafts(&self) -> Result<(), String> {
+        let Some(path) = self.drafts_path.clone().or_else(Self::default_drafts_path) else {
+            return Ok(());
+        };
+        let mut data = DesktopPluginDrafts::default();
+        if !self.root.is_empty() {
+            let mut inputs = HashMap::new();
+            for ((p, v, name), input) in &self.views.inputs {
+                if !input.edit.text.is_empty() {
+                    inputs.insert(format!("{p}:{v}:{name}"), input.edit.text.clone());
+                }
+            }
+            if !inputs.is_empty() {
+                data.view_inputs.insert(self.root.clone(), inputs);
+            }
+            if let Some(orig) = &self.management.original {
+                data.management_original
+                    .insert(self.root.clone(), orig.clone());
+            }
+            let prompts: Vec<String> = self
+                .failed
+                .iter()
+                .filter(|d| d.root == self.root)
+                .map(|d| d.prompt.clone())
+                .collect();
+            if !prompts.is_empty() {
+                data.failed_prompts.insert(self.root.clone(), prompts);
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let raw = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn load_drafts(&self) -> DesktopPluginDrafts {
+        let Some(path) = self.drafts_path.clone().or_else(Self::default_drafts_path) else {
+            return DesktopPluginDrafts::default();
+        };
+        let Ok(raw) = std::fs::read(path) else {
+            return DesktopPluginDrafts::default();
+        };
+        serde_json::from_slice(&raw).unwrap_or_default()
+    }
+
     pub(super) fn bind(&mut self, epoch: u64, root: &str) {
         if self.epoch != epoch || self.root != root {
+            let drafts_path = self.drafts_path.clone();
+            let restored = if !root.is_empty() && self.management.original.is_none() {
+                self.load_drafts().management_original.remove(root)
+            } else {
+                None
+            };
+            let mut management = self.management.rebind(&self.root, root);
+            if management.original.is_none() {
+                management.original = restored;
+            }
             *self = Self {
                 epoch,
                 root: root.into(),
                 // 断线只让目录失效。旧请求要靠原号查结果，草稿仍引用当时的实例。
-                management: self.management.rebind(&self.root, root),
+                management,
                 pending: std::mem::take(&mut self.pending),
                 failed: std::mem::take(&mut self.failed),
                 pinned: self.pinned.take(),
                 role: self.role.take(),
+                drafts_path,
                 ..Default::default()
             };
         }
@@ -700,6 +785,7 @@ impl DesktopState {
         let generation = draft.generation;
         if !turn.ok || turn.task_id.is_empty() {
             self.plugins.failed.push(draft);
+            let _ = self.plugins.save_drafts();
             if generation == self.session_generation {
                 self.recover_plugin_draft();
                 // 由插件草稿统一恢复正文、实例和图片。

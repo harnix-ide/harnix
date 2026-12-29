@@ -7,11 +7,15 @@ use std::process;
 
 use harnixd::agent::{HeadlessAgentRunOptions, run_headless_agent_task};
 use harnixd::cron::{CronAutomation, CronStore};
-use harnixd::{DaemonConfig, ensure_daemon_running, run_daemon, run_health_check};
+use harnixd::plugins::RuntimeCapabilities;
+use harnixd::{
+    DaemonConfig, ensure_daemon_running, run_daemon, run_daemon_until_with_runtimes,
+    run_health_check,
+};
 
 fn print_usage(bin: &str) {
     eprintln!(
-        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --cron-list [--runtime-dir <dir>]\n  {bin} --cron-add --name <name> --schedule \"<5-field-cron>\" --workspace <dir> --prompt <text> [--mode plan|advisor|execute|full] [--egress local_only|client_proxy|cloud_direct] [--runtime-dir <dir>]\n  {bin} --cron-remove <id> [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--image <path> ...] [--session-id <id>] [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode plan|advisor|execute|full] [--out <file>] [--output-schema <file>] [--max-budget-usd <num>] [--max-tokens <num>] [--require-verification] [--runtime-dir <dir>]"
+        "用法:\n  {bin} [--runtime-dir <dir>] [--exit-with-clients] [--plugin-runtimes <declarative|all|hooks_mcp,declarative_ui,wasm,process>]\n  {bin} --health-check [--runtime-dir <dir>]\n  {bin} --ensure-daemon [--runtime-dir <dir>]\n  {bin} --cron-list [--runtime-dir <dir>]\n  {bin} --cron-add --name <name> --schedule \"<5-field-cron>\" --workspace <dir> --prompt <text> [--mode plan|advisor|execute|full] [--egress local_only|client_proxy|cloud_direct] [--runtime-dir <dir>]\n  {bin} --cron-remove <id> [--runtime-dir <dir>]\n  {bin} --agent-run --workspace <dir> --prompt <text> [--image <path> ...] [--session-id <id>] [--provider <id>] [--model <id>] [--base-url <url>] [--api-key-env <VAR>] [--use-saved-credentials] [--egress local_only|client_proxy|cloud_direct] [--mode plan|advisor|execute|full] [--out <file>] [--output-schema <file>] [--max-budget-usd <num>] [--max-tokens <num>] [--require-verification] [--runtime-dir <dir>]"
     );
 }
 
@@ -53,6 +57,7 @@ async fn main() {
     let mut cron_remove: Option<String> = None;
     let mut cron_name: Option<String> = None;
     let mut cron_schedule: Option<String> = None;
+    let mut plugin_runtimes_arg: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -71,6 +76,10 @@ async fn main() {
             "--exit-with-clients" => {
                 exit_with_clients = true;
                 i += 1;
+            }
+            "--plugin-runtimes" => {
+                plugin_runtimes_arg = Some(take_val("--plugin-runtimes", i));
+                i += 2;
             }
             "--health-check" => {
                 health_check = true;
@@ -422,7 +431,20 @@ async fn main() {
             Err(err) => Err(err),
         }
     } else {
-        run_daemon(config).await
+        let raw_runtimes = plugin_runtimes_arg
+            .or_else(|| env::var("HARNIX_PLUGIN_RUNTIMES").ok())
+            .unwrap_or_default();
+        if raw_runtimes.trim().is_empty() {
+            run_daemon(config).await
+        } else {
+            match RuntimeCapabilities::parse_csv(&raw_runtimes) {
+                Ok(caps) => run_daemon_until_with_runtimes(config, caps, None, None).await,
+                Err(msg) => {
+                    eprintln!("无效的插件运行时配置: {msg}");
+                    process::exit(2);
+                }
+            }
+        }
     };
 
     if let Err(err) = result {
