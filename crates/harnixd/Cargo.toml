@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = ["wasm-plugins"]
+wasm-plugins = ["dep:harnix-plugin-wasm", "dep:harnix-plugin-sdk"]
+
 [dependencies]
 jsonschema.workspace = true
 flate2.workspace = true
@@ -14,6 +18,8 @@ tempfile.workspace = true
 getrandom.workspace = true
 harnix-agent = { path = "../harnix-agent" }
 harnix-plugin = { path = "../harnix-plugin" }
+harnix-plugin-sdk = { path = "../harnix-plugin-sdk", optional = true }
+harnix-plugin-wasm = { path = "../harnix-plugin-wasm", optional = true }
 harnix-protocol = { path = "../harnix-protocol" }
 harnix-workspace = { path = "../harnix-workspace" }
 portable-pty.workspace = true

@@ -37,6 +37,8 @@ pub mod switch;
 pub mod ui;
 pub mod updates;
 pub mod verify;
+#[cfg(feature = "wasm-plugins")]
+pub mod wasm;
 
 /// 本机导入入口专用证明文件名（位于私有 runtime 目录，随服务启动轮换、停机清理）。
 pub const PLUGIN_IMPORT_TOKEN_FILENAME: &str = "plugin-import.token";
@@ -131,6 +133,15 @@ impl RuntimeCapabilities {
             hooks_mcp: true,
             declarative_ui: true,
             wasm: false,
+            process: false,
+        }
+    }
+
+    pub const fn p3() -> Self {
+        Self {
+            hooks_mcp: true,
+            declarative_ui: true,
+            wasm: true,
             process: false,
         }
     }

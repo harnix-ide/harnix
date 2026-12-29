@@ -1,0 +1,21 @@
+[package]
+name = "harnix-plugin-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+harnix-plugin = { path = "../harnix-plugin" }
+harnix-plugin-sdk = { path = "../harnix-plugin-sdk" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat.workspace = true
+
+[lints]
+workspace = true

@@ -7,6 +7,8 @@ members = [
     "crates/harnix-editor",
     "crates/harnix-workspace",
     "crates/harnix-plugin",
+    "crates/harnix-plugin-sdk",
+    "crates/harnix-plugin-wasm",
     "crates/harnix-agent",
     "crates/harnix-win-sandbox",
     "crates/harnixd",
@@ -63,6 +65,8 @@ tree-sitter = "0.23"
 tree-sitter-go = "0.23"
 tree-sitter-rust = "0.23"
 url = "2"
+wasmtime = { version = "29.0.1", default-features = false, features = ["async", "component-model", "cranelift"] }
+wat = "1.254.0"
 yamux = "0.13"
 
 [profile.dev]

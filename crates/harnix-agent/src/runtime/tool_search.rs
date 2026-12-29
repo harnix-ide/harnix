@@ -75,6 +75,28 @@ impl DeferredToolRegistry {
         )
     }
 
+    /// 合并 MCP 与插件工具：插件工具默认进入延迟加载表（提示词只放短名与摘要）。
+    pub fn with_plugin_tools(
+        mcp_specs: Vec<ToolSpec>,
+        plugin_specs: Vec<ToolSpec>,
+    ) -> (Vec<ToolSpec>, Self) {
+        let (active, mut registry) = Self::from_mcp_specs(mcp_specs);
+        registry.register_deferred(plugin_specs);
+        (active, registry)
+    }
+
+    /// 向延迟加载表中追加扩展工具（按工具名去重）。
+    pub fn register_deferred(&mut self, specs: Vec<ToolSpec>) {
+        for spec in specs {
+            if self.by_name.contains_key(&spec.name) {
+                continue;
+            }
+            let idx = self.catalog.len();
+            self.by_name.insert(spec.name.clone(), idx);
+            self.catalog.push(spec);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.catalog.is_empty()
     }
