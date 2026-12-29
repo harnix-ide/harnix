@@ -228,6 +228,9 @@ impl Store {
     pub(crate) fn check_fault(&self, expected: FaultPoint) -> Result<(), PluginError> {
         let mut guard = self.fault.lock().unwrap();
         if *guard == Some(expected) {
+            if std::env::var_os("HARNIX_TEST_CRASH_ROOT").is_some() {
+                std::process::exit(73)
+            }
             *guard = None;
             return Err(PluginError::new(
                 "INJECTED_FAULT",

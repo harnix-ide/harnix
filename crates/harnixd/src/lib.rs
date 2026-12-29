@@ -463,7 +463,18 @@ where
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     server_pid: std::process::id(),
                     error_message: String::new(),
-                    features: negotiate_plugins(&hello.features, st.plugins.is_some()),
+                    features: {
+                        let mut features = negotiate_plugins(&hello.features, st.plugins.is_some());
+                        if st
+                            .plugins
+                            .as_ref()
+                            .is_some_and(|host| !host.distribution_enabled)
+                        {
+                            features
+                                .retain(|f| f != harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1);
+                        }
+                        features
+                    },
                 },
             };
 

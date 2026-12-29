@@ -96,6 +96,7 @@ type ControlGenFn = Arc<dyn Fn(&Path) -> u64 + Send + Sync>;
 
 /// `harnixd` 持有的用户级插件宿主：串联导入预览、不可变存储、工作区目录与防篡改审计。
 pub struct PluginHost {
+    pub(crate) distribution_enabled: bool,
     approvals: std::sync::Mutex<std::collections::BTreeMap<String, approval::Pending>>,
     store: Arc<Store>,
     importer: Arc<Importer>,
@@ -116,6 +117,8 @@ impl PluginHost {
         let requests = Arc::new(RequestLog::new());
         let scopes = Arc::new(ScopeManager::new(Arc::clone(&store)));
         Ok(Self {
+            // 停用分发只影响下次启动的协商，保留原目录和风险记录。
+            distribution_enabled: matches!(std::fs::symlink_metadata(home.join("plugins/disable-distribution")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
             approvals: Default::default(),
             store,
             importer,

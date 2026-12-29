@@ -2,7 +2,7 @@
 
 [插件需求](../../requirements/plugins.md) · [V2 架构](../../design/plugin-system-v2.md) · [落地方案](../specs/2026-12-27-plugin-system-rollout-design.md) · [首批 16 个验收场景](../specs/2026-12-27-plugin-system-rollout-design.md#5-第一批怎样验收) · [P1b 升级场景](../specs/2026-12-27-plugin-system-rollout-design.md#71-用两个工作区验收一次升级)
 
-2026-12-28 已完成 P0 和 P1a 的代码实现。P1b 已写好计划，尚未开始实施。任务号可直接跳到对应步骤，执行进度只在各阶段计划中勾选。
+2026-12-28 已完成 P0 和 P1a 的代码实现。2026-12-29 已完成 P1b 的实现与本机自动化验收，范围和未实测项见 [P1b 验收记录](../../reports/plugin-p1b.md)。任务号可直接跳到对应步骤，执行进度只在各阶段计划中勾选。
 
 ## P0
 

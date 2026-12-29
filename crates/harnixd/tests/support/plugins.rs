@@ -294,3 +294,77 @@ impl PluginHarness {
         };
     }
 }
+impl PluginHarness {
+    pub async fn attach_observer(&self, root: &Path) -> io::Result<(MuxClient, MuxStream)> {
+        let (mux, ctrl, _) = connect_client(
+            &self.runtime_dir,
+            &self.info,
+            "observer",
+            &[
+                harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into(),
+                harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1.into(),
+            ],
+        )
+        .await;
+        let (watch, state) = Self::watch(&mux, root, true).await;
+        assert_ne!(state.writer_id, state.client_id);
+        drop(ctrl);
+        Ok((mux, watch))
+    }
+    pub async fn restart_distribution(&mut self) -> io::Result<()> {
+        self.restart().await?;
+        let both = [
+            harnix_protocol::FEATURE_PLUGIN_CATALOG_V1.into(),
+            harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1.into(),
+        ];
+        (self.mux_a, self.ctrl_a, self.hello_a) =
+            connect_client(&self.runtime_dir, &self.info, "a", &both).await;
+        (self.mux_b, self.ctrl_b, self.hello_b) =
+            connect_client(&self.runtime_dir, &self.info, "b", &both).await;
+        Ok(())
+    }
+}
+impl PluginHarness {
+    pub async fn reconnect_a(&mut self, features: &[String]) -> MuxStream {
+        (self.mux_a, self.ctrl_a, self.hello_a) =
+            connect_client(&self.runtime_dir, &self.info, "client-a", features).await;
+        let (mut watch, mut state) = Self::watch(&self.mux_a, &self.workspace_a, true).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.writer_id != 0 && state.writer_id != state.client_id {
+                state = read_frame::<_, WorkspaceAccess>(&mut watch, &mut Vec::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        if state.writer_id == 0 {
+            let mut s = self
+                .mux_a
+                .open_stream(StreamKind::Workspace, 0)
+                .await
+                .unwrap();
+            write_frame(
+                &mut s,
+                &WorkspaceRequest {
+                    workspace_root: self.root_a(),
+                    action: "request".into(),
+                    ..Default::default()
+                },
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+            let granted = read_frame::<_, WorkspaceAccess>(&mut s, &mut Vec::new())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                granted.error.is_empty() && granted.writer_id == state.client_id,
+                "{granted:?}"
+            );
+        }
+        watch
+    }
+}

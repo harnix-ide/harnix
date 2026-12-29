@@ -38,3 +38,11 @@ harnix plugin inspect acme.notes --workspace "$PWD"
 交互确认前先核对版本、文件、来源与权限。脚本第一次运行不会自动安装。复查输出后，在同一条命令后加 `--confirm <变更摘要>`。目录变化导致摘要不一致时需要重新预览。若确认后断线，用 `harnix plugin status <请求号> --workspace "$PWD"` 查结果。服务重启后查不到原请求时，先核对实际安装状态。
 
 开发插件时，先运行 `harnix plugin dev on --workspace "$PWD"`，再运行 `harnix plugin link ./my-review --workspace "$PWD"`。改完源文件后，用 `harnix plugin reload acme.notes --workspace "$PWD"` 预览并确认。关闭开发模式会停用开发链接。
+
+## 验证升级与回退
+
+运行 `cargo test -p harnixd --test plugin_distribution`。测试会创建两个临时工作区、两个写入连接和一个旁观连接，用本机模拟模型核对升级后的命令。重连测试丢弃确认回包，按原请求号查询。
+
+运行 `cargo test -p harnixd --lib power_loss_at_each_commit`。测试只让自己的子进程在五个写入步骤退出。不要对正在使用的服务执行强制关机。
+
+需要临时停用分发时，在宿主的 `~/.harnix/plugins/` 下创建空文件 `disable-distribution`，然后重启服务。目录功能和安装数据保留。移走这个文件并重启即可恢复分发。自定义运行目录的测试服务使用 `<runtime>/plugin-home/plugins/`。

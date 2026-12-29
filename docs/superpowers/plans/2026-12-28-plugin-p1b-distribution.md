@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 起点为 `main` 的 `3b3126b`。P0、P1a 已通过自动化验收。P1b 尚未实施。Rust edition `2024`，工作区版本 `0.3.2`，沿用 `unsafe_code = "forbid"`、`publish = false` 和桌面发布顺序。说明和注释写白话中文，界面沿用中英切换。
+- 起点为 `main` 的 `3b3126b`。P0、P1a 已通过自动化验收。P1b 的实测范围见[验收记录](../../reports/plugin-p1b.md)。Rust edition `2024`，工作区版本 `0.3.2`，沿用 `unsafe_code = "forbid"`、`publish = false` 和桌面发布顺序。说明和注释写白话中文，界面沿用中英切换。
 - `PROTOCOL_VERSION_MIN/MAX = 2`，插件 API 测试版本 `1.0.0`。保留 `plugin_catalog_v1` 和原有 110–119 号消息。新入口需同时协商 `plugin_distribution_v1`。不开放 Hook、MCP、WASM、外部进程或插件 UI。宿主读取 Git 不得执行仓库内程序。
 - 每个包最多 1,024 个文件、单文件 1 MiB、总量 8 MiB，票据有效 5 分钟。每次来源最多 64 个候选、8,192 项，接收和展开分别不超过 64 MiB。复用更严格的各资源限制。控制响应不得超过 `harnix_protocol::MAX_FRAME_BYTES`，列表分页，单条超限明确报错。
 - 文件从仓库根算，任务中的花括号列出同目录文件。新模块在所属 `mod.rs` 或 `lib.rs` 登记。测试只用临时宿主根、自建测试密钥、固定时钟、本机模拟源和模拟模型，不能访问真实用户目录、真实供应商或公网。
@@ -237,7 +237,7 @@ assert_eq!((started_programs, network_calls, install_writes), (0, 0, 0));
 
 **接口**　复用 `PluginHarness::start(tag: &str, features: &[String]) -> Self`、`restart(&mut self) -> io::Result<()>`、B03 的模拟源和 B07 的管理 RPC。在测试支持文件添加 `PluginHarness::attach_observer(&self, root: &Path) -> io::Result<(MuxClient, MuxStream)>`，保留 A 与 B 两个工作区的写入连接，另接旁观者。只在测试中提供故障注入和主动停机。
 
-- [ ] 写 `distribution_restart_and_rollback`、`revoked_version_stays_blocked`、`disable_distribution_preserves_catalog`。另在 `batch.rs` 单元测试写 `power_loss_at_each_commit`。重放落地方案第 7.1 节，断开确认回包，切换新旧客户端。区分正常重启、进程异常退出和真实断电。
+- [x] 写 `distribution_restart_and_rollback`、`revoked_version_stays_blocked`、`disable_distribution_preserves_catalog`。另在 `batch.rs` 单元测试写 `power_loss_at_each_commit`。重放落地方案第 7.1 节，断开确认回包，切换新旧客户端。区分正常重启、进程异常退出和真实断电。
 
 ```rust
 assert_eq!((a_after_restart, b_after_restart), ("1.1.0", "1.0.0"));
@@ -247,8 +247,8 @@ assert_eq!((duplicate_commits, legacy_distribution_messages), (0, 0));
 assert!(l1_works && audit_prefix_preserved);
 ```
 
-- [ ] 运行 `cargo test -p harnixd --test plugin_distribution`，确认现有双连接夹具缺少第三个旁观连接或故障入口。
-- [ ] 补齐测试夹具。在单独临时根启动真实服务端，安装两版评审助手，用模拟模型检查实际命令内容。正常回退和已封禁回退分开重放。在 B02 的单元测试故障点通过当前测试二进制的子进程模拟异常退出，父进程重新打开同一宿主根，核对磁盘选择、授权、实际摘要、审计和目录。故障注入不能当作真实断电实测。
-- [ ] 演练关闭 `plugin_distribution_v1`，保留 `plugin_catalog_v1`、现有对象、批次和风险记录。确认旧客户端、原用户命令和 L1 可用。单独验证旧服务端遇到新格式拒写，不跨版本删除数据。
-- [ ] 重跑本项命令及 `cargo test -p harnixd --test plugin_access --test plugin_install --test plugin_review`、`cargo test -p harnix-desktop --lib ui::tests_v3::plugins`、`cargo test -p harnix-plugin --test contract`。在报告逐项列出 B01–B09 的测试名、平台、版本、实际输出、已知限制和未实测项。桌面手动选择、SSH 真机与跨平台结果分别记录。
-- [ ] 运行 `cargo test -p harnixd --lib power_loss_at_each_commit`，确认命中该用例并通过。执行全局检查。只有对应证据齐全的项目才可勾选。验收失败时关闭新增入口并复测 P1a。通过后提交 `git commit -s -m "test(plugin): 验收跨工作区升级与撤销后的恢复行为"`。P1c 另行评审。
+- [x] 运行 `cargo test -p harnixd --test plugin_distribution`，确认现有双连接夹具缺少第三个旁观连接或故障入口。
+- [x] 补齐测试夹具。在单独临时根启动真实服务端，安装两版评审助手，用模拟模型检查实际命令内容。正常回退和已封禁回退分开重放。在 B02 的单元测试故障点通过当前测试二进制的子进程模拟异常退出，父进程重新打开同一宿主根，核对磁盘选择、授权、实际摘要、审计和目录。故障注入不能当作真实断电实测。
+- [x] 演练关闭 `plugin_distribution_v1`，保留 `plugin_catalog_v1`、现有对象、批次和风险记录。确认旧客户端、原用户命令和 L1 可用。单独验证旧服务端遇到新格式拒写，不跨版本删除数据。
+- [x] 重跑本项命令及 `cargo test -p harnixd --test plugin_access --test plugin_install --test plugin_review`、`cargo test -p harnix-desktop --lib ui::tests_v3::plugins`、`cargo test -p harnix-plugin --test contract`。在报告逐项列出 B01–B09 的测试名、平台、版本、实际输出、已知限制和未实测项。桌面手动选择、SSH 真机与跨平台结果分别记录。
+- [x] 运行 `cargo test -p harnixd --lib power_loss_at_each_commit`，确认命中该用例并通过。执行全局检查。只有对应证据齐全的项目才可勾选。验收失败时关闭新增入口并复测 P1a。通过后提交 `git commit -s -m "test(plugin): 验收跨工作区升级与撤销后的恢复行为"`。P1c 另行评审。

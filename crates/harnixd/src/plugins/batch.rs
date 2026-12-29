@@ -272,3 +272,89 @@ mod tests {
         }
     }
 }
+#[cfg(test)]
+mod process_tests {
+    use super::super::{PluginHost, RequestContext, import::Importer, store::FaultPoint};
+    use std::{fs, path::PathBuf, process::Command};
+    const BOUNDARIES: [FaultPoint; 5] = [
+        FaultPoint::AfterObjectCopy,
+        FaultPoint::AfterLockWrite,
+        FaultPoint::BeforePointer,
+        FaultPoint::AfterPointer,
+        FaultPoint::BeforeBroadcast,
+    ];
+    #[test]
+    fn power_loss_at_each_commit() {
+        if let Some(home) = std::env::var_os("HARNIX_TEST_CRASH_ROOT") {
+            let home = PathBuf::from(home);
+            let point: usize = std::env::var("HARNIX_TEST_CRASH_AT")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let host = PluginHost::open(&home).unwrap();
+            let root = home.join("project");
+            let mut ctx = RequestContext {
+                workspace_root: root,
+                user_id: "alice".into(),
+                client_id: 1,
+                catalog_revision: 0,
+                control_generation: 0,
+            };
+            let i = Importer::new(host.store().staging_dir());
+            let dir = home.join("src");
+            fs::create_dir_all(dir.join("commands")).unwrap();
+            for (idx, version) in ["1.0.0", "1.1.0"].iter().enumerate() {
+                fs::write(dir.join("harnix-plugin.json"),serde_json::json!({"schema_version":1,"id":"acme.review","version":version,"api_version":"^1.0","name":"Review","capabilities":[],"contributions":{"commands":["commands/"]}}).to_string()).unwrap();
+                fs::write(dir.join("commands/check.md"), format!("review {version}")).unwrap();
+                let preview = i.preview(&ctx, &dir).unwrap();
+                let p = host
+                    .prepare_install(&ctx, i.confirm(&ctx, &preview.ticket).unwrap())
+                    .unwrap();
+                if idx == 1 {
+                    host.store().set_fault(Some(BOUNDARIES[point]));
+                }
+                ctx.catalog_revision = host.confirm_change(&ctx, &p.ticket, version).unwrap();
+            }
+            panic!("没有命中故障点")
+        }
+        for (i, point) in BOUNDARIES.iter().enumerate() {
+            let t = tempfile::tempdir().unwrap();
+            let home = t.path().canonicalize().unwrap();
+            let root = home.join("project");
+            fs::create_dir(&root).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "plugins::batch::process_tests::power_loss_at_each_commit",
+                    "--exact",
+                ])
+                .env("HARNIX_TEST_CRASH_ROOT", &home)
+                .env("HARNIX_TEST_CRASH_AT", i.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73), "{point:?}");
+            let host = PluginHost::open(&home).unwrap();
+            let batch = host.store().batch(&root).unwrap();
+            let expected = if i < 3 { "1.0.0" } else { "1.1.0" };
+            let ledger = host.store().read_ledger().unwrap();
+            let r = &ledger.records[&batch.selected["acme.review"]];
+            assert_eq!(r.package.version, expected);
+            assert!(batch.grants.grants.is_empty());
+            assert_eq!(batch.number, if i < 3 { 1 } else { 2 });
+            assert_eq!(
+                host.store()
+                    .verify_record(r, 0)
+                    .unwrap()
+                    .package
+                    .package_ref,
+                r.package
+            );
+            assert_eq!(
+                host.snapshot(&root).instances["acme.review"]
+                    .package
+                    .version,
+                expected
+            );
+            assert!(!host.journal().read_decrypted().unwrap().is_empty())
+        }
+    }
+}
