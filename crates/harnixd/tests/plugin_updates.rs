@@ -150,4 +150,29 @@ fn registry_archive_upgrade_same_origin_allowed_cross_origin_rejected() {
     git_new.package.content_sha256 = "c".repeat(64);
     git_new.source.path = Some("https://git.example/acme/review-v2.git".into());
     assert_eq!(compare_update(&git_old, &git_new), "source_changed");
+
+    // 共享域名下的归档升级：允许版本号目录变更，拒绝跨组织、跨仓库或跨目录
+    let mut gh_old = old.clone();
+    gh_old.source.path =
+        Some("https://github.com/acme/review/releases/download/v1.0.0/pkg.hpx".into());
+    let mut gh_next = same_origin.clone();
+    gh_next.source.path =
+        Some("https://github.com/acme/review/releases/download/v1.1.0/pkg.hpx".into());
+    assert_eq!(compare_update(&gh_old, &gh_next), "available");
+
+    let mut gh_other_org = gh_next.clone();
+    gh_other_org.source.path =
+        Some("https://github.com/evil/review/releases/download/v1.1.0/pkg.hpx".into());
+    assert_eq!(compare_update(&gh_old, &gh_other_org), "source_changed");
+
+    let mut gh_other_repo = gh_next.clone();
+    gh_other_repo.source.path =
+        Some("https://github.com/acme/other/releases/download/v1.1.0/pkg.hpx".into());
+    assert_eq!(compare_update(&gh_old, &gh_other_repo), "source_changed");
+
+    let mut cdn_a = old.clone();
+    cdn_a.source.path = Some("https://cdn.example/org-a/pkg-1.0.0.hpx".into());
+    let mut cdn_b = same_origin.clone();
+    cdn_b.source.path = Some("https://cdn.example/org-b/pkg-1.1.0.hpx".into());
+    assert_eq!(compare_update(&cdn_a, &cdn_b), "source_changed");
 }

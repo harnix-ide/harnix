@@ -105,7 +105,9 @@ impl SwitchPlan {
             let mut pending = vec![prev_key.as_str()];
             let mut group = std::collections::BTreeMap::new();
             while let Some(k) = pending.pop() {
-                let r = ledger.records.get(k).ok_or_else(invalid)?;
+                let r = ledger.records.get(k).ok_or_else(|| {
+                    PluginError::new("NO_ROLLBACK", "上一版本的依赖已被卸载，无法回退")
+                })?;
                 if let Some(prev) = group.insert(r.package.id.clone(), k.to_owned()) {
                     if prev != k {
                         return Err(invalid());

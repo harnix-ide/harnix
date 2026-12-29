@@ -253,9 +253,32 @@ pub fn run(args: &[String]) -> Result<(), PluginError> {
                 Err(invalid())
             }
         }
-        "pack" if args.len() >= 5 && arg(3)? == "--out" => {
-            let keys = parse_trust_keys(&args[5..])?;
-            println!("{}", pack_dir_with_keys(dir, Path::new(arg(4)?), &keys)?);
+        "pack" if args.len() >= 5 => {
+            let mut out = None;
+            let mut keys = BTreeMap::new();
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" => {
+                        if out.is_some() {
+                            return Err(invalid());
+                        }
+                        out = Some(args.get(i + 1).ok_or_else(invalid)?.as_str());
+                    }
+                    "--trust-key" => {
+                        let val = args.get(i + 1).ok_or_else(invalid)?;
+                        let (publisher, hex) = val.split_once('=').ok_or_else(invalid)?;
+                        if publisher.is_empty() {
+                            return Err(invalid());
+                        }
+                        keys.insert(publisher.to_string(), decode_hex_32(hex)?);
+                    }
+                    _ => return Err(invalid()),
+                }
+                i += 2;
+            }
+            let out = out.ok_or_else(invalid)?;
+            println!("{}", pack_dir_with_keys(dir, Path::new(out), &keys)?);
             Ok(())
         }
         _ => Err(invalid()),

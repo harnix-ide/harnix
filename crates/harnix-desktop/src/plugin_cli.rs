@@ -78,7 +78,7 @@ async fn run(args: &[String]) -> Result<(), String> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     if matches!(command, "help" | "--help" | "-h") {
         println!(
-            "harnix plugin new|check|pack|list|inspect|add|link|remove|update|rollback|enable|disable|reload|grant|revoke|dev|status [目标] --workspace <目录> [--check] [--scope <范围>] [--confirm <摘要>]（update 不带目标时仅检查更新）"
+            "harnix plugin new|check|pack|list|inspect|add|link|remove|update|rollback|enable|disable|reload|grant|revoke|dev|status [目标] --workspace <目录> [--check] [--scope <范围>] [--trust-key <发布者>=<公钥hex>] [--confirm <摘要>]（update 不带目标时仅检查更新）"
         );
         return Ok(());
     }

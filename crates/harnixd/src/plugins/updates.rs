@@ -20,6 +20,22 @@ pub struct UpdateOffer {
     pub reason: Option<String>,
     pub dependencies: BTreeMap<String, String>,
 }
+fn archive_base_dirs(url: &reqwest::Url) -> Vec<&str> {
+    let mut dirs: Vec<&str> = url
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    if !dirs.is_empty() {
+        dirs.pop();
+    }
+    if let Some(last) = dirs.last() {
+        let stripped = last.strip_prefix('v').unwrap_or(last);
+        if semver::Version::parse(stripped).is_ok() {
+            dirs.pop();
+        }
+    }
+    dirs
+}
 fn same_registry_download(old_path: Option<&str>, new_path: Option<&str>) -> bool {
     if old_path == new_path {
         return true;
@@ -36,6 +52,7 @@ fn same_registry_download(old_path: Option<&str>, new_path: Option<&str>) -> boo
             ua.scheme() == ub.scheme()
                 && ua.host_str() == ub.host_str()
                 && ua.port_or_known_default() == ub.port_or_known_default()
+                && archive_base_dirs(&ua) == archive_base_dirs(&ub)
         }
         _ => false,
     }

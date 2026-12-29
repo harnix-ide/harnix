@@ -358,7 +358,12 @@ async fn grant_and_revoke_support_narrowed_scope_and_reject_widening() {
     assert_eq!(r.state, "completed");
 
     let rev = h.catalog().await.revision;
-    for bad_scope in ["fs.read@*", "fs.read@../secret"] {
+    for bad_scope in [
+        "fs.read@*",
+        "fs.read@../secret",
+        "fs.read@workspace/",
+        "fs.read@workspace///",
+    ] {
         let res = h
             .send(P::PluginManageReq(Req {
                 change: ChangeOp::Grant as i32,

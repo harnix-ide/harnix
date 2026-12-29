@@ -185,10 +185,13 @@ pub fn scope_within(declared: &[String], requested: &[String]) -> bool {
     }
     requested.iter().all(|raw_req| {
         let req = raw_req.trim().replace('\\', "/");
-        if req.is_empty() || req.split('/').any(|s| s == "..") {
+        if req.is_empty() || req.ends_with('/') || req.split('/').any(|s| s == "..") {
             return false;
         }
         let req_s = req.strip_prefix("workspace/").unwrap_or(&req);
+        if req_s.trim_matches('/').is_empty() {
+            return false;
+        }
         declared.iter().any(|raw_decl| {
             let decl = raw_decl.trim().replace('\\', "/");
             if decl.is_empty() {
@@ -274,4 +277,22 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scope_within;
+
+    #[test]
+    fn scope_within_rejects_empty_workspace_trailing_slash() {
+        let declared = vec!["workspace/**".to_string()];
+        assert!(!scope_within(&declared, &["workspace/".to_string()]));
+        assert!(!scope_within(&declared, &["workspace///".to_string()]));
+        assert!(!scope_within(&declared, &["*".to_string()]));
+        assert!(scope_within(&declared, &["workspace/src/**".to_string()]));
+        assert!(!scope_within(
+            &["workspace/src/**".to_string()],
+            &["workspace/**".to_string()]
+        ));
+    }
 }

@@ -157,3 +157,61 @@ fn pack_rejects_stale_signature_after_stripping_extra_file() {
     assert!(pack_dir_with_keys(&dir, &output, &keys).is_err());
     assert!(!output.exists());
 }
+
+#[test]
+fn author_run_accepts_trust_key_before_out() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("pkg");
+    create_template(&dir, "acme.notes").unwrap();
+    let (pub_id, pub_key) = sign_dir(&dir, 13);
+    let key_hex: String = pub_key.iter().map(|b| format!("{b:02x}")).collect();
+    let ver = env!("CARGO_PKG_VERSION").to_string();
+    let dir_s = dir.display().to_string();
+    let trust = format!("{pub_id}={key_hex}");
+    let out = t.path().join("ordered.hpx");
+    let out_s = out.display().to_string();
+
+    harnixd::plugins::author::run(&[
+        ver.clone(),
+        "check".into(),
+        dir_s.clone(),
+        "--trust-key".into(),
+        trust.clone(),
+    ])
+    .unwrap();
+    harnixd::plugins::author::run(&[
+        ver.clone(),
+        "pack".into(),
+        dir_s.clone(),
+        "--trust-key".into(),
+        trust.clone(),
+        "--out".into(),
+        out_s.clone(),
+    ])
+    .unwrap();
+    assert!(out.is_file());
+
+    // 缺少 --out 或重复 --out 必须报错
+    assert!(
+        harnixd::plugins::author::run(&[
+            ver.clone(),
+            "pack".into(),
+            dir_s.clone(),
+            "--trust-key".into(),
+            trust
+        ])
+        .is_err()
+    );
+    assert!(
+        harnixd::plugins::author::run(&[
+            ver,
+            "pack".into(),
+            dir_s,
+            "--out".into(),
+            t.path().join("a.hpx").display().to_string(),
+            "--out".into(),
+            t.path().join("b.hpx").display().to_string(),
+        ])
+        .is_err()
+    );
+}

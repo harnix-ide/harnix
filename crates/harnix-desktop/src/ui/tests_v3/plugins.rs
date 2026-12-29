@@ -482,24 +482,58 @@ fn settings_renders_non_available_offers_and_clears_original_on_error() {
     let fail_offer = serde_json::json!({
         "current": "r-fail", "status": "failed", "reason": "索引离线"
     });
-    let warn_info = crate::ui::plugin_settings::offer_display(&warn_offer).unwrap();
+    let warn_info =
+        crate::ui::plugin_settings::offer_display(&warn_offer, "Update status").unwrap();
     assert!(warn_info.can_update);
-    assert!(warn_info.text.contains("warning"));
+    assert!(warn_info.text.contains("Update status: warning"));
+    assert!(!warn_info.text.contains("更新状态"));
     assert!(warn_info.text.contains("权限变更"));
-    let rev_info = crate::ui::plugin_settings::offer_display(&rev_offer).unwrap();
+    let warn_zh = crate::ui::plugin_settings::offer_display(&warn_offer, "更新状态").unwrap();
+    assert!(warn_zh.text.contains("更新状态: warning"));
+    let rev_info = crate::ui::plugin_settings::offer_display(&rev_offer, "Update status").unwrap();
     assert!(!rev_info.can_update);
     assert!(rev_info.text.contains("review"));
     assert!(rev_info.text.contains("同版本内容变化"));
-    let fail_info = crate::ui::plugin_settings::offer_display(&fail_offer).unwrap();
+    let fail_info =
+        crate::ui::plugin_settings::offer_display(&fail_offer, "Update status").unwrap();
     assert!(!fail_info.can_update);
     assert!(fail_info.text.contains("failed"));
     assert!(fail_info.text.contains("索引离线"));
     assert!(
-        crate::ui::plugin_settings::offer_display(&serde_json::json!({
-            "current": "r-same", "status": "unchanged"
-        }))
+        crate::ui::plugin_settings::offer_display(
+            &serde_json::json!({"current": "r-same", "status": "unchanged"}),
+            "Update status",
+        )
         .is_none()
     );
+    // 走完整 CheckUpdates 回包 -> build_plugin_settings 中英文渲染链路
+    s.check_updates_management();
+    let Some(PluginRequest::Manage(check_req)) = commands.next_plugin() else {
+        panic!("expected check updates req");
+    };
+    s.receive_management(PluginReply {
+        epoch: 1,
+        root: "/a".into(),
+        id: check_req.request_id,
+        result: Ok(P::PluginManageResp(harnix_protocol::PluginManageResp {
+            op: harnix_protocol::ManageOp::CheckUpdates as i32,
+            revision: 2,
+            items: vec![
+                warn_offer.to_string(),
+                rev_offer.to_string(),
+                fail_offer.to_string(),
+            ],
+            ..Default::default()
+        })),
+    });
+    let palette = crate::ui::Palette::from_tokens(
+        harnix_theme::ThemeTokens::for_kind(harnix_theme::ThemeKind::Dark),
+        crate::ui::WorkbenchLayout::default(),
+    );
+    s.locale = harnix_workspace::Locale::ZhCn;
+    let _zh_view = crate::ui::plugin_settings::build_plugin_settings(&s, &palette);
+    s.locale = harnix_workspace::Locale::EnUs;
+    let _en_view = crate::ui::plugin_settings::build_plugin_settings(&s, &palette);
     // 确认失败路径：RESULT_UNKNOWN 保留 original，SWITCH_BUSY 清除 original
     s.plugins.management.original = Some("conf-1".into());
     s.receive_management(PluginReply {

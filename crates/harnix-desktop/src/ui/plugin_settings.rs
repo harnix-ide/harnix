@@ -78,6 +78,12 @@ impl DesktopState {
             ..Default::default()
         })
     }
+    pub(super) fn check_updates_management(&mut self) {
+        self.send_management(Req {
+            op: Op::CheckUpdates as i32,
+            ..Default::default()
+        })
+    }
     pub(super) fn cancel_management(&mut self) {
         if let Some(p) = self.plugins.management.preview.take() {
             self.send_management(Req {
@@ -181,13 +187,13 @@ pub(super) struct OfferDisplay {
     pub(super) can_update: bool,
     pub(super) text: String,
 }
-pub(super) fn offer_display(offer: &Value) -> Option<OfferDisplay> {
+pub(super) fn offer_display(offer: &Value, status_label: &str) -> Option<OfferDisplay> {
     let status = offer["status"].as_str()?;
     if matches!(status, "unchanged" | "manual") {
         return None;
     }
     let can_update = matches!(status, "available" | "warning" | "deprecated");
-    let mut text = format!("更新状态: {status}");
+    let mut text = format!("{status_label}: {status}");
     if let Some(ver) = offer["version"].as_str().filter(|v| !v.is_empty()) {
         text.push_str(&format!(" ({ver})"));
     }
@@ -212,12 +218,7 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                 "dist-check".into(),
                 s.tr("检查更新", "Check updates"),
                 p,
-                |s, _| {
-                    s.send_management(Req {
-                        op: Op::CheckUpdates as i32,
-                        ..Default::default()
-                    })
-                },
+                |s, _| s.check_updates_management(),
             ))
             .child(act(
                 "dist-rollback".into(),
@@ -495,7 +496,7 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                 .offers
                 .iter()
                 .find(|o| o["current"] == key)
-                .and_then(offer_display);
+                .and_then(|o| offer_display(o, s.tr("更新状态", "Update status")));
             let update = offer.is_some();
             let can_update = offer.as_ref().is_some_and(|o| o.can_update);
             let suspended = r["state"] == "Suspended" || r["risk"] == "blocked";
