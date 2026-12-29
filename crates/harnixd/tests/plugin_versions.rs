@@ -57,3 +57,17 @@ fn corrupt_lock_stays_read_only() {
     assert!(h.store().install(stage(&h, &c, "1.0.0")).is_err());
     assert_eq!(fs::read(h.store().lock_path()).unwrap(), b"{oops");
 }
+
+#[test]
+fn prune_and_uninstall_ignore_workspace_stray_file() {
+    let home = tempfile::tempdir().unwrap();
+    let a = ctx(&home.path().join("A"));
+    let h = PluginHost::open(home.path()).unwrap();
+    let one = register(&h, &a, "1.0.0");
+    let ws_dir = home.path().join("plugins/workspaces");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::write(ws_dir.join(".DS_Store"), b"stray").unwrap();
+    h.store().prune_unreferenced_objects().unwrap();
+    h.store().uninstall_record(&one).unwrap();
+    assert!(h.store().read_ledger().unwrap().records.is_empty());
+}

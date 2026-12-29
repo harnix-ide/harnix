@@ -21,6 +21,8 @@ pub struct WorkspaceBatch {
     pub canonical_root: String,
     pub selected: BTreeMap<String, String>,
     pub previous: BTreeMap<String, String>,
+    #[serde(default)]
+    pub previous_versions: BTreeMap<String, String>,
     pub grants: WorkspaceGrantsRecord,
     #[serde(default)]
     pub development: bool,
@@ -138,6 +140,7 @@ impl Store {
             canonical_root: root.display().to_string(),
             selected: BTreeMap::new(),
             previous: BTreeMap::new(),
+            previous_versions: BTreeMap::new(),
             grants: self.read_workspace_grants(root)?,
             development: false,
         };
@@ -216,7 +219,11 @@ impl Store {
             }
         }
         for entry in fs::read_dir(self.home().join("plugins/workspaces")).map_err(storage)? {
-            let dir = entry.map_err(storage)?.path();
+            let entry = entry.map_err(storage)?;
+            if !entry.file_type().map_err(storage)?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
             if let Some(b) = read_current(&dir)? {
                 if b.selected
                     .values()

@@ -116,3 +116,51 @@ fn uninstall_names_dependency_user() {
     assert!(h.switch_batch(&a, plan).is_err());
     assert!(h.snapshot(&a.workspace_root).enabled_ids().is_empty());
 }
+
+#[test]
+fn rollback_target_only_reverts_named_plugin() {
+    use harnixd::plugins::import::Importer;
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let mut a = ctx(&home.path().join("A"));
+    let h = PluginHost::open(home.path()).unwrap();
+    let v1 = register(&h, &a, "1.0.0");
+    select(&h, &mut a, &v1);
+    let orig_review = instance(&h, &a);
+    let v2 = register(&h, &a, "1.1.0");
+    select(&h, &mut a, &v2);
+
+    let dir = home.path().join("appearance");
+    package(&dir, "1.0.0");
+    let file = dir.join("harnix-plugin.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    m["id"] = "acme.appearance".into();
+    fs::write(file, m.to_string()).unwrap();
+    let i = Importer::new(h.store().staging_dir());
+    let p = i.preview(&a, &dir).unwrap();
+    let staged = i.confirm(&a, &p.ticket).unwrap();
+    let rec = staged.install_record().unwrap();
+    let rev = h.store().read_ledger().unwrap().revision;
+    let app_key = h.store().register(staged, rec, rev).unwrap();
+    select(&h, &mut a, &app_key);
+
+    let app_before = h.snapshot(&a.workspace_root).instances["acme.appearance"]
+        .reference
+        .instance_id
+        .clone();
+    assert_eq!(
+        SwitchPlan::rollback_target(&h, &a, "foo.missing")
+            .unwrap_err()
+            .code,
+        "NO_ROLLBACK"
+    );
+    let plan = SwitchPlan::rollback_target(&h, &a, "acme.review").unwrap();
+    h.switch_batch(&a, plan).unwrap();
+    assert_eq!(version(&h, &a), "1.0.0");
+    assert_ne!(instance(&h, &a), orig_review);
+    let app_after = h.snapshot(&a.workspace_root).instances["acme.appearance"]
+        .reference
+        .instance_id
+        .clone();
+    assert_eq!(app_after, app_before);
+}

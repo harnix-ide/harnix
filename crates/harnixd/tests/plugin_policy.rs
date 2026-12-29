@@ -228,3 +228,115 @@ fn same_content_signatures_are_independent() {
     bad.signature = None;
     assert!(h.store().verify_record(&bad, 0).is_err());
 }
+
+#[test]
+fn revocation_only_suspends_affected_dependency_chain() {
+    use harnixd::plugins::import::Importer;
+    let mut f = setup();
+    f.a.catalog_revision = f
+        .host
+        .confirm_change(&f.a, &f.preview(), "initial")
+        .unwrap();
+    let importer = Importer::new(f.host.store().staging_dir());
+    for (id, dep) in [
+        ("acme.consumer", Some("acme.review")),
+        ("acme.child", Some("acme.consumer")),
+        ("acme.separate", None),
+    ] {
+        let dir = f.home.path().join(id);
+        package(&dir, "1.0.0");
+        let file = dir.join("harnix-plugin.json");
+        let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        m["id"] = id.into();
+        if let Some(dep) = dep {
+            m["dependencies"] = json!([{"id": dep, "version": "^1"}]);
+        }
+        fs::write(file, m.to_string()).unwrap();
+        let p = importer.preview(&f.a, &dir).unwrap();
+        let staged = importer.confirm(&f.a, &p.ticket).unwrap();
+        let ticket = f.host.prepare_install(&f.a, staged).unwrap().ticket;
+        f.a.catalog_revision = f.host.confirm_change(&f.a, &ticket, id).unwrap();
+    }
+    let root = &f.a.workspace_root;
+    let before = f.host.snapshot(root);
+    assert_eq!(before.resources.len(), 4);
+    f.host.accept_rules(&f.rules(1, true), 10).unwrap();
+    let after = f.host.snapshot(root);
+    assert_eq!(after.resources.len(), 1);
+    assert_eq!(
+        after.instances["acme.separate"].reference,
+        before.instances["acme.separate"].reference
+    );
+    assert_eq!(
+        after
+            .packages
+            .iter()
+            .filter(|p| p.state == "Suspended")
+            .count(),
+        3
+    );
+    assert!(f.host.check_running(root, "acme.consumer").is_err());
+    assert!(f.host.check_running(root, "acme.separate").is_ok());
+    let restored = PluginHost::open(f.home.path()).unwrap();
+    assert_eq!(restored.snapshot(root).resources.len(), 1);
+    restored.accept_rules(&f.rules(2, false), 10).unwrap();
+    let mut a = f.a.clone();
+    a.catalog_revision = restored.snapshot(root).revision;
+    let mut plan = SwitchPlan::select(&restored, &a, &f.one).unwrap();
+    plan.refresh.insert("acme.review".into());
+    let preview = restored.prepare_change(&a, plan).unwrap();
+    restored
+        .confirm_change(&a, &preview.ticket, "resume")
+        .unwrap();
+    let resumed = restored.snapshot(root);
+    assert_eq!(resumed.resources.len(), 4);
+    for inst in resumed.instances.values() {
+        assert!(
+            restored
+                .scopes()
+                .cancel_token(root, &inst.reference.instance_id)
+                .is_some(),
+            "missing cancel token for {}",
+            inst.package.id
+        );
+    }
+}
+
+#[test]
+fn duplicate_key_policy_rejected() {
+    let f = setup();
+    let dup_payload =
+        br#"{"version":1,"version":1,"issued_ms":1,"expires_ms":100,"block":[],"release":[]}"#;
+    let sig = f.key.sign(dup_payload);
+    let signed =
+        serde_json::to_vec(&json!({"payload":dup_payload.as_slice(),"signature":sig.as_ref()}))
+            .unwrap();
+    assert_eq!(
+        f.host.accept_rules(&signed, 10).unwrap_err().code,
+        "INVALID_POLICY"
+    );
+
+    let ok_payload = br#"{"version":1,"issued_ms":1,"expires_ms":100,"block":[],"release":[]}"#;
+    let ok_sig = f.key.sign(ok_payload);
+    let p_json = serde_json::to_string(&ok_payload.to_vec()).unwrap();
+    let s_json = serde_json::to_string(&ok_sig.as_ref().to_vec()).unwrap();
+    let dup_outer = format!(r#"{{"payload":{p_json},"payload":{p_json},"signature":{s_json}}}"#);
+    assert_eq!(
+        f.host
+            .accept_rules(dup_outer.as_bytes(), 10)
+            .unwrap_err()
+            .code,
+        "INVALID_POLICY"
+    );
+    let trust_dup = tempfile::tempdir().unwrap();
+    fs::create_dir_all(trust_dup.path().join("plugins")).unwrap();
+    fs::write(
+        trust_dup.path().join("plugins/trust.json"),
+        r#"{"require_signature":true,"require_signature":false}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        PluginHost::open(trust_dup.path()).err().unwrap().code,
+        "INVALID_POLICY"
+    );
+}

@@ -78,7 +78,7 @@ async fn run(args: &[String]) -> Result<(), String> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     if matches!(command, "help" | "--help" | "-h") {
         println!(
-            "harnix plugin new|check|pack|list|inspect|add|link|remove|update|rollback|enable|disable|reload|grant|revoke|dev|status [目标] --workspace <目录> [--check] [--confirm <摘要>]"
+            "harnix plugin new|check|pack|list|inspect|add|link|remove|update|rollback|enable|disable|reload|grant|revoke|dev|status [目标] --workspace <目录> [--check] [--scope <范围>] [--confirm <摘要>]（update 不带目标时仅检查更新）"
         );
         return Ok(());
     }
@@ -150,8 +150,11 @@ async fn run(args: &[String]) -> Result<(), String> {
         "disable" => Action::Disable,
         "reload" => Action::Reload,
         "grant" | "revoke" => {
-            req.argument =
-                argument(args, "--capability").ok_or("请提供 --capability <资源.动作>")?;
+            let cap = argument(args, "--capability").ok_or("请提供 --capability <资源.动作>")?;
+            req.argument = match argument(args, "--scope") {
+                Some(scope) => format!("{cap}@{scope}"),
+                None => cap,
+            };
             if command == "grant" {
                 Action::Grant
             } else {

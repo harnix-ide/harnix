@@ -10,7 +10,11 @@ use super::{
 use harnix_plugin::{
     ALT_MANIFEST_FILE, Diagnostic, MANIFEST_FILE, Manifest, manifest::is_valid_plugin_id,
 };
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 use tempfile::{NamedTempFile, TempDir};
 pub fn create_template(dir: &Path, id: &str) -> Result<(), PluginError> {
     if !is_valid_plugin_id(id) {
@@ -33,12 +37,27 @@ pub fn create_template(dir: &Path, id: &str) -> Result<(), PluginError> {
     )
     .map_err(storage)
 }
-fn stage(i: &Importer, c: &super::source::Candidate) -> Result<StagedPackage, PluginError> {
-    let s = i.stage_candidate(c, &VerifyPolicy::third_party(""))?;
+fn author_policy(trusted_keys: &BTreeMap<String, Vec<u8>>) -> VerifyPolicy {
+    let mut policy = VerifyPolicy::third_party("author");
+    policy.trusted_keys = trusted_keys.clone();
+    policy
+}
+fn stage(
+    i: &Importer,
+    c: &super::source::Candidate,
+    trusted_keys: &BTreeMap<String, Vec<u8>>,
+) -> Result<StagedPackage, PluginError> {
+    let s = i.stage_candidate(c, &author_policy(trusted_keys))?;
     validate_declarations(&s.verified)?;
     Ok(s)
 }
 pub fn check_dir(dir: &Path) -> Result<Vec<Diagnostic>, PluginError> {
+    check_dir_with_keys(dir, &BTreeMap::new())
+}
+pub fn check_dir_with_keys(
+    dir: &Path,
+    trusted_keys: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<Diagnostic>, PluginError> {
     let tmp = TempDir::new().map_err(storage)?;
     let i = Importer::new(tmp.path().into());
     let items = i.discover(&SourceSpec::Directory(dir.into()))?;
@@ -47,7 +66,7 @@ pub fn check_dir(dir: &Path) -> Result<Vec<Diagnostic>, PluginError> {
     }
     let mut diags = Vec::new();
     for c in items {
-        if let Err(e) = stage(&i, &c) {
+        if let Err(e) = stage(&i, &c, trusted_keys) {
             diags.push(Diagnostic::new(
                 c.manifest_path.display().to_string(),
                 c.manifest_field,
@@ -95,6 +114,13 @@ fn included(m: &Manifest, path: &str) -> bool {
             .any(|p| p == path)
 }
 pub fn pack_dir(dir: &Path, output: &Path) -> Result<String, PluginError> {
+    pack_dir_with_keys(dir, output, &BTreeMap::new())
+}
+pub fn pack_dir_with_keys(
+    dir: &Path,
+    output: &Path,
+    trusted_keys: &BTreeMap<String, Vec<u8>>,
+) -> Result<String, PluginError> {
     let root = dir.canonicalize().map_err(storage)?;
     let parent = output
         .parent()
@@ -114,7 +140,7 @@ pub fn pack_dir(dir: &Path, output: &Path) -> Result<String, PluginError> {
     if items.len() != 1 || !items[0].subdir.is_empty() {
         return Err(invalid());
     }
-    let s = stage(&i, &items.remove(0))?;
+    let s = stage(&i, &items.remove(0), trusted_keys)?;
     let selected = TempDir::new_in(tmp.path()).map_err(storage)?;
     let mut names = BTreeSet::new();
     for f in &s.verified.files {
@@ -139,7 +165,7 @@ pub fn pack_dir(dir: &Path, output: &Path) -> Result<String, PluginError> {
         .map_err(storage)?;
         names.insert(SIGNATURE_FILE.into());
     }
-    let checked = verify_package(selected.path(), &VerifyPolicy::third_party("author"))?;
+    let checked = verify_package(selected.path(), &author_policy(trusted_keys))?;
     validate_declarations(&checked)?;
     let mut output_tmp = NamedTempFile::new_in(parent).map_err(storage)?;
     let gzip = flate2::GzBuilder::new()
@@ -175,6 +201,34 @@ pub fn pack_dir(dir: &Path, output: &Path) -> Result<String, PluginError> {
         .map_err(|e| storage(e.error))?;
     Ok(checked.package.package_ref.content_sha256)
 }
+fn decode_hex_32(hex: &str) -> Result<Vec<u8>, PluginError> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let mut out = Vec::with_capacity(32);
+    for chunk in hex.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(chunk).map_err(|_| invalid())?;
+        out.push(u8::from_str_radix(s, 16).map_err(|_| invalid())?);
+    }
+    Ok(out)
+}
+fn parse_trust_keys(args: &[String]) -> Result<BTreeMap<String, Vec<u8>>, PluginError> {
+    let mut keys = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] != "--trust-key" {
+            return Err(invalid());
+        }
+        let val = args.get(i + 1).ok_or_else(invalid)?;
+        let (publisher, hex) = val.split_once('=').ok_or_else(invalid)?;
+        if publisher.is_empty() {
+            return Err(invalid());
+        }
+        keys.insert(publisher.to_string(), decode_hex_32(hex)?);
+        i += 2;
+    }
+    Ok(keys)
+}
 pub fn run(args: &[String]) -> Result<(), PluginError> {
     let arg = |i: usize| args.get(i).map(String::as_str).ok_or_else(invalid);
     if arg(0)? != env!("CARGO_PKG_VERSION") {
@@ -186,8 +240,9 @@ pub fn run(args: &[String]) -> Result<(), PluginError> {
     let dir = Path::new(arg(2)?);
     match arg(1)? {
         "new" if args.len() == 5 && arg(3)? == "--id" => create_template(dir, arg(4)?),
-        "check" if args.len() == 3 => {
-            let diags = check_dir(dir)?;
+        "check" if args.len() >= 3 => {
+            let keys = parse_trust_keys(&args[3..])?;
+            let diags = check_dir_with_keys(dir, &keys)?;
             if diags.is_empty() {
                 println!("检查通过");
                 Ok(())
@@ -198,8 +253,9 @@ pub fn run(args: &[String]) -> Result<(), PluginError> {
                 Err(invalid())
             }
         }
-        "pack" if args.len() == 5 && arg(3)? == "--out" => {
-            println!("{}", pack_dir(dir, Path::new(arg(4)?))?);
+        "pack" if args.len() >= 5 && arg(3)? == "--out" => {
+            let keys = parse_trust_keys(&args[5..])?;
+            println!("{}", pack_dir_with_keys(dir, Path::new(arg(4)?), &keys)?);
             Ok(())
         }
         _ => Err(invalid()),

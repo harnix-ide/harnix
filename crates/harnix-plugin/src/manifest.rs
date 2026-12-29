@@ -255,7 +255,7 @@ pub enum World {
 }
 
 /// 递归检查原始 JSON 字节中任意层级的重复键（不能先转 `serde_json::Value`，否则重复键会被静默覆盖）。
-pub(crate) fn check_json_duplicate_keys(bytes: &[u8], file: &str) -> Result<(), Vec<Diagnostic>> {
+pub fn check_json_duplicate_keys(bytes: &[u8], file: &str) -> Result<(), Vec<Diagnostic>> {
     struct DupCheckSeed<'a> {
         file: &'a str,
         path: String,

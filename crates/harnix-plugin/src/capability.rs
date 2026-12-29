@@ -179,6 +179,55 @@ fn is_mutating_action(resource: &str, action: &str) -> bool {
     )
 }
 
+pub fn scope_within(declared: &[String], requested: &[String]) -> bool {
+    if requested.is_empty() {
+        return false;
+    }
+    requested.iter().all(|raw_req| {
+        let req = raw_req.trim().replace('\\', "/");
+        if req.is_empty() || req.split('/').any(|s| s == "..") {
+            return false;
+        }
+        let req_s = req.strip_prefix("workspace/").unwrap_or(&req);
+        declared.iter().any(|raw_decl| {
+            let decl = raw_decl.trim().replace('\\', "/");
+            if decl.is_empty() {
+                return false;
+            }
+            let decl_s = decl.strip_prefix("workspace/").unwrap_or(&decl);
+            if matches!(decl.as_str(), "*" | "**") {
+                return true;
+            }
+            if matches!(req.as_str(), "*" | "**") {
+                return false;
+            }
+            if decl.starts_with("workspace/") && !req.starts_with("workspace/") {
+                return false;
+            }
+            if decl_s == "**" {
+                return true;
+            }
+            if let Some(req_prefix) = req_s.strip_suffix("/**") {
+                if let Some(decl_prefix) = decl_s.strip_suffix("/**") {
+                    return req_prefix == decl_prefix
+                        || req_prefix.starts_with(&format!("{decl_prefix}/"));
+                }
+                return false;
+            }
+            if req_s.contains('*') || req_s.contains('?') {
+                if decl_s == req_s {
+                    return true;
+                }
+                if let Some(decl_prefix) = decl_s.strip_suffix("/**") {
+                    return req_s == decl_prefix || req_s.starts_with(&format!("{decl_prefix}/"));
+                }
+                return false;
+            }
+            scope_list_matches(std::slice::from_ref(&decl), &req)
+        })
+    })
+}
+
 fn scope_list_matches(scopes: &[String], target: &str) -> bool {
     let norm_target = target.trim().replace('\\', "/");
     let stripped_target = norm_target

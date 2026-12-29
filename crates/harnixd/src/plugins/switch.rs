@@ -70,6 +70,67 @@ impl SwitchPlan {
             .retain(|id, _| plan.next.selected.get(id) == plan.next.previous.get(id));
         Ok(plan)
     }
+    pub fn rollback_target(
+        host: &PluginHost,
+        ctx: &RequestContext,
+        target: &str,
+    ) -> Result<Self, PluginError> {
+        if target.is_empty() {
+            return Self::rollback(host, ctx);
+        }
+        let old = host.store.batch(&ctx.workspace_root)?;
+        if old.number == 0 {
+            return Err(PluginError::new("NO_ROLLBACK", "没有可回退的版本"));
+        }
+        let ledger = host.store.read_ledger()?;
+        let dest = if old.previous.get(target) != old.selected.get(target) {
+            old.previous.get(target).cloned()
+        } else if let Some(k) = old.previous_versions.get(target)
+            && old.selected.get(target) != Some(k)
+            && ledger.records.contains_key(k)
+        {
+            Some(k.clone())
+        } else {
+            return Err(PluginError::new(
+                "NO_ROLLBACK",
+                "该插件没有可回退的上一版本",
+            ));
+        };
+        let mut plan = Self::current(host, ctx)?;
+        if let Some(prev_key) = dest {
+            let rec = ledger.records.get(&prev_key).ok_or_else(invalid)?;
+            if rec.source.kind == "link" && !old.development {
+                return Err(PluginError::new("DEV_LINK_REQUIRED", "请明确选择开发目录"));
+            }
+            let mut pending = vec![prev_key.as_str()];
+            let mut group = std::collections::BTreeMap::new();
+            while let Some(k) = pending.pop() {
+                let r = ledger.records.get(k).ok_or_else(invalid)?;
+                if let Some(prev) = group.insert(r.package.id.clone(), k.to_owned()) {
+                    if prev != k {
+                        return Err(invalid());
+                    }
+                    continue;
+                }
+                pending.extend(r.dependencies.values().map(String::as_str));
+            }
+            for (id, k) in group {
+                if plan.next.selected.get(&id) != Some(&k) {
+                    plan.next.grants.grants.remove(&id);
+                    plan.next.config.remove(&id);
+                    plan.refresh.insert(id.clone());
+                }
+                plan.next.selected.insert(id, k);
+            }
+        } else {
+            plan.next.selected.remove(target);
+            plan.next.grants.grants.remove(target);
+            plan.next.config.remove(target);
+            plan.refresh.insert(target.to_string());
+        }
+        plan.next.view(&ledger)?;
+        Ok(plan)
+    }
 }
 impl PluginHost {
     pub fn switch_batch(
@@ -91,6 +152,13 @@ impl PluginHost {
         }
         if self.store.policy.version() != plan.policy_version {
             return Err(stale());
+        }
+        for (id, old_key) in &old.selected {
+            if plan.next.selected.get(id) != Some(old_key) {
+                plan.next
+                    .previous_versions
+                    .insert(id.clone(), old_key.clone());
+            }
         }
         for (id, key) in &plan.next.selected {
             if old.selected.get(id) != Some(key) || plan.refresh.contains(id) {

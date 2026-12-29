@@ -94,3 +94,66 @@ fn check_reports_actual_manifest_and_field() {
     assert!(std::path::Path::new(&d[0].file).ends_with(".harnix-plugin/plugin.json"));
     assert_eq!(d[0].field, "schema_version");
 }
+
+fn sign_dir(dir: &std::path::Path, seed: u8) -> (String, Vec<u8>) {
+    use harnixd::plugins::verify::{
+        SIGNATURE_FILE, VerifyPolicy, content_digest, signature_payload, verify_package,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let key = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+    let v = verify_package(dir, &VerifyPolicy::third_party("author")).unwrap();
+    let sig = key.sign(&signature_payload(
+        &v.package.manifest.id,
+        &v.package.manifest.version,
+        &content_digest(&v.files),
+    ));
+    let hex: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(
+        dir.join(SIGNATURE_FILE),
+        serde_json::json!({"publisher":"acme","signature_hex":hex}).to_string(),
+    )
+    .unwrap();
+    ("acme".into(), key.public_key().as_ref().to_vec())
+}
+
+#[test]
+fn signed_package_check_and_pack_with_explicit_key() {
+    use harnixd::plugins::author::{check_dir_with_keys, pack_dir_with_keys};
+    use std::collections::BTreeMap;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("pkg");
+    create_template(&dir, "acme.notes").unwrap();
+    let (pub_id, pub_key) = sign_dir(&dir, 11);
+    assert!(!check_dir(&dir).unwrap().is_empty());
+    assert!(pack_dir(&dir, &t.path().join("unsigned.hpx")).is_err());
+
+    let keys = BTreeMap::from([(pub_id.clone(), pub_key.clone())]);
+    assert!(check_dir_with_keys(&dir, &keys).unwrap().is_empty());
+    let output = t.path().join("signed.hpx");
+    let digest = pack_dir_with_keys(&dir, &output, &keys).unwrap();
+    let i = Importer::new(t.path().join("private"));
+    let selected = i.discover(&SourceSpec::Archive(output)).unwrap().remove(0);
+    let mut policy = VerifyPolicy::third_party("test");
+    policy.trusted_keys.insert(pub_id.clone(), pub_key);
+    let staged = i.stage_candidate(&selected, &policy).unwrap();
+    assert_eq!(digest, staged.verified.package.package_ref.content_sha256);
+    assert_eq!(
+        staged.verified.signature_status,
+        format!("verified:{pub_id}")
+    );
+}
+
+#[test]
+fn pack_rejects_stale_signature_after_stripping_extra_file() {
+    use harnixd::plugins::author::pack_dir_with_keys;
+    use std::collections::BTreeMap;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("pkg");
+    create_template(&dir, "acme.notes").unwrap();
+    fs::write(dir.join("extra.txt"), "not in manifest").unwrap();
+    let (pub_id, pub_key) = sign_dir(&dir, 12);
+    let keys = BTreeMap::from([(pub_id, pub_key)]);
+    let output = t.path().join("stale.hpx");
+    assert!(pack_dir_with_keys(&dir, &output, &keys).is_err());
+    assert!(!output.exists());
+}

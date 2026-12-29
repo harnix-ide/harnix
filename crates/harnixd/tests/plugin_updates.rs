@@ -120,3 +120,34 @@ fn moved_tag_is_reviewed() {
     new.package.content_sha256 = "b".repeat(64);
     assert_eq!(compare_update(&old, &new), "review");
 }
+
+#[test]
+fn registry_archive_upgrade_same_origin_allowed_cross_origin_rejected() {
+    let mut old = record();
+    old.source.kind = "registry".into();
+    old.source.url = Some("https://idx.example/index.json".into());
+    old.source.git_ref = None;
+    old.source.commit = None;
+    old.source.path = Some("https://cdn.example/acme-review-1.0.0.hpx".into());
+
+    let mut same_origin = old.clone();
+    same_origin.package.version = "1.1.0".into();
+    same_origin.package.content_sha256 = "b".repeat(64);
+    same_origin.source.path = Some("https://cdn.example/acme-review-1.1.0.hpx".into());
+    assert_eq!(compare_update(&old, &same_origin), "available");
+
+    let mut cross_origin = same_origin.clone();
+    cross_origin.source.path = Some("https://other.example/acme-review-1.1.0.hpx".into());
+    assert_eq!(compare_update(&old, &cross_origin), "source_changed");
+
+    let mut git_old = record();
+    git_old.source.kind = "registry".into();
+    git_old.source.url = Some("https://idx.example/index.json".into());
+    git_old.source.git_ref = None;
+    git_old.source.path = Some("https://git.example/acme/review.git".into());
+    let mut git_new = git_old.clone();
+    git_new.package.version = "1.1.0".into();
+    git_new.package.content_sha256 = "c".repeat(64);
+    git_new.source.path = Some("https://git.example/acme/review-v2.git".into());
+    assert_eq!(compare_update(&git_old, &git_new), "source_changed");
+}

@@ -42,7 +42,20 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-features
 ```
 
-分发集成 4 项、异常退出 1 项、原访问与安装及评审流程 9 项、桌面插件 13 项、契约 4 项，合计 31 项均通过。格式检查和 Clippy 返回 0。全工作区测试 594 项通过，0 项失败。默认忽略 1 项索引性能测试 `bench_20050_files_cold_refresh_and_first_search`。
+分发集成 4 项、异常退出 1 项、原访问与安装及评审流程 9 项、桌面插件 15 项（含远端参数准备单测）、契约 4 项均通过。全分支评审修复后补增 13 项回归用例，格式检查和 Clippy 返回 0。全工作区测试 607 项通过，0 项失败。默认忽略 1 项索引性能测试 `bench_20050_files_cold_refresh_and_first_search`。
+
+注：并行执行 `cargo test --workspace --all-features` 时，`m4b2b_tools_context` 中 3 个依赖 `rust-analyzer` 索引的用例曾出现资源争用超时（单线程重跑 3/3 通过）；改用 `--no-fail-fast -- --test-threads=2` 全量跑完 607/607 通过。
+
+## 全分支评审修复（`3b3126b..3f54d5a` 后补修）
+
+- 依赖链局部撤销与取消令牌同步：撤销或损坏被依赖插件时只暂停命中包及其传递依赖链，保留无关插件；`replace_batch` 按完整候选实例集同步取消令牌；`check_running` 同时核对活动状态与传递依赖。
+- 作者工具显式公钥验签：`check_dir_with_keys` / `pack_dir_with_keys` 及 `--trust-key <publisher>=<hex>` 支持校验已签名包，且在剔除无关文件后重新验签。
+- 定向回退：`rollback <id>` 只回退指定插件及其关联依赖组（无记录时返回 `NO_ROLLBACK`），不再误回退其他插件。
+- 归档型静态索引升级：允许同源 `.hpx` / `.tar.gz` 下载路径随版本号变化，跨源与非归档换仓仍判 `source_changed`。
+- 设置页更新状态与错误清理：展示 `warning`、`deprecated`、`review`、`source_changed`、`removed`、`failed` 及原因，仅对可直更状态显示更新按钮；确认收到确定性业务错误后清理 `original`，保留 `RESULT_UNKNOWN` / `PLUGIN_STALE`。
+- 远端宿主路径与状态查询：桌面远端连接强制清空 `local_proof` 且不读本机凭据，允许显式远端宿主路径交由服务端白名单校验；`ManageOp::Status` 归为只读访问级别，控制权交接后原发起人仍可查询自己的请求结果。
+- 归档兼容、重复键与杂项文件容错：去掉 `tar.entries().raw(true)` 以支持 PAX 与 GNU 长路径归档，非 Unix 仅在选中包内含可执行文件时拒绝；`trust.json` 与撤销规则载荷校验重复键；遍历 `plugins/workspaces/` 时跳过非目录杂项文件（如 `.DS_Store`）。
+- 授权范围收窄：`grant` / `revoke` 支持 `--scope <范围>`（协议内 `资源.动作@范围`），通过 `scope_within` 拒绝放宽范围与越界路径。
 
 ## 覆盖范围
 

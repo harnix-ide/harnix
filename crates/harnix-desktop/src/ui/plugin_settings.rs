@@ -96,6 +96,11 @@ impl DesktopState {
         let response = match reply.result {
             Ok(P::PluginManageResp(r)) => r,
             Err(e) => {
+                if self.plugins.management.original.as_ref() == Some(&reply.id)
+                    && !matches!(e.code.as_str(), "RESULT_UNKNOWN" | "PLUGIN_STALE")
+                {
+                    self.plugins.management.original = None;
+                }
                 self.status_notice = e.message;
                 return;
             }
@@ -171,6 +176,25 @@ fn act(key: String, label: &str, p: &Palette, target: String, change: Act) -> El
             ..Default::default()
         })
     })
+}
+pub(super) struct OfferDisplay {
+    pub(super) can_update: bool,
+    pub(super) text: String,
+}
+pub(super) fn offer_display(offer: &Value) -> Option<OfferDisplay> {
+    let status = offer["status"].as_str()?;
+    if matches!(status, "unchanged" | "manual") {
+        return None;
+    }
+    let can_update = matches!(status, "available" | "warning" | "deprecated");
+    let mut text = format!("更新状态: {status}");
+    if let Some(ver) = offer["version"].as_str().filter(|v| !v.is_empty()) {
+        text.push_str(&format!(" ({ver})"));
+    }
+    if let Some(reason) = offer["reason"].as_str().filter(|v| !v.is_empty()) {
+        text.push_str(&format!(" · {reason}"));
+    }
+    Some(OfferDisplay { can_update, text })
 }
 pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
     let m = &s.plugins.management;
@@ -467,10 +491,13 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
             let id = r["id"].as_str().unwrap_or_default();
             let key = r["record"].as_str().unwrap_or_default();
             let active = r["enabled"] == true;
-            let update = m
+            let offer = m
                 .offers
                 .iter()
-                .any(|o| o["current"] == key && o["status"] == "available");
+                .find(|o| o["current"] == key)
+                .and_then(offer_display);
+            let update = offer.is_some();
+            let can_update = offer.as_ref().is_some_and(|o| o.can_update);
             let suspended = r["state"] == "Suspended" || r["risk"] == "blocked";
             if group
                 != if suspended {
@@ -490,13 +517,18 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                 shown = true;
             }
             let mut bar = row().w_full().flex_wrap().gap(6.);
-            bar = bar.child(label(format!(
+            let mut line = format!(
                 "{}  {}  ·  {}  ·  {}",
                 id,
                 r["version"].as_str().unwrap_or_default(),
                 r["kind"].as_str().unwrap_or_default(),
                 r["risk"].as_str().unwrap_or_default()
-            )));
+            );
+            if let Some(info) = &offer {
+                line.push_str("  ·  ");
+                line.push_str(&info.text);
+            }
+            bar = bar.child(label(line));
             if s.whole_workspace() {
                 let record = key.to_string();
                 bar = bar.child(button(
@@ -536,7 +568,7 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
                             Act::Remove,
                         ))
                 }
-                if update {
+                if can_update {
                     bar = bar.child(act(
                         format!("dist-up-{key}"),
                         s.tr("更新", "Update"),

@@ -482,7 +482,11 @@ impl Store {
         for entry in fs::read_dir(self.home.join(PLUGINS_SUBDIR).join(WORKSPACES_SUBDIR))
             .map_err(records::storage)?
         {
-            let dir = entry.map_err(records::storage)?.path();
+            let entry = entry.map_err(records::storage)?;
+            if !entry.file_type().map_err(records::storage)?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
             if let Some(batch) = super::batch::read_current(&dir)? {
                 batch.view(&ledger)?;
                 if batch

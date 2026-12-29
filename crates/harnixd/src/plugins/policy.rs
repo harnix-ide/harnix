@@ -97,7 +97,11 @@ fn invalid() -> PluginError {
 }
 fn load<T: Default + DeserializeOwned>(file: &Path) -> Result<T, PluginError> {
     match fs::read(file) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|_| invalid()),
+        Ok(b) => {
+            harnix_plugin::manifest::check_json_duplicate_keys(&b, &file.display().to_string())
+                .map_err(|_| invalid())?;
+            serde_json::from_slice(&b).map_err(|_| invalid())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(storage(e)),
     }
@@ -122,9 +126,13 @@ impl PolicyStore {
         if bytes.len() > 1024 * 1024 {
             return Err(invalid());
         }
+        harnix_plugin::manifest::check_json_duplicate_keys(bytes, "revocations.signed.json")
+            .map_err(|_| invalid())?;
         let s: Signed = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         UnparsedPublicKey::new(&ED25519, &self.config.rule_key)
             .verify(&s.payload, &s.signature)
+            .map_err(|_| invalid())?;
+        harnix_plugin::manifest::check_json_duplicate_keys(&s.payload, "revocations.payload.json")
             .map_err(|_| invalid())?;
         let feed: Feed = serde_json::from_slice(&s.payload).map_err(|_| invalid())?;
         let mut state = self.state.write().unwrap();
@@ -234,13 +242,40 @@ impl super::PluginHost {
         }
         Ok(version)
     }
-    pub(crate) fn check_running(&self, root: &Path, id: &str) -> Result<(), PluginError> {
+    pub fn check_running(&self, root: &Path, id: &str) -> Result<(), PluginError> {
+        let active = self.snapshot(root).instances.get(id).is_some_and(|i| {
+            matches!(
+                i.state,
+                harnix_plugin::State::Loaded | harnix_plugin::State::Active
+            )
+        });
+        if !active {
+            return Err(PluginError::new(
+                "PLUGIN_SUSPENDED",
+                "插件当前未处于活动状态",
+            ));
+        }
         let batch = self.store.batch(root)?;
         let ledger = self.store.read_ledger()?;
-        let key = batch.selected.get(id).ok_or_else(super::batch::stale)?;
-        self.store.policy.check(
-            ledger.records.get(key).ok_or_else(super::batch::invalid)?,
-            batch.approvals.get(id).copied().unwrap_or_default(),
-        )
+        let mut stack = vec![id.to_owned()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            let key = batch.selected.get(&cur).ok_or_else(super::batch::stale)?;
+            let record = ledger.records.get(key).ok_or_else(super::batch::invalid)?;
+            self.store.policy.check(
+                record,
+                batch.approvals.get(&cur).copied().unwrap_or_default(),
+            )?;
+            for (dep_id, dep_key) in &record.dependencies {
+                if batch.selected.get(dep_id) != Some(dep_key) {
+                    return Err(super::batch::stale());
+                }
+                stack.push(dep_id.clone());
+            }
+        }
+        Ok(())
     }
 }

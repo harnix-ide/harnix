@@ -625,6 +625,69 @@ fn build_workspace_catalog(
         }
     }
 
+    // 1.5 传递暂停依赖已暂停的包，保留无关健康插件
+    loop {
+        let mut to_suspend: Vec<(String, String)> = Vec::new();
+        for (plugin_id, pkg) in &verified_map {
+            for dep in &pkg.package.manifest.dependencies {
+                if !verified_map.contains_key(&dep.id)
+                    && instances
+                        .get(&dep.id)
+                        .is_some_and(|i| i.state == State::Suspended)
+                {
+                    to_suspend.push((plugin_id.clone(), dep.id.clone()));
+                    break;
+                }
+            }
+        }
+        if to_suspend.is_empty() {
+            break;
+        }
+        for (plugin_id, dep_id) in to_suspend {
+            if activating.is_some_and(|(id, _)| id == plugin_id) {
+                return Err(PluginError::new(
+                    "PLUGIN_SUSPENDED",
+                    format!("依赖 `{dep_id}` 已暂停"),
+                ));
+            }
+            let Some(pkg) = verified_map.remove(&plugin_id) else {
+                continue;
+            };
+            let sel = &enabled.enabled[&plugin_id];
+            let source_label = format_source_label(&sel.source_kind, sel.source_path.as_deref());
+            let susp_ref = InstanceRef {
+                workspace: ws_str.clone(),
+                plugin_id: plugin_id.clone(),
+                instance_id: format!("inst-susp-{}", random_hex_8()),
+                generation: 0,
+            };
+            let susp_inst = Instance {
+                reference: susp_ref.clone(),
+                package: PackageRef {
+                    id: plugin_id.clone(),
+                    version: pkg.package.manifest.version.clone(),
+                    content_sha256: pkg.package.package_ref.content_sha256.clone(),
+                    source: source_label.clone(),
+                },
+                state: State::Suspended,
+                declarative_only: true,
+            };
+            instances.insert(plugin_id.clone(), susp_inst);
+            packages.push(PluginPackageStatusProto {
+                plugin_id: plugin_id.clone(),
+                name: pkg.package.manifest.name.clone(),
+                version: sel.version.clone(),
+                content_sha256: sel.content_sha256.clone(),
+                source_label,
+                installed: lock.plugins.contains_key(&plugin_id),
+                enabled: false,
+                state: "Suspended".to_string(),
+                error_message: format!("依赖 `{dep_id}` 已暂停"),
+                instance: Some(to_proto_instance(&susp_ref)),
+            });
+        }
+    }
+
     // 2. 依赖拓扑顺序校验（使用 P0 的 resolve）
     let pkgs: Vec<_> = verified_map.values().map(|v| v.package.clone()).collect();
     if !pkgs.is_empty() {
@@ -1272,17 +1335,21 @@ impl ScopeManager {
             return Err(super::batch::stale());
         }
         commit()?;
-        for id in changed {
-            if let Some(inst) = old.instances.get(id)
-                && let Some(token) = s.cancel_tokens.remove(&inst.reference.instance_id)
-            {
-                token.store(true, Ordering::Release)
+        s.cancel_tokens.retain(|inst_id, token| {
+            let keep = candidate.instances.values().any(|i| {
+                i.reference.instance_id == *inst_id
+                    && matches!(i.state, State::Loaded | State::Active)
+            });
+            if !keep {
+                token.store(true, Ordering::Release);
             }
-            if let Some(inst) = candidate.instances.get(id) {
-                s.cancel_tokens.insert(
-                    inst.reference.instance_id.clone(),
-                    Arc::new(AtomicBool::new(false)),
-                );
+            keep
+        });
+        for inst in candidate.instances.values() {
+            if matches!(inst.state, State::Loaded | State::Active) {
+                s.cancel_tokens
+                    .entry(inst.reference.instance_id.clone())
+                    .or_insert_with(|| Arc::new(AtomicBool::new(false)));
             }
         }
         s.revision = candidate.revision;

@@ -290,7 +290,14 @@ impl PluginHost {
                 plan.refresh.insert(l.records[key].package.id.clone());
                 self.prepare_change(ctx, plan)
             }
-            Action::Rollback => self.prepare_change(ctx, SwitchPlan::rollback(self, ctx)?),
+            Action::Rollback => self.prepare_change(
+                ctx,
+                if id.is_empty() {
+                    SwitchPlan::rollback(self, ctx)?
+                } else {
+                    SwitchPlan::rollback_target(self, ctx, id)?
+                },
+            ),
             Action::Remove => {
                 let l = self.store.read_ledger()?;
                 let mut plan = SwitchPlan::current(self, ctx)?;
@@ -336,28 +343,62 @@ impl PluginHost {
                     )?;
                     plan.next.config.insert(id.clone(), config);
                 } else {
+                    let (cap_key, scope_arg) = match r.argument.split_once('@') {
+                        Some((k, s)) => (k, Some(s)),
+                        None => (r.argument.as_str(), None),
+                    };
                     let cap = pkg
                         .package
                         .manifest
                         .capabilities
                         .iter()
-                        .find(|c| format!("{}.{}", c.resource, c.action) == r.argument)
+                        .find(|c| format!("{}.{}", c.resource, c.action) == cap_key)
                         .ok_or_else(bad)?;
+                    let requested = if let Some(raw) = scope_arg {
+                        let list: Vec<String> = raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !harnix_plugin::capability::scope_within(&cap.scope, &list) {
+                            return Err(bad());
+                        }
+                        list
+                    } else {
+                        cap.scope.clone()
+                    };
                     let grants = plan.next.grants.grants.entry(id.clone()).or_default();
-                    grants.retain(|g| g.resource != cap.resource || g.action != cap.action);
                     if action == Action::Grant {
+                        grants.retain(|g| g.resource != cap.resource || g.action != cap.action);
                         grants.push(CapabilityGrant {
                             user_id: ctx.user_id.clone(),
                             workspace: plan.next.canonical_root.clone(),
                             source: record.package.source.clone(),
                             plugin_id: id.clone(),
                             content_sha256: record.package.content_sha256.clone(),
-                            scope: cap.scope.clone(),
+                            scope: requested,
                             action: cap.action.clone(),
                             resource: cap.resource.clone(),
                             effect: GrantEffect::Allow,
                             revoked: false,
                         })
+                    } else if scope_arg.is_none() {
+                        grants.retain(|g| g.resource != cap.resource || g.action != cap.action);
+                    } else {
+                        grants.retain_mut(|g| {
+                            if g.resource != cap.resource || g.action != cap.action {
+                                return true;
+                            }
+                            g.scope.retain(|s| {
+                                !requested.iter().any(|rm| {
+                                    rm.trim().replace('\\', "/") == s.trim().replace('\\', "/")
+                                })
+                            });
+                            !g.scope.is_empty()
+                        });
+                    }
+                    if grants.is_empty() {
+                        plan.next.grants.grants.remove(id);
                     }
                 }
                 plan.refresh.insert(id.clone());

@@ -20,10 +20,35 @@ pub struct UpdateOffer {
     pub reason: Option<String>,
     pub dependencies: BTreeMap<String, String>,
 }
+fn same_registry_download(old_path: Option<&str>, new_path: Option<&str>) -> bool {
+    if old_path == new_path {
+        return true;
+    }
+    let (Some(a), Some(b)) = (old_path, new_path) else {
+        return false;
+    };
+    let is_archive = |s: &str| s.ends_with(".hpx") || s.ends_with(".tar.gz");
+    if !is_archive(a) || !is_archive(b) {
+        return false;
+    }
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(ua), Ok(ub)) => {
+            ua.scheme() == ub.scheme()
+                && ua.host_str() == ub.host_str()
+                && ua.port_or_known_default() == ub.port_or_known_default()
+        }
+        _ => false,
+    }
+}
 pub fn compare_update(old: &InstallRecord, new: &InstallRecord) -> &'static str {
+    let path_same = if old.source.kind == "registry" {
+        same_registry_download(old.source.path.as_deref(), new.source.path.as_deref())
+    } else {
+        old.source.path == new.source.path
+    };
     if old.source.kind != new.source.kind
         || old.source.url != new.source.url
-        || old.source.path != new.source.path
+        || !path_same
         || old.source.git_ref != new.source.git_ref
         || old.owner_id != new.owner_id
         || old.repository_id != new.repository_id

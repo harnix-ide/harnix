@@ -427,3 +427,99 @@ fn preview_diff_and_cancel() {
     assert!(s.plugins.management.preview.is_none());
     assert!(s.plugins.management.original.is_none())
 }
+
+#[test]
+fn settings_renders_non_available_offers_and_clears_original_on_error() {
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.mode = crate::ui::AppMode::FullWorkspace;
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.snapshot.distribution = true;
+    s.snapshot.sftp_only = false;
+    s.plugins.bind(1, "/a");
+    s.plugins.accept_catalog(1, "/a", catalog(2));
+
+    s.list_management();
+    let Some(PluginRequest::Manage(list_req)) = commands.next_plugin() else {
+        panic!("expected list req");
+    };
+    let rows = [
+        ("r-warn", "acme.warn", "1.0.0"),
+        ("r-rev", "acme.rev", "1.0.0"),
+        ("r-fail", "acme.fail", "1.0.0"),
+    ]
+    .into_iter()
+    .map(|(key, id, ver)| {
+        serde_json::json!({
+            "record": key, "id": id, "version": ver,
+            "kind": "git", "state": "Loaded", "enabled": true,
+            "signature": "none", "location": "harnixd", "risk": "unsigned"
+        })
+        .to_string()
+    })
+    .collect();
+    s.receive_management(PluginReply {
+        epoch: 1,
+        root: "/a".into(),
+        id: list_req.request_id,
+        result: Ok(P::PluginManageResp(harnix_protocol::PluginManageResp {
+            op: harnix_protocol::ManageOp::List as i32,
+            revision: 2,
+            items: rows,
+            ..Default::default()
+        })),
+    });
+
+    // 非 available 的更新状态：warning 可更新且展示原因，review/failed 仅展示状态与原因且不可直更
+    let warn_offer = serde_json::json!({
+        "current": "r-warn", "status": "warning", "version": "1.2.0", "reason": "权限变更"
+    });
+    let rev_offer = serde_json::json!({
+        "current": "r-rev", "status": "review", "version": "1.0.0", "reason": "同版本内容变化"
+    });
+    let fail_offer = serde_json::json!({
+        "current": "r-fail", "status": "failed", "reason": "索引离线"
+    });
+    let warn_info = crate::ui::plugin_settings::offer_display(&warn_offer).unwrap();
+    assert!(warn_info.can_update);
+    assert!(warn_info.text.contains("warning"));
+    assert!(warn_info.text.contains("权限变更"));
+    let rev_info = crate::ui::plugin_settings::offer_display(&rev_offer).unwrap();
+    assert!(!rev_info.can_update);
+    assert!(rev_info.text.contains("review"));
+    assert!(rev_info.text.contains("同版本内容变化"));
+    let fail_info = crate::ui::plugin_settings::offer_display(&fail_offer).unwrap();
+    assert!(!fail_info.can_update);
+    assert!(fail_info.text.contains("failed"));
+    assert!(fail_info.text.contains("索引离线"));
+    assert!(
+        crate::ui::plugin_settings::offer_display(&serde_json::json!({
+            "current": "r-same", "status": "unchanged"
+        }))
+        .is_none()
+    );
+    // 确认失败路径：RESULT_UNKNOWN 保留 original，SWITCH_BUSY 清除 original
+    s.plugins.management.original = Some("conf-1".into());
+    s.receive_management(PluginReply {
+        epoch: 1,
+        root: "/a".into(),
+        id: "conf-1".into(),
+        result: Err(ErrorResp {
+            code: "RESULT_UNKNOWN".into(),
+            message: "断线".into(),
+        }),
+    });
+    assert_eq!(s.plugins.management.original.as_deref(), Some("conf-1"));
+    s.receive_management(PluginReply {
+        epoch: 1,
+        root: "/a".into(),
+        id: "conf-1".into(),
+        result: Err(ErrorResp {
+            code: "SWITCH_BUSY".into(),
+            message: "忙".into(),
+        }),
+    });
+    assert!(s.plugins.management.original.is_none());
+}

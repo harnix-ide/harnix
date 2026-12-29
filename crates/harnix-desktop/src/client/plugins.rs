@@ -27,6 +27,17 @@ impl DaemonClientHandle {
             .send(ClientCommand::Plugin(epoch, Box::new(req)));
     }
 }
+fn prepare_manage_req(
+    mut r: harnix_protocol::PluginManageReq,
+    is_remote: bool,
+    read_proof: impl FnOnce() -> Result<String, ErrorResp>,
+) -> Result<harnix_protocol::PluginManageReq, ErrorResp> {
+    r.local_proof.clear();
+    if !is_remote && std::path::Path::new(&r.source).is_absolute() {
+        r.local_proof = read_proof()?;
+    }
+    Ok(r)
+}
 impl PluginRequest {
     fn root_id(&self) -> (&str, &str) {
         match self {
@@ -51,19 +62,7 @@ impl PluginRequest {
                 })
         };
         Ok(match self {
-            Self::Manage(mut r) => {
-                r.local_proof.clear();
-                if std::path::Path::new(&r.source).is_absolute() {
-                    if c.is_remote {
-                        return Err(ErrorResp {
-                            code: "LOCAL_ONLY".into(),
-                            message: "本机路径不能发送到远端".into(),
-                        });
-                    }
-                    r.local_proof = proof()?;
-                }
-                P::PluginManageReq(r)
-            }
+            Self::Manage(r) => P::PluginManageReq(prepare_manage_req(r, c.is_remote, proof)?),
             Self::Catalog(r) => P::PluginCatalogReq(r),
             Self::Preview(mut r) => {
                 r.local_proof = proof()?;
@@ -111,5 +110,34 @@ pub(super) async fn dispatch(
         root,
         id,
         result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_manage_clears_local_proof_and_allows_host_path() {
+        let req = harnix_protocol::PluginManageReq {
+            source: "/srv/approved/plugin".into(),
+            local_proof: "leak".into(),
+            ..Default::default()
+        };
+        let mut read_called = false;
+        let out = prepare_manage_req(req, true, || {
+            read_called = true;
+            Ok("local-secret".into())
+        })
+        .unwrap();
+        assert!(out.local_proof.is_empty());
+        assert!(!read_called);
+
+        let local = harnix_protocol::PluginManageReq {
+            source: "/local/plugin".into(),
+            ..Default::default()
+        };
+        let out_local = prepare_manage_req(local, false, || Ok("local-secret".into())).unwrap();
+        assert_eq!(out_local.local_proof, "local-secret");
     }
 }

@@ -25,7 +25,12 @@ pub enum PluginAccess {
 pub fn classify(p: &control_envelope::Payload) -> Option<PluginAccess> {
     use control_envelope::Payload as P;
     match p {
-        P::PluginManageReq(r) if r.op == harnix_protocol::ManageOp::List as i32 => {
+        P::PluginManageReq(r)
+            if matches!(
+                harnix_protocol::ManageOp::try_from(r.op).ok(),
+                Some(harnix_protocol::ManageOp::List | harnix_protocol::ManageOp::Status)
+            ) =>
+        {
             Some(PluginAccess::Read)
         }
         P::PluginManageReq(_) => Some(PluginAccess::Manage),

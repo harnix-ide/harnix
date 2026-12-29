@@ -99,6 +99,75 @@ fn links_and_escape_rejected() {
         );
     }
 }
+
+#[test]
+fn pax_and_long_path_archive_supported() {
+    let t = tempfile::tempdir().unwrap();
+    let pkg = t.path().join("pkg");
+    package(&pkg, "1.0.0");
+    let long_rel = format!(
+        "commands/{}/{}/review_command_with_long_name.md",
+        "very_long_directory_segment_alpha_beta_gamma_delta",
+        "nested_segment_one_two_three_four_five_six_seven"
+    );
+    assert!(long_rel.len() > 100);
+    let archive_path = t.path().join("pax.tar.gz");
+    {
+        let out = fs::File::create(&archive_path).unwrap();
+        let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        builder
+            .append_pax_extensions([("comment", b"p1b".as_slice())])
+            .unwrap();
+        let manifest = fs::read(pkg.join("harnix-plugin.json")).unwrap();
+        let mut mh = tar::Header::new_gnu();
+        mh.set_size(manifest.len() as u64);
+        mh.set_mode(0o644);
+        mh.set_cksum();
+        builder
+            .append_data(&mut mh, "harnix-plugin.json", manifest.as_slice())
+            .unwrap();
+        let cmd = fs::read(pkg.join("commands/check.md")).unwrap();
+        let mut ch = tar::Header::new_gnu();
+        ch.set_size(cmd.len() as u64);
+        ch.set_mode(0o644);
+        ch.set_cksum();
+        builder
+            .append_data(&mut ch, &long_rel, cmd.as_slice())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let importer = Importer::new(t.path().join("staging"));
+    let items = importer
+        .discover(&SourceSpec::Archive(archive_path))
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    let staged = importer
+        .stage_candidate(&items[0], &VerifyPolicy::third_party(""))
+        .unwrap();
+    assert!(
+        staged
+            .verified
+            .files
+            .iter()
+            .any(|f| f.fact.path == long_rel)
+    );
+
+    let sym_path = t.path().join("sym.tar.gz");
+    {
+        let out = fs::File::create(&sym_path).unwrap();
+        let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        let mut sh = tar::Header::new_gnu();
+        sh.set_entry_type(tar::EntryType::Symlink);
+        sh.set_size(0);
+        sh.set_mode(0o777);
+        sh.set_cksum();
+        builder.append_link(&mut sh, "link", "../outside").unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    assert!(importer.discover(&SourceSpec::Archive(sym_path)).is_err());
+}
 #[test]
 fn source_limits() {
     let t = tempfile::tempdir().unwrap();

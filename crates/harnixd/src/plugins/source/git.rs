@@ -181,7 +181,12 @@ impl Repo {
                 .to_owned();
         Ok((repo, commit))
     }
-    fn export(&self, commit: &str, dest: &Path) -> Result<TreeObjects, PluginError> {
+    fn export(
+        &self,
+        commit: &str,
+        dest: &Path,
+        exec_paths: &mut std::collections::BTreeSet<String>,
+    ) -> Result<TreeObjects, PluginError> {
         let mut objects = TreeObjects::new();
         let tree = self.run(&["rev-parse", &format!("{commit}^{{tree}}")], 128)?;
         objects.insert(
@@ -223,6 +228,9 @@ impl Repo {
                 .map_err(|_| invalid())?;
             budget.add(path, size)?;
             let data = self.run(&["cat-file", "blob", hash], size)?;
+            if mode == "100755" {
+                exec_paths.insert(path.to_string());
+            }
             super::write_blob(&dest.join(path), mode == "100755", size, &mut &data[..])?;
         }
         Ok(objects)
@@ -236,10 +244,11 @@ pub(super) fn snapshot(
     url: &str,
     reference: &str,
     dest: &Path,
+    exec_paths: &mut std::collections::BTreeSet<String>,
 ) -> Result<(LockSource, TreeObjects), PluginError> {
     let (url, r) = parse_remote(url, reference)?;
     let (repo, commit) = Repo::fetch(&url, &r)?;
-    let objects = repo.export(&commit, dest)?;
+    let objects = repo.export(&commit, dest, exec_paths)?;
     Ok((
         LockSource {
             kind: "git".into(),
@@ -288,7 +297,9 @@ mod tests {
         fs::write(&file, b"two").unwrap();
         git(&["commit", "-am", "two"]);
         let dest = tempfile::tempdir().unwrap();
-        cache.export(&commit, dest.path()).unwrap();
+        cache
+            .export(&commit, dest.path(), &mut std::collections::BTreeSet::new())
+            .unwrap();
         assert_eq!(fs::read(dest.path().join("review.md")).unwrap(), b"one");
         assert_eq!(
             Repo::fetch(src.path().to_str().unwrap(), "v1").unwrap().1,

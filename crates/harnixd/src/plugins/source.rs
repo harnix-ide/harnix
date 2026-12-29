@@ -11,7 +11,7 @@ use harnix_plugin::{
     ALT_MANIFEST_FILE, LockSource, MANIFEST_FILE, normalize_rel_path, parse_manifest,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -40,6 +40,8 @@ pub struct Candidate {
     pub(super) manifest_path: PathBuf,
     pub(super) manifest_field: String,
     pub summary: Result<(String, String), PluginError>,
+    #[cfg_attr(unix, allow(dead_code))]
+    has_executable_files: bool,
     root: PathBuf,
     _snapshot: Option<Arc<TempDir>>,
 }
@@ -102,9 +104,7 @@ fn write_blob(
             .map_err(storage)?;
     }
     #[cfg(not(unix))]
-    if exec {
-        return Err(invalid());
-    }
+    let _ = exec;
     Ok(())
 }
 fn scan(root: &Path, dir: &Path, b: &mut Budget) -> Result<(), PluginError> {
@@ -164,6 +164,7 @@ impl Importer {
         };
         let mut temp = None;
         let mut objects = BTreeMap::new();
+        let mut exec_paths = BTreeSet::new();
         let root = match source {
             SourceSpec::Directory(dir) | SourceSpec::Link(dir) => {
                 if fs::symlink_metadata(dir).map_err(storage)?.is_symlink() {
@@ -200,14 +201,14 @@ impl Importer {
                                 .ok_or_else(invalid)?
                                 .into(),
                         );
-                        archive::extract_package(
+                        exec_paths = archive::extract_package_with_exec(
                             &mut fs::File::open(file).map_err(storage)?,
                             &dest,
                             &self.limits,
                         )?;
                     }
                     SourceSpec::Git { url, reference } => {
-                        (origin, objects) = git::snapshot(url, reference, &dest)?;
+                        (origin, objects) = git::snapshot(url, reference, &dest, &mut exec_paths)?;
                     }
                     _ => unreachable!(),
                 }
@@ -245,6 +246,9 @@ impl Importer {
             .into_iter()
             .map(|(subdir, m)| {
                 let mut manifest_field = "package".to_owned();
+                let has_executable_files = exec_paths.iter().any(|p| {
+                    subdir.is_empty() || p == &subdir || p.starts_with(&format!("{subdir}/"))
+                });
                 Candidate {
                     summary: summary(&m, &mut manifest_field),
                     manifest_field,
@@ -257,6 +261,7 @@ impl Importer {
                     }),
                     subdir,
                     source: origin.clone(),
+                    has_executable_files,
                     root: root.clone(),
                     _snapshot: temp.clone(),
                 }
@@ -268,6 +273,10 @@ impl Importer {
         item: &Candidate,
         policy: &VerifyPolicy,
     ) -> Result<StagedPackage, PluginError> {
+        #[cfg(not(unix))]
+        if item.has_executable_files {
+            return Err(invalid());
+        }
         let expected = item.summary.as_ref().map_err(Clone::clone)?;
         let source_dir = item
             .root
