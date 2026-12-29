@@ -188,7 +188,7 @@ pub fn ensure_manifest_runtime_supported(
             .palette_commands
             .iter()
             .any(|c| c.handler == Some(harnix_plugin::HandlerKind::Wasm));
-    if needs_wasm && !runtimes.wasm {
+    if needs_wasm && (!runtimes.wasm || !cfg!(feature = "wasm-plugins")) {
         return Err(PluginError::new(
             "RUNTIME_UNAVAILABLE",
             "当前宿主未启用 L2 WASM 运行时",
@@ -213,11 +213,7 @@ pub fn ensure_manifest_runtime_supported(
             "当前宿主未启用 L3 独立进程运行时",
         ));
     }
-    if !m.contributions.views.is_empty()
-        && !runtimes.declarative_ui
-        && !runtimes.wasm
-        && !runtimes.process
-    {
+    if !m.contributions.views.is_empty() && !runtimes.declarative_ui {
         return Err(PluginError::new(
             "RUNTIME_UNAVAILABLE",
             "当前宿主未启用声明式插件 UI",
@@ -237,6 +233,8 @@ pub struct PluginHost {
     requests: Arc<RequestLog>,
     scopes: Arc<ScopeManager>,
     ui: Arc<ui::PluginUiHost>,
+    #[cfg(feature = "wasm-plugins")]
+    wasm_runtime: Arc<wasm::WasmRuntimeHost>,
     mcp_processes: Arc<std::sync::Mutex<mcp::ManagedMcpRegistry>>,
     notify_catalog: RwLock<Option<NotifyCatalogFn>>,
     control_gen: RwLock<Option<ControlGenFn>>,
@@ -255,7 +253,9 @@ impl PluginHost {
         runtimes: RuntimeCapabilities,
     ) -> Result<Self, PluginError> {
         let store = Arc::new(Store::open_with_runtimes(home, runtimes)?);
-        let importer = Arc::new(Importer::new(store.staging_dir()));
+        let mut importer = Importer::new(store.staging_dir());
+        importer.runtimes = runtimes;
+        let importer = Arc::new(importer);
         let journal = Arc::new(AuditJournal::open(home)?);
         let requests = Arc::new(RequestLog::new());
         let scopes = Arc::new(ScopeManager::new(Arc::clone(&store)));
@@ -270,6 +270,8 @@ impl PluginHost {
             requests,
             scopes,
             ui: Arc::new(ui::PluginUiHost::new()),
+            #[cfg(feature = "wasm-plugins")]
+            wasm_runtime: Arc::new(wasm::WasmRuntimeHost::new()),
             mcp_processes: Arc::new(std::sync::Mutex::new(mcp::ManagedMcpRegistry::default())),
             notify_catalog: RwLock::new(None),
             control_gen: RwLock::new(None),
@@ -670,11 +672,101 @@ impl PluginHost {
             .unwrap_or_else(|| Arc::new(move |_| fallback))
     }
 
+    /// 异步处理声明式插件 UI 动作（内置示范面板直接处理，外部 WASM 视图分发给组件）。
+    pub async fn handle_ui_action_async(
+        &self,
+        ctx: &RequestContext,
+        req: &harnix_protocol::PluginUiActionReq,
+    ) -> Result<harnix_protocol::PluginUiActionResp, PluginError> {
+        match self.ui.prepare_action(ctx, req)? {
+            ui::PreparedUiAction::Done(resp) => Ok(resp),
+            ui::PreparedUiAction::External {
+                action,
+                dedup_key,
+                digest,
+            } => {
+                let snap = self.snapshot(&ctx.workspace_root);
+                let Some(active) = snap.instances.get(&action.identity.plugin_id) else {
+                    return Err(PluginError::new("PLUGIN_STALE", "目标插件未启用或已卸载"));
+                };
+                if active.reference.instance_id != action.identity.instance_id
+                    || active.reference.generation != action.identity.generation
+                {
+                    return Err(PluginError::new("PLUGIN_STALE", "插件视图实例已过期"));
+                }
+                if let Some(existing) = self.ui.get_shared_snapshot(
+                    &ctx.workspace_root,
+                    &action.identity.plugin_id,
+                    &action.identity.view_id,
+                ) && existing.identity.revision != action.identity.revision
+                {
+                    return Err(PluginError::new("PLUGIN_STALE", "插件视图版本已更新"));
+                }
+                let pkg = snap
+                    .resources
+                    .get(&action.identity.plugin_id)
+                    .ok_or_else(batch::stale)?;
+                let view_decl = pkg
+                    .package
+                    .manifest
+                    .contributions
+                    .views
+                    .iter()
+                    .find(|v| v.id == action.identity.view_id)
+                    .ok_or_else(|| PluginError::new("PLUGIN_STALE", "插件视图声明不存在"))?;
+                if view_decl.handler != Some(harnix_plugin::HandlerKind::Wasm)
+                    || !self.runtimes.wasm
+                {
+                    return Err(PluginError::new(
+                        "RUNTIME_UNAVAILABLE",
+                        "此插件尚未接入视图动作处理器",
+                    ));
+                }
+                #[cfg(feature = "wasm-plugins")]
+                {
+                    let updated = self
+                        .dispatch_wasm_ui_action(ctx, &action, true, true)
+                        .await?;
+                    let snapshot_json = updated
+                        .map(|s| serde_json::to_string(&s))
+                        .transpose()
+                        .map_err(|e| PluginError::new("UI_ENCODE_ERROR", e.to_string()))?
+                        .unwrap_or_default();
+                    let resp = harnix_protocol::PluginUiActionResp {
+                        accepted: true,
+                        snapshot_json,
+                        patch_json: String::new(),
+                        private_modal_json: String::new(),
+                        private_toast_json: String::new(),
+                        client_effect_json: String::new(),
+                    };
+                    self.ui.complete_external_action(dedup_key, digest, &resp);
+                    Ok(resp)
+                }
+                #[cfg(not(feature = "wasm-plugins"))]
+                {
+                    let _ = (dedup_key, digest);
+                    Err(PluginError::new(
+                        "RUNTIME_UNAVAILABLE",
+                        "当前构建未包含 WASM 运行时",
+                    ))
+                }
+            }
+        }
+    }
+
     fn broadcast_catalog_changed(
         &self,
         canon_root: &Path,
         revision: u64,
     ) -> Result<(), PluginError> {
+        self.mcp_processes.lock().unwrap().reap_cancelled();
+        let catalog = self.snapshot(canon_root);
+        #[cfg(feature = "wasm-plugins")]
+        self.wasm_runtime.sync_catalog(&catalog);
+        if self.runtimes.declarative_ui {
+            self.ui.catalog_changed(&catalog);
+        }
         #[cfg(test)]
         self.store.check_fault(store::FaultPoint::BeforeBroadcast)?;
         if let Some(cb) = self.notify_catalog.read().unwrap().as_ref() {

@@ -159,15 +159,18 @@ fn l3_dual_protocols_share_handshake_cancel_chunk_crash_and_no_replay_suite() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
-fn l3_svn_plugin_starts_inside_macos_seatbelt_sandbox() {
+fn l3_svn_plugin_starts_inside_plugin_sandbox() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_harnix-svn-plugin"));
-    let bin_dir = bin.parent().unwrap().to_path_buf();
+    let package = TempDir::new("p4-package");
+    let copy = package.0.join(bin.file_name().unwrap());
+    fs::copy(bin, &copy).unwrap();
+    let bin = copy;
     let private_dir = TempDir::new("p4-sb-priv");
     let ws = TempDir::new("p4-sb-ws");
     let policy = PluginSandboxPolicy {
-        plugin_root: bin_dir,
+        plugin_root: package.0.clone(),
         private_dir: private_dir.0.clone(),
         deny_read_paths: vec![ws.0.clone()],
         allow_network: false,
@@ -341,4 +344,198 @@ fn svn_service_covers_all_13_fr_d6_commands_and_error_guards() {
     assert!(msg.contains("brew install subversion"));
     assert!(msg.contains("apt install subversion"));
     assert!(msg.contains("winget install"));
+}
+
+#[test]
+fn svn_xml_accepts_wrapped_attributes_and_rejects_malformed_documents() {
+    use harnixd::plugins::svn::{parse_log_xml, parse_status_xml};
+    let status = parse_status_xml("<status><target path='.'><entry\n path='file&#x20;name'><wc-status\n item='added' props='none'/></entry></target></status>").unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].path, "file name");
+    assert!(parse_status_xml("<status><target></status>").is_err());
+    assert!(parse_log_xml("<log><logentry revision='1'><msg>x</logentry></log>").is_err());
+}
+
+#[test]
+fn svn_invalid_paths_cannot_become_whole_workspace_changes() {
+    let ws = TempDir::new("scope");
+    let svc = SvnService::new(MockSvnBackend::default());
+    for target in [json!("../other"), json!(false), json!("/tmp/other")] {
+        assert!(
+            matches!(
+                svc.dispatch(&ws.0, "svn.diff", &json!({"target":target})),
+                Err(SvnError::InvalidArgument(_))
+            ),
+            "{target}"
+        );
+    }
+    assert!(matches!(
+        svc.dispatch(
+            &ws.0,
+            "svn.checkout",
+            &json!({"url":"https://svn.example.com/repo","dir":false})
+        ),
+        Err(SvnError::InvalidArgument(_))
+    ));
+    for paths in [
+        json!("a.rs"),
+        json!([false]),
+        json!(["a.rs", null]),
+        json!(["../other"]),
+        json!(["/tmp/other"]),
+        json!([""]),
+    ] {
+        assert!(
+            matches!(
+                svc.dispatch(
+                    &ws.0,
+                    "svn.commit",
+                    &json!({"message":"change","paths":paths})
+                ),
+                Err(SvnError::InvalidArgument(_))
+            ),
+            "{paths}"
+        );
+    }
+}
+
+#[test]
+fn svn_unverified_write_reports_unknown_outcome() {
+    let svc = SvnService::new(MockSvnBackend {
+        corrupt_status_xml: true,
+        ..Default::default()
+    });
+    let ws = TempDir::new("postcheck");
+    assert!(matches!(
+        svc.commit(&ws.0, "msg", &[]),
+        Err(SvnError::OutcomeUnknown(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn svn_drains_both_pipes_while_command_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = TempDir::new("pipes");
+    let bin = ws.0.join("svn");
+    fs::write(
+        &bin,
+        "#!/bin/sh\nhead -c 524288 /dev/zero\nhead -c 524288 /dev/zero >&2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let out = SystemSvnBackend::new(Some(bin))
+        .exec(&ws.0, &[], Duration::from_secs(10))
+        .unwrap();
+    assert_eq!((out.stdout.len(), out.stderr.len()), (524288, 524288));
+}
+
+#[test]
+fn l3_cancellation_before_dispatch_never_executes_request() {
+    let mut client = L3ProcessClient::spawn_and_handshake(
+        env!("CARGO_BIN_EXE_harnix-svn-plugin"),
+        &["--mock".into()],
+        None,
+        L3Protocol::ProtobufV1,
+        "test",
+        "harnix.svn",
+        1,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let error = client
+        .call(
+            "test.commit_crash",
+            "{}",
+            1000,
+            true,
+            Some(&AtomicBool::new(true)),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "CANCELLED");
+    client.health_ping(Duration::from_secs(1)).unwrap();
+}
+
+#[test]
+fn svn_hunk_lines_that_look_like_headers_are_kept() {
+    let files = harnixd::plugins::svn::parse_unified_diff(
+        "Index: a\n--- a\n+++ a\n@@ -2 +2 @@\n--- old\n+++ new\n",
+    );
+    assert_eq!(files[0].lines.len(), 2);
+    assert_eq!(files[0].lines[1].text, "++ new");
+}
+
+#[cfg(unix)]
+#[test]
+fn l3_rejects_incompatible_handshake_and_out_of_order_chunks() {
+    let start = |version: u32| {
+        let handshake = json!({"jsonrpc":"2.0","method":"harnix/handshake_resp","params":{
+            "accepted":true,"protocol_version":version,"api_version":"1.0.0","interfaces":["svn"],"max_message_bytes":4096,"error":""
+        }});
+        let script = format!(
+            r#"read hello
+echo '{handshake}'
+read request
+id=$(echo "$request" | sed -E 's/.*"id":([0-9]+).*/\1/')
+echo '{{"jsonrpc":"2.0","method":"harnix/chunk","params":{{"request_id":'$id',"seq":1,"is_last":true,"payload_hex":"aa"}}}}'
+echo '{{"jsonrpc":"2.0","id":'$id',"result":{{"result_json":"{{}}"}}}}'
+"#
+        );
+        L3ProcessClient::spawn_and_handshake(
+            "/bin/sh",
+            &["-c".into(), script],
+            None,
+            L3Protocol::JsonRpc20Ndjson,
+            "ws",
+            "harnix.svn",
+            1,
+            Duration::from_secs(2),
+        )
+    };
+    assert!(start(99).is_err());
+    let mut client = start(1).unwrap();
+    let error = client
+        .call("svn.diff", "{}", 1000, false, None)
+        .unwrap_err();
+    assert_eq!(error.code, "L3_INVALID_CHUNK");
+}
+
+#[test]
+fn svn_process_honors_handshake_frame_limit() {
+    use harnix_plugin::l3::{
+        L3_PROTOCOL_VERSION, L3HandshakeReq, L3Message, encode_frame, try_decode_frame,
+    };
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let ws = TempDir::new("frames");
+    let proto = L3Protocol::JsonRpc20Ndjson;
+    let hello = L3Message::HandshakeReq(L3HandshakeReq {
+        protocol_version: L3_PROTOCOL_VERSION,
+        host_api_version: "1.0.0".into(),
+        workspace_id: ws.0.to_string_lossy().into(),
+        plugin_id: "harnix.svn".into(),
+        instance_id: "test".into(),
+        generation: 1,
+        max_message_bytes: 1024,
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harnix-svn-plugin"))
+        .args(["--protocol", proto.as_str(), "--mock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&encode_frame(proto, &hello, 1024).unwrap())
+        .unwrap();
+    let mut response = child.wait_with_output().unwrap().stdout;
+    let Some(L3Message::HandshakeResp(resp)) =
+        try_decode_frame(proto, &mut response, 1024).unwrap()
+    else {
+        panic!("缺少握手响应");
+    };
+    assert!(resp.accepted);
+    assert_eq!(resp.max_message_bytes, 1024);
 }

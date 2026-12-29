@@ -110,3 +110,27 @@ fn l3_protocol_rejects_mismatched_framing_and_oversized_messages() {
         Err(L3CodecError::MessageTooLarge { .. })
     ));
 }
+
+#[test]
+fn reject_ambiguous_length_and_invalid_json_rpc_data() {
+    let mut frame = encode_frame(
+        L3Protocol::JsonRpc20ContentLength,
+        &L3Message::HealthPing(1),
+        1024,
+    )
+    .unwrap();
+    frame.splice(..0, b"content-length: 1\r\n".iter().copied());
+    assert!(try_decode_frame(L3Protocol::JsonRpc20ContentLength, &mut frame, 1024).is_err());
+    for msg in [
+        r#"{"jsonrpc":"2.0","method":"harnix/chunk","params":{"request_id":1,"seq":4294967296,"is_last":true,"payload_hex":"00"}}"#,
+        r#"{"jsonrpc":"2.0","method":"harnix/chunk","params":{"request_id":1,"seq":0}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"svn.update","params":{"params_json":null}}"#,
+    ] {
+        let mut buf = format!("{msg}\n").into_bytes();
+        assert!(
+            try_decode_frame(L3Protocol::JsonRpc20Ndjson, &mut buf, 1024).is_err(),
+            "{msg}"
+        );
+    }
+}

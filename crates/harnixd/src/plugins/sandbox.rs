@@ -1,17 +1,23 @@
 //! 插件专用平台隔离策略：默认禁写工作区、禁网络、禁创建子进程，缺少隔离时 fail-closed。
 use super::{PluginError, journal::sha256_hex};
-use harnix_agent::sandbox::{SandboxPolicy, build_scrubbed_env};
+use harnix_agent::sandbox::{SandboxPolicy, build_scrubbed_env, policy::SandboxChild};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Stdio;
+#[cfg(target_os = "linux")]
+mod linux;
 use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 pub const MAX_PLUGIN_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(target_os = "macos")]
 const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 #[derive(Debug, Clone)]
@@ -83,14 +89,27 @@ pub fn plugin_private_dir(
             }
         })
         .collect();
-    let dir = home
-        .join("plugins/private")
-        .join(u)
-        .join(w)
-        .join(safe_id)
-        .join(s);
-    fs::create_dir_all(&dir)
-        .map_err(|e| PluginError::new("IO_ERROR", format!("创建插件私有目录失败: {e}")))?;
+    if safe_id.is_empty() || matches!(safe_id.as_str(), "." | "..") {
+        return Err(invalid_policy("插件 ID 无效"));
+    }
+    let mut dir = home.to_path_buf();
+    for part in ["plugins", "private", u, w, &safe_id, s] {
+        dir.push(part);
+        if let Err(e) = fs::create_dir(&dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(PluginError::new(
+                "IO_ERROR",
+                format!("创建插件私有目录失败: {e}"),
+            ));
+        }
+        if !dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+        {
+            return Err(invalid_policy("插件私有目录中存在链接或非目录项"));
+        }
+    }
     Ok(dir)
 }
 
@@ -162,50 +181,129 @@ pub fn build_macos_plugin_sbpl(
     Ok((sbpl, params))
 }
 
-/// 生成 Linux Bubblewrap 插件隔离参数（不挂载工作区，默认 `--unshare-net`）。
+fn invalid_policy(message: &str) -> PluginError {
+    PluginError::new("INVALID_SANDBOX_POLICY", message)
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn checked_policy(policy: &PluginSandboxPolicy) -> Result<PluginSandboxPolicy, PluginError> {
+    if policy.allow_network || policy.allow_subprocess {
+        return Err(invalid_policy("插件进程不能直接联网或创建子进程"));
+    }
+    let root = |dir: &Path| {
+        if !dir.is_absolute()
+            || !dir
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+        {
+            return Err(invalid_policy("插件目录必须是已有的绝对路径，不能是链接"));
+        }
+        dir.canonicalize()
+            .map_err(|_| invalid_policy("无法解析插件目录"))
+    };
+    let mut checked = policy.clone();
+    checked.plugin_root = root(&policy.plugin_root)?;
+    checked.private_dir = root(&policy.private_dir)?;
+    if overlaps(&checked.plugin_root, &checked.private_dir)
+        || checked.deny_read_paths.iter().any(|path| {
+            let deny = canon_best_effort(path);
+            overlaps(&checked.plugin_root, &deny) || overlaps(&checked.private_dir, &deny)
+        })
+    {
+        return Err(invalid_policy("插件包、私有目录和受保护目录不能重叠"));
+    }
+    Ok(checked)
+}
+
+// 只挂载运行程序和动态库需要的系统目录。不要把 /usr/local、宿主 /proc 和家目录带进去。
+const LINUX_RUNTIME_DIRS: &[&str] = &[
+    "/bin",
+    "/usr/bin",
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+];
+
+/// 过滤器从独立的文件描述符 3 读取，标准输入留给插件协议。
 pub fn build_linux_bwrap_args(
     policy: &PluginSandboxPolicy,
     program: &str,
     args: &[String],
 ) -> Result<Vec<String>, PluginError> {
-    if !policy.plugin_root.is_absolute() || !policy.private_dir.is_absolute() {
-        return Err(PluginError::new(
-            "INVALID_SANDBOX_POLICY",
-            "插件根与私有目录必须是绝对路径",
+    if !policy.plugin_root.is_absolute()
+        || !policy.private_dir.is_absolute()
+        || policy.allow_network
+        || policy.allow_subprocess
+    {
+        return Err(invalid_policy(
+            "Linux 插件沙箱要求绝对路径、禁网络和禁子进程",
         ));
     }
-    let mut out = vec![
-        "--die-with-parent".into(),
-        "--unshare-pid".into(),
-        "--unshare-ipc".into(),
-        "--unshare-uts".into(),
-        "--ro-bind".into(),
-        "/usr".into(),
-        "/usr".into(),
-        "--ro-bind".into(),
-        "/lib".into(),
-        "/lib".into(),
-        "--ro-bind".into(),
-        "/bin".into(),
-        "/bin".into(),
-        "--ro-bind".into(),
-        policy.plugin_root.display().to_string(),
-        policy.plugin_root.display().to_string(),
-        "--bind".into(),
-        policy.private_dir.display().to_string(),
-        policy.private_dir.display().to_string(),
-        "--dev".into(),
-        "/dev".into(),
-        "--proc".into(),
-        "/proc".into(),
-        "--chdir".into(),
-        policy.private_dir.display().to_string(),
-    ];
-    if !policy.allow_network {
-        out.push("--unshare-net".into());
+    let mut out: Vec<String> = [
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--disable-userns",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-net",
+        "--cap-drop",
+        "ALL",
+        "--seccomp",
+        "3",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    for dir in LINUX_RUNTIME_DIRS {
+        let root = canon_best_effort(Path::new(dir));
+        if policy
+            .deny_read_paths
+            .iter()
+            .chain([&policy.private_dir, &policy.plugin_root])
+            .any(|path| overlaps(&canon_best_effort(path), &root))
+        {
+            return Err(invalid_policy("系统运行库与插件或受保护目录重叠"));
+        }
+        out.extend(["--ro-bind-try".into(), (*dir).into(), (*dir).into()]);
     }
-    out.push("--".into());
-    out.push(program.to_string());
+    let private = policy
+        .private_dir
+        .to_str()
+        .ok_or_else(|| invalid_policy("私有目录不是 UTF-8"))?;
+    let package = policy
+        .plugin_root
+        .to_str()
+        .ok_or_else(|| invalid_policy("插件目录不是 UTF-8"))?;
+    out.extend(
+        [
+            "--ro-bind",
+            package,
+            package,
+            "--bind",
+            private,
+            private,
+            "--dev-bind",
+            "/dev/null",
+            "/dev/null",
+            "--ro-bind",
+            "/dev/urandom",
+            "/dev/urandom",
+            "--remount-ro",
+            "/",
+            "--chdir",
+            private,
+            "--",
+            program,
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
     out.extend(args.iter().cloned());
     Ok(out)
 }
@@ -259,87 +357,115 @@ pub fn probe_host_tool(program: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| is_exec(&dir.join(program)))
 }
 
+fn plugin_env(policy: &PluginSandboxPolicy) -> Vec<(String, String)> {
+    let base = SandboxPolicy::default_for_workspace(
+        policy.private_dir.clone(),
+        policy.private_dir.clone(),
+    );
+    let mut env = build_scrubbed_env(&base);
+    env.retain(|(key, _)| {
+        matches!(
+            key.to_ascii_uppercase().as_str(),
+            "LANG" | "LC_ALL" | "LC_CTYPE" | "SYSTEMROOT" | "WINDIR"
+        )
+    });
+    let home = policy.private_dir.display().to_string();
+    for key in ["TMPDIR", "TEMP", "TMP", "HOME", "USERPROFILE"] {
+        env.push((key.to_string(), home.clone()));
+    }
+    #[cfg(unix)]
+    env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    env
+}
+
 pub struct PluginSandbox;
 
 impl PluginSandbox {
     pub fn check_isolation(
-        _policy: &PluginSandboxPolicy,
+        policy: &PluginSandboxPolicy,
         forced_unavailable: bool,
     ) -> Result<(), PluginError> {
         if forced_unavailable {
             return Err(PluginError::new(
                 "SANDBOX_UNAVAILABLE",
-                "缺少插件专用 OS 隔离（写/网/子进程），拒绝启动",
+                "缺少插件专用 OS 隔离，拒绝启动",
             ));
         }
-        #[cfg(target_os = "macos")]
-        {
-            if Path::new(MACOS_SANDBOX_EXEC).is_file() {
-                return Ok(());
-            }
-            Err(PluginError::new(
-                "SANDBOX_UNAVAILABLE",
-                "缺少 macOS sandbox-exec，拒绝启动插件进程",
-            ))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err(PluginError::new(
-                "SANDBOX_UNAVAILABLE",
-                "当前平台插件专用 OS 隔离尚未就绪，拒绝启动",
-            ))
-        }
+        let checked = checked_policy(policy)?;
+        Self::probe(&checked)
     }
 
-    fn build_command(
-        policy: &PluginSandboxPolicy,
-        program: &str,
-        args: &[String],
-    ) -> Result<Command, PluginError> {
-        Self::check_isolation(policy, false)?;
-        let _ = fs::create_dir_all(&policy.private_dir);
+    fn probe(_policy: &PluginSandboxPolicy) -> Result<(), PluginError> {
         #[cfg(target_os = "macos")]
-        {
-            let (sbpl, params) = build_macos_plugin_sbpl(policy)?;
-            let mut cmd = Command::new(MACOS_SANDBOX_EXEC);
-            cmd.arg("-p").arg(&sbpl);
-            for (k, v) in params {
-                cmd.arg(format!("-D{k}={}", v.to_string_lossy()));
-            }
-            cmd.arg("--").arg(program).args(args);
-            cmd.current_dir(&policy.private_dir).env_clear();
-            let env_policy = SandboxPolicy::default_for_workspace(
-                policy.private_dir.clone(),
-                policy.private_dir.clone(),
-            );
-            for (k, v) in build_scrubbed_env(&env_policy) {
-                cmd.env(k, v);
-            }
-            cmd.env("HOME", &policy.private_dir);
-            Ok(cmd)
+        if Path::new(MACOS_SANDBOX_EXEC).is_file() {
+            return Ok(());
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (program, args);
-            Err(PluginError::new(
-                "SANDBOX_UNAVAILABLE",
-                "当前平台插件专用 OS 隔离尚未就绪，拒绝启动",
-            ))
+        #[cfg(target_os = "linux")]
+        if linux::probe(_policy)? {
+            return Ok(());
         }
+        #[cfg(windows)]
+        if harnix_win_sandbox::is_available() {
+            return Ok(());
+        }
+        Err(PluginError::new(
+            "SANDBOX_UNAVAILABLE",
+            "无法建立插件专用隔离，拒绝启动",
+        ))
     }
 
-    /// 在插件专用沙箱中拉起带独立 stdin/stdout/stderr 原始管道的子进程。
+    /// 在插件沙箱里保留三条独立的原始管道，避免混入协议以外的输出。
     pub fn spawn_stdio(
         policy: &PluginSandboxPolicy,
         program: &str,
         args: &[String],
-    ) -> Result<Child, PluginError> {
-        let mut cmd = Self::build_command(policy, program, args)?;
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| PluginError::new("SANDBOX_SPAWN_FAILED", format!("启动沙箱进程失败: {e}")))
+    ) -> Result<SandboxChild, PluginError> {
+        let policy = checked_policy(policy)?;
+        Self::probe(&policy)?;
+        let env = plugin_env(&policy);
+        let spawn_error = |e: String| PluginError::new("SANDBOX_SPAWN_FAILED", e);
+        #[cfg(windows)]
+        {
+            harnix_win_sandbox::spawn_plugin(
+                &policy.plugin_root,
+                &policy.private_dir,
+                program,
+                args,
+                &env,
+            )
+            .map(SandboxChild::Win)
+            .map_err(spawn_error)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            #[cfg(target_os = "linux")]
+            let mut cmd = linux::command(&policy, program, args)?;
+            #[cfg(target_os = "macos")]
+            let mut cmd = {
+                let (sbpl, params) = build_macos_plugin_sbpl(&policy)?;
+                let mut cmd = Command::new(MACOS_SANDBOX_EXEC);
+                cmd.arg("-p").arg(sbpl);
+                for (k, v) in params {
+                    cmd.arg(format!("-D{k}={}", v.to_string_lossy()));
+                }
+                cmd.arg("--").arg(program).args(args);
+                cmd
+            };
+            cmd.current_dir(&policy.private_dir)
+                .env_clear()
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map(SandboxChild::Std)
+                .map_err(|e| spawn_error(e.to_string()))
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (env, program, args);
+            Err(spawn_error("当前平台不支持插件隔离".into()))
+        }
     }
 
     /// 在插件专用沙箱中执行一次性命令，支持超时与取消令牌中止。
@@ -359,51 +485,101 @@ impl PluginSandbox {
                 cancelled: true,
             });
         }
-        let mut child = Self::spawn_stdio(policy, program, args)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(stdin_bytes);
-        }
-        let timeout = policy.timeout.min(MAX_PLUGIN_TIMEOUT);
-        let deadline = Instant::now() + timeout;
-        let mut timed_out = false;
-        let mut cancelled = false;
-        let status = loop {
-            if cancel_token.is_some_and(|t| t.load(Ordering::Acquire)) {
-                cancelled = true;
-                let _ = child.kill();
-                break child.wait().ok();
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        break child.wait().ok();
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break None,
-            }
-        };
-        let mut stdout = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let _ = out
-                .take(MAX_PLUGIN_OUTPUT_BYTES as u64)
-                .read_to_end(&mut stdout);
-        }
-        let mut stderr = Vec::new();
-        if let Some(err) = child.stderr.take() {
-            let _ = err
-                .take(MAX_PLUGIN_OUTPUT_BYTES as u64)
-                .read_to_end(&mut stderr);
-        }
-        Ok(PluginExecOutput {
-            exit_code: status.and_then(|s| s.code()),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            timed_out,
-            cancelled,
-        })
+        let child = Self::spawn_stdio(policy, program, args)?;
+        capture_child(
+            child,
+            stdin_bytes,
+            policy.timeout.min(MAX_PLUGIN_TIMEOUT),
+            cancel_token,
+            MAX_PLUGIN_OUTPUT_BYTES,
+        )
     }
+}
+
+// 三条管道同时读写。等待退出后才读输出，可能让写满管道的子进程一直等到超时。
+pub(super) fn capture_child(
+    mut child: SandboxChild,
+    input: &[u8],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    limit: usize,
+) -> Result<PluginExecOutput, PluginError> {
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (is_stderr, mut stream) in [
+        (false, child.take_stdout().expect("stdout piped")),
+        (true, child.take_stderr().expect("stderr piped")),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let result = stream
+                .by_ref()
+                .take(limit as u64 + 1)
+                .read_to_end(&mut buf)
+                .map(|_| buf);
+            let _ = tx.send((is_stderr, result));
+        });
+    }
+    drop(tx);
+    if let Some(mut stdin) = child.take_stdin() {
+        let bytes = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    let mut stdout = None;
+    let mut stderr = None;
+    let mut status = None;
+    let mut error = None;
+    let (timed_out, cancelled) = loop {
+        let cancelled = cancel.is_some_and(|t| t.load(Ordering::Acquire));
+        if cancelled || started.elapsed() >= timeout || error.is_some() {
+            let _ = child.kill_child();
+            let _ = child.wait_code();
+            break (!cancelled, cancelled);
+        }
+        if status.is_none() {
+            match child.try_wait_code() {
+                Ok(exit) => status = exit,
+                Err(e) => {
+                    error = Some(e.to_string());
+                    continue;
+                }
+            }
+        }
+        if stdout.is_some() && stderr.is_some() {
+            if status.is_some() {
+                break (false, false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok((err, Ok(buf))) if buf.len() <= limit => {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if err {
+                    stderr = Some(text)
+                } else {
+                    stdout = Some(text)
+                }
+            }
+            Ok((_, Ok(_))) => error = Some("程序输出超过上限".into()),
+            Ok((_, Err(e))) => error = Some(e.to_string()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                error = Some("读取管道已关闭".into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    };
+    if let Some(message) = error {
+        return Err(PluginError::new("PLUGIN_IO", message));
+    }
+    Ok(PluginExecOutput {
+        exit_code: status.filter(|code| *code >= 0 && !timed_out && !cancelled),
+        stdout: stdout.unwrap_or_default(),
+        stderr: stderr.unwrap_or_default(),
+        timed_out,
+        cancelled,
+    })
 }

@@ -161,11 +161,16 @@ pub(crate) async fn handle_plugin_payload_async(
         P::PluginCatalogReq(req) => {
             P::PluginCatalogResp(host.catalog_proto(canon_root, req.known_revision))
         }
-        P::PluginUiSnapshotReq(req) => match host.ui().query_snapshots(&ctx, &req, host.store()) {
-            Ok(resp) => P::PluginUiSnapshotResp(resp),
-            Err(err) => plugin_err_payload(err),
-        },
-        P::PluginUiActionReq(req) => match host.ui().handle_action(&ctx, &req) {
+        P::PluginUiSnapshotReq(req) => {
+            match host
+                .ui()
+                .query_snapshots(&ctx, &req, &host.snapshot(canon_root))
+            {
+                Ok(resp) => P::PluginUiSnapshotResp(resp),
+                Err(err) => plugin_err_payload(err),
+            }
+        }
+        P::PluginUiActionReq(req) => match host.handle_ui_action_async(&ctx, &req).await {
             Ok(resp) => {
                 let _ = host.journal().record(
                     "plugin_ui_action",

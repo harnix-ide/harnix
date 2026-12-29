@@ -40,9 +40,13 @@ impl SvnBackend for AnyBackend {
     }
 }
 
-fn write_msg(out: &mut impl Write, proto: L3Protocol, msg: &L3Message) -> io::Result<()> {
-    let frame = encode_frame(proto, msg, MAX_L3_MESSAGE_BYTES)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+fn write_msg(
+    out: &mut impl Write,
+    proto: L3Protocol,
+    limit: usize,
+    msg: &L3Message,
+) -> io::Result<()> {
+    let frame = encode_frame(proto, msg, limit).map_err(io::Error::other)?;
     out.write_all(&frame)?;
     out.flush()
 }
@@ -78,10 +82,11 @@ fn main() {
         }
     };
 
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(8);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut raw = Vec::new();
+        let mut limit = MAX_L3_MESSAGE_BYTES;
         let mut chunk = [0u8; 4096];
         loop {
             match stdin.read(&mut chunk) {
@@ -89,8 +94,11 @@ fn main() {
                 Ok(n) => {
                     raw.extend_from_slice(&chunk[..n]);
                     loop {
-                        match try_decode_frame(proto, &mut raw, MAX_L3_MESSAGE_BYTES) {
+                        match try_decode_frame(proto, &mut raw, limit) {
                             Ok(Some(msg)) => {
+                                if let L3Message::HandshakeReq(req) = &msg {
+                                    limit = limit.min(req.max_message_bytes as usize);
+                                }
                                 if tx.send(msg).is_err() {
                                     return;
                                 }
@@ -108,24 +116,28 @@ fn main() {
     });
 
     let mut stdout = io::stdout().lock();
-    let ws = match rx.recv() {
+    let (ws, limit) = match rx.recv() {
         Ok(L3Message::HandshakeReq(req)) => {
+            let accepted = req.protocol_version == L3_PROTOCOL_VERSION
+                && req.max_message_bytes >= 1024
+                && semver::Version::parse(&req.host_api_version).is_ok_and(|v| v.major == 1);
+            let limit = MAX_L3_MESSAGE_BYTES.min(req.max_message_bytes as usize);
             let resp = L3Message::HandshakeResp(L3HandshakeResp {
-                accepted: req.protocol_version == L3_PROTOCOL_VERSION,
+                accepted,
                 protocol_version: L3_PROTOCOL_VERSION,
-                api_version: env!("CARGO_PKG_VERSION").into(),
+                api_version: "1.0.0".into(),
                 interfaces: vec!["svn".into()],
-                max_message_bytes: MAX_L3_MESSAGE_BYTES as u32,
-                error: if req.protocol_version == L3_PROTOCOL_VERSION {
+                max_message_bytes: limit as u32,
+                error: if accepted {
                     String::new()
                 } else {
                     "protocol version mismatch".into()
                 },
             });
-            if write_msg(&mut stdout, proto, &resp).is_err() {
+            if write_msg(&mut stdout, proto, MAX_L3_MESSAGE_BYTES, &resp).is_err() || !accepted {
                 return;
             }
-            PathBuf::from(req.workspace_id)
+            (PathBuf::from(req.workspace_id), limit)
         }
         _ => return,
     };
@@ -140,7 +152,9 @@ fn main() {
     while let Ok(msg) = rx.recv() {
         match msg {
             L3Message::HealthPing(seq) => {
-                let _ = write_msg(&mut stdout, proto, &L3Message::HealthPong(seq));
+                if write_msg(&mut stdout, proto, limit, &L3Message::HealthPong(seq)).is_err() {
+                    return;
+                }
             }
             L3Message::Request(req) => {
                 if use_mock && req.method == "test.slow" {
@@ -170,7 +184,9 @@ fn main() {
                             error_message: String::new(),
                         }
                     };
-                    let _ = write_msg(&mut stdout, proto, &L3Message::Response(resp));
+                    if write_msg(&mut stdout, proto, limit, &L3Message::Response(resp)).is_err() {
+                        return;
+                    }
                     continue;
                 }
                 if use_mock && (req.method == "test.crash" || req.method == "test.commit_crash") {
@@ -182,28 +198,30 @@ fn main() {
                     std::process::exit(17);
                 }
 
-                let params: Value = serde_json::from_str(&req.params_json)
-                    .unwrap_or(Value::Object(Default::default()));
+                let params: Value = serde_json::from_str(&req.params_json).unwrap_or(Value::Null);
                 let resp = match svc.dispatch(&ws, &req.method, &params) {
                     Ok((result_json, maybe_bytes)) => {
                         if let Some(bytes) = maybe_bytes {
                             // 以分块流发送完整 diff 字节
-                            let parts: Vec<&[u8]> = if bytes.is_empty() {
-                                vec![]
-                            } else {
-                                bytes.chunks(128).collect()
-                            };
-                            for (idx, part) in parts.iter().enumerate() {
-                                let _ = write_msg(
+                            // 给 JSON 编码后的字节数组和分块头留空间。
+                            let parts = bytes.chunks((limit / 8).min(64 * 1024));
+                            let count = parts.len();
+                            for (idx, part) in parts.enumerate() {
+                                if write_msg(
                                     &mut stdout,
                                     proto,
+                                    limit,
                                     &L3Message::Chunk(L3Chunk {
                                         request_id: req.id,
                                         seq: idx as u32,
-                                        is_last: idx + 1 == parts.len(),
-                                        payload: (*part).to_vec(),
+                                        is_last: idx + 1 == count,
+                                        payload: part.to_vec(),
                                     }),
-                                );
+                                )
+                                .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                         L3Response {
@@ -222,7 +240,36 @@ fn main() {
                         error_message: e.to_string(),
                     },
                 };
-                let _ = write_msg(&mut stdout, proto, &L3Message::Response(resp));
+                let response = L3Message::Response(resp);
+                let frame = match encode_frame(proto, &response, limit) {
+                    Ok(frame) => frame,
+                    Err(harnix_plugin::l3::L3CodecError::MessageTooLarge { .. }) => {
+                        let error = L3Message::Response(L3Response {
+                            id: req.id,
+                            ok: false,
+                            result_json: String::new(),
+                            error_code: if req.side_effectful {
+                                "RESULT_UNKNOWN"
+                            } else {
+                                "RESULT_TOO_LARGE"
+                            }
+                            .into(),
+                            error_message: "SVN 响应过大，请缩小查询范围或核对写入结果".into(),
+                        });
+                        let Ok(frame) = encode_frame(proto, &error, limit) else {
+                            return;
+                        };
+                        frame
+                    }
+                    Err(_) => return,
+                };
+                if stdout
+                    .write_all(&frame)
+                    .and_then(|_| stdout.flush())
+                    .is_err()
+                {
+                    return;
+                }
             }
             _ => {}
         }

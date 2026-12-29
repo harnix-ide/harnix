@@ -287,6 +287,11 @@ fn verify_internal(
         )
     })?;
 
+    for tool in &manifest.contributions.tools {
+        if let Some(path) = &tool.input_schema {
+            tool_schema(path, &records)?;
+        }
+    }
     let digest = content_digest(&records);
     let digest_hex = digest_to_hex(&digest);
 
@@ -342,6 +347,31 @@ fn verify_internal(
         decision,
         signature_status,
     })
+}
+
+pub(super) fn tool_schema(
+    path: &str,
+    files: &[FileRecord],
+) -> Result<serde_json::Value, VerifyError> {
+    let invalid = || {
+        VerifyError::new(
+            "INVALID_TOOL_SCHEMA",
+            format!("工具参数 Schema 无效：{path}"),
+        )
+    };
+    let path = harnix_plugin::manifest::normalize_rel_path(path).ok_or_else(invalid)?;
+    let record = files
+        .iter()
+        .find(|f| f.fact.path == path)
+        .ok_or_else(invalid)?;
+    harnix_plugin::manifest::check_json_duplicate_keys(&record.bytes, &path)
+        .map_err(|_| invalid())?;
+    let schema: serde_json::Value = serde_json::from_slice(&record.bytes).map_err(|_| invalid())?;
+    if !schema.is_object() {
+        return Err(invalid());
+    }
+    super::config::validate_schema(&schema).map_err(|_| invalid())?;
+    Ok(schema)
 }
 
 fn verify_signature_bytes(

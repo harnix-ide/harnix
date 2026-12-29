@@ -149,6 +149,27 @@ async fn daemon_host_backend_enforces_grants_d60_local_only_and_private_kv() {
         .unwrap();
     assert_eq!(slices[0].content, "world\n");
 
+    fs::create_dir(ws.0.join("workspace")).unwrap();
+    fs::write(ws.0.join("workspace/hello.txt"), "another file").unwrap();
+    assert!(
+        backend
+            .read_files_batch(vec!["workspace/hello.txt".into()], 64)
+            .await
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        fs::write(ws.0.join("private.txt"), "private").unwrap();
+        fs::remove_file(ws.0.join("hello.txt")).unwrap();
+        std::os::unix::fs::symlink("private.txt", ws.0.join("hello.txt")).unwrap();
+        assert!(
+            backend
+                .read_files_batch(vec!["hello.txt".into()], 64)
+                .await
+                .is_err()
+        );
+    }
+
     // 2. 拒绝越界路径穿越
     assert!(
         backend
@@ -262,4 +283,75 @@ fn event_batcher_debounces_150ms_and_clears_on_reload() {
         batcher.pending_count(std::path::Path::new("/ws/a"), "acme.lint"),
         0
     );
+}
+
+#[path = "support/versioned.rs"]
+mod fixture;
+
+#[tokio::test]
+async fn verified_tool_schema_and_live_backend_follow_install_and_revoke() {
+    use harnixd::plugins::{
+        import::Importer, source::SourceSpec, switch::SwitchPlan, verify::VerifyPolicy,
+        wasm::deferred_plugin_tool_specs,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let host = PluginHost::open_with_runtimes(home.path(), RuntimeCapabilities::p3()).unwrap();
+    let mut ctx = fixture::ctx(&home.path().join("ws"));
+    let src = home.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("harnix-plugin.json"),json!({
+        "schema_version":1,"id":"acme.reader","name":"Reader","version":"1.0.0","api_version":"^1",
+        "capabilities":[{"resource":"agent","action":"tool.register","scope":["check"]},
+            {"resource":"storage","action":"kv","scope":["*"]}],
+        "runtime":{"wasm":{"entry":"component.wasm"}},
+        "contributions":{"tools":[{"name":"check","summary":"Check","handler":"wasm","input_schema":"check.json"}]}
+    }).to_string()).unwrap();
+    fs::write(src.join("component.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    fs::write(
+        src.join("check.json"),
+        r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+    )
+    .unwrap();
+    let importer = Importer::new(host.store().staging_dir());
+    let candidate = importer
+        .discover(&SourceSpec::Directory(src.clone()))
+        .unwrap()
+        .remove(0);
+    let pkg = importer
+        .stage_candidate_with_runtimes(&candidate, &VerifyPolicy::third_party(""), host.runtimes())
+        .unwrap();
+    let rec = pkg.install_record().unwrap();
+    let key = host.store().register(pkg, rec.clone(), 0).unwrap();
+    let mut plan = SwitchPlan::select(&host, &ctx, &key).unwrap();
+    let grant = CapabilityGrant {
+        user_id: ctx.user_id.clone(),
+        workspace: plan.next.canonical_root.clone(),
+        source: rec.package.source.clone(),
+        plugin_id: rec.package.id.clone(),
+        content_sha256: rec.package.content_sha256.clone(),
+        resource: "storage".into(),
+        action: "kv".into(),
+        scope: vec!["*".into()],
+        effect: GrantEffect::Allow,
+        revoked: false,
+    };
+    plan.next
+        .grants
+        .grants
+        .insert(rec.package.id.clone(), vec![grant]);
+    ctx.catalog_revision = host.switch_batch(&ctx, plan).unwrap();
+    fs::write(src.join("check.json"), "{}").unwrap();
+    let specs = deferred_plugin_tool_specs(host.store(), &ctx.workspace_root);
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].input_schema["required"], json!(["path"]));
+
+    let backend = host.wasm_backend(&ctx, "acme.reader", true, true).unwrap();
+    backend.kv_set("k".into(), "v".into()).await.unwrap();
+    assert_eq!(backend.kv_get("k".into()).await.as_deref(), Some("v"));
+    let mut plan = SwitchPlan::current(&host, &ctx).unwrap();
+    plan.next.grants.grants.clear();
+    plan.refresh.insert(rec.package.id);
+    host.switch_batch(&ctx, plan).unwrap();
+    assert!(backend.kv_get("k".into()).await.is_none());
+    assert!(backend.kv_set("k".into(), "stale".into()).await.is_err());
 }

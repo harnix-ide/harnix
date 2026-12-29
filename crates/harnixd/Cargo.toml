@@ -33,6 +33,7 @@ harnix-workspace = { path = "../harnix-workspace" }
 portable-pty.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 ring.workspace = true
+roxmltree.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -42,6 +43,17 @@ tree-sitter.workspace = true
 tree-sitter-go.workspace = true
 tree-sitter-rust.workspace = true
 url.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+command-fds = "0.3"
+libc = "0.2"
+seccompiler = "0.5"
+
+[target.'cfg(windows)'.dependencies]
+harnix-win-sandbox = { path = "../harnix-win-sandbox" }
+
+[dev-dependencies]
+wat.workspace = true
 
 [lints]
 workspace = true

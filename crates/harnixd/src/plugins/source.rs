@@ -273,11 +273,7 @@ impl Importer {
         item: &Candidate,
         policy: &VerifyPolicy,
     ) -> Result<StagedPackage, PluginError> {
-        self.stage_candidate_with_runtimes(
-            item,
-            policy,
-            super::RuntimeCapabilities::declarative_only(),
-        )
+        self.stage_candidate_with_runtimes(item, policy, self.runtimes)
     }
     pub fn stage_candidate_with_runtimes(
         &self,

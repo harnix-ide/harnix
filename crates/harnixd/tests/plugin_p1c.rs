@@ -112,6 +112,9 @@ fn linux_and_windows_sandbox_profiles_restrict_workspace_and_network() {
 
     let bwrap = build_linux_bwrap_args(&policy, "sh", &["-c".into(), "true".into()]).unwrap();
     assert!(bwrap.contains(&"--unshare-net".to_string()));
+    assert!(bwrap.windows(2).any(|args| args == ["--seccomp", "3"]));
+    assert!(bwrap.contains(&"--new-session".to_string()));
+    assert!(!bwrap.windows(2).any(|args| args == ["--ro-bind", "/usr"]));
     assert!(!bwrap.iter().any(|a| a.contains("workspace")));
 
     let win = describe_windows_plugin_isolation(&policy);
@@ -122,9 +125,9 @@ fn linux_and_windows_sandbox_profiles_restrict_workspace_and_network() {
     assert_eq!(win.writable_root, private_dir);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn macos_plugin_sandbox_enforces_fs_net_and_no_fork() {
+fn plugin_sandbox_enforces_fs_net_and_no_fork() {
     let t = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(t.path()).unwrap();
     let ws = base.join("ws");
@@ -158,6 +161,19 @@ fn macos_plugin_sandbox_enforces_fs_net_and_no_fork() {
     assert_eq!(ok.exit_code, Some(0), "stderr={}", ok.stderr);
     assert!(private_dir.join("ok.txt").is_file());
 
+    let package_write = PluginSandbox::run(
+        &policy,
+        "/bin/sh",
+        &[
+            "-c".into(),
+            format!("echo bad > '{}/unexpected'", policy.plugin_root.display()),
+        ],
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_ne!(package_write.exit_code, Some(0));
+    assert!(!policy.plugin_root.join("unexpected").exists());
     // 2. 拒绝写工作区
     let bad_write = PluginSandbox::run(
         &policy,
@@ -204,12 +220,14 @@ fn macos_plugin_sandbox_enforces_fs_net_and_no_fork() {
             "/usr/bin/python3",
             &[
                 "-c".into(),
-                "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0))".into(),
+                "import socket; print('probe', flush=True); s=socket.socket(); s.bind(('127.0.0.1', 0))".into(),
             ],
             &[],
             None,
         )
         .unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(bad_net.stdout.contains("probe"), "{}", bad_net.stderr);
         assert_ne!(bad_net.exit_code, Some(0));
     }
 
@@ -302,7 +320,7 @@ fn plugin_command_hooks_enforce_grants_deny_wins_timeout_and_revocation() {
         vec!["PreToolUse"],
     );
     grant(&host, &mut ctx, &rec, "proc", "exec", vec!["/bin/sh"]);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let out = host
             .run_plugin_hooks(
@@ -342,7 +360,7 @@ fn plugin_command_hooks_enforce_grants_deny_wins_timeout_and_revocation() {
         vec!["PreToolUse"],
     );
     grant(&host, &mut ctx, &rec2, "proc", "exec", vec!["/bin/sh"]);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let out2 = host
             .run_plugin_hooks(
@@ -458,7 +476,7 @@ fn plugin_managed_mcp_checks_grants_fingerprint_egress_and_stops_on_revoke() {
     )
     .unwrap();
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         host.start_plugin_mcp_stdio(root, &ctx.user_id, "acme.mcp", "echo", &echo.fingerprint)
             .unwrap();
@@ -479,11 +497,12 @@ fn plugin_managed_mcp_checks_grants_fingerprint_egress_and_stops_on_revoke() {
     }
 
     // 超时场景验证
+    fs::create_dir(home.join("priv")).unwrap();
     let timeout_policy = PluginSandboxPolicy {
         timeout: Duration::from_millis(120),
-        ..PluginSandboxPolicy::for_plugin(home.clone(), home.join("priv"), root, &home)
+        ..PluginSandboxPolicy::for_plugin(dir.clone(), home.join("priv"), root, &home)
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = fs::create_dir_all(&timeout_policy.private_dir);
         let timed = PluginSandbox::run(
@@ -497,4 +516,247 @@ fn plugin_managed_mcp_checks_grants_fingerprint_egress_and_stops_on_revoke() {
         assert!(timed.timed_out);
     }
     let _ = timeout_policy;
+}
+
+fn hook_package(dir: &Path, hooks: serde_json::Value) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("harnix-plugin.json"), json!({
+        "schema_version":1,"id":"acme.check","name":"Check","version":"1.0.0","api_version":"^1",
+        "capabilities":[
+            {"resource":"proc","action":"exec","scope":["/bin/sh"]},
+            {"resource":"hook","action":"intercept","scope":["PreToolUse"]}
+        ],
+        "contributions":{"hooks":"hooks.json"}
+    }).to_string()).unwrap();
+    fs::write(dir.join("hooks.json"), hooks.to_string()).unwrap();
+}
+
+#[test]
+fn management_respects_explicit_runtime_and_recovery_rechecks_it() {
+    use harnix_protocol::{ChangeOp, ManageOp, PluginManageReq};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let (host, ctx, _) = setup_p1c(&home);
+    let dir = home.join("check");
+    hook_package(&dir, json!([]));
+    let req = PluginManageReq {
+        op: ManageOp::Preview as i32,
+        change: ChangeOp::Install as i32,
+        source: dir.display().to_string(),
+        local_proof: "test".into(),
+        expected_revision: Some(0),
+        ..Default::default()
+    };
+    let preview = host.manage(&ctx, &req).unwrap();
+    host.confirm_change(&ctx, &preview.ticket, "install")
+        .unwrap();
+    assert!(!host.snapshot(&ctx.workspace_root).instances["acme.check"].declarative_only);
+    drop(host);
+    let plain = PluginHost::open(&home).unwrap();
+    assert_eq!(
+        plain.snapshot(&ctx.workspace_root).instances["acme.check"].state,
+        harnix_plugin::State::Suspended
+    );
+    assert!(
+        plain
+            .store()
+            .recover(&ctx.workspace_root)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        plain
+            .manage(
+                &RequestContext {
+                    catalog_revision: 1,
+                    ..ctx
+                },
+                &PluginManageReq {
+                    expected_revision: Some(1),
+                    ..req
+                }
+            )
+            .unwrap_err()
+            .code,
+        "RUNTIME_UNAVAILABLE"
+    );
+}
+
+#[test]
+fn hooks_require_control_and_later_denial_overrides_ask() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let (host, mut ctx, _) = setup_p1c(&home);
+    let dir = home.join("check");
+    hook_package(
+        &dir,
+        json!([
+            {"event":"PreToolUse","program":"/bin/sh","args":["-c",r#"printf '{"decision":"ask"}'"#]},
+            {"event":"PreToolUse","program":"/bin/sh","args":["-c",r#"printf '{"decision":"deny","reason":"blocked"}'"#]}
+        ]),
+    );
+    let (_, rec) = install_exec_plugin(&host, &mut ctx, &dir);
+    grant(
+        &host,
+        &mut ctx,
+        &rec,
+        "hook",
+        "intercept",
+        vec!["PreToolUse"],
+    );
+    grant(&host, &mut ctx, &rec, "proc", "exec", vec!["/bin/sh"]);
+    let run = |control| {
+        host.run_plugin_hooks(
+            &ctx.workspace_root,
+            &ctx.user_id,
+            "acme.check",
+            "PreToolUse",
+            &json!({}),
+            control,
+        )
+        .unwrap()
+    };
+    assert_eq!(run(false).reason, "WORKSPACE_READ_ONLY");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert_eq!(run(true).reason, "blocked");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mcp_revoke_stops_idle_process_and_drops_old_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let (host, mut ctx, _) = setup_p1c(&home);
+    let dir = home.join("check");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("harnix-plugin.json"),json!({
+        "schema_version":1,"id":"acme.check","name":"Check","version":"1.0.0","api_version":"^1",
+        "capabilities":[{"resource":"proc","action":"exec","scope":["/bin/sh"]}],
+        "contributions":{"mcp_servers":"mcp.json"}
+    }).to_string()).unwrap();
+    fs::write(dir.join("mcp.json"),json!({"echo":{"transport":"stdio","command":"/bin/sh","args":["-c","while read -r line; do echo ok; done"]}}).to_string()).unwrap();
+    let (_, rec) = install_exec_plugin(&host, &mut ctx, &dir);
+    grant(&host, &mut ctx, &rec, "proc", "exec", vec!["/bin/sh"]);
+    let root = &ctx.workspace_root;
+    let fp = &host.resolve_plugin_mcp_servers(root, "acme.check").unwrap()[0].fingerprint;
+    host.start_plugin_mcp_stdio(root, &ctx.user_id, "acme.check", "echo", fp)
+        .unwrap();
+    assert!(host.is_plugin_mcp_running(root, "acme.check", "echo"));
+    let mut plan = SwitchPlan::current(&host, &ctx).unwrap();
+    plan.next.grants.grants.clear();
+    host.switch_batch(&ctx, plan).unwrap();
+    assert!(!host.is_plugin_mcp_running(root, "acme.check", "echo"));
+    assert!(
+        host.exchange_plugin_mcp_line(root, "acme.check", "echo", "{}")
+            .is_err()
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mcp_io_keeps_buffered_lines_and_reports_eof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let (host, mut ctx, _) = setup_p1c(&home);
+    let dir = home.join("check");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("harnix-plugin.json"),json!({
+        "schema_version":1,"id":"acme.check","name":"Check","version":"1.0.0","api_version":"^1",
+        "capabilities":[{"resource":"proc","action":"exec","scope":["/bin/sh"]}],
+        "contributions":{"mcp_servers":"mcp.json"}
+    }).to_string()).unwrap();
+    fs::write(dir.join("mcp.json"),json!({"echo":{"transport":"stdio","timeout_ms":500,"command":"/bin/sh","args":["-c","read first; printf '1\\n2\\n'; read second; exit 0"]}}).to_string()).unwrap();
+    let (_, rec) = install_exec_plugin(&host, &mut ctx, &dir);
+    grant(&host, &mut ctx, &rec, "proc", "exec", vec!["/bin/sh"]);
+    let root = &ctx.workspace_root;
+    let fp = &host.resolve_plugin_mcp_servers(root, "acme.check").unwrap()[0].fingerprint;
+    host.start_plugin_mcp_stdio(root, &ctx.user_id, "acme.check", "echo", fp)
+        .unwrap();
+    let exchange = || host.exchange_plugin_mcp_line(root, "acme.check", "echo", "{}");
+    assert_eq!(exchange().unwrap(), "1\n");
+    assert_eq!(exchange().unwrap(), "2\n");
+    assert!(exchange().is_err());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn hook_large_output_does_not_block_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    fs::create_dir(base.join("package")).unwrap();
+    fs::create_dir(base.join("private")).unwrap();
+    let mut policy = PluginSandboxPolicy::for_plugin(
+        base.join("package"),
+        base.join("private"),
+        &base.join("ws"),
+        &base,
+    );
+    policy.timeout = Duration::from_secs(2);
+    let result = PluginSandbox::run(
+        &policy,
+        "/bin/sh",
+        &["-c".into(), "printf '%131072s' x".into()],
+        &[],
+        None,
+    )
+    .unwrap();
+    assert!(!result.timed_out);
+    assert_eq!(result.stdout.len(), 131072);
+}
+
+#[test]
+fn plugin_sandbox_rejects_shared_roots_and_privilege_expansion() {
+    let t = tempfile::tempdir().unwrap();
+    let base = t.path().canonicalize().unwrap();
+    let ws = base.join("ws");
+    let package = base.join("package");
+    let private = base.join("private");
+    for dir in [&ws, &package, &private] {
+        fs::create_dir(dir).unwrap();
+    }
+    let policy = PluginSandboxPolicy::for_plugin(package, private, &ws, &base);
+    for invalid in [
+        PluginSandboxPolicy {
+            allow_network: true,
+            ..policy.clone()
+        },
+        PluginSandboxPolicy {
+            allow_subprocess: true,
+            ..policy.clone()
+        },
+        PluginSandboxPolicy {
+            private_dir: ws.clone(),
+            ..policy.clone()
+        },
+        PluginSandboxPolicy {
+            plugin_root: base.clone(),
+            ..policy.clone()
+        },
+        PluginSandboxPolicy {
+            private_dir: policy.plugin_root.clone(),
+            ..policy.clone()
+        },
+    ] {
+        assert_eq!(
+            PluginSandbox::check_isolation(&invalid, false)
+                .unwrap_err()
+                .code,
+            "INVALID_SANDBOX_POLICY"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let link = base.join("redirected");
+        std::os::unix::fs::symlink(&ws, &link).unwrap();
+        let invalid = PluginSandboxPolicy {
+            private_dir: link,
+            ..policy
+        };
+        assert_eq!(
+            PluginSandbox::check_isolation(&invalid, false)
+                .unwrap_err()
+                .code,
+            "INVALID_SANDBOX_POLICY"
+        );
+    }
 }

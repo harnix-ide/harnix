@@ -1,8 +1,9 @@
 //! L3 独立进程监管：显式双协议 stdio 通信、15s 探活、1/3/10s 退避、60s 3 次崩溃熔断、4 KiB 脱敏 stderr 与防重放。
 
+use harnix_agent::sandbox::policy::SandboxChild;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -186,8 +187,8 @@ pub struct L3ProcessClient {
     cold_start_ms: f64,
     max_message_bytes: usize,
     stopping: Arc<AtomicBool>,
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    child: Option<SandboxChild>,
+    stdin: Option<Box<dyn Write + Send>>,
     rx: mpsc::Receiver<Result<L3Message, String>>,
     stderr_ring: Arc<Mutex<RedactedLogRing>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -211,49 +212,66 @@ impl L3ProcessClient {
         let stopping = Arc::new(AtomicBool::new(false));
         let mut child = match sandbox_policy {
             Some(policy) => PluginSandbox::spawn_stdio(policy, program, args)?,
-            None => Command::new(program)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
-                    PluginError::new("L3_SPAWN_FAILED", format!("启动 L3 进程失败：{e}"))
-                })?,
+            None => SandboxChild::Std(
+                Command::new(program)
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| {
+                        PluginError::new("L3_SPAWN_FAILED", format!("启动 L3 进程失败：{e}"))
+                    })?,
+            ),
         };
 
-        let stdin = child.stdin.take();
+        let stdin = child.take_stdin();
         let mut stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| PluginError::new("L3_STDIO_ERROR", "缺少子进程 stdout"))?;
-        let stderr = child.stderr.take();
+        let stderr = child.take_stderr();
 
         let stderr_ring = Arc::new(Mutex::new(RedactedLogRing::default()));
         let stderr_thread = stderr.map(|mut err_pipe| {
             let ring = Arc::clone(&stderr_ring);
             std::thread::spawn(move || {
                 let mut tmp = [0u8; 1024];
-                let mut line_buf = String::new();
+                let mut line = Vec::new();
+                let mut overflow = false;
                 while let Ok(n) = err_pipe.read(&mut tmp) {
                     if n == 0 {
                         break;
                     }
-                    line_buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
-                    while let Some(pos) = line_buf.find('\n') {
-                        let line: String = line_buf.drain(..=pos).collect();
-                        ring.lock().unwrap().push_line(line.trim_end());
+                    for &b in &tmp[..n] {
+                        if b == b'\n' {
+                            if !overflow {
+                                ring.lock()
+                                    .unwrap()
+                                    .push_line(String::from_utf8_lossy(&line).trim_end());
+                            }
+                            line.clear();
+                            overflow = false;
+                        } else if line.len() < STDERR_RING_LIMIT_BYTES {
+                            line.push(b);
+                        } else {
+                            // 丢弃超长整行，避免把被截断的凭据尾部写入日志。
+                            overflow = true;
+                        }
                     }
                 }
-                if !line_buf.is_empty() {
-                    ring.lock().unwrap().push_line(line_buf.trim_end());
+                if !overflow && !line.is_empty() {
+                    ring.lock()
+                        .unwrap()
+                        .push_line(String::from_utf8_lossy(&line).trim_end());
                 }
             })
         });
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(8);
         let stop_bg = Arc::clone(&stopping);
         let reader_thread = std::thread::spawn(move || {
+            let mut limit = MAX_L3_MESSAGE_BYTES;
+            let mut first = true;
             let mut raw_buf = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {
@@ -267,8 +285,14 @@ impl L3ProcessClient {
                     Ok(n) => {
                         raw_buf.extend_from_slice(&chunk[..n]);
                         loop {
-                            match try_decode_frame(protocol, &mut raw_buf, MAX_L3_MESSAGE_BYTES) {
+                            match try_decode_frame(protocol, &mut raw_buf, limit) {
                                 Ok(Some(msg)) => {
+                                    if first {
+                                        if let L3Message::HandshakeResp(resp) = &msg {
+                                            limit = limit.min(resp.max_message_bytes as usize);
+                                        }
+                                        first = false;
+                                    }
                                     if tx.send(Ok(msg)).is_err() {
                                         return;
                                     }
@@ -309,22 +333,35 @@ impl L3ProcessClient {
 
         let hs = L3Message::HandshakeReq(L3HandshakeReq {
             protocol_version: L3_PROTOCOL_VERSION,
-            host_api_version: env!("CARGO_PKG_VERSION").into(),
+            host_api_version: "1.0.0".into(),
             workspace_id: workspace_id.into(),
             plugin_id: plugin_id.into(),
             instance_id,
             generation,
             max_message_bytes: MAX_L3_MESSAGE_BYTES as u32,
         });
-        if let Err(err) = client.send(&hs) {
+        if let Err(err) = client.send(&hs, t0 + handshake_timeout) {
             client.shutdown();
             return Err(err);
         }
 
-        match client.rx.recv_timeout(handshake_timeout) {
+        match client
+            .rx
+            .recv_timeout(handshake_timeout.saturating_sub(t0.elapsed()))
+        {
             Ok(Ok(L3Message::HandshakeResp(resp))) if resp.accepted => {
+                if resp.protocol_version != L3_PROTOCOL_VERSION
+                    || !semver::Version::parse(&resp.api_version).is_ok_and(|v| v.major == 1)
+                    || resp.interfaces.is_empty()
+                    || resp.max_message_bytes < 1024
+                {
+                    return Err(PluginError::new(
+                        "L3_HANDSHAKE_INVALID",
+                        "协议、接口、API 版本或帧大小不兼容",
+                    ));
+                }
                 client.max_message_bytes =
-                    (resp.max_message_bytes as usize).clamp(1024, MAX_L3_MESSAGE_BYTES);
+                    (resp.max_message_bytes as usize).min(MAX_L3_MESSAGE_BYTES);
                 client.cold_start_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 Ok(client)
             }
@@ -370,23 +407,34 @@ impl L3ProcessClient {
         self.stderr_ring.lock().unwrap().contents()
     }
 
-    fn send(&mut self, msg: &L3Message) -> Result<(), PluginError> {
+    fn send(&mut self, msg: &L3Message, deadline: Instant) -> Result<(), PluginError> {
         let frame = encode_frame(self.protocol, msg, self.max_message_bytes)
             .map_err(|e| PluginError::new("L3_ENCODE_ERROR", e.to_string()))?;
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(mut stdin) = self.stdin.take() else {
             return Err(PluginError::new("L3_CLOSED", "子进程 stdin 已关闭"));
         };
-        stdin
-            .write_all(&frame)
-            .and_then(|()| stdin.flush())
-            .map_err(|e| PluginError::new("L3_WRITE_FAILED", format!("写入 stdin 失败：{e}")))
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&frame).and_then(|_| stdin.flush());
+            let _ = tx.send((stdin, result));
+        });
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((stdin, Ok(()))) => {
+                self.stdin = Some(stdin);
+                Ok(())
+            }
+            _ => {
+                self.shutdown();
+                Err(PluginError::new("L3_WRITE_FAILED", "写入管道失败或超时"))
+            }
+        }
     }
 
     /// 探活（15 秒间隔调用）。
     pub fn health_ping(&mut self, timeout: Duration) -> Result<u64, PluginError> {
         let seq = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-        self.send(&L3Message::HealthPing(seq))?;
         let deadline = Instant::now() + timeout;
+        self.send(&L3Message::HealthPing(seq), deadline)?;
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -410,29 +458,59 @@ impl L3ProcessClient {
         side_effectful: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<L3CallResult, PluginError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(PluginError::new("CANCELLED", "请求已取消，未发送"));
+        }
         let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
-        self.send(&L3Message::Request(L3Request {
-            id,
-            method: method.to_owned(),
-            params_json: params_json.to_owned(),
-            deadline_ms,
-            side_effectful,
-        }))?;
-
-        let deadline = Instant::now() + Duration::from_millis(deadline_ms.max(50));
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(deadline_ms.max(1)))
+            .ok_or_else(|| PluginError::new("INVALID_REQUEST", "截止时间无效"))?;
+        self.send(
+            &L3Message::Request(L3Request {
+                id,
+                method: method.to_owned(),
+                params_json: params_json.to_owned(),
+                deadline_ms,
+                side_effectful,
+            }),
+            deadline,
+        )
+        .map_err(|e| {
+            if side_effectful && e.code == "L3_WRITE_FAILED" {
+                PluginError::new("RESULT_UNKNOWN", "发送期间连接中断，操作结果未知")
+            } else {
+                e
+            }
+        })?;
         let mut chunks = Vec::new();
+        let mut next_seq = 0;
+        let mut last = false;
+        let invalid_chunk = || {
+            PluginError::new(
+                if side_effectful {
+                    "RESULT_UNKNOWN"
+                } else {
+                    "L3_INVALID_CHUNK"
+                },
+                "分块乱序、不完整或总量超过 32 MiB",
+            )
+        };
         let mut cancel_sent = false;
 
         loop {
             if !cancel_sent && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 cancel_sent = true;
-                let _ = self.send(&L3Message::Cancel(L3Cancel {
-                    target_id: id,
-                    reason: "cancelled by host".into(),
-                }));
+                let _ = self.send(
+                    &L3Message::Cancel(L3Cancel {
+                        target_id: id,
+                        reason: "cancelled by host".into(),
+                    }),
+                    deadline,
+                );
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
+                self.shutdown();
                 return if side_effectful {
                     Err(PluginError::new(
                         "RESULT_UNKNOWN",
@@ -448,9 +526,23 @@ impl L3ProcessClient {
             let slice = rem.min(Duration::from_millis(20));
             match self.rx.recv_timeout(slice) {
                 Ok(Ok(L3Message::Chunk(c))) if c.request_id == id => {
+                    if last
+                        || c.seq != next_seq
+                        || c.seq >= 262_144
+                        || chunks.len() + c.payload.len() > 32 * 1024 * 1024
+                    {
+                        self.shutdown();
+                        return Err(invalid_chunk());
+                    }
+                    next_seq += 1;
+                    last = c.is_last;
                     chunks.extend_from_slice(&c.payload);
                 }
                 Ok(Ok(L3Message::Response(resp))) if resp.id == id => {
+                    if resp.ok && next_seq > 0 && !last {
+                        self.shutdown();
+                        return Err(invalid_chunk());
+                    }
                     return Self::decode_response(resp, chunks);
                 }
                 Ok(Ok(_)) => continue,
@@ -494,9 +586,11 @@ impl L3ProcessClient {
     pub fn shutdown(&mut self) {
         self.stopping.store(true, Ordering::Release);
         self.stdin.take();
+        // 先断开有界队列，让等待发送的读取线程退出，再回收线程。
+        self.rx = mpsc::channel().1;
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill_child();
+            let _ = child.wait_code();
         }
         if let Some(t) = self.reader_thread.take() {
             let _ = t.join();

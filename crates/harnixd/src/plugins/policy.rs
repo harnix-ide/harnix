@@ -220,6 +220,7 @@ impl Store {
         if v.package.package_ref != *p || v.signature_status != r.signature_status {
             return Err(PluginError::new("OBJECT_MISMATCH", "安装副本与记录不一致"));
         }
+        super::ensure_manifest_runtime_supported(&v.package.manifest, self.runtimes)?;
         Ok(v)
     }
 }
@@ -249,6 +250,9 @@ impl super::PluginHost {
         Ok(version)
     }
     pub fn check_running(&self, root: &Path, id: &str) -> Result<(), PluginError> {
+        if self.scopes.is_disabling(root, id) {
+            return Err(super::batch::stale());
+        }
         let active = self.snapshot(root).instances.get(id).is_some_and(|i| {
             matches!(
                 i.state,

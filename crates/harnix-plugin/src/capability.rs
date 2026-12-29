@@ -123,11 +123,20 @@ pub fn decide_with_reason(ctx: &CallContext, action: &Action) -> (Decision, &'st
         return (Decision::Deny, "DECLARATION_CANNOT_EXECUTE");
     }
 
+    // 工作区前缀只在授权范围里有特殊含义。文件名中的 workspace 是普通目录。
+    let file_target = matches!(action.resource.as_str(), "fs" | "lsp" | "vcs");
+    if file_target
+        && (action.target.trim() != action.target
+            || crate::manifest::normalize_rel_path(&action.target).as_deref()
+                != Some(&action.target))
+    {
+        return (Decision::Deny, "INVALID_TARGET");
+    }
     // 必须先在清单中声明并覆盖目标范围
     let declared_in_manifest = ctx.manifest_capabilities.iter().any(|c| {
         c.resource == action.resource
             && c.action == action.action
-            && scope_list_matches(&c.scope, &action.target)
+            && scope_list_matches(&c.scope, &action.target, file_target)
     });
     if !declared_in_manifest {
         return (Decision::Deny, "NOT_DECLARED_IN_MANIFEST");
@@ -149,7 +158,7 @@ pub fn decide_with_reason(ctx: &CallContext, action: &Action) -> (Decision, &'st
         {
             continue;
         }
-        if scope_list_matches(&grant.scope, &action.target) {
+        if scope_list_matches(&grant.scope, &action.target, file_target) {
             match grant.effect {
                 GrantEffect::Deny => return (Decision::Deny, "EXPLICIT_GRANT_DENY"),
                 GrantEffect::Allow => matched_allow = true,
@@ -226,23 +235,29 @@ pub fn scope_within(declared: &[String], requested: &[String]) -> bool {
                 }
                 return false;
             }
-            scope_list_matches(std::slice::from_ref(&decl), &req)
+            glob_match(decl_s, req_s)
         })
     })
 }
 
-fn scope_list_matches(scopes: &[String], target: &str) -> bool {
-    let norm_target = target.trim().replace('\\', "/");
-    let stripped_target = norm_target
-        .strip_prefix("workspace/")
-        .unwrap_or(&norm_target);
+fn scope_list_matches(scopes: &[String], target: &str, workspace: bool) -> bool {
     scopes.iter().any(|pattern| {
-        let pat = pattern.trim().replace('\\', "/");
-        if pat.is_empty() {
-            return false;
+        if workspace {
+            let pat = pattern.replace('\\', "/");
+            glob_match(pat.strip_prefix("workspace/").unwrap_or(&pat), target)
+        } else {
+            !pattern.is_empty() && glob_match(pattern, target)
         }
-        let stripped_pat = pat.strip_prefix("workspace/").unwrap_or(&pat);
-        glob_match(stripped_pat, stripped_target) || glob_match(&pat, &norm_target)
+    })
+}
+
+/// 同时检查程序和参数，不能从两条不同的声明拼出一条许可。
+pub fn allows_command(caps: &[CapabilityDecl], program: &str, args: &[String]) -> bool {
+    caps.iter().any(|c| {
+        c.resource == "proc"
+            && c.action == "exec"
+            && scope_list_matches(&c.scope, program, false)
+            && (c.args_allow.is_empty() || args.iter().all(|arg| c.args_allow.contains(arg)))
     })
 }
 

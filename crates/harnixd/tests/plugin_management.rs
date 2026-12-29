@@ -567,3 +567,79 @@ async fn config_action_merges_user_project_workspace_and_rejects_project_policy(
     }
     h.shutdown().await;
 }
+
+#[test]
+fn revoke_subdirectory_excludes_it_from_a_wider_grant() {
+    use harnix_plugin::{Action, CallContext, Decision, decide};
+    use harnixd::plugins::{PluginHost, switch::SwitchPlan};
+    let tmp = tempfile::tempdir().unwrap();
+    let host = PluginHost::open(tmp.path()).unwrap();
+    let mut ctx = fixture::ctx(&tmp.path().join("ws"));
+    let src = tmp.path().join("source");
+    fixture::package(&src, "1.0.0");
+    let manifest = src.join("harnix-plugin.json");
+    let mut m: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    m["capabilities"] =
+        serde_json::json!([{"resource":"fs","action":"read","scope":["workspace/**"]}]);
+    std::fs::write(manifest, m.to_string()).unwrap();
+    let importer = harnixd::plugins::import::Importer::new(host.store().staging_dir());
+    let preview = importer.preview(&ctx, &src).unwrap();
+    let pkg = importer.confirm(&ctx, &preview.ticket).unwrap();
+    let rec = pkg.install_record().unwrap();
+    let key = host.store().register(pkg, rec, 0).unwrap();
+    ctx.catalog_revision = host
+        .switch_batch(&ctx, SwitchPlan::select(&host, &ctx, &key).unwrap())
+        .unwrap();
+    for (op, arg) in [
+        (ChangeOp::Grant, "fs.read"),
+        (ChangeOp::Revoke, "fs.read@workspace/private/**"),
+    ] {
+        let req = Req {
+            op: ManageOp::Preview as i32,
+            change: op as i32,
+            argument: arg.into(),
+            target: "acme.review".into(),
+            expected_revision: Some(ctx.catalog_revision),
+            ..Default::default()
+        };
+        let pv = host.manage(&ctx, &req).unwrap();
+        ctx.catalog_revision = host.confirm_change(&ctx, &pv.ticket, arg).unwrap();
+    }
+    let snap = host.snapshot(&ctx.workspace_root);
+    let instance = &snap.instances["acme.review"];
+    let batch = host.store().batch(&ctx.workspace_root).unwrap();
+    let call = CallContext {
+        user_id: ctx.user_id,
+        workspace: batch.canonical_root,
+        package: instance.package.clone(),
+        target_instance: instance.reference.clone(),
+        active_instance: Some(instance.reference.clone()),
+        has_workspace_access: true,
+        has_write_control: true,
+        manifest_capabilities: snap.resources["acme.review"]
+            .package
+            .manifest
+            .capabilities
+            .clone(),
+        grants: batch.grants.grants["acme.review"].clone(),
+        host_policy_denies: vec![],
+        caller_allows: true,
+        agent_limits: Default::default(),
+        interactive: false,
+    };
+    let read = |target: &str| {
+        decide(
+            &call,
+            &Action {
+                resource: "fs".into(),
+                action: "read".into(),
+                target: target.into(),
+                requires_write_control: false,
+                is_text_declaration_only: false,
+            },
+        )
+    };
+    assert_eq!(read("public/a"), Decision::Allow);
+    assert_eq!(read("private/a"), Decision::Deny);
+}

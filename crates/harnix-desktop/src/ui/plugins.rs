@@ -140,7 +140,9 @@ impl DesktopState {
         if first && self.snapshot.distribution {
             self.recheck_management()
         }
-        if first && self.snapshot.plugin_ui {
+        if self.snapshot.plugin_ui
+            && (first || revision.is_some_and(|n| n > self.plugins.catalog.revision))
+        {
             self.refresh_plugin_views();
         }
         if first || revision.is_some_and(|n| n > self.plugins.catalog.revision) {
@@ -187,6 +189,8 @@ impl DesktopState {
                         &resp.private_toast_json,
                         &resp.client_effect_json,
                     );
+                    // 动作也可能关闭私有表单或更新别的槽位。
+                    self.refresh_plugin_views();
                 }
                 Err(err) => {
                     self.status_notice = err.message;

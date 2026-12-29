@@ -34,8 +34,9 @@ pub use connections::{
 };
 pub use contributions::{
     ContributionEntry, ContributionError, ContributionKey, ContributionKind, ContributionSnapshot,
-    ContributionSource, EmptySource, ParsedEntry, PluginProvenanceRef, PluginTurn,
-    ResolvedScopedName, parse_entries, resolve_scoped_name,
+    ContributionSource, EmptySource, ParsedEntry, PluginHookOutcome, PluginProvenanceRef,
+    PluginToolCall, PluginToolResult, PluginTurn, ResolvedScopedName, parse_entries,
+    resolve_scoped_name,
 };
 pub use custom_agents::{
     CustomSubagentSpec, discover_custom_subagents, find_custom_subagent,

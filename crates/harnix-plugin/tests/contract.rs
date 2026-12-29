@@ -353,3 +353,35 @@ fn declaration_fields_and_resolve_table_cases() {
     assert!(decode_lock(b"{bad json").is_err());
     assert!(decode_lock(br#"{"schema_version": 99, "plugins": {}}"#).is_err());
 }
+
+#[test]
+fn explicit_l3_framing_and_private_storage_are_valid_manifest_choices() {
+    for protocol in ["jsonrpc-2.0:ndjson", "jsonrpc-2.0:content-length"] {
+        let manifest = SVN_JSON.replace("protobuf-v1", protocol);
+        parse_manifest(manifest.as_bytes()).unwrap();
+    }
+    let manifest = REVIEW_JSON.replace(
+        "\"capabilities\": []",
+        r#""capabilities": [{"resource":"storage","action":"kv","scope":["*"]}]"#,
+    );
+    parse_manifest(manifest.as_bytes()).unwrap();
+}
+
+#[test]
+fn reject_ambiguous_tool_handlers_and_invalid_file_scopes() {
+    for manifest in [
+        SVN_JSON.replace(
+            "\"handler\": \"process\", \"input_schema\"",
+            "\"input_schema\"",
+        ),
+        SVN_JSON
+            .replace("\"vcs\"", "\"fs\"")
+            .replace("workspace/**", "workspace/../secrets"),
+        SVN_JSON.replace(
+            "\"sandbox_profile\": \"plugin\"",
+            "\"sandbox_profile\": \"unrestricted\"",
+        ),
+    ] {
+        assert!(parse_manifest(manifest.as_bytes()).is_err(), "{manifest}");
+    }
+}

@@ -1,9 +1,10 @@
 //! 第一方 SVN 插件核心：`SvnBackend` 隔离、严格 `--xml` 解析、完整 Unified Diff、13 条 FR-D6 命令与写后核对。
 
+use roxmltree::{Document, Node, ParsingOptions};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -129,7 +130,7 @@ impl SvnBackend for SystemSvnBackend {
         timeout: Duration,
     ) -> Result<SvnRawOutput, SvnError> {
         let bin = self.bin();
-        let mut child = Command::new(&bin)
+        let child = Command::new(&bin)
             .arg("--non-interactive")
             .args(args)
             .current_dir(workspace_root)
@@ -139,28 +140,21 @@ impl SvnBackend for SystemSvnBackend {
             .spawn()
             .map_err(|_| SvnError::BinaryMissing(install_guide_message()))?;
 
-        let deadline = Instant::now() + timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(SvnError::OutcomeUnknown("执行超时已终止".into()));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => return Err(SvnError::OutcomeUnknown(e.to_string())),
-            }
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| SvnError::OutcomeUnknown(e.to_string()))?;
+        let out = super::sandbox::capture_child(
+            harnix_agent::sandbox::policy::SandboxChild::Std(child),
+            &[],
+            timeout,
+            None,
+            32 * 1024 * 1024,
+        )
+        .map_err(|e| SvnError::OutcomeUnknown(e.message))?;
+        let code = out
+            .exit_code
+            .ok_or_else(|| SvnError::OutcomeUnknown("命令超时或意外终止".into()))?;
         Ok(SvnRawOutput {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            exit_code: code,
+            stdout: out.stdout,
+            stderr: out.stderr,
         })
     }
 }
@@ -237,212 +231,119 @@ pub struct SvnWriteResult {
     pub verified_status: Vec<SvnStatusEntry>,
 }
 
-// --- 严谨 XML 子集解析辅助 ---
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-fn xml_attr(attrs: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    if let Some(pos) = attrs.find(&needle) {
-        let rest = &attrs[pos + needle.len()..];
-        let end = rest.find('"')?;
-        return Some(xml_unescape(&rest[..end]));
+fn parse_xml<'a>(xml: &'a str, root: &str) -> Result<Document<'a>, SvnError> {
+    let options = ParsingOptions {
+        nodes_limit: 500_000,
+        ..Default::default()
+    };
+    let doc = Document::parse_with_options(xml, options)
+        .map_err(|e| SvnError::XmlParse(e.to_string()))?;
+    if !doc.root_element().has_tag_name(root) {
+        return Err(SvnError::XmlParse(format!("根元素应为 <{root}>")));
     }
-    let needle_sq = format!("{name}='");
-    if let Some(pos) = attrs.find(&needle_sq) {
-        let rest = &attrs[pos + needle_sq.len()..];
-        let end = rest.find('\'')?;
-        return Some(xml_unescape(&rest[..end]));
-    }
-    None
+    Ok(doc)
 }
 
-fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let start = block.find(&open)?;
-    let after_open = &block[start + open.len()..];
-    let gt = after_open.find('>')?;
-    let content_start = &after_open[gt + 1..];
-    let end = content_start.find(&close)?;
-    Some(xml_unescape(content_start[..end].trim()))
+fn attr(node: Node<'_, '_>, name: &str) -> Result<String, SvnError> {
+    node.attribute(name)
+        .map(String::from)
+        .ok_or_else(|| SvnError::XmlParse(format!("<{}> 缺少 {name} 属性", node.tag_name().name())))
 }
 
-fn ensure_envelope(xml: &str, root: &str) -> Result<(), SvnError> {
-    let trimmed = xml.trim();
-    let open = format!("<{root}");
-    let close = format!("</{root}>");
-    if !trimmed.contains(&open) || !trimmed.contains(&close) {
-        return Err(SvnError::XmlParse(format!(
-            "缺少必需的根元素 <{root}>...</{root}>"
-        )));
-    }
-    Ok(())
+fn child_text(node: Node<'_, '_>, name: &str) -> Option<String> {
+    node.children()
+        .find(|n| n.has_tag_name(name))
+        .map(|n| n.text().unwrap_or_default().to_owned())
 }
 
-/// 解析 `svn status --xml`。
 pub fn parse_status_xml(xml: &str) -> Result<Vec<SvnStatusEntry>, SvnError> {
-    ensure_envelope(xml, "status")?;
-    let mut entries = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<entry ") {
-        let from_entry = &rest[pos..];
-        let Some(end_entry) = from_entry.find("</entry>") else {
-            return Err(SvnError::XmlParse("<entry> 未闭合".into()));
-        };
-        let block = &from_entry[..end_entry + "</entry>".len()];
-        let header_end = block
-            .find('>')
-            .ok_or_else(|| SvnError::XmlParse("<entry> 头损坏".into()))?;
-        let path = xml_attr(&block[..header_end], "path")
-            .ok_or_else(|| SvnError::XmlParse("<entry> 缺少 path 属性".into()))?;
-        let wc_pos = block.find("<wc-status");
-        let (item, props, revision) = if let Some(wp) = wc_pos {
-            let ws = &block[wp..];
-            let wend = ws
-                .find('>')
-                .ok_or_else(|| SvnError::XmlParse("<wc-status> 头损坏".into()))?;
-            let attrs = &ws[..wend];
-            (
-                xml_attr(attrs, "item").unwrap_or_else(|| "unknown".into()),
-                xml_attr(attrs, "props").unwrap_or_else(|| "none".into()),
-                xml_attr(attrs, "revision"),
-            )
-        } else {
-            ("unknown".into(), "none".into(), None)
-        };
-        entries.push(SvnStatusEntry {
-            path,
-            item,
-            props,
-            revision,
-        });
-        rest = &from_entry[end_entry + "</entry>".len()..];
-    }
-    Ok(entries)
+    let doc = parse_xml(xml, "status")?;
+    doc.descendants()
+        .filter(|n| n.has_tag_name("entry"))
+        .map(|entry| {
+            let wc = entry
+                .children()
+                .find(|n| n.has_tag_name("wc-status"))
+                .ok_or_else(|| SvnError::XmlParse("缺少 wc-status".into()))?;
+            Ok(SvnStatusEntry {
+                path: attr(entry, "path")?,
+                item: attr(wc, "item")?,
+                props: attr(wc, "props")?,
+                revision: wc.attribute("revision").map(String::from),
+            })
+        })
+        .collect()
 }
 
-/// 解析 `svn info --xml`。
 pub fn parse_info_xml(xml: &str) -> Result<SvnInfo, SvnError> {
-    ensure_envelope(xml, "info")?;
-    let entry_start = xml
-        .find("<entry ")
-        .ok_or_else(|| SvnError::XmlParse("缺少 <entry>".into()))?;
-    let entry = &xml[entry_start..];
-    let entry_end = entry
-        .find("</entry>")
-        .ok_or_else(|| SvnError::XmlParse("<entry> 未闭合".into()))?;
-    let block = &entry[..entry_end];
-    let header_end = block
-        .find('>')
-        .ok_or_else(|| SvnError::XmlParse("<entry> 头损坏".into()))?;
-    let attrs = &block[..header_end];
-    let url = xml_tag_text(block, "url").ok_or_else(|| SvnError::XmlParse("缺少 <url>".into()))?;
-    let revision =
-        xml_attr(attrs, "revision").ok_or_else(|| SvnError::XmlParse("缺少 revision".into()))?;
-    let repository_root = xml_tag_text(block, "root").unwrap_or_default();
-    let kind = xml_attr(attrs, "kind").unwrap_or_default();
+    let doc = parse_xml(xml, "info")?;
+    let entry = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("entry"))
+        .ok_or_else(|| SvnError::XmlParse("缺少 entry".into()))?;
     Ok(SvnInfo {
-        url,
-        revision,
-        repository_root,
-        kind,
+        url: child_text(entry, "url").ok_or_else(|| SvnError::XmlParse("缺少 url".into()))?,
+        revision: attr(entry, "revision")?,
+        repository_root: entry
+            .children()
+            .find(|n| n.has_tag_name("repository"))
+            .and_then(|n| child_text(n, "root"))
+            .unwrap_or_default(),
+        kind: attr(entry, "kind")?,
     })
 }
 
-/// 解析 `svn log --xml`。
 pub fn parse_log_xml(xml: &str) -> Result<Vec<SvnLogEntry>, SvnError> {
-    ensure_envelope(xml, "log")?;
-    let mut entries = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<logentry ") {
-        let from_entry = &rest[pos..];
-        let Some(end_entry) = from_entry.find("</logentry>") else {
-            return Err(SvnError::XmlParse("<logentry> 未闭合".into()));
-        };
-        let block = &from_entry[..end_entry + "</logentry>".len()];
-        let header_end = block
-            .find('>')
-            .ok_or_else(|| SvnError::XmlParse("<logentry> 头损坏".into()))?;
-        let revision = xml_attr(&block[..header_end], "revision")
-            .ok_or_else(|| SvnError::XmlParse("<logentry> 缺少 revision".into()))?;
-        let author = xml_tag_text(block, "author").unwrap_or_default();
-        let date = xml_tag_text(block, "date").unwrap_or_default();
-        let msg = xml_tag_text(block, "msg").unwrap_or_default();
-        entries.push(SvnLogEntry {
-            revision,
-            author,
-            date,
-            msg,
-        });
-        rest = &from_entry[end_entry + "</logentry>".len()..];
-    }
-    Ok(entries)
+    let doc = parse_xml(xml, "log")?;
+    doc.descendants()
+        .filter(|n| n.has_tag_name("logentry"))
+        .map(|entry| {
+            Ok(SvnLogEntry {
+                revision: attr(entry, "revision")?,
+                author: child_text(entry, "author").unwrap_or_default(),
+                date: child_text(entry, "date").unwrap_or_default(),
+                msg: child_text(entry, "msg").unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
-/// 解析 `svn ls --xml`。
 pub fn parse_ls_xml(xml: &str) -> Result<Vec<SvnListEntry>, SvnError> {
-    ensure_envelope(xml, "lists")?;
-    let mut entries = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<entry ") {
-        let from_entry = &rest[pos..];
-        let Some(end_entry) = from_entry.find("</entry>") else {
-            return Err(SvnError::XmlParse("<entry> 未闭合".into()));
-        };
-        let block = &from_entry[..end_entry + "</entry>".len()];
-        let header_end = block
-            .find('>')
-            .ok_or_else(|| SvnError::XmlParse("<entry> 头损坏".into()))?;
-        let kind = xml_attr(&block[..header_end], "kind").unwrap_or_else(|| "file".into());
-        let name = xml_tag_text(block, "name")
-            .ok_or_else(|| SvnError::XmlParse("ls <entry> 缺少 <name>".into()))?;
-        let revision = block.find("<commit ").and_then(|cp| {
-            let cs = &block[cp..];
-            let ce = cs.find('>')?;
-            xml_attr(&cs[..ce], "revision")
-        });
-        entries.push(SvnListEntry {
-            name,
-            kind,
-            revision,
-        });
-        rest = &from_entry[end_entry + "</entry>".len()..];
-    }
-    Ok(entries)
+    let doc = parse_xml(xml, "lists")?;
+    doc.descendants()
+        .filter(|n| n.has_tag_name("entry"))
+        .map(|entry| {
+            Ok(SvnListEntry {
+                name: child_text(entry, "name")
+                    .ok_or_else(|| SvnError::XmlParse("缺少 name".into()))?,
+                kind: attr(entry, "kind")?,
+                revision: entry
+                    .children()
+                    .find(|n| n.has_tag_name("commit"))
+                    .and_then(|n| n.attribute("revision"))
+                    .map(String::from),
+            })
+        })
+        .collect()
 }
 
-/// 解析 `svn diff --summarize --xml`。
 pub fn parse_diff_summarize_xml(xml: &str) -> Result<Vec<SvnDiffSummaryEntry>, SvnError> {
-    ensure_envelope(xml, "diff")?;
-    let mut entries = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<path ") {
-        let from_path = &rest[pos..];
-        let Some(end_path) = from_path.find("</path>") else {
-            return Err(SvnError::XmlParse("<path> 未闭合".into()));
-        };
-        let block = &from_path[..end_path + "</path>".len()];
-        let gt = block
-            .find('>')
-            .ok_or_else(|| SvnError::XmlParse("<path> 头损坏".into()))?;
-        let attrs = &block[..gt];
-        let text = xml_unescape(block[gt + 1..end_path].trim());
-        entries.push(SvnDiffSummaryEntry {
-            path: text,
-            item: xml_attr(attrs, "item").unwrap_or_else(|| "none".into()),
-            props: xml_attr(attrs, "props").unwrap_or_else(|| "none".into()),
-            kind: xml_attr(attrs, "kind").unwrap_or_else(|| "file".into()),
-        });
-        rest = &from_path[end_path + "</path>".len()..];
-    }
-    Ok(entries)
+    let doc = parse_xml(xml, "diff")?;
+    doc.descendants()
+        .filter(|n| n.has_tag_name("path"))
+        .map(|entry| {
+            Ok(SvnDiffSummaryEntry {
+                path: entry
+                    .text()
+                    .ok_or_else(|| SvnError::XmlParse("缺少差异路径".into()))?
+                    .to_owned(),
+                item: attr(entry, "item")?,
+                props: attr(entry, "props")?,
+                kind: attr(entry, "kind")?,
+            })
+        })
+        .collect()
 }
 
 fn parse_hunk_start(hunk: &str) -> (u32, u32) {
@@ -469,6 +370,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<SvnFileDiff> {
     let mut files = Vec::new();
     let mut current: Option<SvnFileDiff> = None;
     let mut in_props = false;
+    let mut in_hunk = false;
     let mut cur_prop_target: Option<String> = None;
     let mut old_line = 1u32;
     let mut new_line = 1u32;
@@ -485,6 +387,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<SvnFileDiff> {
                 lines: Vec::new(),
             });
             in_props = false;
+            in_hunk = false;
             cur_prop_target = None;
             continue;
         }
@@ -532,13 +435,14 @@ pub fn parse_unified_diff(raw: &str) -> Vec<SvnFileDiff> {
             }
             continue;
         }
-        if line.starts_with("===") || line.starts_with("--- ") || line.starts_with("+++ ") {
-            continue;
-        }
         if line.starts_with("@@ ") {
+            in_hunk = true;
             let (o, n) = parse_hunk_start(line);
             old_line = o;
             new_line = n;
+            continue;
+        }
+        if !in_hunk {
             continue;
         }
         if let Some(text) = line.strip_prefix('+') {
@@ -548,7 +452,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<SvnFileDiff> {
                 new_line: Some(new_line),
                 text: text.to_owned(),
             });
-            new_line += 1;
+            new_line = new_line.saturating_add(1);
         } else if let Some(text) = line.strip_prefix('-') {
             cur.lines.push(SvnDiffLine {
                 kind: SvnDiffLineKind::Removed,
@@ -556,7 +460,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<SvnFileDiff> {
                 new_line: None,
                 text: text.to_owned(),
             });
-            old_line += 1;
+            old_line = old_line.saturating_add(1);
         } else if let Some(text) = line.strip_prefix(' ') {
             cur.lines.push(SvnDiffLine {
                 kind: SvnDiffLineKind::Context,
@@ -564,8 +468,8 @@ pub fn parse_unified_diff(raw: &str) -> Vec<SvnFileDiff> {
                 new_line: Some(new_line),
                 text: text.to_owned(),
             });
-            old_line += 1;
-            new_line += 1;
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
         }
     }
     if let Some(last) = current {
@@ -575,6 +479,30 @@ pub fn parse_unified_diff(raw: &str) -> Vec<SvnFileDiff> {
 }
 
 // --- SvnService（FR-D6 全部 13 条首版命令） ---
+
+fn check_local_path(ws: &Path, path: &str) -> Result<(), SvnError> {
+    let invalid = || SvnError::InvalidArgument(format!("工作区路径无效：{path}"));
+    let normalized = path.replace('\\', "/");
+    if path.trim().is_empty()
+        || path.contains('\0')
+        || normalized.starts_with('/')
+        || normalized.contains("://")
+        || normalized.as_bytes().get(1) == Some(&b':')
+        || normalized.split('/').any(|part| part == "..")
+    {
+        return Err(invalid());
+    }
+    let mut current = ws.to_path_buf();
+    for part in Path::new(path).components() {
+        current.push(part);
+        match current.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return Err(invalid()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(invalid()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 pub struct SvnService<B: SvnBackend> {
     backend: B,
@@ -604,23 +532,35 @@ impl<B: SvnBackend> SvnService<B> {
         Ok(out)
     }
 
-    pub fn status(&self, ws: &Path, path: Option<&str>) -> Result<Vec<SvnStatusEntry>, SvnError> {
-        let mut args = vec!["status".into(), "--xml".into()];
-        if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+    fn read_target(
+        &self,
+        ws: &Path,
+        mut args: Vec<String>,
+        target: Option<&str>,
+    ) -> Result<SvnRawOutput, SvnError> {
+        if let Some(path) = target {
+            // info、log 和 ls 也能查询仓库地址，工作副本路径则只能指向工作区内。
+            if !path.starts_with("^/")
+                && !["https://", "http://", "svn://", "svn+ssh://"]
+                    .iter()
+                    .any(|scheme| path.starts_with(scheme))
+            {
+                check_local_path(ws, path)?;
+            }
             args.push("--".into());
-            args.push(p.into());
+            args.push(path.into());
         }
-        let out = self.run_ok(ws, args)?;
+        self.run_ok(ws, args)
+    }
+
+    pub fn status(&self, ws: &Path, path: Option<&str>) -> Result<Vec<SvnStatusEntry>, SvnError> {
+        let out = self.read_target(ws, vec!["status".into(), "--xml".into()], path)?;
         parse_status_xml(&out.stdout)
     }
 
     pub fn info(&self, ws: &Path, target: Option<&str>) -> Result<SvnInfo, SvnError> {
-        let mut args = vec!["info".into(), "--xml".into()];
-        if let Some(t) = target.filter(|s| !s.trim().is_empty()) {
-            args.push("--".into());
-            args.push(t.into());
-        }
-        let out = self.run_ok(ws, args)?;
+        let args = vec!["info".into(), "--xml".into()];
+        let out = self.read_target(ws, args, target)?;
         parse_info_xml(&out.stdout)
     }
 
@@ -635,21 +575,13 @@ impl<B: SvnBackend> SvnService<B> {
             args.push("-l".into());
             args.push(l.max(1).to_string());
         }
-        if let Some(t) = target.filter(|s| !s.trim().is_empty()) {
-            args.push("--".into());
-            args.push(t.into());
-        }
-        let out = self.run_ok(ws, args)?;
+        let out = self.read_target(ws, args, target)?;
         parse_log_xml(&out.stdout)
     }
 
     pub fn ls(&self, ws: &Path, target: Option<&str>) -> Result<Vec<SvnListEntry>, SvnError> {
-        let mut args = vec!["ls".into(), "--xml".into()];
-        if let Some(t) = target.filter(|s| !s.trim().is_empty()) {
-            args.push("--".into());
-            args.push(t.into());
-        }
-        let out = self.run_ok(ws, args)?;
+        let args = vec!["ls".into(), "--xml".into()];
+        let out = self.read_target(ws, args, target)?;
         parse_ls_xml(&out.stdout)
     }
 
@@ -658,12 +590,8 @@ impl<B: SvnBackend> SvnService<B> {
         ws: &Path,
         target: Option<&str>,
     ) -> Result<Vec<SvnDiffSummaryEntry>, SvnError> {
-        let mut args = vec!["diff".into(), "--summarize".into(), "--xml".into()];
-        if let Some(t) = target.filter(|s| !s.trim().is_empty()) {
-            args.push("--".into());
-            args.push(t.into());
-        }
-        let out = self.run_ok(ws, args)?;
+        let args = vec!["diff".into(), "--summarize".into(), "--xml".into()];
+        let out = self.read_target(ws, args, target)?;
         parse_diff_summarize_xml(&out.stdout)
     }
 
@@ -672,12 +600,8 @@ impl<B: SvnBackend> SvnService<B> {
         ws: &Path,
         target: Option<&str>,
     ) -> Result<(String, Vec<SvnFileDiff>), SvnError> {
-        let mut args = vec!["diff".into()];
-        if let Some(t) = target.filter(|s| !s.trim().is_empty()) {
-            args.push("--".into());
-            args.push(t.into());
-        }
-        let out = self.run_ok(ws, args)?;
+        let args = vec!["diff".into()];
+        let out = self.read_target(ws, args, target)?;
         let parsed = parse_unified_diff(&out.stdout);
         Ok((out.stdout, parsed))
     }
@@ -686,11 +610,32 @@ impl<B: SvnBackend> SvnService<B> {
         &self,
         ws: &Path,
         action: &str,
+        options: &[&str],
+        paths: &[String],
+    ) -> Result<SvnWriteResult, SvnError> {
+        let mut args = vec![action.to_owned()];
+        args.extend(options.iter().map(|s| (*s).to_owned()));
+        if !paths.is_empty() {
+            args.push("--".into());
+            for path in paths {
+                check_local_path(ws, path)?;
+                args.push(path.clone());
+            }
+        }
+        self.write_then_status(ws, action, args, None)
+    }
+
+    fn write_then_status(
+        &self,
+        ws: &Path,
+        action: &str,
         args: Vec<String>,
+        check_target: Option<&str>,
     ) -> Result<SvnWriteResult, SvnError> {
         let out = self.run_ok(ws, args)?;
-        // FR-D7：写操作退出码为 0 后必须回查 status 确认工作副本状态
-        let verified_status = self.status(ws, None)?;
+        let verified_status = self.status(ws, check_target).map_err(|e| {
+            SvnError::OutcomeUnknown(format!("{action} 已返回成功，但无法回查工作副本：{e}"))
+        })?;
         Ok(SvnWriteResult {
             action: action.into(),
             exit_code: out.exit_code,
@@ -708,19 +653,19 @@ impl<B: SvnBackend> SvnService<B> {
             return Err(SvnError::InvalidArgument("checkout 缺少 url".into()));
         }
         let mut args = vec!["checkout".into(), "--".into(), url.into()];
-        if let Some(d) = dir.filter(|s| !s.trim().is_empty()) {
-            args.push(d.into());
-        }
-        self.run_write_and_verify(ws, "checkout", args)
+        let destination = dir.unwrap_or_else(|| {
+            url.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+        });
+        check_local_path(ws, destination)?;
+        args.push(destination.into());
+        self.write_then_status(ws, "checkout", args, Some(destination))
     }
 
     pub fn update(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
-        let mut args = vec!["update".into()];
-        if !paths.is_empty() {
-            args.push("--".into());
-            args.extend(paths.iter().cloned());
-        }
-        self.run_write_and_verify(ws, "update", args)
+        self.run_write_and_verify(ws, "update", &[], paths)
     }
 
     pub fn commit(
@@ -732,21 +677,14 @@ impl<B: SvnBackend> SvnService<B> {
         if message.trim().is_empty() {
             return Err(SvnError::InvalidArgument("commit 缺少提交说明".into()));
         }
-        let mut args = vec!["commit".into(), "-m".into(), message.into()];
-        if !paths.is_empty() {
-            args.push("--".into());
-            args.extend(paths.iter().cloned());
-        }
-        self.run_write_and_verify(ws, "commit", args)
+        self.run_write_and_verify(ws, "commit", &["-m", message], paths)
     }
 
     pub fn revert(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
         if paths.is_empty() {
             return Err(SvnError::InvalidArgument("revert 至少需要一个路径".into()));
         }
-        let mut args = vec!["revert".into(), "--".into()];
-        args.extend(paths.iter().cloned());
-        self.run_write_and_verify(ws, "revert", args)
+        self.run_write_and_verify(ws, "revert", &[], paths)
     }
 
     pub fn resolve(
@@ -760,40 +698,28 @@ impl<B: SvnBackend> SvnService<B> {
                 "resolve 需要 accept 与至少一个路径".into(),
             ));
         }
-        let mut args = vec![
-            "resolve".into(),
-            "--accept".into(),
-            accept.into(),
-            "--".into(),
-        ];
-        args.extend(paths.iter().cloned());
-        self.run_write_and_verify(ws, "resolve", args)
+        self.run_write_and_verify(ws, "resolve", &["--accept", accept], paths)
     }
 
     pub fn add(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
         if paths.is_empty() {
             return Err(SvnError::InvalidArgument("add 至少需要一个路径".into()));
         }
-        let mut args = vec!["add".into(), "--".into()];
-        args.extend(paths.iter().cloned());
-        self.run_write_and_verify(ws, "add", args)
+        self.run_write_and_verify(ws, "add", &[], paths)
     }
 
     pub fn delete(&self, ws: &Path, paths: &[String]) -> Result<SvnWriteResult, SvnError> {
         if paths.is_empty() {
             return Err(SvnError::InvalidArgument("delete 至少需要一个路径".into()));
         }
-        let mut args = vec!["delete".into(), "--".into()];
-        args.extend(paths.iter().cloned());
-        self.run_write_and_verify(ws, "delete", args)
+        self.run_write_and_verify(ws, "delete", &[], paths)
     }
 
     pub fn mv(&self, ws: &Path, src: &str, dst: &str) -> Result<SvnWriteResult, SvnError> {
         if src.trim().is_empty() || dst.trim().is_empty() {
             return Err(SvnError::InvalidArgument("move 需要 src 和 dst".into()));
         }
-        let args = vec!["move".into(), "--".into(), src.into(), dst.into()];
-        self.run_write_and_verify(ws, "move", args)
+        self.run_write_and_verify(ws, "move", &[], &[src.into(), dst.into()])
     }
 
     pub fn dispatch(
@@ -802,19 +728,24 @@ impl<B: SvnBackend> SvnService<B> {
         method: &str,
         params: &Value,
     ) -> Result<(String, Option<Vec<u8>>), SvnError> {
-        let paths_of = || -> Vec<String> {
-            params
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
+        if !params.is_object() {
+            return Err(SvnError::InvalidArgument("请求参数必须是对象".into()));
+        }
+        let paths: Vec<String> = match params.get("paths") {
+            None => vec![],
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| SvnError::InvalidArgument("paths 必须是字符串数组".into()))?,
         };
-        let target = params.get("target").and_then(Value::as_str);
+        let optional_text = |name: &str| {
+            params
+                .get(name)
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(|| SvnError::InvalidArgument(format!("{name} 必须是字符串")))
+                })
+                .transpose()
+        };
+        let target = optional_text("target")?;
 
         match method {
             "svn.probe" => {
@@ -835,8 +766,16 @@ impl<B: SvnBackend> SvnService<B> {
             "svn.log" => {
                 let limit = params
                     .get("limit")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as u32);
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                SvnError::InvalidArgument(
+                                    "limit 必须是非负整数且不能超过 u32".into(),
+                                )
+                            })
+                    })
+                    .transpose()?;
                 let entries = self.log(ws, target, limit)?;
                 Ok((
                     serde_json::to_string(&json!({ "entries": entries })).unwrap(),
@@ -866,34 +805,34 @@ impl<B: SvnBackend> SvnService<B> {
             }
             "svn.checkout" => {
                 let url = params.get("url").and_then(Value::as_str).unwrap_or("");
-                let dir = params.get("dir").and_then(Value::as_str);
+                let dir = optional_text("dir")?;
                 let res = self.checkout(ws, url, dir)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.update" => {
-                let res = self.update(ws, &paths_of())?;
+                let res = self.update(ws, &paths)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.commit" => {
                 let msg = params.get("message").and_then(Value::as_str).unwrap_or("");
-                let res = self.commit(ws, msg, &paths_of())?;
+                let res = self.commit(ws, msg, &paths)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.revert" => {
-                let res = self.revert(ws, &paths_of())?;
+                let res = self.revert(ws, &paths)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.resolve" => {
                 let accept = params.get("accept").and_then(Value::as_str).unwrap_or("");
-                let res = self.resolve(ws, accept, &paths_of())?;
+                let res = self.resolve(ws, accept, &paths)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.add" => {
-                let res = self.add(ws, &paths_of())?;
+                let res = self.add(ws, &paths)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.delete" => {
-                let res = self.delete(ws, &paths_of())?;
+                let res = self.delete(ws, &paths)?;
                 Ok((serde_json::to_string(&res).unwrap(), None))
             }
             "svn.move" => {

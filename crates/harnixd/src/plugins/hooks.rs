@@ -7,10 +7,7 @@ use harnix_agent::extensions::parse_hook_json_decision;
 use harnix_plugin::capability::{Action, CallContext, Decision, decide_with_reason};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 pub const MAX_HOOK_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_HOOK_ENTRIES: usize = 16;
@@ -193,7 +190,11 @@ impl PluginHost {
             plugin_id,
             &pkg.package.package_ref.source,
         )?;
-        let cancel_token = self.scopes.cancel_token(root, &inst.reference.instance_id);
+        let cancel_token = self
+            .scopes
+            .cancel_token(root, &inst.reference.instance_id)
+            .ok_or_else(super::batch::stale)?;
+        let mut ask_reason = None;
 
         let mut final_updated_input: Option<Value> = None;
         let mut final_context: Vec<String> = Vec::new();
@@ -221,7 +222,7 @@ impl PluginHost {
                     resource: "hook".into(),
                     action: "intercept".into(),
                     target: event.into(),
-                    requires_write_control: false,
+                    requires_write_control: true,
                     is_text_declaration_only: false,
                 },
             );
@@ -248,7 +249,7 @@ impl PluginHost {
                     resource: "proc".into(),
                     action: "exec".into(),
                     target: hook.program.clone(),
-                    requires_write_control: false,
+                    requires_write_control: true,
                     is_text_declaration_only: false,
                 },
             );
@@ -269,12 +270,11 @@ impl PluginHost {
                     additional_context: None,
                 });
             }
-            // 若清单声明了 args_allow，核对参数都在允许前缀/集合中。
-            if let Some(cap) = pkg.package.manifest.capabilities.iter().find(|c| {
-                c.resource == "proc" && c.action == "exec" && c.scope.contains(&hook.program)
-            }) && !cap.args_allow.is_empty()
-                && hook.args.iter().any(|a| !cap.args_allow.contains(a))
-            {
+            if !harnix_plugin::capability::allows_command(
+                &ctx.manifest_capabilities,
+                &hook.program,
+                &hook.args,
+            ) {
                 return Ok(PluginHookOutcome {
                     decision: "deny".into(),
                     reason: "ARGS_NOT_ALLOWED".into(),
@@ -307,8 +307,11 @@ impl PluginHost {
                 &program,
                 &expanded_args,
                 &stdin_bytes,
-                cancel_token.as_deref(),
+                Some(&cancel_token),
             )?;
+            if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(super::batch::stale());
+            }
             let result = if out.timed_out || out.cancelled || out.exit_code != Some(0) {
                 let reason = if out.timed_out {
                     "HOOK_TIMEOUT"
@@ -363,24 +366,8 @@ impl PluginHost {
                         additional_context: None,
                     });
                 }
-                if matches!(dec.decision.as_deref(), Some("ask")) {
-                    let reason = dec.reason.unwrap_or_else(|| "HOOK_ASK".into());
-                    let _ = self.journal.record(
-                        "plugin_hook",
-                        user_id,
-                        root,
-                        &inst.reference.instance_id,
-                        "ask",
-                        json!({"plugin":plugin_id,"event":event,"reason":reason}),
-                    );
-                    return Ok(PluginHookOutcome {
-                        decision: "ask".into(),
-                        reason,
-                        updated_input: final_updated_input.clone(),
-                        needs_reauth: final_updated_input.is_some(),
-                        additional_context: (!final_context.is_empty())
-                            .then(|| final_context.join("\n")),
-                    });
+                if dec.decision.as_deref() == Some("ask") && ask_reason.is_none() {
+                    ask_reason = Some(dec.reason.unwrap_or_else(|| "HOOK_ASK".into()));
                 }
             } else if intercepting {
                 let _ = self.journal.record(
@@ -400,25 +387,22 @@ impl PluginHost {
                 });
             }
         }
+        let decision = if ask_reason.is_some() { "ask" } else { "allow" };
         let needs_reauth = final_updated_input.is_some();
         let _ = self.journal.record(
             "plugin_hook",
             user_id,
             root,
             &inst.reference.instance_id,
-            "allow",
+            decision,
             json!({"plugin":plugin_id,"event":event,"needs_reauth":needs_reauth}),
         );
         Ok(PluginHookOutcome {
-            decision: "allow".into(),
-            reason: "ok".into(),
+            decision: decision.into(),
+            reason: ask_reason.unwrap_or_else(|| "ok".into()),
             updated_input: final_updated_input,
             needs_reauth,
             additional_context: (!final_context.is_empty()).then(|| final_context.join("\n")),
         })
     }
 }
-
-/// 仅供 `mcp` 等同模块复用的路径展开入口（保留 `PathBuf` 校验）。
-#[allow(dead_code)]
-pub(super) fn _unused_path(_p: &PathBuf) {}

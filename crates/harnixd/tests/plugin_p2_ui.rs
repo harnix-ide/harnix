@@ -143,12 +143,7 @@ async fn send_ws_action(mux: &MuxClient, root: &str, action: &str, ticket: u64) 
     read_frame(&mut s, &mut rbuf).await.unwrap().unwrap()
 }
 
-fn demo_action_json(
-    ws: &str,
-    request_id: &str,
-    action_id: &str,
-    form_values: BTreeMap<String, String>,
-) -> String {
+fn demo_action_json(ws: &str, request_id: &str, action_id: &str, revision: u64) -> String {
     serde_json::to_string(&UiAction {
         request_id: request_id.into(),
         identity: UiViewIdentity {
@@ -157,11 +152,11 @@ fn demo_action_json(
             instance_id: BUILTIN_DEMO_INSTANCE_ID.into(),
             generation: BUILTIN_DEMO_GENERATION,
             view_id: DEMO_VIEW_DRAWER.into(),
-            revision: 1,
+            revision,
             client_id: None,
         },
         action_id: action_id.into(),
-        form_values,
+        form_values: BTreeMap::new(),
         selected_ids: vec![],
         readonly_query: false,
     })
@@ -285,7 +280,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "b-ro-1".into(),
-            action_json: demo_action_json(&ws_str, "b-ro-1", "increment", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "b-ro-1", "increment", 1),
         }),
     )
     .await
@@ -306,7 +301,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "inc-1".into(),
-            action_json: demo_action_json(&ws_str, "inc-1", "increment", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "inc-1", "increment", 1),
         }),
     )
     .await
@@ -326,7 +321,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "inc-1".into(),
-            action_json: demo_action_json(&ws_str, "inc-1", "increment", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "inc-1", "increment", 1),
         }),
     )
     .await
@@ -343,7 +338,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "inc-1".into(),
-            action_json: demo_action_json(&ws_str, "inc-1", "open_modal", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "inc-1", "open_modal", 1),
         }),
     )
     .await
@@ -392,7 +387,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "modal-open-a".into(),
-            action_json: demo_action_json(&ws_str, "modal-open-a", "open_modal", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "modal-open-a", "open_modal", 2),
         }),
     )
     .await
@@ -467,7 +462,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "fault-a".into(),
-            action_json: demo_action_json(&ws_str, "fault-a", "trigger_fault", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "fault-a", "trigger_fault", 2),
         }),
     )
     .await
@@ -489,7 +484,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "reload-b".into(),
-            action_json: demo_action_json(&ws_str, "reload-b", "reload_view", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "reload-b", "reload_view", 3),
         }),
     )
     .await
@@ -507,7 +502,7 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
         P::PluginUiActionReq(PluginUiActionReq {
             workspace_root: ws_str.clone(),
             request_id: "effect-b".into(),
-            action_json: demo_action_json(&ws_str, "effect-b", "open_file_action", BTreeMap::new()),
+            action_json: demo_action_json(&ws_str, "effect-b", "open_file_action", 4),
         }),
     )
     .await
@@ -528,4 +523,156 @@ async fn p2_dual_window_private_isolation_dedup_stale_and_fault_recovery() {
     drop(ws_b);
     let _ = stop_tx.send(());
     server.await.unwrap();
+}
+
+#[test]
+fn ui_replay_is_bound_to_connection_and_full_payload() {
+    let host = harnixd::plugins::ui::PluginUiHost::new();
+    let mut ctx = harnixd::plugins::RequestContext {
+        user_id: "u".into(),
+        client_id: 11,
+        workspace_root: "/ws".into(),
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let mut req = PluginUiActionReq {
+        workspace_root: "/ws".into(),
+        request_id: "shared-id".into(),
+        action_json: demo_action_json("/ws", "shared-id", "open_modal", 1),
+    };
+    let first = host.handle_action(&ctx, &req).unwrap();
+    assert_eq!(
+        parse_snapshot_json(&first.private_modal_json)
+            .unwrap()
+            .identity
+            .client_id,
+        Some(11)
+    );
+    ctx.client_id = 12;
+    let next = host.handle_action(&ctx, &req).unwrap();
+    assert_eq!(
+        parse_snapshot_json(&next.private_modal_json)
+            .unwrap()
+            .identity
+            .client_id,
+        Some(12)
+    );
+    let mut action: UiAction = serde_json::from_str(&req.action_json).unwrap();
+    action.identity.revision += 1;
+    req.action_json = serde_json::to_string(&action).unwrap();
+    assert_eq!(
+        host.handle_action(&ctx, &req).unwrap_err().code,
+        "REQUEST_CONFLICT"
+    );
+}
+
+#[test]
+fn private_notes_stay_with_their_author_and_stale_actions_fail() {
+    let host = harnixd::plugins::ui::PluginUiHost::new();
+    let mut ctx = harnixd::plugins::RequestContext {
+        user_id: "u".into(),
+        client_id: 11,
+        workspace_root: "/ws".into(),
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let open = |id: &str| PluginUiActionReq {
+        workspace_root: "/ws".into(),
+        request_id: id.into(),
+        action_json: demo_action_json("/ws", id, "open_modal", 1),
+    };
+    let resp = host.handle_action(&ctx, &open("a")).unwrap();
+    let action = UiAction {
+        request_id: "save".into(),
+        identity: parse_snapshot_json(&resp.private_modal_json)
+            .unwrap()
+            .identity,
+        action_id: "submit_modal".into(),
+        form_values: BTreeMap::from([("note".into(), "PRIVATE_NOTE".into())]),
+        selected_ids: vec![],
+        readonly_query: false,
+    };
+    let saved = host
+        .handle_action(
+            &ctx,
+            &PluginUiActionReq {
+                workspace_root: "/ws".into(),
+                request_id: "save".into(),
+                action_json: serde_json::to_string(&action).unwrap(),
+            },
+        )
+        .unwrap();
+    assert!(!saved.snapshot_json.contains("PRIVATE_NOTE"));
+    assert!(
+        host.handle_action(&ctx, &open("b"))
+            .unwrap()
+            .private_modal_json
+            .contains("PRIVATE_NOTE")
+    );
+    ctx.client_id = 12;
+    assert!(
+        !host
+            .handle_action(&ctx, &open("c"))
+            .unwrap()
+            .private_modal_json
+            .contains("PRIVATE_NOTE")
+    );
+    let mut stale = open("d");
+    let mut action: UiAction = serde_json::from_str(&stale.action_json).unwrap();
+    action.identity.revision = 999;
+    stale.action_json = serde_json::to_string(&action).unwrap();
+    assert_eq!(
+        host.handle_action(&ctx, &stale).unwrap_err().code,
+        "PLUGIN_STALE"
+    );
+}
+
+#[test]
+fn external_view_rejects_rollbacks_and_unhandled_actions() {
+    use harnix_plugin::ui::{SemanticTone, UiNode, UiPrimitive, UiViewSnapshot};
+    let host = harnixd::plugins::ui::PluginUiHost::new();
+    let ctx = harnixd::plugins::RequestContext {
+        user_id: "u".into(),
+        client_id: 11,
+        workspace_root: "/ws".into(),
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let mut action: UiAction =
+        serde_json::from_str(&demo_action_json("/ws", "a", "save", 2)).unwrap();
+    action.identity.plugin_id = "acme.review".into();
+    action.identity.instance_id = "review-1".into();
+    let mut view = UiViewSnapshot {
+        identity: action.identity.clone(),
+        slot: UiSlot::DrawerTab,
+        title: "Review".into(),
+        degraded: None,
+        root: UiNode {
+            key: "text".into(),
+            visible: true,
+            primitive: UiPrimitive::Text {
+                value: "review".into(),
+                tone: SemanticTone::Primary,
+                bold: false,
+            },
+        },
+    };
+    host.register_view(&ctx.workspace_root, view.clone())
+        .unwrap();
+    view.identity.revision = 1;
+    assert_eq!(
+        host.register_view(&ctx.workspace_root, view)
+            .unwrap_err()
+            .code,
+        "PLUGIN_STALE"
+    );
+    let req = PluginUiActionReq {
+        workspace_root: "/ws".into(),
+        request_id: "a".into(),
+        action_json: serde_json::to_string(&action).unwrap(),
+    };
+    assert_eq!(
+        host.handle_action(&ctx, &req).unwrap_err().code,
+        "RUNTIME_UNAVAILABLE"
+    );
 }

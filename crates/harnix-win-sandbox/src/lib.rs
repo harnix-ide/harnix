@@ -39,9 +39,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -303,11 +303,35 @@ fn is_appcontainer_package_sid(sid: PSID) -> bool {
     }
 }
 
+fn plugin_profile_name(package_dir: &Path, private_dir: &Path) -> String {
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    for p in [package_dir, private_dir] {
+        let normalized = plain_path(p)
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_lowercase();
+        hasher.update(normalized.trim_end_matches(['\\', '/']).as_bytes());
+        hasher.update(b"\0");
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("harnix.pl.{hex}")
+}
+
 fn ensure_profile_sid(workspace_root: &Path) -> Result<OwnedSid, String> {
     let name = profile_name(workspace_root);
-    let name_w = wide(OsStr::new(&name));
-    let display_w = wide(OsStr::new("Harnix Sandbox"));
-    let desc_w = wide(OsStr::new("Harnix isolated command sandbox"));
+    ensure_named_profile_sid(&name, "Harnix Sandbox", "Harnix isolated command sandbox")
+}
+
+fn ensure_named_profile_sid(name: &str, display: &str, desc: &str) -> Result<OwnedSid, String> {
+    let name_w = wide(OsStr::new(name));
+    let display_w = wide(OsStr::new(display));
+    let desc_w = wide(OsStr::new(desc));
     let mut sid: PSID = ptr::null_mut();
     let hr = unsafe {
         CreateAppContainerProfile(
@@ -1455,7 +1479,6 @@ fn spawn_inner(
         &extra_read_files,
         sid.as_psid(),
     )?;
-    let exe_w = wide(launch_exe.as_os_str());
     let cmdline = if batch_script {
         build_batch_cmdline(&launch_exe, &resolved_exe, args)
     } else {
@@ -1466,12 +1489,150 @@ fn spawn_inner(
         }
         line
     };
+    let mut capabilities: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+    let capability_sid = tool_capability_sid();
+    if !capability_sid.is_null() {
+        capabilities.push(SID_AND_ATTRIBUTES {
+            Sid: capability_sid,
+            // SE_GROUP_ENABLED = 4
+            Attributes: 4,
+        });
+    }
+    if allow_network {
+        for sid in well_known_capability_sids() {
+            if !sid.is_null() {
+                capabilities.push(SID_AND_ATTRIBUTES {
+                    Sid: sid,
+                    Attributes: 4,
+                });
+            }
+        }
+    }
+    launch_appcontainer_process(
+        &launch_exe,
+        &cmdline,
+        cwd,
+        env,
+        &sid,
+        &mut capabilities,
+        piped_stdin,
+        None,
+    )
+}
+
+/// 以独立插件 AppContainer 启动进程：只授插件包只读执行、私有目录读写，
+/// 禁用网络能力、不授工作区或全局工具链访问权，并通过 Job Object 限制进程数为 1（禁止创建子进程）。
+pub fn spawn_plugin(
+    package_dir: &Path,
+    private_dir: &Path,
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<WinChild, String> {
+    let check_dir = |dir: &Path, label: &str| -> Result<PathBuf, String> {
+        if !dir.is_absolute() {
+            return Err(format!("{label} 必须是绝对路径"));
+        }
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("无法检查 {label} ({}): {e}", dir.display()))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(format!("{label} 必须是普通目录，不能是符号链接"));
+        }
+        dir.canonicalize()
+            .map(|p| plain_path(&p))
+            .map_err(|e| format!("无法解析 {label}: {e}"))
+    };
+
+    let canon_pkg = check_dir(package_dir, "插件包目录")?;
+    let canon_priv = check_dir(private_dir, "插件私有目录")?;
+    if canon_pkg.starts_with(&canon_priv) || canon_priv.starts_with(&canon_pkg) {
+        return Err("插件包目录与私有目录不能重叠".into());
+    }
+
+    let raw_prog = Path::new(program);
+    let candidate = if raw_prog.is_absolute() {
+        raw_prog.to_path_buf()
+    } else {
+        canon_pkg.join(raw_prog)
+    };
+    let canon_exe = candidate
+        .canonicalize()
+        .map(|p| plain_path(&p))
+        .map_err(|e| format!("解析插件程序 {program} 失败: {e}"))?;
+    if !canon_exe.is_file() || !canon_exe.starts_with(&canon_pkg) {
+        return Err(format!("插件程序不在只读插件包目录内: {program}"));
+    }
+    if is_batch_script(&canon_exe) {
+        return Err("插件进程不允许直接运行批处理脚本".into());
+    }
+
+    let name = plugin_profile_name(&canon_pkg, &canon_priv);
+    let sid = ensure_named_profile_sid(
+        &name,
+        "Harnix Plugin Sandbox",
+        "Harnix isolated plugin sandbox",
+    )?;
+    grant_ancestor_traverse(&canon_pkg, sid.as_psid());
+    grant_ancestor_traverse(&canon_priv, sid.as_psid());
+    apply_acl(
+        &canon_pkg,
+        sid.as_psid(),
+        &[(
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            GRANT_ACCESS,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        )],
+    )?;
+    apply_acl(
+        &canon_priv,
+        sid.as_psid(),
+        &[(
+            FILE_GENERIC_READ
+                | FILE_GENERIC_WRITE
+                | FILE_GENERIC_EXECUTE
+                | DELETE
+                | FILE_DELETE_CHILD,
+            GRANT_ACCESS,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        )],
+    )?;
+
+    let mut cmdline = quote_arg(&canon_exe.to_string_lossy());
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_arg(arg));
+    }
+    let mut capabilities: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+    launch_appcontainer_process(
+        &canon_exe,
+        &cmdline,
+        &canon_priv,
+        env,
+        &sid,
+        &mut capabilities,
+        true,
+        Some(1),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_appcontainer_process(
+    launch_exe: &Path,
+    cmdline: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    sid: &OwnedSid,
+    capabilities: &mut [SID_AND_ATTRIBUTES],
+    piped_stdin: bool,
+    active_process_limit: Option<u32>,
+) -> Result<WinChild, String> {
+    let exe_w = wide(launch_exe.as_os_str());
     let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().collect();
     cmdline_w.push(0);
     let cwd_w = wide(plain_path(cwd).as_os_str());
     let env_block = build_env_block(env);
 
-    // stdin 用空管道（读端继承、写端父进程立刻关闭）；stdout/stderr 各自建立管道。
+    // stdin 用独立管道（非 piped_stdin 时立刻关闭写端）；stdout/stderr 各自建立管道。
     let (stdin_read, stdin_write) =
         create_inheritable_pipe().map_err(|e| format!("创建 stdin 管道失败: {e}"))?;
     let (stdout_read, stdout_write) = match create_inheritable_pipe() {
@@ -1537,25 +1698,6 @@ fn spawn_inner(
         cleanup_pipes();
         return Err(err);
     }
-    let mut capabilities: Vec<SID_AND_ATTRIBUTES> = Vec::new();
-    let capability_sid = tool_capability_sid();
-    if !capability_sid.is_null() {
-        capabilities.push(SID_AND_ATTRIBUTES {
-            Sid: capability_sid,
-            // SE_GROUP_ENABLED = 4
-            Attributes: 4,
-        });
-    }
-    if allow_network {
-        for sid in well_known_capability_sids() {
-            if !sid.is_null() {
-                capabilities.push(SID_AND_ATTRIBUTES {
-                    Sid: sid,
-                    Attributes: 4,
-                });
-            }
-        }
-    }
     let mut security_caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid.as_psid(),
         Capabilities: if capabilities.is_empty() {
@@ -1620,6 +1762,10 @@ fn spawn_inner(
     let job = OwnedHandle(job_raw);
     let mut limit_info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(limit) = active_process_limit {
+        limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limit_info.BasicLimitInformation.ActiveProcessLimit = limit;
+    }
     let ok = unsafe {
         SetInformationJobObject(
             job.0,
@@ -1875,5 +2021,97 @@ mod tests {
         let resolved = resolve_program("hello", &dir, &env).unwrap();
         assert_eq!(resolved, tool);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        process::Command,
+        time::Duration,
+    };
+
+    // 将当前测试程序复制到只读包目录，作为真实的 AppContainer 子进程执行。
+    #[test]
+    fn probe() {
+        if std::env::var_os("HARNIX_PLUGIN_TEST").is_none() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let package = exe.parent().unwrap();
+        let work = PathBuf::from(fs::read_to_string(package.join("ws.txt")).unwrap());
+        assert!(fs::read(work.join("secret")).is_err());
+        assert!(fs::write(work.join("escaped"), "bad").is_err());
+        assert!(fs::write(package.join("escaped"), "bad").is_err());
+        assert!(Command::new(&exe).arg("--list").status().is_err());
+        let addr = fs::read_to_string(package.join("listener"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_err());
+        let mut input = [0; 4];
+        std::io::stdin().read_exact(&mut input).unwrap();
+        fs::write("reply", input).unwrap();
+        eprintln!("plugin stderr");
+        println!("plugin stdout");
+    }
+
+    #[test]
+    fn plugin_uses_only_its_package_and_private_files() {
+        let base = tempfile::tempdir().unwrap();
+        let package = base.path().join("package");
+        let private = base.path().join("private");
+        let ws = base.path().join("workspace");
+        for dir in [&package, &private, &ws] {
+            fs::create_dir(dir).unwrap();
+        }
+        let exe = package.join("probe.exe");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(ws.join("secret"), "hidden").unwrap();
+        fs::write(package.join("ws.txt"), ws.to_str().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        fs::write(
+            package.join("listener"),
+            listener.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        let env = vec![
+            ("HARNIX_PLUGIN_TEST".into(), "1".into()),
+            ("SystemRoot".into(), std::env::var("SystemRoot").unwrap()),
+        ];
+        assert!(spawn_plugin(&package, &private, "outside.exe", &[], &env).is_err());
+        let mut child = spawn_plugin(
+            &package,
+            &private,
+            exe.to_str().unwrap(),
+            &[
+                "--exact".into(),
+                "plugin_tests::probe".into(),
+                "--nocapture".into(),
+            ],
+            &env,
+        )
+        .unwrap();
+        child.take_stdin().unwrap().write_all(b"test").unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        child
+            .take_stdout()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child
+            .take_stderr()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert_eq!(child.wait().unwrap(), 0, "{out} {err}");
+        assert!(out.contains("plugin stdout") && err.contains("plugin stderr"));
+        assert_eq!(fs::read(private.join("reply")).unwrap(), b"test");
+        assert!(!ws.join("escaped").exists() && !package.join("escaped").exists());
     }
 }

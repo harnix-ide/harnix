@@ -45,6 +45,10 @@ struct StoreData {
 /// 共享 Wasmtime 引擎，内置后台 10ms Epoch 推进线程。
 pub struct WasmEngine {
     engine: Engine,
+    ticker: Arc<EpochTicker>,
+}
+
+struct EpochTicker {
     stop: Arc<AtomicBool>,
     ticker: Option<JoinHandle<()>>,
 }
@@ -75,8 +79,10 @@ impl WasmEngine {
 
         Ok(Self {
             engine,
-            stop,
-            ticker: Some(ticker),
+            ticker: Arc::new(EpochTicker {
+                stop,
+                ticker: Some(ticker),
+            }),
         })
     }
 
@@ -85,7 +91,7 @@ impl WasmEngine {
     }
 }
 
-impl Drop for WasmEngine {
+impl Drop for EpochTicker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.ticker.take() {
@@ -103,6 +109,37 @@ pub struct WasmPluginInstance {
     concurrency: Arc<Semaphore>,
     breaker: Arc<Mutex<FaultCircuitBreaker>>,
     poisoned: AtomicBool,
+    deactivated: AtomicBool,
+    // 保持时钟运行到最后一个实例释放，避免失去死循环中断。
+    _ticker: Arc<EpochTicker>,
+}
+
+// 动态链接的宿主函数按位置解包。先核对参数和返回值数量，不能信任组件自报的签名。
+fn validate_host_imports(component: &Component, engine: &Engine) -> Result<(), WasmError> {
+    use wasmtime::component::types::ComponentItem;
+    for (iface, item) in component.component_type().imports(engine) {
+        let ComponentItem::ComponentInstance(instance) = item else {
+            continue;
+        };
+        for (name, export) in instance.exports(engine) {
+            let ComponentItem::ComponentFunc(func) = export else {
+                continue;
+            };
+            let expected = match name {
+                "workspace-root-name" | "query-git-status" | "get-config-json" => (0, 1),
+                "query-diagnostics-batch" | "kv-get" => (1, 1),
+                "read-files-batch" | "render-view" | "open-modal" | "kv-set" => (2, 1),
+                "propose-edit" | "run-allowed-command" => (3, 1),
+                "http-fetch" | "update-statusbar" => (4, 1),
+                "notify" => (2, 0),
+                _ => continue,
+            };
+            if (func.params().len(), func.results().len()) != expected {
+                return Err(WasmError::Instantiate(format!("{iface}#{name} 签名不匹配")));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn register_host_imports(linker: &mut Linker<StoreData>) -> Result<(), WasmError> {
@@ -516,6 +553,7 @@ impl WasmPluginInstance {
         let component = Component::new(engine.inner(), wasm_bytes)
             .map_err(|e| WasmError::Compile(format!("{e:#}")))?;
 
+        validate_host_imports(&component, engine.inner())?;
         let mut linker = Linker::<StoreData>::new(engine.inner());
         register_host_imports(&mut linker)?;
 
@@ -550,27 +588,33 @@ impl WasmPluginInstance {
         .map_err(|_| WasmError::Timeout("instantiate 超时".into()))?
         .map_err(|e| WasmError::Instantiate(e.to_string()))?;
 
-        // 核对必需导出并判定 world 类型
-        let has_tools = instance.get_export(&mut store, None, IFACE_TOOLS).is_some();
-        let has_full = instance
-            .get_export(&mut store, None, IFACE_COMMANDS)
-            .is_some()
-            || instance
-                .get_export(&mut store, None, IFACE_CONTEXT)
-                .is_some()
-            || instance.get_export(&mut store, None, IFACE_HOOKS).is_some()
-            || instance
-                .get_export(&mut store, None, IFACE_EVENTS)
-                .is_some()
-            || instance.get_export(&mut store, None, IFACE_VIEWS).is_some();
-        if !has_tools {
-            return Err(WasmError::MissingExport(IFACE_TOOLS.into()));
-        }
+        let full = [
+            (IFACE_COMMANDS, "run-command"),
+            (IFACE_CONTEXT, "resolve-context"),
+            (IFACE_HOOKS, "on-hook"),
+            (IFACE_EVENTS, "on-events-batch"),
+            (IFACE_VIEWS, "on-ui-action"),
+        ];
+        let has_full = full
+            .iter()
+            .any(|(iface, _)| instance.get_export(&mut store, None, iface).is_some());
         let world_kind = if has_full {
             PluginWorldKind::FullPlugin
         } else {
             PluginWorldKind::ToolPlugin
         };
+        for (iface, method) in std::iter::once((IFACE_TOOLS, "invoke-tool"))
+            .chain(full.into_iter().filter(|_| has_full))
+        {
+            instance
+                .get_export(&mut store, None, iface)
+                .and_then(|i| instance.get_export(&mut store, Some(&i), method))
+                .and_then(|f| instance.get_func(&mut store, f))
+                .ok_or_else(|| WasmError::MissingExport(format!("{iface}#{method}")))?;
+        }
+        instance
+            .get_func(&mut store, "deactivate")
+            .ok_or_else(|| WasmError::MissingExport("deactivate".into()))?;
 
         // 调用 activate()
         let act_exp = instance
@@ -587,7 +631,13 @@ impl WasmPluginInstance {
         .await
         .map_err(|_| WasmError::Timeout("activate 超时".into()))?
         .map_err(classify_wasmtime_error)?;
-        let _ = act_fn.post_return_async(&mut store).await;
+        tokio::time::timeout_at(
+            tokio::time::Instant::from_std(init_deadline),
+            act_fn.post_return_async(&mut store),
+        )
+        .await
+        .map_err(|_| WasmError::Timeout("activate 清理超时".into()))?
+        .map_err(classify_wasmtime_error)?;
         val::unwrap_result_val(&out[0], "activate")?;
 
         let concurrency = Arc::new(Semaphore::new(limits.max_concurrent_calls));
@@ -599,6 +649,8 @@ impl WasmPluginInstance {
             concurrency,
             breaker,
             poisoned: AtomicBool::new(false),
+            deactivated: AtomicBool::new(false),
+            _ticker: Arc::clone(&engine.ticker),
         })
     }
 
@@ -658,6 +710,9 @@ impl WasmPluginInstance {
             .await
             .map_err(|_| WasmError::Timeout("等待 Store 锁超时".into()))?;
 
+        if self.is_faulted() || self.deactivated.load(Ordering::Acquire) {
+            return Err(WasmError::Faulted("实例已停止".into()));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             self.breaker.lock().unwrap().record_failure(Instant::now());
@@ -669,13 +724,14 @@ impl WasmPluginInstance {
 
         let func = locate(self, &mut store)?;
         let mut results = vec![Val::Bool(false); result_slots];
-        let outcome =
-            tokio::time::timeout_at(dl_tokio, func.call_async(&mut *store, args, &mut results))
-                .await;
+        let outcome = tokio::time::timeout_at(dl_tokio, async {
+            func.call_async(&mut *store, args, &mut results).await?;
+            func.post_return_async(&mut *store).await
+        })
+        .await;
 
         let res = match outcome {
             Ok(Ok(())) => {
-                let _ = func.post_return_async(&mut *store).await;
                 self.breaker.lock().unwrap().record_success();
                 Ok(results)
             }
@@ -707,26 +763,36 @@ impl WasmPluginInstance {
     }
 
     pub async fn deactivate(&self) -> Result<(), WasmError> {
-        let mut store = self.store.lock().await;
-        let Some(exp) = self.instance.get_export(&mut *store, None, "deactivate") else {
-            return Ok(());
-        };
-        let Some(func) = self.instance.get_func(&mut *store, exp) else {
-            return Ok(());
-        };
         let dl = Instant::now() + Duration::from_millis(self.limits.timeout_ms.min(1000));
+        let mut store = tokio::time::timeout_at(dl.into(), self.store.lock())
+            .await
+            .map_err(|_| WasmError::Timeout("等待停用超时".into()))?;
+        if self.deactivated.swap(true, Ordering::AcqRel) || self.poisoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let func = self
+            .instance
+            .get_func(&mut *store, "deactivate")
+            .ok_or_else(|| WasmError::MissingExport("deactivate".into()))?;
         store.data_mut().deadline = Some(dl);
         store.set_epoch_deadline(ticks_for_remaining(
             dl.saturating_duration_since(Instant::now()),
         ));
-        let _ = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(dl),
-            func.call_async(&mut *store, &[], &mut []),
-        )
+        let outcome = tokio::time::timeout_at(dl.into(), async {
+            func.call_async(&mut *store, &[], &mut []).await?;
+            func.post_return_async(&mut *store).await
+        })
         .await;
-        let _ = func.post_return_async(&mut *store).await;
         store.data_mut().deadline = None;
-        Ok(())
+        let result = match outcome {
+            Ok(r) => r.map_err(classify_wasmtime_error),
+            Err(_) => Err(WasmError::Timeout("停用超时".into())),
+        };
+        if result.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+            self.breaker.lock().unwrap().record_failure(Instant::now());
+        }
+        result
     }
 
     pub async fn invoke_tool(&self, req: &ToolCall) -> Result<ToolOutput, WasmError> {

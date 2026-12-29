@@ -16,7 +16,7 @@ use harnix_protocol::{
 };
 
 use super::journal::sha256_bytes;
-use super::store::Store;
+use super::scope::WorkspaceCatalog;
 use super::{PluginError, RequestContext};
 
 /// 内置声明式 UI 示范插件身份（V2 §6.4 验收面板）。
@@ -46,7 +46,7 @@ struct DemoState {
     filter_query: String,
     strict_mode: bool,
     mode: String,
-    modal_note: String,
+    notes: BTreeMap<u64, String>,
     drawer_faulted: bool,
     revisions: BTreeMap<String, u64>,
 }
@@ -58,7 +58,7 @@ impl Default for DemoState {
             filter_query: String::new(),
             strict_mode: true,
             mode: "fast".into(),
-            modal_note: String::new(),
+            notes: BTreeMap::new(),
             drawer_faulted: false,
             revisions: BTreeMap::new(),
         }
@@ -82,7 +82,20 @@ struct UiHostState {
     shared: BTreeMap<(PathBuf, String, String), SharedViewEntry>,
     private: BTreeMap<(PathBuf, u64, String, String), UiViewSnapshot>,
     demo: BTreeMap<PathBuf, DemoState>,
-    dedup: BTreeMap<(String, PathBuf, String), CachedUiAction>,
+    dedup: BTreeMap<(u64, String, PathBuf, String), CachedUiAction>,
+    order: std::collections::VecDeque<(u64, String, PathBuf, String)>,
+}
+
+type UiDedupKey = (u64, String, PathBuf, String);
+
+/// 预处理后的 UI 动作（内置或命中缓存直接返回，外部插件交由异步运行时分发）。
+pub enum PreparedUiAction {
+    Done(PluginUiActionResp),
+    External {
+        action: Box<UiAction>,
+        dedup_key: UiDedupKey,
+        digest: [u8; 32],
+    },
 }
 
 /// 服务端插件声明式 UI 宿主。
@@ -299,11 +312,7 @@ fn build_demo_drawer(ws: &Path, demo: &mut DemoState) -> UiViewSnapshot {
                                 key: "md_note".into(),
                                 visible: true,
                                 primitive: UiPrimitive::Markdown {
-                                    source: if demo.modal_note.is_empty() {
-                                        "支持安全 Markdown、差异视图与受控语义动作。".into()
-                                    } else {
-                                        format!("最近备注：{}", demo.modal_note)
-                                    },
+                                    source: "支持安全 Markdown、差异视图与受控语义动作。".into(),
                                 },
                             },
                             UiNode {
@@ -646,9 +655,26 @@ impl PluginUiHost {
 
     /// 注册或覆盖一个经校验的插件视图快照。
     pub fn register_view(&self, ws: &Path, snapshot: UiViewSnapshot) -> Result<(), PluginError> {
+        if snapshot.identity.workspace_id != ws.to_string_lossy()
+            || snapshot.identity.plugin_id == BUILTIN_DEMO_PLUGIN_ID
+            || snapshot.slot.is_private() != snapshot.identity.client_id.is_some()
+        {
+            return Err(PluginError::new("UI_INVALID_SNAPSHOT", "视图归属无效"));
+        }
         validate_snapshot(&snapshot)
             .map_err(|e| PluginError::new("UI_INVALID_SNAPSHOT", e.to_string()))?;
         let mut state = self.state.lock().unwrap();
+        let check_version = |prev: &UiViewSnapshot| {
+            if prev.identity.generation > snapshot.identity.generation
+                || (prev.identity.generation == snapshot.identity.generation
+                    && (!prev.identity.matches_target(&snapshot.identity)
+                        || (prev.identity.revision >= snapshot.identity.revision
+                            && prev != &snapshot)))
+            {
+                return Err(PluginError::new("PLUGIN_STALE", "视图版本已过期或内容冲突"));
+            }
+            Ok(())
+        };
         if snapshot.slot.is_private() {
             let client_id = snapshot
                 .identity
@@ -660,6 +686,9 @@ impl PluginUiHost {
                 snapshot.identity.plugin_id.clone(),
                 snapshot.identity.view_id.clone(),
             );
+            if let Some(prev) = state.private.get(&key) {
+                check_version(prev)?;
+            }
             state.private.insert(key, snapshot);
         } else {
             let key = (
@@ -667,6 +696,9 @@ impl PluginUiHost {
                 snapshot.identity.plugin_id.clone(),
                 snapshot.identity.view_id.clone(),
             );
+            if let Some(prev) = state.shared.get(&key) {
+                check_version(&prev.snapshot)?;
+            }
             state.shared.insert(
                 key,
                 SharedViewEntry {
@@ -717,7 +749,7 @@ impl PluginUiHost {
         &self,
         ctx: &RequestContext,
         req: &PluginUiSnapshotReq,
-        store: &Store,
+        catalog: &WorkspaceCatalog,
     ) -> Result<PluginUiSnapshotResp, PluginError> {
         let mut state = self.state.lock().unwrap();
         Self::ensure_demo_views_locked(&mut state, &ctx.workspace_root);
@@ -731,7 +763,10 @@ impl PluginUiHost {
         };
 
         for ((ws, plugin_id, view_id), entry) in &state.shared {
-            if ws == &ctx.workspace_root && match_filter(plugin_id, view_id) {
+            if ws == &ctx.workspace_root
+                && match_filter(plugin_id, view_id)
+                && Self::is_live(catalog, &entry.snapshot)
+            {
                 max_rev = max_rev.max(entry.snapshot.identity.revision);
                 snapshots.push(entry.snapshot.clone());
             }
@@ -740,6 +775,7 @@ impl PluginUiHost {
         for ((ws, client_id, plugin_id, view_id), snap) in &state.private {
             if ws == &ctx.workspace_root
                 && *client_id == ctx.client_id
+                && Self::is_live(catalog, snap)
                 && match_filter(plugin_id, view_id)
             {
                 max_rev = max_rev.max(snap.identity.revision);
@@ -748,8 +784,11 @@ impl PluginUiHost {
         }
 
         // 若工作区已启用声明式插件且声明了 contributions.views，但尚未注册定制快照，提供安全默认卡片
-        if let Ok(pkgs) = store.recover(&ctx.workspace_root) {
-            for pkg in pkgs {
+        {
+            for (id, pkg) in &catalog.resources {
+                let Some(instance) = catalog.instances.get(id) else {
+                    continue;
+                };
                 let manifest = &pkg.package.manifest;
                 for view in &manifest.contributions.views {
                     if !match_filter(&manifest.id, &view.id) {
@@ -760,26 +799,26 @@ impl PluginUiHost {
                         manifest.id.clone(),
                         view.id.clone(),
                     );
-                    if state.shared.contains_key(&key) {
+                    if state
+                        .shared
+                        .get(&key)
+                        .is_some_and(|e| Self::is_live(catalog, &e.snapshot))
+                    {
                         continue;
                     }
                     let slot = match view.slot.as_str() {
                         "sidebar_section" => UiSlot::SidebarSection,
                         "statusbar_item" => UiSlot::StatusbarItem,
                         "agent_tool_card" => UiSlot::AgentToolCard,
-                        _ => UiSlot::DrawerTab,
+                        "drawer_tab" => UiSlot::DrawerTab,
+                        _ => continue,
                     };
                     let snap = UiViewSnapshot {
                         identity: UiViewIdentity {
                             workspace_id: ctx.workspace_root.to_string_lossy().into_owned(),
                             plugin_id: manifest.id.clone(),
-                            instance_id: format!(
-                                "{}-{}",
-                                manifest.id,
-                                &pkg.package.package_ref.content_sha256
-                                    [..pkg.package.package_ref.content_sha256.len().min(12)]
-                            ),
-                            generation: 1,
+                            instance_id: instance.reference.instance_id.clone(),
+                            generation: instance.reference.generation,
                             view_id: view.id.clone(),
                             revision: 1,
                             client_id: None,
@@ -822,18 +861,82 @@ impl PluginUiHost {
         })
     }
 
+    fn is_live(catalog: &WorkspaceCatalog, snap: &UiViewSnapshot) -> bool {
+        let id = &snap.identity;
+        id.plugin_id == BUILTIN_DEMO_PLUGIN_ID
+            || catalog.instances.get(&id.plugin_id).is_some_and(|i| {
+                i.reference.instance_id == id.instance_id
+                    && i.reference.generation == id.generation
+                    && catalog.resources.contains_key(&id.plugin_id)
+            })
+    }
+
+    pub(super) fn catalog_changed(&self, catalog: &WorkspaceCatalog) {
+        let ws = &catalog.workspace_root;
+        let mut state = self.state.lock().unwrap();
+        let live = |snap: &UiViewSnapshot| Self::is_live(catalog, snap);
+        state
+            .shared
+            .retain(|(root, ..), entry| root != ws || live(&entry.snapshot));
+        state
+            .private
+            .retain(|(root, ..), snap| root != ws || live(snap));
+        state.dedup.retain(|(_, _, root, _), _| root != ws);
+        state.order.retain(|(_, _, root, _)| root != ws);
+    }
+
     /// 断开连接时清理该客户端的私有视图。
     pub fn cleanup_client(&self, client_id: u64) {
         let mut state = self.state.lock().unwrap();
         state.private.retain(|(_, cid, _, _), _| *cid != client_id);
+        for demo in state.demo.values_mut() {
+            demo.notes.remove(&client_id);
+        }
+        state.dedup.retain(|(cid, ..), _| *cid != client_id);
+        state.order.retain(|(cid, ..)| *cid != client_id);
     }
 
-    /// 处理客户端提交的 UI 交互动作（校验身份、私有隔离与幂等去重）。
-    pub fn handle_action(
+    /// 读取当前共享视图快照副本。
+    pub fn get_shared_snapshot(
+        &self,
+        ws: &Path,
+        plugin_id: &str,
+        view_id: &str,
+    ) -> Option<UiViewSnapshot> {
+        let state = self.state.lock().unwrap();
+        let key = (ws.to_path_buf(), plugin_id.to_owned(), view_id.to_owned());
+        state.shared.get(&key).map(|e| e.snapshot.clone())
+    }
+
+    /// 记录外部处理器完成的动作响应到去重表。
+    pub fn complete_external_action(
+        &self,
+        dedup_key: UiDedupKey,
+        digest: [u8; 32],
+        resp: &PluginUiActionResp,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if state.order.len() >= 128
+            && let Some(old_key) = state.order.pop_front()
+        {
+            state.dedup.remove(&old_key);
+        }
+        state.order.push_back(dedup_key.clone());
+        state.dedup.insert(
+            dedup_key,
+            CachedUiAction {
+                digest,
+                response: resp.clone(),
+            },
+        );
+    }
+
+    /// 校验 UI 动作身份、归属与幂等去重；外部插件动作交由调用方异步分发。
+    pub fn prepare_action(
         &self,
         ctx: &RequestContext,
         req: &PluginUiActionReq,
-    ) -> Result<PluginUiActionResp, PluginError> {
+    ) -> Result<PreparedUiAction, PluginError> {
         let action: UiAction = parse_action_json(&req.action_json)
             .map_err(|e| PluginError::new("UI_INVALID_ACTION", e.to_string()))?;
 
@@ -861,20 +964,17 @@ impl PluginUiHost {
             ));
         }
 
-        let digest_material = format!(
-            "ui_action|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}",
-            ctx.workspace_root.display(),
-            action.identity.plugin_id,
-            action.identity.instance_id,
-            action.identity.generation,
-            action.identity.view_id,
-            action.identity.client_id.unwrap_or(0),
-            action.action_id,
-            action.form_values,
-            action.selected_ids,
+        if request_id.len() > 128
+            || (!action.request_id.is_empty() && action.request_id != request_id)
+        {
+            return Err(PluginError::new("INVALID_REQUEST", "UI 请求号不一致或过长"));
+        }
+        let digest = sha256_bytes(
+            &serde_json::to_vec(&action)
+                .map_err(|e| PluginError::new("UI_INVALID_ACTION", e.to_string()))?,
         );
-        let digest = sha256_bytes(digest_material.as_bytes());
         let dedup_key = (
+            ctx.client_id,
             ctx.user_id.clone(),
             ctx.workspace_root.clone(),
             request_id.to_owned(),
@@ -883,7 +983,7 @@ impl PluginUiHost {
         let mut state = self.state.lock().unwrap();
         if let Some(cached) = state.dedup.get(&dedup_key) {
             if cached.digest == digest {
-                return Ok(cached.response.clone());
+                return Ok(PreparedUiAction::Done(cached.response.clone()));
             }
             return Err(PluginError::new(
                 "REQUEST_CONFLICT",
@@ -893,44 +993,61 @@ impl PluginUiHost {
 
         Self::ensure_demo_views_locked(&mut state, &ctx.workspace_root);
 
-        let resp = if action.identity.plugin_id == BUILTIN_DEMO_PLUGIN_ID {
-            Self::handle_demo_action_locked(&mut state, ctx, &action)?
-        } else {
-            let key = (
-                ctx.workspace_root.clone(),
-                action.identity.plugin_id.clone(),
-                action.identity.view_id.clone(),
-            );
-            let Some(entry) = state.shared.get(&key) else {
-                return Err(PluginError::new(
-                    "PLUGIN_STALE",
-                    "目标插件视图不存在或已卸载",
-                ));
-            };
-            if entry.snapshot.identity.instance_id != action.identity.instance_id
-                || entry.snapshot.identity.generation != action.identity.generation
+        if action.identity.plugin_id == BUILTIN_DEMO_PLUGIN_ID {
+            let resp = Self::handle_demo_action_locked(&mut state, ctx, &action)?;
+            if state.order.len() >= 128
+                && let Some(key) = state.order.pop_front()
             {
-                return Err(PluginError::new("PLUGIN_STALE", "插件视图实例已过期"));
+                state.dedup.remove(&key);
             }
-            PluginUiActionResp {
-                accepted: true,
-                snapshot_json: serde_json::to_string(&entry.snapshot)
-                    .map_err(|e| PluginError::new("UI_ENCODE_ERROR", e.to_string()))?,
-                patch_json: String::new(),
-                private_modal_json: String::new(),
-                private_toast_json: String::new(),
-                client_effect_json: String::new(),
-            }
-        };
+            state.order.push_back(dedup_key.clone());
+            state.dedup.insert(
+                dedup_key,
+                CachedUiAction {
+                    digest,
+                    response: resp.clone(),
+                },
+            );
+            return Ok(PreparedUiAction::Done(resp));
+        }
 
-        state.dedup.insert(
+        Ok(PreparedUiAction::External {
+            action: Box::new(action),
             dedup_key,
-            CachedUiAction {
-                digest,
-                response: resp.clone(),
-            },
-        );
-        Ok(resp)
+            digest,
+        })
+    }
+
+    /// 处理客户端提交的 UI 交互动作（同步入口：内置示范面板直接处理，外部插件提示需要运行时）。
+    pub fn handle_action(
+        &self,
+        ctx: &RequestContext,
+        req: &PluginUiActionReq,
+    ) -> Result<PluginUiActionResp, PluginError> {
+        match self.prepare_action(ctx, req)? {
+            PreparedUiAction::Done(resp) => Ok(resp),
+            PreparedUiAction::External { action, .. } => {
+                let state = self.state.lock().unwrap();
+                let key = (
+                    ctx.workspace_root.clone(),
+                    action.identity.plugin_id.clone(),
+                    action.identity.view_id.clone(),
+                );
+                let Some(entry) = state.shared.get(&key) else {
+                    return Err(PluginError::new(
+                        "PLUGIN_STALE",
+                        "目标插件视图不存在或已卸载",
+                    ));
+                };
+                if entry.snapshot.identity != action.identity {
+                    return Err(PluginError::new("PLUGIN_STALE", "插件视图实例已过期"));
+                }
+                Err(PluginError::new(
+                    "RUNTIME_UNAVAILABLE",
+                    "此插件尚未接入视图动作处理器",
+                ))
+            }
+        }
     }
 
     fn handle_demo_action_locked(
@@ -945,6 +1062,32 @@ impl PluginUiHost {
         }
 
         let ws = ctx.workspace_root.clone();
+        if matches!(action.action_id.as_str(), "submit_modal" | "close_modal") {
+            let key = (
+                ws.clone(),
+                ctx.client_id,
+                BUILTIN_DEMO_PLUGIN_ID.into(),
+                DEMO_VIEW_MODAL.into(),
+            );
+            if state
+                .private
+                .get(&key)
+                .is_none_or(|m| m.identity != action.identity)
+            {
+                return Err(PluginError::new("PLUGIN_STALE", "表单已关闭或已更新"));
+            }
+        } else if action.identity.view_id != DEMO_VIEW_DRAWER
+            || state
+                .shared
+                .get(&(
+                    ws.clone(),
+                    BUILTIN_DEMO_PLUGIN_ID.into(),
+                    DEMO_VIEW_DRAWER.into(),
+                ))
+                .is_none_or(|view| view.snapshot.identity != action.identity)
+        {
+            return Err(PluginError::new("PLUGIN_STALE", "动作与视图不匹配"));
+        }
         let mut resp = PluginUiActionResp {
             accepted: true,
             snapshot_json: String::new(),
@@ -954,6 +1097,10 @@ impl PluginUiHost {
             client_effect_json: String::new(),
         };
 
+        // 预留视图树和协议字段的空间，避免把能收下的动作变成发不出的快照。
+        if action.form_values.values().any(|v| v.len() > 16 * 1024) {
+            return Err(PluginError::new("UI_INVALID_ACTION", "示范面板的输入过长"));
+        }
         let demo = state.demo.entry(ws.clone()).or_default();
         match action.action_id.as_str() {
             "increment" => {
@@ -999,9 +1146,13 @@ impl PluginUiHost {
             }
             "open_modal" => {
                 let rev = demo.bump_rev(DEMO_VIEW_MODAL);
-                let note = demo.modal_note.clone();
                 let toast_rev = demo.bump_rev(DEMO_VIEW_TOAST);
-                let modal = build_private_modal(&ws, ctx.client_id, rev, &note);
+                let note = demo
+                    .notes
+                    .get(&ctx.client_id)
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                let modal = build_private_modal(&ws, ctx.client_id, rev, note);
                 let toast = build_private_toast(
                     &ws,
                     ctx.client_id,
@@ -1038,8 +1189,7 @@ impl PluginUiHost {
                     .get("note")
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
-                demo.modal_note = note;
-                demo.bump_rev(DEMO_VIEW_DRAWER);
+                demo.notes.insert(ctx.client_id, note);
                 let toast_rev = demo.bump_rev(DEMO_VIEW_TOAST);
                 state.private.remove(&(
                     ws.clone(),

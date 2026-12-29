@@ -2,20 +2,29 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harnix_agent::provider::ToolSpec;
 use harnix_plugin::manifest::CapabilityDecl;
-use harnix_plugin::ui::parse_snapshot_json;
-use harnix_plugin::{
-    Action, AgentLimits, CallContext, CapabilityGrant, Decision, InstanceRef, PackageRef,
-    decide_with_reason,
+use harnix_plugin::ui::{
+    SemanticTone, UiNode, UiPrimitive, UiSlot, UiViewIdentity, UiViewSnapshot, parse_snapshot_json,
+    validate_snapshot,
 };
-use harnix_plugin_sdk::FileSlice;
+use harnix_plugin::{
+    Action, AgentLimits, CallContext, CapabilityGrant, Decision, HandlerKind, InstanceRef,
+    PackageRef, decide_with_reason,
+};
+use harnix_plugin_sdk::{
+    FileSlice, HookDecision, HookEvent, HostEvent, Kv, ToolCall, ToolOutput, UiActionPayload,
+};
 use harnix_plugin_wasm::host::BoxFuture;
-use harnix_plugin_wasm::{HostBackend, WasmEngine, WasmLimits, WasmPluginInstance};
+use harnix_plugin_wasm::{
+    FaultCircuitBreaker, HostBackend, WasmEngine, WasmLimits, WasmPluginInstance,
+};
 use serde_json::json;
 
 use super::PluginError;
@@ -116,6 +125,475 @@ pub struct DaemonHostBackend {
     pub private_dir: PathBuf,
     pub journal: Arc<AuditJournal>,
     pub ui: Arc<PluginUiHost>,
+    live: Option<LiveInstance>,
+}
+
+struct LiveInstance {
+    token: Arc<AtomicBool>,
+    client_id: u64,
+    generation: u64,
+    control: super::ControlGenFn,
+    views: Vec<harnix_plugin::manifest::ViewDecl>,
+    store: Option<Arc<Store>>,
+}
+
+struct LiveWasmEntry {
+    instance_id: String,
+    generation: u64,
+    control_generation: u64,
+    client_id: u64,
+    instance: Arc<WasmPluginInstance>,
+}
+
+type BreakerMap = BTreeMap<(PathBuf, String), Arc<Mutex<FaultCircuitBreaker>>>;
+
+/// 托管 L2 WASM 引擎与按 `(workspace, plugin_id)` 隔离的活跃实例表。
+#[derive(Default)]
+pub struct WasmRuntimeHost {
+    engine: Mutex<Option<Arc<WasmEngine>>>,
+    instances: Mutex<BTreeMap<(PathBuf, String), LiveWasmEntry>>,
+    breakers: Mutex<BreakerMap>,
+    pub event_batcher: PluginEventBatcher,
+}
+
+impl WasmRuntimeHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn engine(&self) -> Result<Arc<WasmEngine>, PluginError> {
+        let mut guard = self.engine.lock().unwrap();
+        if let Some(eng) = guard.as_ref() {
+            return Ok(Arc::clone(eng));
+        }
+        let eng = Arc::new(
+            WasmEngine::new().map_err(|e| PluginError::new("WASM_ENGINE_ERROR", e.to_string()))?,
+        );
+        *guard = Some(Arc::clone(&eng));
+        Ok(eng)
+    }
+
+    fn breaker_for(&self, ws: &Path, plugin_id: &str) -> Arc<Mutex<FaultCircuitBreaker>> {
+        let mut map = self.breakers.lock().unwrap();
+        Arc::clone(
+            map.entry((ws.to_path_buf(), plugin_id.to_owned()))
+                .or_insert_with(|| Arc::new(Mutex::new(FaultCircuitBreaker::default()))),
+        )
+    }
+
+    /// 目录变更（停用、切换、热重载、撤销）时驱逐失效实例并清空旧事件队列。
+    pub fn sync_catalog(&self, catalog: &super::scope::WorkspaceCatalog) {
+        let ws = &catalog.workspace_root;
+        let mut stale_ids = Vec::new();
+        {
+            let mut instances = self.instances.lock().unwrap();
+            instances.retain(|(root, pid), entry| {
+                if root != ws {
+                    return true;
+                }
+                let keep = catalog.instances.get(pid).is_some_and(|cur| {
+                    matches!(
+                        cur.state,
+                        harnix_plugin::State::Loaded | harnix_plugin::State::Active
+                    ) && cur.reference.instance_id == entry.instance_id
+                        && cur.reference.generation == entry.generation
+                });
+                if !keep {
+                    stale_ids.push(pid.clone());
+                }
+                keep
+            });
+        }
+        for pid in stale_ids {
+            self.event_batcher.clear_instance(ws, &pid);
+        }
+        // 也清空尚未实例化的被停用插件事件
+        let mut queues = self.event_batcher.queues.lock().unwrap();
+        queues.retain(|k, _| {
+            if &k.workspace_root != ws {
+                return true;
+            }
+            catalog.instances.get(&k.plugin_id).is_some_and(|cur| {
+                cur.reference.instance_id == k.instance_id
+                    && cur.reference.generation == k.generation
+            })
+        });
+    }
+
+    /// 确保目标 WASM 插件实例已加载并激活（若实例已熔断或代次变更则重建）。
+    pub async fn ensure_instance(
+        &self,
+        host: &super::PluginHost,
+        ctx: &super::RequestContext,
+        plugin_id: &str,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<Arc<WasmPluginInstance>, PluginError> {
+        if !host.runtimes().wasm {
+            return Err(PluginError::new(
+                "RUNTIME_UNAVAILABLE",
+                "当前宿主未启用 L2 WASM 运行时",
+            ));
+        }
+        host.check_running(&ctx.workspace_root, plugin_id)?;
+        let snap = host.snapshot(&ctx.workspace_root);
+        let active = snap.instances.get(plugin_id).ok_or_else(|| {
+            PluginError::new(
+                "PLUGIN_STALE",
+                format!("插件 `{plugin_id}` 未在当前工作区启用"),
+            )
+        })?;
+        let pkg = snap.resources.get(plugin_id).ok_or_else(|| {
+            PluginError::new("PLUGIN_STALE", format!("插件 `{plugin_id}` 资源已卸载"))
+        })?;
+        let Some(wasm_cfg) = pkg
+            .package
+            .manifest
+            .runtime
+            .as_ref()
+            .and_then(|r| r.wasm.as_ref())
+        else {
+            return Err(PluginError::new(
+                "RUNTIME_UNAVAILABLE",
+                format!("插件 `{plugin_id}` 未声明 runtime.wasm"),
+            ));
+        };
+
+        let key = (ctx.workspace_root.clone(), plugin_id.to_owned());
+        if let Some(entry) = self.instances.lock().unwrap().get(&key)
+            && entry.instance_id == active.reference.instance_id
+            && entry.generation == active.reference.generation
+            && entry.control_generation == ctx.control_generation
+            && entry.client_id == ctx.client_id
+            && !entry.instance.is_faulted()
+        {
+            return Ok(Arc::clone(&entry.instance));
+        }
+
+        let norm_entry = harnix_plugin::normalize_rel_path(&wasm_cfg.entry)
+            .ok_or_else(|| PluginError::new("INVALID_WASM_ENTRY", "WASM 入口路径非法"))?;
+        let exists = pkg.files.iter().any(|f| f.fact.path == norm_entry);
+        if !exists {
+            return Err(PluginError::new(
+                "INVALID_WASM_ENTRY",
+                format!("WASM 入口 `{norm_entry}` 不在已核验文件清单中"),
+            ));
+        }
+        let obj_dir = host
+            .store()
+            .object_dir(&pkg.package.package_ref.content_sha256);
+        let wasm_path = obj_dir.join(&norm_entry);
+        let wasm_bytes = fs::read(&wasm_path).map_err(|e| {
+            PluginError::new("WASM_LOAD_FAILED", format!("读取 WASM 入口失败: {e}"))
+        })?;
+
+        let mut backend = host.wasm_backend(ctx, plugin_id, has_write_control, local_only)?;
+        if let Some(live) = backend.live.as_mut() {
+            live.store = Some(Arc::clone(host.store()));
+        }
+        let engine = self.engine()?;
+        let limits = WasmLimits::default()
+            .clamp_from_manifest(Some(wasm_cfg.memory_limit_mb), Some(wasm_cfg.timeout_ms));
+        let breaker = self.breaker_for(&ctx.workspace_root, plugin_id);
+        let inst = Arc::new(
+            WasmPluginInstance::load_and_activate_with_breaker(
+                &engine,
+                &wasm_bytes,
+                limits,
+                Arc::new(backend),
+                breaker,
+            )
+            .await
+            .map_err(|e| PluginError::new("WASM_LOAD_FAILED", e.to_string()))?,
+        );
+
+        self.instances.lock().unwrap().insert(
+            key,
+            LiveWasmEntry {
+                instance_id: active.reference.instance_id.clone(),
+                generation: active.reference.generation,
+                control_generation: ctx.control_generation,
+                client_id: ctx.client_id,
+                instance: Arc::clone(&inst),
+            },
+        );
+        Ok(inst)
+    }
+}
+
+impl super::PluginHost {
+    /// 从当前工作区的安装记录和连接取得权限。切换实例后旧回调立即失效。
+    pub fn wasm_backend(
+        &self,
+        ctx: &super::RequestContext,
+        id: &str,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<DaemonHostBackend, PluginError> {
+        self.check_running(&ctx.workspace_root, id)?;
+        let snap = self.snapshot(&ctx.workspace_root);
+        let instance = &snap
+            .instances
+            .get(id)
+            .ok_or_else(super::batch::stale)?
+            .reference;
+        let pkg = &snap
+            .resources
+            .get(id)
+            .ok_or_else(super::batch::stale)?
+            .package;
+        if snap.revision != ctx.catalog_revision
+            || !pkg
+                .manifest
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.wasm.is_some())
+        {
+            return Err(super::batch::stale());
+        }
+        let batch = self.store.batch(&ctx.workspace_root)?;
+        let token = self
+            .scopes
+            .cancel_token(&ctx.workspace_root, &instance.instance_id)
+            .ok_or_else(super::batch::stale)?;
+        let mut backend = DaemonHostBackend::new(
+            self.store.home(),
+            ctx.workspace_root.clone(),
+            pkg.package_ref.clone(),
+            instance.clone(),
+            ctx.user_id.clone(),
+            pkg.manifest.capabilities.clone(),
+            batch.grants.grants.get(id).cloned().unwrap_or_default(),
+            has_write_control,
+            local_only,
+            batch
+                .config
+                .get(id)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "{}".into()),
+            Arc::clone(&self.journal),
+            Arc::clone(&self.ui),
+        )?;
+        backend.live = Some(LiveInstance {
+            token,
+            client_id: ctx.client_id,
+            generation: ctx.control_generation,
+            control: self.current_control_gen_fn(ctx.control_generation),
+            views: pkg.manifest.contributions.views.clone(),
+            store: Some(Arc::clone(&self.store)),
+        });
+        Ok(backend)
+    }
+
+    pub fn wasm_runtime(&self) -> &Arc<WasmRuntimeHost> {
+        &self.wasm_runtime
+    }
+
+    /// 调用已启用 WASM 插件声明的工具（调用前重查实例、控制权与权限）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_wasm_tool(
+        &self,
+        ctx: &super::RequestContext,
+        plugin_id: &str,
+        tool_name: &str,
+        args_json: &str,
+        call_id: &str,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<ToolOutput, PluginError> {
+        let snap = self.snapshot(&ctx.workspace_root);
+        let pkg = snap.resources.get(plugin_id).ok_or_else(|| {
+            PluginError::new(
+                "PLUGIN_STALE",
+                format!("插件 `{plugin_id}` 未在当前工作区启用"),
+            )
+        })?;
+        let Some(tool_decl) = pkg
+            .package
+            .manifest
+            .contributions
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name && t.handler == Some(HandlerKind::Wasm))
+        else {
+            return Err(PluginError::new(
+                "NOT_FOUND",
+                format!("插件 `{plugin_id}` 未声明 WASM 工具 `{tool_name}`"),
+            ));
+        };
+        if !tool_decl.read_only && !has_write_control {
+            return Err(PluginError::new(
+                "WORKSPACE_READ_ONLY",
+                "当前工作区只读，不能调用可写插件工具",
+            ));
+        }
+        let inst = self
+            .wasm_runtime
+            .ensure_instance(self, ctx, plugin_id, has_write_control, local_only)
+            .await?;
+        let out = inst
+            .invoke_tool(&ToolCall {
+                name: tool_name.to_owned(),
+                arguments_json: args_json.to_owned(),
+                call_id: call_id.to_owned(),
+            })
+            .await
+            .map_err(|e| PluginError::new("WASM_CALL_FAILED", e.to_string()))?;
+        Ok(out)
+    }
+
+    /// 将声明式 UI 动作分发给外部 WASM 插件的 `views.on-ui-action` 导出。
+    pub async fn dispatch_wasm_ui_action(
+        &self,
+        ctx: &super::RequestContext,
+        action: &harnix_plugin::ui::UiAction,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<Option<UiViewSnapshot>, PluginError> {
+        let pid = &action.identity.plugin_id;
+        let inst = self
+            .wasm_runtime
+            .ensure_instance(self, ctx, pid, has_write_control, local_only)
+            .await?;
+        let payload = UiActionPayload {
+            view_id: action.identity.view_id.clone(),
+            revision: action.identity.revision,
+            request_id: action.request_id.clone(),
+            action_id: action.action_id.clone(),
+            form_values: action
+                .form_values
+                .iter()
+                .map(|(k, v)| Kv {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+            selected_ids: action.selected_ids.clone(),
+        };
+        inst.on_ui_action(&payload)
+            .await
+            .map_err(|e| PluginError::new("WASM_UI_ACTION_FAILED", e.to_string()))?;
+        Ok(self
+            .ui
+            .get_shared_snapshot(&ctx.workspace_root, pid, &action.identity.view_id))
+    }
+
+    /// 调用 WASM 插件的 `context.resolve-context` 接口。
+    pub async fn resolve_wasm_context(
+        &self,
+        ctx: &super::RequestContext,
+        plugin_id: &str,
+        query: &str,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<String, PluginError> {
+        let inst = self
+            .wasm_runtime
+            .ensure_instance(self, ctx, plugin_id, has_write_control, local_only)
+            .await?;
+        inst.resolve_context(query)
+            .await
+            .map_err(|e| PluginError::new("WASM_CONTEXT_FAILED", e.to_string()))
+    }
+
+    /// 对当前工作区所有已启用且声明了 `runtime.wasm` 的插件执行 `hooks.on-hook`。
+    pub async fn run_wasm_hooks(
+        &self,
+        ctx: &super::RequestContext,
+        event_kind: &str,
+        payload_json: &str,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<Vec<HookDecision>, PluginError> {
+        if !self.runtimes.wasm {
+            return Ok(Vec::new());
+        }
+        let snap = self.snapshot(&ctx.workspace_root);
+        let wasm_ids: Vec<String> = snap
+            .resources
+            .iter()
+            .filter(|(pid, pkg)| {
+                snap.instances.contains_key(*pid)
+                    && pkg
+                        .package
+                        .manifest
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| r.wasm.is_some())
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        let mut decisions = Vec::new();
+        for pid in wasm_ids {
+            let Ok(inst) = self
+                .wasm_runtime
+                .ensure_instance(self, ctx, &pid, has_write_control, local_only)
+                .await
+            else {
+                continue;
+            };
+            match inst
+                .on_hook(&HookEvent {
+                    kind: event_kind.to_owned(),
+                    payload_json: payload_json.to_owned(),
+                })
+                .await
+            {
+                Ok(dec) => decisions.push(dec),
+                Err(harnix_plugin_wasm::WasmError::MissingExport(_)) => {}
+                Err(e) => {
+                    return Err(PluginError::new("WASM_HOOK_FAILED", e.to_string()));
+                }
+            }
+        }
+        Ok(decisions)
+    }
+
+    /// 将达到 150ms 去抖窗口的事件批量投递给仍匹配的活跃 WASM 实例（丢弃过期实例事件）。
+    pub async fn flush_plugin_events(
+        &self,
+        ctx: &super::RequestContext,
+        now: Instant,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> Result<usize, PluginError> {
+        let ready = self.wasm_runtime.event_batcher.take_ready(now);
+        let snap = self.snapshot(&ctx.workspace_root);
+        let mut delivered = 0usize;
+        for (scope, events) in ready {
+            if scope.workspace_root != ctx.workspace_root {
+                continue;
+            }
+            let Some(active) = snap.instances.get(&scope.plugin_id) else {
+                continue;
+            };
+            if active.reference.instance_id != scope.instance_id
+                || active.reference.generation != scope.generation
+            {
+                continue;
+            }
+            let Ok(inst) = self
+                .wasm_runtime
+                .ensure_instance(self, ctx, &scope.plugin_id, has_write_control, local_only)
+                .await
+            else {
+                continue;
+            };
+            let batch: Vec<HostEvent> = events
+                .into_iter()
+                .map(|e| HostEvent {
+                    kind: e.kind,
+                    timestamp_ms: e.timestamp_ms,
+                    payload_json: e.payload_json,
+                })
+                .collect();
+            let count = batch.len();
+            if inst.on_events_batch(&batch).await.is_ok() {
+                delivered += count;
+            }
+        }
+        Ok(delivered)
+    }
 }
 
 impl DaemonHostBackend {
@@ -154,6 +632,13 @@ impl DaemonHostBackend {
             private_dir,
             journal,
             ui,
+            live: None,
+        })
+    }
+
+    fn current(&self) -> bool {
+        self.live.as_ref().is_none_or(|l| {
+            !l.token.load(Ordering::Acquire) && (l.control)(&self.workspace_root) == l.generation
         })
     }
 
@@ -164,16 +649,30 @@ impl DaemonHostBackend {
         target: &str,
         requires_write_control: bool,
     ) -> Result<(), String> {
+        let grants = if let Some(store) = self.live.as_ref().and_then(|l| l.store.as_ref()) {
+            store
+                .batch(&self.workspace_root)
+                .map(|b| {
+                    b.grants
+                        .grants
+                        .get(&self.package.id)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        } else {
+            self.grants.clone()
+        };
         let ctx = CallContext {
             user_id: self.user_id.clone(),
             workspace: self.workspace_root.to_string_lossy().into_owned(),
             package: self.package.clone(),
             target_instance: self.instance.clone(),
-            active_instance: Some(self.instance.clone()),
+            active_instance: self.current().then(|| self.instance.clone()),
             has_workspace_access: true,
             has_write_control: self.has_write_control,
             manifest_capabilities: self.manifest_capabilities.clone(),
-            grants: self.grants.clone(),
+            grants,
             host_policy_denies: Vec::new(),
             caller_allows: true,
             agent_limits: AgentLimits::default(),
@@ -199,7 +698,7 @@ impl DaemonHostBackend {
                     json!({
                         "resource": resource,
                         "action": action_name,
-                        "target": target,
+                        "target": if resource=="net" {""} else {target},
                         "reason": reason
                     }),
                 );
@@ -217,12 +716,12 @@ impl DaemonHostBackend {
         let canon_root = self
             .workspace_root
             .canonicalize()
-            .unwrap_or_else(|_| self.workspace_root.clone());
+            .map_err(|e| e.to_string())?;
         let canon = joined
             .canonicalize()
             .map_err(|e| format!("无法解析路径 {rel}: {e}"))?;
-        if !canon.starts_with(&canon_root) {
-            return Err("路径越过工作区边界".into());
+        if canon != canon_root.join(rel_path) || !canon.is_file() {
+            return Err("只允许读取工作区内的普通文件，不能通过链接改换目标".into());
         }
         Ok(canon)
     }
@@ -231,17 +730,64 @@ impl DaemonHostBackend {
         self.private_dir.join("kv.json")
     }
 
-    fn load_kv(&self) -> BTreeMap<String, String> {
-        fs::read_to_string(self.kv_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    fn load_kv(&self) -> Result<BTreeMap<String, String>, String> {
+        let path = self.kv_path();
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Ok(meta) if meta.is_file() && meta.len() <= 1024 * 1024 => {}
+            _ => return Err("插件存储文件无效或超过 1 MiB".into()),
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
 
     fn save_kv(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
-        fs::create_dir_all(&self.private_dir).map_err(|e| e.to_string())?;
-        let raw = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-        fs::write(self.kv_path(), raw).map_err(|e| e.to_string())
+        let raw = serde_json::to_vec(map).map_err(|e| e.to_string())?;
+        if raw.len() > 1024 * 1024 {
+            return Err("插件存储超过 1 MiB".into());
+        }
+        super::store::atomic_write_file(&self.kv_path(), &raw).map_err(|e| e.to_string())
+    }
+
+    fn publish_view(&self, id: &str, raw: &str, modal: bool) -> Result<(), String> {
+        let snap = parse_snapshot_json(raw).map_err(|e| e.to_string())?;
+        let identity = &snap.identity;
+        let slot = match snap.slot {
+            UiSlot::ModalForm if modal => "modal_form",
+            UiSlot::DrawerTab if !modal => "drawer_tab",
+            UiSlot::SidebarSection if !modal => "sidebar_section",
+            UiSlot::StatusbarItem if !modal => "statusbar_item",
+            UiSlot::AgentToolCard if !modal => "agent_tool_card",
+            _ => return Err("视图槽位与操作不匹配".into()),
+        };
+        let Some(live) = &self.live else {
+            return Err("视图未绑定工作区实例".into());
+        };
+        if identity.workspace_id != self.instance.workspace
+            || identity.plugin_id != self.package.id
+            || identity.instance_id != self.instance.instance_id
+            || identity.generation != self.instance.generation
+            || identity.view_id != id
+            || identity.client_id != modal.then_some(live.client_id)
+            || !live.views.iter().any(|v| {
+                v.slot == slot && v.id == id && v.handler == Some(harnix_plugin::HandlerKind::Wasm)
+            })
+        {
+            return Err("视图不属于当前实例或未在清单中声明".into());
+        }
+        self.check_cap(
+            "ui",
+            if snap.slot == UiSlot::StatusbarItem {
+                "statusbar"
+            } else {
+                "panel"
+            },
+            &format!("{slot}:{id}"),
+            false,
+        )?;
+        self.ui
+            .register_view(&self.workspace_root, snap)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -249,7 +795,10 @@ fn is_loopback_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
-    matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
 }
 
 impl HostBackend for DaemonHostBackend {
@@ -269,15 +818,21 @@ impl HostBackend for DaemonHostBackend {
     ) -> BoxFuture<'_, Result<Vec<FileSlice>, String>> {
         Box::pin(async move {
             let cap = (max_bytes_each as usize).clamp(1, 256 * 1024);
+            let limits = WasmLimits::default();
+            if paths.len() > limits.max_batch_items {
+                return Err("文件数量超过批次上限".into());
+            }
+            let mut remaining = limits.max_response_bytes;
             let mut out = Vec::with_capacity(paths.len());
             for rel in paths {
                 self.check_cap("fs", "read", &rel, false)?;
                 let target = self.safe_ws_path(&rel)?;
-                let mut bytes = fs::read(&target).map_err(|e| format!("读取失败 {rel}: {e}"))?;
-                if bytes.len() > cap {
-                    bytes.truncate(cap);
-                }
+                let mut bytes = Vec::new();
+                fs::File::open(target)
+                    .and_then(|file| file.take(cap as u64).read_to_end(&mut bytes))
+                    .map_err(|e| format!("读取失败 {rel}: {e}"))?;
                 let content = String::from_utf8_lossy(&bytes).into_owned();
+                remaining = remaining.checked_sub(content.len()).ok_or("批次内容过大")?;
                 let end_line = content.lines().count().max(1) as u32;
                 out.push(FileSlice {
                     path: rel,
@@ -304,17 +859,40 @@ impl HostBackend for DaemonHostBackend {
 
     fn query_git_status(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
-            self.check_cap("git", "read", "status", false)?;
-            Ok("{}".into())
+            self.check_cap("vcs", "read", "status", false)?;
+            let req = harnix_protocol::GitStatusReq {
+                workspace_root: self.workspace_root.to_string_lossy().into_owned(),
+            };
+            let resp = crate::git::handle_git_status(&req).await?;
+            let entries: Vec<_> = resp
+                .entries
+                .into_iter()
+                .map(|e| {
+                    json!({
+                        "path": e.path,
+                        "staged": e.staged,
+                        "unstaged": e.unstaged,
+                        "conflicted": e.conflicted,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&json!({
+                "is_repo": resp.is_repo,
+                "branch": resp.branch,
+                "ahead": resp.ahead,
+                "behind": resp.behind,
+                "entries": entries,
+            }))
+            .map_err(|e| e.to_string())
         })
     }
 
     fn query_diagnostics_batch(&self, paths: Vec<String>) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
             for p in &paths {
-                self.check_cap("lsp", "read", p, false)?;
+                self.check_cap("lsp", "query", p, false)?;
             }
-            Ok("[]".into())
+            Err("当前宿主未接入诊断查询".into())
         })
     }
 
@@ -338,7 +916,9 @@ impl HostBackend for DaemonHostBackend {
         _body: Option<Vec<u8>>,
     ) -> BoxFuture<'_, Result<(u16, Vec<u8>), String>> {
         Box::pin(async move {
-            self.check_cap("net", "fetch", &url, false)?;
+            let parsed = url::Url::parse(&url).map_err(|_| "地址无效")?;
+            let host = parsed.host_str().ok_or("缺少主机名")?;
+            self.check_cap("net", "fetch", host, false)?;
             if self.local_only && !is_loopback_url(&url) {
                 let _ = self.journal.record(
                     "wasm_egress_blocked",
@@ -346,7 +926,7 @@ impl HostBackend for DaemonHostBackend {
                     &self.workspace_root,
                     &self.package.id,
                     "blocked",
-                    json!({ "url": url, "reason": "D60 LocalOnly" }),
+                    json!({ "host": host, "reason": "D60 LocalOnly" }),
                 );
                 return Err("D60 LocalOnly 模式下禁止访问非本机网络地址".into());
             }
@@ -355,33 +935,79 @@ impl HostBackend for DaemonHostBackend {
     }
 
     fn render_view(&self, view_id: String, tree_json: String) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move {
-            self.check_cap("ui", "render", &view_id, false)?;
-            let snap = parse_snapshot_json(&tree_json).map_err(|e| e.to_string())?;
-            self.ui
-                .register_view(&self.workspace_root, snap)
-                .map_err(|e| e.to_string())
-        })
+        Box::pin(async move { self.publish_view(&view_id, &tree_json, false) })
     }
 
     fn open_modal(&self, modal_id: String, tree_json: String) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move {
-            self.check_cap("ui", "render", &modal_id, false)?;
-            let snap = parse_snapshot_json(&tree_json).map_err(|e| e.to_string())?;
-            self.ui
-                .register_view(&self.workspace_root, snap)
-                .map_err(|e| e.to_string())
-        })
+        Box::pin(async move { self.publish_view(&modal_id, &tree_json, true) })
     }
 
     fn update_statusbar(
         &self,
         item_id: String,
-        _text: String,
+        text: String,
         _tooltip: Option<String>,
-        _tone: String,
+        tone: String,
     ) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move { self.check_cap("ui", "render", &item_id, false) })
+        Box::pin(async move {
+            let Some(live) = &self.live else {
+                return Err("状态栏未绑定工作区实例".into());
+            };
+            if !live.views.iter().any(|v| {
+                v.slot == "statusbar_item"
+                    && v.id == item_id
+                    && v.handler == Some(HandlerKind::Wasm)
+            }) {
+                return Err("状态栏项未在清单中声明".into());
+            }
+            self.check_cap(
+                "ui",
+                "statusbar",
+                &format!("statusbar_item:{item_id}"),
+                false,
+            )?;
+            let prev_rev = self
+                .ui
+                .get_shared_snapshot(&self.workspace_root, &self.package.id, &item_id)
+                .map(|s| s.identity.revision)
+                .unwrap_or(0);
+            let sem_tone = match tone.as_str() {
+                "muted" => SemanticTone::Muted,
+                "accent" => SemanticTone::Accent,
+                "success" => SemanticTone::Success,
+                "warning" => SemanticTone::Warning,
+                "danger" => SemanticTone::Danger,
+                "mono" => SemanticTone::Mono,
+                _ => SemanticTone::Primary,
+            };
+            let label: String = text.chars().take(16).collect();
+            let snap = UiViewSnapshot {
+                identity: UiViewIdentity {
+                    workspace_id: self.instance.workspace.clone(),
+                    plugin_id: self.package.id.clone(),
+                    instance_id: self.instance.instance_id.clone(),
+                    generation: self.instance.generation,
+                    view_id: item_id.clone(),
+                    revision: prev_rev.saturating_add(1),
+                    client_id: None,
+                },
+                slot: UiSlot::StatusbarItem,
+                title: item_id.clone(),
+                degraded: None,
+                root: UiNode {
+                    key: format!("{item_id}_badge"),
+                    visible: true,
+                    primitive: UiPrimitive::Badge {
+                        label,
+                        tone: sem_tone,
+                    },
+                },
+            };
+            validate_snapshot(&snap).map_err(|e| e.to_string())?;
+            self.ui
+                .register_view(&self.workspace_root, snap)
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn notify(&self, level: String, message: String) -> BoxFuture<'_, ()> {
@@ -402,8 +1028,13 @@ impl HostBackend for DaemonHostBackend {
     }
 
     fn get_config_json(&self) -> BoxFuture<'_, String> {
-        let cfg = self.config_json.clone();
-        Box::pin(async move { cfg })
+        Box::pin(async move {
+            if self.current() {
+                self.config_json.clone()
+            } else {
+                "{}".into()
+            }
+        })
     }
 
     fn kv_get(&self, key: String) -> BoxFuture<'_, Option<String>> {
@@ -411,14 +1042,14 @@ impl HostBackend for DaemonHostBackend {
             if self.check_cap("storage", "kv", &key, false).is_err() {
                 return None;
             }
-            self.load_kv().get(&key).cloned()
+            self.load_kv().ok()?.get(&key).cloned()
         })
     }
 
     fn kv_set(&self, key: String, value: String) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.check_cap("storage", "kv", &key, false)?;
-            let mut map = self.load_kv();
+            self.check_cap("storage", "kv", &key, true)?;
+            let mut map = self.load_kv()?;
             map.insert(key, value);
             self.save_kv(&map)
         })
@@ -435,11 +1066,13 @@ pub fn deferred_plugin_tool_specs(store: &Store, workspace_root: &Path) -> Vec<T
         let manifest = &pkg.package.manifest;
         for tool in &manifest.contributions.tools {
             let full_name = format!("{}:{}", manifest.id, tool.name);
-            let input_schema = tool
-                .input_schema
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let input_schema = match &tool.input_schema {
+                Some(path) => match super::verify::tool_schema(path, &pkg.files) {
+                    Ok(schema) => schema,
+                    Err(_) => continue,
+                },
+                None => json!({ "type": "object", "properties": {} }),
+            };
             specs.push(ToolSpec {
                 name: full_name,
                 description: tool.summary.clone(),

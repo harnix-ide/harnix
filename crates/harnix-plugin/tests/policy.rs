@@ -252,3 +252,30 @@ fn catalog_order() {
     bad_side.side = ExecutionSide::Client;
     assert!(build_catalog(&[bad_side]).is_err());
 }
+
+#[test]
+fn file_targets_are_relative_paths_not_scope_patterns() {
+    let mut ctx = base_context();
+    ctx.manifest_capabilities[0].scope = vec!["workspace/src/**".into()];
+    let read = |target: &str| {
+        decide(
+            &ctx,
+            &Action {
+                resource: "fs".into(),
+                action: "read".into(),
+                target: target.into(),
+                requires_write_control: false,
+                is_text_declaration_only: false,
+            },
+        )
+    };
+    assert_eq!(read("src/file"), Decision::Allow);
+    for name in [
+        "workspace/src/file",
+        "src/../private",
+        "src\\..\\other",
+        " src/file",
+    ] {
+        assert_eq!(read(name), Decision::Deny, "{name}");
+    }
+}

@@ -468,12 +468,20 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Vec<Diagnostic>> {
                 format!("未识别的能力 `{}.{}`", cap.resource, cap.action),
             ));
         }
-        if cap.scope.is_empty() || cap.scope.iter().any(|s| s.trim().is_empty()) {
+        if cap.scope.is_empty()
+            || cap.scope.iter().any(|s| {
+                s.trim().is_empty()
+                    || s.trim() != s
+                    || s.contains('\0')
+                    || (matches!(cap.resource.as_str(), "fs" | "lsp" | "vcs")
+                        && (s.ends_with(['/', '\\']) || normalize_rel_path(s).is_none()))
+            })
+        {
             diags.push(Diagnostic::new(
                 MANIFEST_FILE,
                 format!("{field}.scope"),
                 "INVALID_SCOPE",
-                "能力作用域不能为空，也不能包含空条目",
+                "能力作用域为空或路径无效",
             ));
         }
     }
@@ -501,7 +509,19 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Vec<Diagnostic>> {
         }
         if let Some(proc_cfg) = &rt.process {
             validate_declared_rel_path(&proc_cfg.entry, "runtime.process.entry", false, &mut diags);
-            if !matches!(proc_cfg.protocol.as_str(), "protobuf-v1" | "jsonrpc-2.0") {
+            if proc_cfg
+                .sandbox_profile
+                .as_deref()
+                .is_some_and(|p| p != "plugin")
+            {
+                diags.push(Diagnostic::new(
+                    MANIFEST_FILE,
+                    "runtime.process.sandbox_profile",
+                    "INVALID_SANDBOX_PROFILE",
+                    "独立进程只能使用插件沙箱",
+                ));
+            }
+            if crate::l3::L3Protocol::parse(&proc_cfg.protocol).is_err() {
                 diags.push(Diagnostic::new(
                     MANIFEST_FILE,
                     "runtime.process.protocol",
@@ -697,6 +717,14 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Vec<Diagnostic>> {
                 format!("{field}.summary"),
                 "EMPTY_FIELD",
                 "工具摘要不能为空",
+            ));
+        }
+        if tool.handler.is_none() {
+            diags.push(Diagnostic::new(
+                MANIFEST_FILE,
+                format!("{field}.handler"),
+                "MISSING_HANDLER",
+                "工具必须指定执行入口",
             ));
         }
         check_handler_binding(
@@ -1115,6 +1143,7 @@ fn is_known_capability(resource: &str, action: &str) -> bool {
             | ("proc", "exec")
             | ("net", "fetch")
             | ("lsp", "query")
+            | ("storage", "kv")
             | ("config", "read")
             | ("events", "subscribe")
             | ("hook", "intercept")

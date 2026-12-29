@@ -2997,7 +2997,8 @@ impl AgentRuntime {
         let mut tools = agent_tool_specs(mode);
         let mut deferred_tools = if mode != ExecutionMode::Plan {
             let mcp_specs = self.mcp.list_active_tool_specs().await;
-            let (eager_mcp, reg) = DeferredToolRegistry::from_mcp_specs(mcp_specs);
+            let plugin_specs = self.contribution_source().plugin_tools();
+            let (eager_mcp, reg) = DeferredToolRegistry::with_plugin_tools(mcp_specs, plugin_specs);
             tools.extend(eager_mcp);
             if !reg.is_empty() {
                 tools.push(tool_search_spec());
@@ -6216,6 +6217,42 @@ impl AgentRuntime {
                                     output: err,
                                     is_error: true,
                                     sandbox_backend: None,
+                                    exit_code: None,
+                                },
+                            }
+                        }
+                        name if self.contribution_source().is_plugin_tool(name) => {
+                            let call = crate::contributions::PluginToolCall {
+                                full_name: name.to_string(),
+                                call_id: call_id.to_string(),
+                                arguments_json: serde_json::to_string(args)
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                            };
+                            let source = self.contribution_source();
+                            match source.invoke_plugin_tool(call).await {
+                                Ok(res) => {
+                                    source.emit_host_event(
+                                        "tool_used",
+                                        &json!({ "tool": name, "is_error": res.is_error })
+                                            .to_string(),
+                                    );
+                                    ToolExecutionRecord {
+                                        call_id: call_id.to_string(),
+                                        tool_name: name.to_string(),
+                                        arguments: args.clone(),
+                                        output: res.output,
+                                        is_error: res.is_error,
+                                        sandbox_backend: Some("plugin-wasm".to_string()),
+                                        exit_code: None,
+                                    }
+                                }
+                                Err(err) => ToolExecutionRecord {
+                                    call_id: call_id.to_string(),
+                                    tool_name: name.to_string(),
+                                    arguments: args.clone(),
+                                    output: format!("[{}] {}", err.code, err.message),
+                                    is_error: true,
+                                    sandbox_backend: Some("plugin-wasm".to_string()),
                                     exit_code: None,
                                 },
                             }

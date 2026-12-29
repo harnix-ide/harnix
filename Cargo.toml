@@ -33,6 +33,7 @@ prost = "0.13"
 proptest = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "stream"] }
 ring = "0.17"
+roxmltree = "0.21.2"
 tempfile = "3"
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = [
     "accessibility",

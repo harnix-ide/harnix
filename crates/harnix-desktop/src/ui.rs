@@ -11396,6 +11396,10 @@ fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
         changed |= poll_connection(other, None);
     }
     changed |= poll_connection(s, Some(tx));
+    s.poll_plugin_inputs(Instant::now());
+    if let Some(text) = s.plugins.views.last_copied_text.take() {
+        tx.copy(text);
+    }
 
     start_workspace_sync(s);
     if s.measure_startup && !s.startup_armed {

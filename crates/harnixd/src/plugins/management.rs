@@ -368,25 +368,28 @@ impl PluginHost {
                         cap.scope.clone()
                     };
                     let grants = plan.next.grants.grants.entry(id.clone()).or_default();
-                    if action == Action::Grant {
-                        grants.retain(|g| g.resource != cap.resource || g.action != cap.action);
-                        grants.push(CapabilityGrant {
-                            user_id: ctx.user_id.clone(),
-                            workspace: plan.next.canonical_root.clone(),
-                            source: record.package.source.clone(),
-                            plugin_id: id.clone(),
-                            content_sha256: record.package.content_sha256.clone(),
-                            scope: requested,
-                            action: cap.action.clone(),
-                            resource: cap.resource.clone(),
-                            effect: GrantEffect::Allow,
-                            revoked: false,
-                        })
-                    } else if scope_arg.is_none() {
-                        grants.retain(|g| g.resource != cap.resource || g.action != cap.action);
+                    let same_cap =
+                        |g: &CapabilityGrant| g.resource == cap.resource && g.action == cap.action;
+                    let make_grant = |effect| CapabilityGrant {
+                        user_id: ctx.user_id.clone(),
+                        workspace: plan.next.canonical_root.clone(),
+                        source: record.package.source.clone(),
+                        plugin_id: id.clone(),
+                        content_sha256: record.package.content_sha256.clone(),
+                        scope: requested.clone(),
+                        action: cap.action.clone(),
+                        resource: cap.resource.clone(),
+                        effect,
+                        revoked: false,
+                    };
+                    if action == Action::Grant || scope_arg.is_none() {
+                        grants.retain(|g| !same_cap(g));
+                        if action == Action::Grant {
+                            grants.push(make_grant(GrantEffect::Allow));
+                        }
                     } else {
                         grants.retain_mut(|g| {
-                            if g.resource != cap.resource || g.action != cap.action {
+                            if !same_cap(g) {
                                 return true;
                             }
                             g.scope.retain(|s| {
@@ -396,6 +399,15 @@ impl PluginHost {
                             });
                             !g.scope.is_empty()
                         });
+                        // 其余通配符授权仍可能覆盖被撤销的子目录。
+                        if grants
+                            .iter()
+                            .any(|g| same_cap(g) && g.effect == GrantEffect::Allow)
+                        {
+                            grants.push(make_grant(GrantEffect::Deny));
+                        } else {
+                            grants.retain(|g| !same_cap(g));
+                        }
                     }
                     if grants.is_empty() {
                         plan.next.grants.grants.remove(id);

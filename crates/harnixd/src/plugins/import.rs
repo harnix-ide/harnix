@@ -114,6 +114,7 @@ fn system_now_ms() -> u64 {
 pub struct Importer {
     pub(crate) staging_root: PathBuf,
     pub(crate) limits: ImportLimits,
+    pub(super) runtimes: super::RuntimeCapabilities,
     clock: ClockFn,
     pending: Mutex<BTreeMap<String, PendingTicket>>,
 }
@@ -134,6 +135,7 @@ impl Importer {
     ) -> Self {
         Self {
             staging_root,
+            runtimes: Default::default(),
             limits,
             clock,
             pending: Mutex::new(BTreeMap::new()),
@@ -264,13 +266,12 @@ impl Importer {
             }
         };
 
-        // 3. P1a 仅允许纯声明包：统一拒绝 Hook、MCP、WASM、进程及所有回调入口
-        if verified.package.manifest.has_executable_entries() {
+        // 按当前宿主显式启用的运行阶段能力校验可执行入口（默认 declarative_only 仍全部拒绝）
+        if let Err(err) =
+            super::ensure_manifest_runtime_supported(&verified.package.manifest, self.runtimes)
+        {
             cleanup();
-            return Err(PluginError::new(
-                "RUNTIME_UNAVAILABLE",
-                "当前阶段仅支持纯声明插件包，不支持包含 Hook、MCP、WASM 或外部进程入口的包",
-            ));
+            return Err(err);
         }
 
         Ok(StagedPackage {

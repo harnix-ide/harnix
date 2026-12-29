@@ -103,6 +103,30 @@ struct ScopeState {
     cancel_tokens: BTreeMap<String, Arc<AtomicBool>>,
 }
 
+impl ScopeState {
+    fn publish(&mut self, catalog: WorkspaceCatalog) {
+        let live: BTreeSet<_> = catalog
+            .instances
+            .values()
+            .filter(|i| matches!(i.state, State::Loaded | State::Active))
+            .map(|i| i.reference.instance_id.clone())
+            .collect();
+        self.cancel_tokens.retain(|id, token| {
+            let keep = live.contains(id);
+            if !keep {
+                token.store(true, Ordering::Release);
+            }
+            keep
+        });
+        for id in live {
+            self.cancel_tokens.entry(id).or_default();
+        }
+        self.revision = catalog.revision;
+        self.next_generation = self.next_generation.max(catalog.revision);
+        self.catalog = Arc::new(catalog);
+    }
+}
+
 /// 管理所有工作区的 `PluginScope` 集合。
 pub struct ScopeManager {
     store: Arc<Store>,
@@ -226,7 +250,7 @@ impl ScopeManager {
             },
         );
 
-        let (candidate, new_instance_id) = build_workspace_catalog(
+        let (candidate, _) = build_workspace_catalog(
             &self.store,
             canon_root,
             base_rev + 1,
@@ -256,14 +280,8 @@ impl ScopeManager {
         self.store
             .write_workspace_enabled(canon_root, &next_enabled)?;
 
-        guard.revision = candidate.revision;
         guard.next_generation = next_gen;
-        if let Some(inst_id) = new_instance_id {
-            guard
-                .cancel_tokens
-                .insert(inst_id, Arc::new(AtomicBool::new(false)));
-        }
-        guard.catalog = Arc::new(candidate);
+        guard.publish(candidate);
         Ok(guard.revision)
     }
 
@@ -376,15 +394,8 @@ impl ScopeManager {
         }
 
         // 持久化成功：立刻取消旧实例排队调用、撤下条目并发布新快照
-        if let Some(tok) = guard
-            .cancel_tokens
-            .remove(&old_instance.reference.instance_id)
-        {
-            tok.store(true, Ordering::SeqCst);
-        }
         guard.disabling.remove(plugin_id);
-        guard.revision = candidate.revision;
-        guard.catalog = Arc::new(candidate);
+        guard.publish(candidate);
         Ok(guard.revision)
     }
 
@@ -578,7 +589,7 @@ fn build_workspace_catalog(
                         source: pkg.package.package_ref.source.clone(),
                     },
                     state: State::Installed,
-                    declarative_only: true,
+                    declarative_only: !pkg.package.manifest.has_executable_entries(),
                 };
                 let loaded_inst = transition(&base_inst, Event::Enable(inst_ref.clone()))
                     .map_err(|e| PluginError::new(e.code, e.message))?;
@@ -826,7 +837,6 @@ struct PluginThemeTextFile {
 }
 
 pub(crate) fn validate_declarations(pkg: &VerifiedPackage) -> Result<(), PluginError> {
-    ensure_runtime_supported(pkg, super::RuntimeCapabilities::declarative_only())?;
     parse_registered_agent_entries(pkg)?;
     let instance = InstanceRef {
         plugin_id: pkg.package.package_ref.id.clone(),
@@ -1323,26 +1333,7 @@ impl ScopeManager {
             return Err(super::batch::stale());
         }
         commit()?;
-        s.cancel_tokens.retain(|inst_id, token| {
-            let keep = candidate.instances.values().any(|i| {
-                i.reference.instance_id == *inst_id
-                    && matches!(i.state, State::Loaded | State::Active)
-            });
-            if !keep {
-                token.store(true, Ordering::Release);
-            }
-            keep
-        });
-        for inst in candidate.instances.values() {
-            if matches!(inst.state, State::Loaded | State::Active) {
-                s.cancel_tokens
-                    .entry(inst.reference.instance_id.clone())
-                    .or_insert_with(|| Arc::new(AtomicBool::new(false)));
-            }
-        }
-        s.revision = candidate.revision;
-        s.next_generation = s.next_generation.max(s.revision);
-        s.catalog = Arc::new(candidate);
+        s.publish(candidate);
         Ok(())
     }
 }
@@ -1402,18 +1393,7 @@ impl ScopeManager {
             .map(|v| v.0)
             .unwrap_or_else(|_| WorkspaceCatalog::empty(root.clone()));
             catalog.revision = revision;
-            state.cancel_tokens.retain(|id, token| {
-                let keep = catalog.instances.values().any(|inst| {
-                    inst.reference.instance_id == *id
-                        && matches!(inst.state, State::Loaded | State::Active)
-                });
-                if !keep {
-                    token.store(true, Ordering::Release)
-                }
-                keep
-            });
-            state.catalog = Arc::new(catalog);
-            state.revision = revision;
+            state.publish(catalog);
             changed.push((root, revision))
         }
         Ok(changed)

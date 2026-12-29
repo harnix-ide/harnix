@@ -59,6 +59,41 @@ impl AgentRuntime {
                 additional_context: None,
             };
         }
+        let payload_json = json!({
+            "tool": tool_name,
+            "arguments": args,
+            "session_id": session_id.unwrap_or(""),
+        })
+        .to_string();
+        if let Ok(Some(plugin_hook)) = self
+            .contribution_source()
+            .run_plugin_hooks("PreToolUse", &payload_json)
+            .await
+            && matches!(plugin_hook.decision.as_str(), "deny" | "block" | "ask")
+        {
+            let reason = plugin_hook
+                .reason
+                .unwrap_or_else(|| "插件 Hook 拒绝执行".to_string());
+            return PreToolHookOutcome::Blocked(ToolExecutionRecord {
+                call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                arguments: args.clone(),
+                output: format!(
+                    "插件 PreToolUse Hook {}（{}）：{}",
+                    if plugin_hook.decision == "ask" {
+                        "要求确认"
+                    } else {
+                        "已拦截"
+                    },
+                    plugin_hook.decision,
+                    reason
+                ),
+                is_error: true,
+                sandbox_backend: Some("plugin-hook".into()),
+                exit_code: None,
+            });
+        }
+
         let target_paths = extract_write_tool_paths(tool_name, args);
         let matching: Vec<_> = load_pre_tool_use_hooks_merged(
             &self.workspace_canon,

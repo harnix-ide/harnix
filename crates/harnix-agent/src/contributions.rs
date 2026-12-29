@@ -130,6 +130,31 @@ pub struct PluginTurn {
     pub role: Option<ContributionKey>,
 }
 
+/// 插件工具调用输入（交由服务端插件运行时核对实例、权限并执行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginToolCall {
+    pub full_name: String,
+    pub call_id: String,
+    pub arguments_json: String,
+}
+
+/// 插件工具执行输出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginToolResult {
+    pub output: String,
+    pub is_error: bool,
+    pub ui_card_json: Option<String>,
+}
+
+/// 插件 Hook 汇总结果（`deny` 优先于 `ask` 和 `allow`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginHookOutcome {
+    pub decision: String,
+    pub reason: Option<String>,
+    pub updated_input: Option<serde_json::Value>,
+    pub additional_context: Option<String>,
+}
+
 /// 服务端插件贡献来源接口（所有方法均借用 `&self`，线程安全且与当前工作区快照同步）。
 pub trait ContributionSource: Send + Sync {
     fn snapshot(&self) -> Arc<ContributionSnapshot>;
@@ -158,6 +183,70 @@ pub trait ContributionSource: Send + Sync {
     fn provenance_for(&self, _key: &ContributionKey) -> Option<PluginProvenanceRef> {
         None
     }
+
+    /// 导出当前工作区可进入 `ToolSearch` 懒加载目录的插件工具描述。
+    fn plugin_tools(&self) -> Vec<crate::provider::ToolSpec> {
+        Vec::new()
+    }
+
+    /// 判断工具名是否属于当前工作区已启用插件声明的工具。
+    fn is_plugin_tool(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// 执行插件工具（调用前必须在服务端重查实例代次与授权）。
+    fn invoke_plugin_tool(
+        &self,
+        call: PluginToolCall,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<PluginToolResult, ContributionError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            Err(ContributionError::new(
+                "NOT_FOUND",
+                format!("插件工具 `{}` 不可用", call.full_name),
+            ))
+        })
+    }
+
+    /// 执行当前工作区已启用的插件 Hook（拒绝优先）。
+    fn run_plugin_hooks(
+        &self,
+        _event: &str,
+        _payload_json: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<PluginHookOutcome>, ContributionError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// 调用指定插件的上下文解析接口。
+    fn resolve_plugin_context(
+        &self,
+        plugin_id: &str,
+        _query: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, ContributionError>> + Send + '_>,
+    > {
+        let pid = plugin_id.to_owned();
+        Box::pin(async move {
+            Err(ContributionError::new(
+                "NOT_FOUND",
+                format!("插件 `{pid}` 未提供上下文解析"),
+            ))
+        })
+    }
+
+    /// 投递宿主事件到插件去抖队列（150ms 批量投递）。
+    fn emit_host_event(&self, _kind: &str, _payload_json: &str) {}
 }
 
 /// 默认空来源（未接入插件宿主时使用）。

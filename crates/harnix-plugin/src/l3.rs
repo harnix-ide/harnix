@@ -477,16 +477,16 @@ fn from_jsonrpc_value(v: Value) -> Result<L3Message, L3CodecError> {
                 let seq = params
                     .get("seq")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| L3CodecError::InvalidPayload("chunk 缺少 seq".into()))?
-                    as u32;
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| L3CodecError::InvalidPayload("chunk 序号无效".into()))?;
                 let is_last = params
                     .get("is_last")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .ok_or_else(|| L3CodecError::InvalidPayload("chunk 缺少 is_last".into()))?;
                 let hex = params
                     .get("payload_hex")
                     .and_then(Value::as_str)
-                    .unwrap_or("");
+                    .ok_or_else(|| L3CodecError::InvalidPayload("chunk 缺少 payload_hex".into()))?;
                 Ok(L3Message::Chunk(L3Chunk {
                     request_id,
                     seq,
@@ -516,7 +516,7 @@ fn from_jsonrpc_value(v: Value) -> Result<L3Message, L3CodecError> {
                 let params_json = params
                     .get("params_json")
                     .and_then(Value::as_str)
-                    .unwrap_or("{}")
+                    .ok_or_else(|| L3CodecError::InvalidPayload("请求缺少 params_json".into()))?
                     .to_owned();
                 let deadline_ms = params
                     .get("deadline_ms")
@@ -565,7 +565,7 @@ fn from_jsonrpc_value(v: Value) -> Result<L3Message, L3CodecError> {
         let result_json = res
             .get("result_json")
             .and_then(Value::as_str)
-            .unwrap_or("{}")
+            .ok_or_else(|| L3CodecError::InvalidPayload("响应缺少 result_json".into()))?
             .to_owned();
         return Ok(L3Message::Response(L3Response {
             id,
@@ -661,6 +661,9 @@ pub fn try_decode_frame(
                 }
                 return Ok(None);
             };
+            if header_end > 1024 {
+                return Err(L3CodecError::Framing("消息头过长".into()));
+            }
             let header = std::str::from_utf8(&buf[..header_end])
                 .map_err(|_| L3CodecError::Framing("Content-Length 头非 UTF-8".into()))?;
             let mut content_len = None;
@@ -672,7 +675,9 @@ pub fn try_decode_frame(
                         .trim()
                         .parse::<usize>()
                         .map_err(|_| L3CodecError::Framing("无效 Content-Length 数值".into()))?;
-                    content_len = Some(parsed);
+                    if content_len.replace(parsed).is_some() {
+                        return Err(L3CodecError::Framing("Content-Length 重复".into()));
+                    }
                 }
             }
             let Some(len) = content_len else {
@@ -684,7 +689,9 @@ pub fn try_decode_frame(
                     limit: max_bytes,
                 });
             }
-            let total = header_end + 4 + len;
+            let total = (header_end + 4)
+                .checked_add(len)
+                .ok_or_else(|| L3CodecError::Framing("消息长度溢出".into()))?;
             if buf.len() < total {
                 return Ok(None);
             }

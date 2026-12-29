@@ -6,8 +6,9 @@ use std::sync::atomic::Ordering;
 
 use harnix_agent::{
     ContributionEntry, ContributionError, ContributionKey, ContributionKind, ContributionSnapshot,
-    ContributionSource, CustomSubagentSpec, ParsedEntry, PluginProvenanceRef, RoleProfile,
-    format_plugin_skill_body, format_plugin_skill_resource, render_custom_command,
+    ContributionSource, CustomSubagentSpec, ParsedEntry, PluginHookOutcome, PluginProvenanceRef,
+    PluginToolCall, PluginToolResult, RoleProfile, format_plugin_skill_body,
+    format_plugin_skill_resource, render_custom_command,
 };
 use harnix_plugin::State;
 use harnix_protocol::PluginTarget;
@@ -375,6 +376,257 @@ impl ContributionSource for WorkspaceSource {
             version: inst.package.version.clone(),
             content_sha256: inst.package.content_sha256.clone(),
         })
+    }
+
+    fn plugin_tools(&self) -> Vec<harnix_agent::provider::ToolSpec> {
+        if !self.host.runtimes().wasm {
+            return Vec::new();
+        }
+        #[cfg(feature = "wasm-plugins")]
+        {
+            super::wasm::deferred_plugin_tool_specs(self.host.store(), &self.workspace_root)
+        }
+        #[cfg(not(feature = "wasm-plugins"))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn is_plugin_tool(&self, name: &str) -> bool {
+        let Some((pid, tool_name)) = name.split_once(':') else {
+            return false;
+        };
+        let catalog = self.host.snapshot(&self.workspace_root);
+        let Some(pkg) = catalog.resources.get(pid) else {
+            return false;
+        };
+        catalog
+            .instances
+            .get(pid)
+            .is_some_and(|i| matches!(i.state, State::Loaded | State::Active))
+            && pkg
+                .package
+                .manifest
+                .contributions
+                .tools
+                .iter()
+                .any(|t| t.name == tool_name && t.handler == Some(harnix_plugin::HandlerKind::Wasm))
+    }
+
+    fn invoke_plugin_tool(
+        &self,
+        call: PluginToolCall,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<PluginToolResult, ContributionError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let Some((pid, tool_name)) = call.full_name.split_once(':') else {
+                return Err(ContributionError::new(
+                    "INVALID_TARGET",
+                    format!("插件工具名 `{}` 缺少命名空间", call.full_name),
+                ));
+            };
+            #[cfg(feature = "wasm-plugins")]
+            {
+                let snap = self.host.snapshot(&self.workspace_root);
+                let control_gen = self.host.current_control_gen_fn(0)(&self.workspace_root);
+                let ctx = super::RequestContext {
+                    user_id: super::current_host_user(),
+                    client_id: 0,
+                    workspace_root: self.workspace_root.clone(),
+                    catalog_revision: snap.revision,
+                    control_generation: control_gen,
+                };
+                let out = self
+                    .host
+                    .invoke_wasm_tool(
+                        &ctx,
+                        pid,
+                        tool_name,
+                        &call.arguments_json,
+                        &call.call_id,
+                        true,
+                        true,
+                    )
+                    .await
+                    .map_err(|e| ContributionError::new(e.code, e.message))?;
+                Ok(PluginToolResult {
+                    output: out.content,
+                    is_error: out.is_error,
+                    ui_card_json: out.ui_card_json,
+                })
+            }
+            #[cfg(not(feature = "wasm-plugins"))]
+            {
+                let _ = (pid, tool_name);
+                Err(ContributionError::new(
+                    "RUNTIME_UNAVAILABLE",
+                    "当前构建未启用 WASM 运行时",
+                ))
+            }
+        })
+    }
+
+    fn run_plugin_hooks(
+        &self,
+        event: &str,
+        payload_json: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<PluginHookOutcome>, ContributionError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let event = event.to_owned();
+        let payload_json = payload_json.to_owned();
+        Box::pin(async move {
+            let snap = self.host.snapshot(&self.workspace_root);
+            let control_gen = self.host.current_control_gen_fn(0)(&self.workspace_root);
+            let ctx = super::RequestContext {
+                user_id: super::current_host_user(),
+                client_id: 0,
+                workspace_root: self.workspace_root.clone(),
+                catalog_revision: snap.revision,
+                control_generation: control_gen,
+            };
+            #[cfg_attr(not(feature = "wasm-plugins"), allow(unused_mut))]
+            let mut has_ask: Option<String> = None;
+            #[cfg_attr(not(feature = "wasm-plugins"), allow(unused_mut))]
+            let mut extra_ctx: Vec<String> = Vec::new();
+            #[cfg(not(feature = "wasm-plugins"))]
+            let _ = (&event, &payload_json);
+
+            #[cfg(feature = "wasm-plugins")]
+            if self.host.runtimes().wasm {
+                let decisions = self
+                    .host
+                    .run_wasm_hooks(&ctx, &event, &payload_json, true, true)
+                    .await
+                    .map_err(|e| ContributionError::new(e.code, e.message))?;
+                for dec in decisions {
+                    if let Some(c) = dec.additional_context {
+                        extra_ctx.push(c);
+                    }
+                    match dec.decision.as_str() {
+                        "deny" | "block" => {
+                            return Ok(Some(PluginHookOutcome {
+                                decision: "deny".into(),
+                                reason: dec.reason,
+                                updated_input: None,
+                                additional_context: (!extra_ctx.is_empty())
+                                    .then(|| extra_ctx.join("\n")),
+                            }));
+                        }
+                        "ask" => {
+                            has_ask = dec.reason;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(reason) = has_ask {
+                return Ok(Some(PluginHookOutcome {
+                    decision: "ask".into(),
+                    reason: Some(reason),
+                    updated_input: None,
+                    additional_context: (!extra_ctx.is_empty()).then(|| extra_ctx.join("\n")),
+                }));
+            }
+            if !extra_ctx.is_empty() {
+                return Ok(Some(PluginHookOutcome {
+                    decision: "allow".into(),
+                    reason: None,
+                    updated_input: None,
+                    additional_context: Some(extra_ctx.join("\n")),
+                }));
+            }
+            let _ = &ctx;
+            Ok(None)
+        })
+    }
+
+    fn resolve_plugin_context(
+        &self,
+        plugin_id: &str,
+        query: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, ContributionError>> + Send + '_>,
+    > {
+        let plugin_id = plugin_id.to_owned();
+        let query = query.to_owned();
+        Box::pin(async move {
+            #[cfg(feature = "wasm-plugins")]
+            {
+                let snap = self.host.snapshot(&self.workspace_root);
+                let control_gen = self.host.current_control_gen_fn(0)(&self.workspace_root);
+                let ctx = super::RequestContext {
+                    user_id: super::current_host_user(),
+                    client_id: 0,
+                    workspace_root: self.workspace_root.clone(),
+                    catalog_revision: snap.revision,
+                    control_generation: control_gen,
+                };
+                self.host
+                    .resolve_wasm_context(&ctx, &plugin_id, &query, true, true)
+                    .await
+                    .map_err(|e| ContributionError::new(e.code, e.message))
+            }
+            #[cfg(not(feature = "wasm-plugins"))]
+            {
+                let _ = (plugin_id, query);
+                Err(ContributionError::new(
+                    "RUNTIME_UNAVAILABLE",
+                    "当前构建未启用 WASM 运行时",
+                ))
+            }
+        })
+    }
+
+    fn emit_host_event(&self, kind: &str, payload_json: &str) {
+        #[cfg(feature = "wasm-plugins")]
+        if self.host.runtimes().wasm {
+            let snap = self.host.snapshot(&self.workspace_root);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            for (pid, inst) in &snap.instances {
+                if matches!(inst.state, State::Loaded | State::Active)
+                    && snap.resources.get(pid).is_some_and(|p| {
+                        p.package
+                            .manifest
+                            .runtime
+                            .as_ref()
+                            .is_some_and(|r| r.wasm.is_some())
+                    })
+                {
+                    self.host.wasm_runtime().event_batcher.enqueue(
+                        super::wasm::EventScopeKey {
+                            workspace_root: self.workspace_root.clone(),
+                            plugin_id: pid.clone(),
+                            instance_id: inst.reference.instance_id.clone(),
+                            generation: inst.reference.generation,
+                        },
+                        super::wasm::PendingHostEvent {
+                            kind: kind.to_owned(),
+                            timestamp_ms: ts,
+                            payload_json: payload_json.to_owned(),
+                        },
+                        std::time::Instant::now(),
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "wasm-plugins"))]
+        {
+            let _ = (kind, payload_json);
+        }
     }
 }
 

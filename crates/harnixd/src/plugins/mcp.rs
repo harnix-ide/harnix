@@ -9,8 +9,14 @@ use harnix_plugin::capability::{Action, CallContext, Decision, decide_with_reaso
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::Child,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 pub const MAX_MCP_FILE_BYTES: usize = 64 * 1024;
@@ -23,28 +29,85 @@ pub struct ResolvedPluginMcp {
     pub fingerprint: String,
 }
 
+use harnix_agent::sandbox::policy::SandboxChild;
+
+type McpKey = (PathBuf, String, String);
+type Exchange = (String, mpsc::Sender<Result<String, PluginError>>);
+
+struct ManagedMcp {
+    child: SandboxChild,
+    cancel: Arc<AtomicBool>,
+    sender: mpsc::SyncSender<Exchange>,
+    timeout: Duration,
+}
+
+impl Drop for ManagedMcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill_child();
+        let _ = self.child.wait_code();
+    }
+}
+
+impl ManagedMcp {
+    fn new(mut child: SandboxChild, cancel: Arc<AtomicBool>, timeout_ms: u64) -> Self {
+        let mut stdin = child.take_stdin().expect("stdin piped");
+        let mut stdout = BufReader::new(child.take_stdout().expect("stdout piped"));
+        let mut stderr = child.take_stderr().expect("stderr piped");
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut stderr, &mut io::sink());
+        });
+        let (sender, rx) = mpsc::sync_channel::<Exchange>(1);
+        let revoked = Arc::clone(&cancel);
+        // 每个进程独立读写，等待响应时不占用进程表的锁。
+        std::thread::spawn(move || {
+            for (request, reply) in rx {
+                if revoked.load(Ordering::Acquire) {
+                    break;
+                }
+                let result = (|| -> io::Result<String> {
+                    writeln!(stdin, "{request}")?;
+                    stdin.flush()?;
+                    let mut line = String::new();
+                    stdout
+                        .by_ref()
+                        .take(harnix_protocol::MAX_FRAME_BYTES as u64 + 1)
+                        .read_line(&mut line)?;
+                    if line.len() > harnix_protocol::MAX_FRAME_BYTES || !line.ends_with('\n') {
+                        return Err(io::Error::other("MCP 响应过长或提前结束"));
+                    }
+                    Ok(line)
+                })()
+                .map_err(|e| PluginError::new("MCP_IO", e.to_string()));
+                let failed = result.is_err();
+                if reply.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            cancel,
+            sender,
+            timeout: Duration::from_millis(timeout_ms.clamp(1, 30_000)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ManagedMcpRegistry {
-    running: BTreeMap<(PathBuf, String, String), Child>,
+    running: BTreeMap<McpKey, ManagedMcp>,
 }
 
 impl ManagedMcpRegistry {
     pub(crate) fn stop_plugin(&mut self, root: &Path, plugin_id: &str) -> usize {
-        let keys: Vec<_> = self
-            .running
-            .keys()
-            .filter(|(r, p, _)| r == root && p == plugin_id)
-            .cloned()
-            .collect();
-        let mut stopped = 0;
-        for key in keys {
-            if let Some(mut child) = self.running.remove(&key) {
-                let _ = child.kill();
-                let _ = child.wait();
-                stopped += 1;
-            }
-        }
-        stopped
+        let before = self.running.len();
+        self.running
+            .retain(|(r, p, _), _| r != root || p != plugin_id);
+        before - self.running.len()
+    }
+    pub(super) fn reap_cancelled(&mut self) {
+        self.running
+            .retain(|_, process| !process.cancel.load(Ordering::Acquire));
     }
 }
 
@@ -184,6 +247,16 @@ impl PluginHost {
                 "MCP 指纹已变化",
             ));
         }
+        if !server.config.enabled
+            || !matches!(server.config.transport.as_str(), "http" | "sse")
+            || !reqwest::Url::parse(&server.config.url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+        {
+            return Err(PluginError::new("INVALID_MCP", "HTTP MCP 未启用或地址无效"));
+        }
         if local_only && !is_loopback_url(&server.config.url) {
             return Err(PluginError::new(
                 "EGRESS_DENIED",
@@ -207,6 +280,7 @@ impl PluginHost {
         server_name: &str,
         expected_fingerprint: &str,
     ) -> Result<String, PluginError> {
+        let snapshot = self.snapshot(root);
         let server = self
             .resolve_plugin_mcp_servers(root, plugin_id)?
             .into_iter()
@@ -218,10 +292,12 @@ impl PluginHost {
                 "MCP 指纹已变化",
             ));
         }
-        if server.config.transport != "stdio" || server.config.command.is_empty() {
+        if !server.config.enabled
+            || server.config.transport != "stdio"
+            || server.config.command.is_empty()
+        {
             return Err(PluginError::new("INVALID_MCP", "仅支持 stdio MCP 启动"));
         }
-        let snapshot = self.snapshot(root);
         let inst = snapshot
             .instances
             .get(plugin_id)
@@ -230,23 +306,27 @@ impl PluginHost {
             .resources
             .get(plugin_id)
             .ok_or_else(|| PluginError::new("PLUGIN_STALE", "插件资源不可用"))?;
-        // 授权核对使用原始程序名（支持声明短名或展开后的绝对路径）
-        let raw_name = Path::new(&server.config.command)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&server.config.command);
-        if self
-            .check_capability_allow(root, user_id, plugin_id, "proc", "exec", raw_name)
-            .is_err()
-        {
-            self.check_capability_allow(
-                root,
-                user_id,
-                plugin_id,
-                "proc",
-                "exec",
-                &server.config.command,
-            )?;
+        let cancel = self
+            .scopes
+            .cancel_token(root, &inst.reference.instance_id)
+            .ok_or_else(super::batch::stale)?;
+        self.check_capability_allow(
+            root,
+            user_id,
+            plugin_id,
+            "proc",
+            "exec",
+            &server.config.command,
+        )?;
+        if !harnix_plugin::capability::allows_command(
+            &pkg.package.manifest.capabilities,
+            &server.config.command,
+            &server.config.args,
+        ) {
+            return Err(PluginError::new(
+                "CAPABILITY_DENIED",
+                "MCP 程序或参数未获授权",
+            ));
         }
         let plugin_root = self
             .store
@@ -262,17 +342,23 @@ impl PluginHost {
             PluginSandboxPolicy::for_plugin(plugin_root, private_dir, root, self.store.home());
         policy.allow_network = false;
         policy.allow_subprocess = false;
-        let child =
-            PluginSandbox::spawn_stdio(&policy, &server.config.command, &server.config.args)?;
         let key = (
             root.to_path_buf(),
             plugin_id.to_string(),
             server_name.to_string(),
         );
-        let mut reg = self.mcp_processes.lock().unwrap();
-        if let Some(mut old) = reg.running.insert(key, child) {
-            let _ = old.kill();
-            let _ = old.wait();
+        {
+            let mut reg = self.mcp_processes.lock().unwrap();
+            if cancel.load(Ordering::Acquire) {
+                return Err(super::batch::stale());
+            }
+            let child =
+                PluginSandbox::spawn_stdio(&policy, &server.config.command, &server.config.args)?;
+            let process = ManagedMcp::new(child, cancel, server.config.timeout_ms);
+            if process.cancel.load(Ordering::Acquire) {
+                return Err(super::batch::stale());
+            }
+            reg.running.insert(key, process);
         }
         let _ = self.journal.record(
             "plugin_mcp",
@@ -293,35 +379,51 @@ impl PluginHost {
         server_name: &str,
         request_line: &str,
     ) -> Result<String, PluginError> {
-        use std::io::{BufRead, BufReader, Write};
         self.check_running(root, plugin_id)?;
+        if request_line.contains(['\n', '\r'])
+            || request_line.len() > harnix_protocol::MAX_FRAME_BYTES
+        {
+            return Err(PluginError::new(
+                "INVALID_MCP",
+                "请求必须是单行且不能超过帧上限",
+            ));
+        }
         let key = (
             root.to_path_buf(),
-            plugin_id.to_string(),
-            server_name.to_string(),
+            plugin_id.to_owned(),
+            server_name.to_owned(),
         );
+        let (reply, rx) = mpsc::channel();
+        let (cancel, timeout, pid) = {
+            let mut reg = self.mcp_processes.lock().unwrap();
+            reg.reap_cancelled();
+            let process = reg
+                .running
+                .get(&key)
+                .ok_or_else(|| PluginError::new("MCP_NOT_RUNNING", "MCP 进程未启动"))?;
+            process
+                .sender
+                .try_send((request_line.into(), reply))
+                .map_err(|_| PluginError::new("MCP_BUSY", "MCP 进程忙或已关闭"))?;
+            (
+                Arc::clone(&process.cancel),
+                process.timeout,
+                process.child.id(),
+            )
+        };
+        let result = rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|e| Err(PluginError::new("MCP_IO", format!("MCP 等待响应失败：{e}"))));
         let mut reg = self.mcp_processes.lock().unwrap();
-        let child = reg
-            .running
-            .get_mut(&key)
-            .ok_or_else(|| PluginError::new("MCP_NOT_RUNNING", "MCP 进程未启动"))?;
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| PluginError::new("MCP_IO", "MCP stdin 不可用"))?;
-        writeln!(stdin, "{request_line}")
-            .and_then(|_| stdin.flush())
-            .map_err(|e| PluginError::new("MCP_IO", e.to_string()))?;
-        let stdout = child
-            .stdout
-            .as_mut()
-            .ok_or_else(|| PluginError::new("MCP_IO", "MCP stdout 不可用"))?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| PluginError::new("MCP_IO", e.to_string()))?;
-        Ok(line)
+        if cancel.load(Ordering::Acquire)
+            || reg.running.get(&key).is_none_or(|p| p.child.id() != pid)
+        {
+            return Err(super::batch::stale());
+        }
+        if result.is_err() {
+            reg.running.remove(&key);
+        }
+        result
     }
 
     pub fn stop_plugin_mcp(&self, root: &Path, plugin_id: &str) -> usize {
@@ -353,7 +455,7 @@ impl PluginHost {
         let Some(child) = reg.running.get_mut(&key) else {
             return false;
         };
-        matches!(child.try_wait(), Ok(None))
+        !child.cancel.load(Ordering::Acquire) && matches!(child.child.try_wait_code(), Ok(None))
     }
 
     fn check_capability_allow(

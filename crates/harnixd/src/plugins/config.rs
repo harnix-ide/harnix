@@ -135,9 +135,12 @@ fn merge(base: &mut Value, patch: &Value) {
         *base = patch.clone()
     }
 }
-pub fn resolve_plugin_config(schema: &Value, layers: &[ConfigInput]) -> Result<Value, PluginError> {
+pub(super) fn validate_schema(schema: &Value) -> Result<jsonschema::Validator, PluginError> {
     inspect(schema, true, "schema")?;
-    let validator = jsonschema::validator_for(schema).map_err(|_| invalid("配置 Schema 无效"))?;
+    jsonschema::validator_for(schema).map_err(|_| invalid("Schema 无效"))
+}
+pub fn resolve_plugin_config(schema: &Value, layers: &[ConfigInput]) -> Result<Value, PluginError> {
+    let validator = validate_schema(schema)?;
     let mut result = json!({});
     let rank = |s: &str| match s {
         "user" => 0,

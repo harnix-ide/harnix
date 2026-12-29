@@ -960,18 +960,14 @@ fn p2_plugin_views_render_all_slots_themes_debounce_ime_and_patch_recovery() {
     }
 
     // 2. IME 组词保护：组词中的 Input 不被刷新覆盖，其它节点正常更新
-    s.plugins
-        .views
-        .begin_ime_composition("builtin.ui_demo", "drawer", "query");
-    let t0 = Instant::now();
-    s.plugins.views.set_input_text(
-        "builtin.ui_demo",
-        "drawer",
-        "query",
+    let key = ("builtin.ui_demo".into(), "drawer".into(), "query".into());
+    let field = &mut s.plugins.views.inputs.get_mut(&key).unwrap().edit;
+    let _ = field.ime(&super::Ime::Preedit(
         "zhongwen".into(),
-        true,
-        t0,
-    );
+        Some((8, 8)),
+        vec![],
+    ));
+    let t0 = Instant::now();
     let patch_ok = UiViewPatch {
         identity: id("drawer", 2, None),
         base_revision: 1,
@@ -987,29 +983,25 @@ fn p2_plugin_views_render_all_slots_themes_debounce_ime_and_patch_recovery() {
         ],
     };
     assert!(s.plugins.views.apply_patch(patch_ok));
-    assert_eq!(
-        s.plugins
-            .views
-            .local_inputs
-            .get(&("builtin.ui_demo".into(), "drawer".into(), "query".into()))
-            .map(String::as_str),
-        Some("zhongwen")
-    );
-    s.plugins.views.end_ime_composition();
+    let field = &mut s.plugins.views.inputs.get_mut(&key).unwrap().edit;
+    assert!(field.is_composing());
+    assert_eq!(field.text, "init");
+    let _ = field.ime(&super::Ime::Commit("中文".into()));
+    let committed = field.text.clone();
+    assert!(committed.contains("中文"));
 
-    // 3. 300ms 搜索防抖
-    assert!(
-        s.plugins
-            .views
-            .poll_debounced_searches(t0 + Duration::from_millis(299))
-            .is_empty()
-    );
-    let flushed = s
-        .plugins
-        .views
-        .poll_debounced_searches(t0 + Duration::from_millis(300));
-    assert_eq!(flushed.len(), 1);
-    assert_eq!(flushed[0].1, "zhongwen");
+    // 3. 300ms 后发出唯一一条搜索动作，使用补丁更新后的视图版本。
+    s.poll_plugin_inputs(t0);
+    s.poll_plugin_inputs(t0 + Duration::from_millis(299));
+    assert!(commands.next_plugin().is_none());
+    s.poll_plugin_inputs(t0 + Duration::from_millis(300));
+    let Some(PluginRequest::UiAction(req)) = commands.next_plugin() else {
+        panic!("未发送搜索动作")
+    };
+    let action: harnix_plugin::ui::UiAction = serde_json::from_str(&req.action_json).unwrap();
+    assert_eq!(action.action_id, "filter");
+    assert_eq!(action.identity.revision, 2);
+    assert_eq!(action.form_values["query"], committed);
 
     // 4. 补丁缺口拒绝脏合并，并触发重拉全量快照
     let gap = UiViewPatch {
@@ -1074,4 +1066,69 @@ fn p2_plugin_views_render_all_slots_themes_debounce_ime_and_patch_recovery() {
         command: "plugin.install evil".into(),
     });
     assert!(s.status_notice.contains("拦截"));
+}
+
+#[test]
+fn plugin_full_snapshot_removes_gone_views_and_ignores_stale_replies() {
+    use harnix_plugin::ui::{
+        SemanticTone, UiNode, UiPrimitive, UiSlot, UiViewIdentity, UiViewSnapshot,
+    };
+    let mut s = state();
+    s.plugins.bind(1, "/a");
+    let snap = |root: &str, rev: u64| {
+        serde_json::to_string(&UiViewSnapshot {
+            identity: UiViewIdentity {
+                workspace_id: root.into(),
+                plugin_id: "acme.x".into(),
+                instance_id: "a1".into(),
+                generation: 1,
+                view_id: "v".into(),
+                revision: rev,
+                client_id: None,
+            },
+            title: "demo".into(),
+            slot: UiSlot::DrawerTab,
+            degraded: None,
+            root: UiNode {
+                key: "txt".into(),
+                visible: true,
+                primitive: UiPrimitive::Text {
+                    value: "a".into(),
+                    tone: SemanticTone::Primary,
+                    bold: false,
+                },
+            },
+        })
+        .unwrap()
+    };
+    s.receive_plugin_ui_snapshot(vec![snap("/a", 3)]);
+    s.receive_plugin_ui_action("", &snap("/a", 1), "", "", "");
+    s.receive_plugin_ui_action("", &snap("/b", 4), "", "", "");
+    assert_eq!(
+        s.plugins
+            .views
+            .shared
+            .values()
+            .next()
+            .unwrap()
+            .identity
+            .revision,
+        3
+    );
+    s.receive_plugin_ui_snapshot(vec![]);
+    assert!(s.plugins.views.shared.is_empty());
+}
+
+#[test]
+fn plugin_open_file_navigates_to_requested_file() {
+    let mut s = state();
+    let tmp = tempfile::tempdir().unwrap();
+    s.workspace_root = tmp.path().canonicalize().unwrap();
+    let file = s.workspace_root.join("file.txt");
+    std::fs::write(&file, "first\nsecond\n").unwrap();
+    s.handle_plugin_client_effect(harnix_plugin::ui::UiButtonAction::OpenFile {
+        path: "file.txt".into(),
+        line: Some(2),
+    });
+    assert_eq!(s.active_tab_ref().map(|t| &t.path), Some(&file));
 }

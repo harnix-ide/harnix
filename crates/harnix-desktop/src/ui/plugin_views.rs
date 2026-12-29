@@ -38,17 +38,23 @@ const ALLOWED_PLUGIN_CLIENT_COMMANDS: &[&str] = &[
 type ViewKey = (String, String);
 type InputKey = (String, String, String);
 
+#[derive(Default)]
+pub(super) struct PluginInput {
+    pub(super) edit: TextEdit,
+    server_value: String,
+    search: bool,
+    last_edit: String,
+    pending_since: Option<Instant>,
+}
+
 /// 桌面端持有的声明式插件 UI 状态。
 #[derive(Default)]
 pub(super) struct PluginViewStore {
     pub(super) shared: BTreeMap<ViewKey, UiViewSnapshot>,
     pub(super) private_modals: BTreeMap<ViewKey, UiViewSnapshot>,
     pub(super) private_toasts: Vec<UiViewSnapshot>,
-    pub(super) local_inputs: HashMap<InputKey, String>,
+    pub(super) inputs: HashMap<InputKey, PluginInput>,
     pub(super) collapsed_sections: HashMap<String, bool>,
-    pub(super) ime_composing_key: Option<InputKey>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) pending_debounced_searches: HashMap<InputKey, (Instant, String)>,
     pub(super) needs_resync: BTreeSet<ViewKey>,
     pub(super) last_copied_text: Option<String>,
     pub(super) last_opened_file: Option<(String, Option<u32>)>,
@@ -64,7 +70,26 @@ impl PluginViewStore {
             snap.identity.plugin_id.clone(),
             snap.identity.view_id.clone(),
         );
-        self.sync_inputs_from_node(&key.0, &key.1, &snap.root);
+        let current = match snap.slot {
+            UiSlot::ModalForm => self.private_modals.get(&key),
+            UiSlot::Toast => self
+                .private_toasts
+                .iter()
+                .find(|t| t.identity.plugin_id == key.0 && t.identity.view_id == key.1),
+            _ => self.shared.get(&key),
+        };
+        if let Some(prev) = current
+            && (prev.identity.generation > snap.identity.generation
+                || (prev.identity.matches_target(&snap.identity)
+                    && prev.identity.revision > snap.identity.revision))
+        {
+            return false;
+        }
+        if current.is_some_and(|prev| !prev.identity.matches_target(&snap.identity)) {
+            self.inputs
+                .retain(|(p, v, _), _| p != &key.0 || v != &key.1);
+        }
+        self.sync_inputs(&key, &snap.root);
         self.needs_resync.remove(&key);
         match snap.slot {
             UiSlot::ModalForm => {
@@ -94,7 +119,7 @@ impl PluginViewStore {
         };
         match apply_patch(current, &patch) {
             Ok(next) => {
-                self.sync_inputs_from_node(&key.0, &key.1, &next.root);
+                self.sync_inputs(&key, &next.root);
                 self.shared.insert(key.clone(), next);
                 self.needs_resync.remove(&key);
                 true
@@ -106,75 +131,55 @@ impl PluginViewStore {
         }
     }
 
-    /// 标记指定输入控件正在进行 IME 组词（避免快照/补丁刷新覆盖组词内容）。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn begin_ime_composition(&mut self, plugin_id: &str, view_id: &str, name: &str) {
-        self.ime_composing_key = Some((plugin_id.into(), view_id.into(), name.into()));
+    fn sync_inputs(&mut self, key: &ViewKey, node: &UiNode) {
+        let mut names = BTreeSet::new();
+        self.sync_inputs_from_node(key, node, &mut names);
+        self.inputs
+            .retain(|(p, v, name), _| p != &key.0 || v != &key.1 || names.contains(name));
     }
 
-    /// 结束 IME 组词。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn end_ime_composition(&mut self) {
-        self.ime_composing_key = None;
-    }
-
-    /// 更新本地输入框值；若启用了搜索防抖，则写入 300ms 延迟队列。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn set_input_text(
+    fn sync_inputs_from_node(
         &mut self,
-        plugin_id: &str,
-        view_id: &str,
-        name: &str,
-        value: String,
-        debounce: bool,
-        now: Instant,
+        key: &ViewKey,
+        node: &UiNode,
+        names: &mut BTreeSet<String>,
     ) {
-        let key = (plugin_id.to_owned(), view_id.to_owned(), name.to_owned());
-        self.local_inputs.insert(key.clone(), value.clone());
-        if debounce {
-            self.pending_debounced_searches.insert(key, (now, value));
+        if !node.visible {
+            return;
         }
-    }
-
-    /// 取出已到达 300ms 防抖窗口的搜索输入。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn poll_debounced_searches(&mut self, now: Instant) -> Vec<(InputKey, String)> {
-        let window = Duration::from_millis(UI_SEARCH_DEBOUNCE_MS);
-        let ready_keys: Vec<_> = self
-            .pending_debounced_searches
-            .iter()
-            .filter(|(_, (ts, _))| now.saturating_duration_since(*ts) >= window)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let mut out = Vec::with_capacity(ready_keys.len());
-        for k in ready_keys {
-            if let Some((_, val)) = self.pending_debounced_searches.remove(&k) {
-                out.push((k, val));
-            }
-        }
-        out
-    }
-
-    pub(super) fn remove_modal(&mut self, plugin_id: &str, view_id: &str) {
-        self.private_modals
-            .remove(&(plugin_id.to_owned(), view_id.to_owned()));
-    }
-
-    fn sync_inputs_from_node(&mut self, plugin_id: &str, view_id: &str, node: &UiNode) {
         match &node.primitive {
-            UiPrimitive::Input { name, value, .. } => {
-                let ik = (plugin_id.to_owned(), view_id.to_owned(), name.clone());
-                if self.ime_composing_key.as_ref() == Some(&ik) {
-                    return;
+            UiPrimitive::Input {
+                name,
+                value,
+                search_debounce,
+                disabled: false,
+                ..
+            } => {
+                names.insert(name.clone());
+                let field = self
+                    .inputs
+                    .entry((key.0.clone(), key.1.clone(), name.clone()))
+                    .or_default();
+                field.search = *search_debounce;
+                // 只在服务端确实改值时替换控件，保留未提交的表单、选区和输入法组词。
+                if !field.edit.is_composing()
+                    && field.pending_since.is_none()
+                    && field.edit.text == field.last_edit
+                    && field.server_value != *value
+                {
+                    if field.edit.text != *value {
+                        field.edit = TextEdit::new(value);
+                    }
+                    field.last_edit.clone_from(value);
+                    field.server_value.clone_from(value);
                 }
-                self.local_inputs.insert(ik, value.clone());
             }
             UiPrimitive::Stack { children, .. }
             | UiPrimitive::Scroll { children, .. }
             | UiPrimitive::Card { children, .. }
             | UiPrimitive::Section { children, .. } => {
                 for child in children {
-                    self.sync_inputs_from_node(plugin_id, view_id, child);
+                    self.sync_inputs_from_node(key, child, names);
                 }
             }
             _ => {}
@@ -183,6 +188,41 @@ impl PluginViewStore {
 }
 
 impl DesktopState {
+    pub(super) fn poll_plugin_inputs(&mut self, now: Instant) {
+        let views = &mut self.plugins.views;
+        let mut ready = Vec::new();
+        for ((plugin, view, name), field) in &mut views.inputs {
+            if field.edit.is_composing() {
+                continue;
+            }
+            if field.edit.text != field.last_edit {
+                field.last_edit.clone_from(&field.edit.text);
+                field.pending_since = field.search.then_some(now);
+            }
+            if field.pending_since.is_some_and(|start| {
+                now.saturating_duration_since(start) >= Duration::from_millis(UI_SEARCH_DEBOUNCE_MS)
+            }) {
+                field.pending_since = None;
+                let key = (plugin.clone(), view.clone());
+                if let Some(snap) = views
+                    .shared
+                    .get(&key)
+                    .or_else(|| views.private_modals.get(&key))
+                {
+                    ready.push((snap.identity.clone(), name.clone(), field.edit.text.clone()));
+                }
+            }
+        }
+        for (identity, name, text) in ready {
+            self.send_plugin_ui_action(
+                identity,
+                "filter".into(),
+                BTreeMap::from([(name, text)]),
+                vec![],
+            );
+        }
+    }
+
     pub(super) fn refresh_plugin_views(&self) {
         if !self.snapshot.plugin_ui || !self.snapshot.connected {
             return;
@@ -233,11 +273,28 @@ impl DesktopState {
     }
 
     pub(super) fn receive_plugin_ui_snapshot(&mut self, snapshots_json: Vec<String>) {
+        let mut seen = BTreeSet::new();
+        let views = &mut self.plugins.views;
         for raw in snapshots_json {
-            if let Ok(snap) = parse_snapshot_json(&raw) {
-                self.plugins.views.apply_snapshot(snap);
+            if let Ok(snap) = parse_snapshot_json(&raw)
+                && snap.identity.workspace_id == self.plugins.root
+            {
+                seen.insert((
+                    snap.identity.plugin_id.clone(),
+                    snap.identity.view_id.clone(),
+                ));
+                views.apply_snapshot(snap);
             }
         }
+        views.shared.retain(|key, _| seen.contains(key));
+        views.private_modals.retain(|key, _| seen.contains(key));
+        views
+            .private_toasts
+            .retain(|t| seen.contains(&(t.identity.plugin_id.clone(), t.identity.view_id.clone())));
+        views.needs_resync.retain(|key| seen.contains(key));
+        views
+            .inputs
+            .retain(|(p, v, _), _| seen.contains(&(p.clone(), v.clone())));
     }
 
     pub(super) fn receive_plugin_ui_action(
@@ -261,16 +318,21 @@ impl DesktopState {
         if !applied_patch
             && !snapshot_json.is_empty()
             && let Ok(snap) = parse_snapshot_json(snapshot_json)
+            && snap.identity.workspace_id == self.plugins.root
         {
             self.plugins.views.apply_snapshot(snap);
         }
         if !private_modal_json.is_empty()
             && let Ok(modal) = parse_snapshot_json(private_modal_json)
+            && modal.slot == UiSlot::ModalForm
+            && modal.identity.workspace_id == self.plugins.root
         {
             self.plugins.views.apply_snapshot(modal);
         }
         if !private_toast_json.is_empty()
             && let Ok(toast) = parse_snapshot_json(private_toast_json)
+            && toast.slot == UiSlot::Toast
+            && toast.identity.workspace_id == self.plugins.root
         {
             self.plugins.views.apply_snapshot(toast);
         }
@@ -292,7 +354,21 @@ impl DesktopState {
             UiButtonAction::Emit => {}
             UiButtonAction::OpenFile { path, line } => {
                 self.plugins.views.last_opened_file = Some((path.clone(), line));
-                self.status_notice = format!("打开 {path}");
+                if self.remote.is_none() {
+                    let root = self.workspace_root.canonicalize();
+                    let file = self.workspace_root.join(&path).canonicalize();
+                    if !matches!((root, file), (Ok(root), Ok(file)) if file.starts_with(&root) && file.is_file())
+                    {
+                        self.status_notice = self
+                            .tr(
+                                "插件只能打开工作区内的文件",
+                                "Plugin can only open workspace files",
+                            )
+                            .into();
+                        return;
+                    }
+                }
+                self.jump_to_file_location(&path, line.unwrap_or(1).saturating_sub(1), 0, None);
             }
             UiButtonAction::CopyText { text } => {
                 self.plugins.views.last_copied_text = Some(text);
@@ -696,9 +772,9 @@ fn render_ui_node(s: &DesktopState, identity: &UiViewIdentity, node: &UiNode, p:
                         }
                         let mut form_values = BTreeMap::new();
                         let prefix = (id.plugin_id.clone(), id.view_id.clone());
-                        for ((pid, vid, name), val) in &st.plugins.views.local_inputs {
+                        for ((pid, vid, name), field) in &st.plugins.views.inputs {
                             if pid == &prefix.0 && vid == &prefix.1 {
-                                form_values.insert(name.clone(), val.clone());
+                                form_values.insert(name.clone(), field.edit.text.clone());
                             }
                         }
                         st.send_plugin_ui_action(id.clone(), act.clone(), form_values, vec![]);
@@ -727,38 +803,34 @@ fn render_ui_node(s: &DesktopState, identity: &UiViewIdentity, node: &UiNode, p:
                 identity.view_id.clone(),
                 name.clone(),
             );
-            let shown = s
-                .plugins
-                .views
-                .local_inputs
-                .get(&ik)
-                .map(String::as_str)
-                .unwrap_or(value.as_str());
-            let display = if shown.is_empty() {
-                placeholder.clone()
-            } else {
-                shown.to_owned()
-            };
-            row()
-                .key(node_key)
+            let mut frame = row()
                 .w_full()
+                .h(30.)
                 .px(8.)
-                .py(4.)
+                .center_y()
                 .radius(6.)
                 .fill(p.panel)
-                .border(1., p.border_subtle)
-                .child(
-                    text(display)
-                        .font(ui_text(12., 400., 16.))
-                        .color(if *disabled || shown.is_empty() {
-                            p.fg_muted
-                        } else {
-                            p.fg_primary
-                        })
-                        .grow(1.)
-                        .min_w(0.)
+                .border(1., p.border_subtle);
+            let style = ui_text(12., 400., 16.);
+            if !disabled && let Some(field) = s.plugins.views.inputs.get(&ik) {
+                frame = frame.child(single_line_field(
+                    &field.edit,
+                    style,
+                    node_key,
+                    placeholder,
+                    p,
+                    move |s| &mut s.plugins.views.inputs.entry(ik.clone()).or_default().edit,
+                ));
+            } else {
+                let display = if value.is_empty() { placeholder } else { value };
+                frame = frame.key(node_key).child(
+                    text(display.clone())
+                        .font(style)
+                        .color(p.fg_muted)
                         .truncate(),
-                )
+                );
+            }
+            frame
         }
         UiPrimitive::Toggle {
             name,
@@ -967,6 +1039,7 @@ pub(super) fn build_plugin_modal_and_toast(s: &DesktopState, p: &Palette) -> Opt
         .py(12.)
         .gap(8.);
     for modal in s.plugins.views.private_modals.values() {
+        let identity = modal.identity.clone();
         let pid = modal.identity.plugin_id.clone();
         let vid = modal.identity.view_id.clone();
         layer = layer.child(
@@ -997,7 +1070,12 @@ pub(super) fn build_plugin_modal_and_toast(s: &DesktopState, p: &Palette) -> Opt
                                 .radius(5.)
                                 .hover_fill(p.hover)
                                 .on_press(move |st: &mut DesktopState| {
-                                    st.plugins.views.remove_modal(&pid, &vid);
+                                    st.send_plugin_ui_action(
+                                        identity.clone(),
+                                        "close_modal".into(),
+                                        BTreeMap::new(),
+                                        vec![],
+                                    );
                                 })
                                 .child(text("×").font(ui_text(13., 500., 16.)).color(p.fg_muted)),
                         ),

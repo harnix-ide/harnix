@@ -150,14 +150,14 @@ struct BackgroundLogState {
 }
 
 /// 跨平台子进程包装：Unix/macOS 使用标准库 Child，Windows 使用 AppContainer 子进程。
-pub(crate) enum SandboxChild {
+pub enum SandboxChild {
     Std(std::process::Child),
     #[cfg(windows)]
     Win(harnix_win_sandbox::WinChild),
 }
 
 impl SandboxChild {
-    fn id(&self) -> u32 {
+    pub fn id(&self) -> u32 {
         match self {
             Self::Std(child) => child.id(),
             #[cfg(windows)]
@@ -165,7 +165,7 @@ impl SandboxChild {
         }
     }
 
-    fn try_wait_code(&mut self) -> io::Result<Option<i32>> {
+    pub fn try_wait_code(&mut self) -> io::Result<Option<i32>> {
         match self {
             Self::Std(child) => child
                 .try_wait()
@@ -175,7 +175,7 @@ impl SandboxChild {
         }
     }
 
-    fn wait_code(&mut self) -> io::Result<i32> {
+    pub fn wait_code(&mut self) -> io::Result<i32> {
         match self {
             Self::Std(child) => child.wait().map(|s| s.code().unwrap_or(-1)),
             #[cfg(windows)]
@@ -183,7 +183,7 @@ impl SandboxChild {
         }
     }
 
-    fn kill_child(&mut self) -> io::Result<()> {
+    pub fn kill_child(&mut self) -> io::Result<()> {
         match self {
             Self::Std(child) => child.kill(),
             #[cfg(windows)]
@@ -191,18 +191,20 @@ impl SandboxChild {
         }
     }
 
-    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+    pub fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
         match self {
             Self::Std(child) => child
                 .stdin
                 .take()
                 .map(|p| Box::new(p) as Box<dyn Write + Send>),
             #[cfg(windows)]
-            Self::Win(_) => None,
+            Self::Win(child) => child
+                .take_stdin()
+                .map(|p| Box::new(p) as Box<dyn Write + Send>),
         }
     }
 
-    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+    pub fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
         match self {
             Self::Std(child) => child
                 .stdout
@@ -215,7 +217,7 @@ impl SandboxChild {
         }
     }
 
-    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
+    pub fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
         match self {
             Self::Std(child) => child
                 .stderr

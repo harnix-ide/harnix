@@ -720,3 +720,45 @@ async fn blocking_host_call_cancels_trips_breaker_and_isolates_healthy_plugin() 
         .unwrap();
     assert_eq!(ok.content, "hello from wasm");
 }
+
+#[tokio::test]
+async fn incomplete_world_is_rejected_before_activation() {
+    let engine = WasmEngine::new().unwrap();
+    for wat in [
+        tool_plugin_wat().replace(
+            "(func (export \"deactivate\")\n",
+            "(func (export \"missing\")\n",
+        ),
+        full_plugin_wat().replace("harnix:plugin/views@1.0.0", "harnix:plugin/unknown@1.0.0"),
+    ] {
+        let bytes = wat::parse_str(wat).unwrap();
+        let result = WasmPluginInstance::load_and_activate(
+            &engine,
+            &bytes,
+            WasmLimits::default(),
+            TestBackend::normal(),
+        )
+        .await;
+        assert!(matches!(result, Err(WasmError::MissingExport(_))));
+    }
+}
+
+#[tokio::test]
+async fn deactivation_is_terminal_and_reports_traps() {
+    let engine = WasmEngine::new().unwrap();
+    let wat = tool_plugin_wat().replace(
+        "(func (export \"deactivate\"))",
+        "(func (export \"deactivate\") unreachable)",
+    );
+    let bytes = wat::parse_str(wat).unwrap();
+    let instance = WasmPluginInstance::load_and_activate(
+        &engine,
+        &bytes,
+        WasmLimits::default(),
+        TestBackend::normal(),
+    )
+    .await
+    .unwrap();
+    assert!(instance.deactivate().await.is_err());
+    assert!(instance.is_faulted());
+}
