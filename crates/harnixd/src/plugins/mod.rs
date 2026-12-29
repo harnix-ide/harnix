@@ -28,11 +28,13 @@ pub mod journal;
 mod management;
 pub mod mcp;
 pub mod policy;
+pub mod process;
 pub mod rpc;
 pub mod sandbox;
 pub mod scope;
 pub mod source;
 pub mod store;
+pub mod svn;
 pub mod switch;
 pub mod ui;
 pub mod updates;
@@ -144,6 +146,10 @@ impl RuntimeCapabilities {
             wasm: true,
             process: false,
         }
+    }
+
+    pub const fn p4() -> Self {
+        Self::all()
     }
 
     pub const fn all() -> Self {

@@ -2,6 +2,7 @@
 
 pub mod capability;
 pub mod catalog;
+pub mod l3;
 pub mod lifecycle;
 pub mod lock;
 pub mod manifest;

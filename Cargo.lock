@@ -833,6 +833,7 @@ dependencies = [
 name = "harnix-plugin"
 version = "0.3.2"
 dependencies = [
+ "prost",
  "semver",
  "serde",
  "serde_json",

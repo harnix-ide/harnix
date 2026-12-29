@@ -6,6 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "harnixd"
+path = "src/main.rs"
+
+[[bin]]
+name = "harnix-svn-plugin"
+path = "src/bin/harnix-svn-plugin.rs"
+
 [features]
 default = ["wasm-plugins"]
 wasm-plugins = ["dep:harnix-plugin-wasm", "dep:harnix-plugin-sdk"]
