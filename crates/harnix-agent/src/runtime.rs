@@ -1185,9 +1185,11 @@ impl AgentRuntime {
         &self,
         source: Arc<dyn ContributionSource>,
     ) -> Result<(), ContributionError> {
-        self.contribution_source
-            .set(source)
-            .map_err(|_| ContributionError::new("ALREADY_SET", "插件贡献来源已绑定，不能重复覆盖"))
+        self.contribution_source.set(source.clone()).map_err(|_| {
+            ContributionError::new("ALREADY_SET", "插件贡献来源已绑定，不能重复覆盖")
+        })?;
+        self.mcp.set_plugin_source(source);
+        Ok(())
     }
 
     pub(super) fn contribution_source(&self) -> Arc<dyn ContributionSource> {
@@ -1310,6 +1312,7 @@ impl AgentRuntime {
     }
 
     pub async fn update_config(&self, cfg: AgentRuntimeConfig) {
+        self.mcp.set_egress_mode(cfg.egress_mode);
         *self.config.lock().await = cfg;
     }
 
@@ -1653,10 +1656,9 @@ impl AgentRuntime {
         server_name: &str,
         request_line: &str,
     ) -> Result<String, String> {
-        self.contribution_source()
-            .invoke_plugin_mcp_line(plugin_id, server_name, request_line)
+        self.mcp
+            .plugin_tool_request(plugin_id, server_name, request_line)
             .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn mcp_upsert_server(
@@ -1984,8 +1986,6 @@ impl AgentRuntime {
         let _ = audit.flush_checkpoint();
         drop(audit);
         self.emit_event(&task_id, "task_paused", &message, &detail);
-        self.contribution_source()
-            .emit_host_event("session_ended", &detail.to_string());
     }
 
     async fn finish_failed(
@@ -2007,8 +2007,6 @@ impl AgentRuntime {
         let _ = audit.flush_checkpoint();
         drop(audit);
         self.emit_event(task_id, "task_failed", &message, &detail);
-        self.contribution_source()
-            .emit_host_event("session_ended", &detail.to_string());
         self.cancel_flags.lock().await.remove(task_id);
         self.pause_flags.lock().await.remove(task_id);
         self.cleanup_task_interactions(task_id).await;
@@ -2034,8 +2032,6 @@ impl AgentRuntime {
         let _ = audit.append("task_cancelled", task_id, detail.clone());
         let _ = audit.flush_checkpoint();
         self.emit_event(task_id, "task_cancelled", message, &detail);
-        self.contribution_source()
-            .emit_host_event("session_ended", &detail.to_string());
         message.into()
     }
 
@@ -3094,8 +3090,14 @@ impl AgentRuntime {
 
         let mut tools = agent_tool_specs(mode);
         let mut deferred_tools = if mode != ExecutionMode::Plan {
-            let mcp_specs = self.mcp.list_active_tool_specs().await;
-            let plugin_specs = self.contribution_source().plugin_tools();
+            let (mcp_specs, plugin_mcp) = self
+                .mcp
+                .tools_for_turn(prepared.provider_cfg.egress_mode)
+                .await;
+            let mut plugin_specs = self
+                .contribution_source()
+                .agent_plugin_tools(mode.allows_direct_write());
+            plugin_specs.extend(plugin_mcp);
             let (eager_mcp, reg) = DeferredToolRegistry::with_plugin_tools(mcp_specs, plugin_specs);
             tools.extend(eager_mcp);
             if !reg.is_empty() {
@@ -6319,7 +6321,10 @@ impl AgentRuntime {
                                 },
                             }
                         }
-                        name if self.contribution_source().is_plugin_tool(name) => {
+                        name if let Some(backend) = self
+                            .contribution_source()
+                            .plugin_tool_backend(name, mode.allows_direct_write()) =>
+                        {
                             let call = crate::contributions::PluginToolCall {
                                 full_name: name.to_string(),
                                 call_id: call_id.to_string(),
@@ -6328,29 +6333,22 @@ impl AgentRuntime {
                             };
                             let source = self.contribution_source();
                             match source.invoke_plugin_tool(call).await {
-                                Ok(res) => {
-                                    source.emit_host_event(
-                                        "tool_used",
-                                        &json!({ "tool": name, "is_error": res.is_error })
-                                            .to_string(),
-                                    );
-                                    ToolExecutionRecord {
-                                        call_id: call_id.to_string(),
-                                        tool_name: name.to_string(),
-                                        arguments: args.clone(),
-                                        output: res.output,
-                                        is_error: res.is_error,
-                                        sandbox_backend: Some("plugin-wasm".to_string()),
-                                        exit_code: None,
-                                    }
-                                }
+                                Ok(res) => ToolExecutionRecord {
+                                    call_id: call_id.to_string(),
+                                    tool_name: name.to_string(),
+                                    arguments: args.clone(),
+                                    output: res.output,
+                                    is_error: res.is_error,
+                                    sandbox_backend: Some(backend.to_string()),
+                                    exit_code: None,
+                                },
                                 Err(err) => ToolExecutionRecord {
                                     call_id: call_id.to_string(),
                                     tool_name: name.to_string(),
                                     arguments: args.clone(),
                                     output: format!("[{}] {}", err.code, err.message),
                                     is_error: true,
-                                    sandbox_backend: Some("plugin-wasm".to_string()),
+                                    sandbox_backend: Some(backend.to_string()),
                                     exit_code: None,
                                 },
                             }
@@ -6364,7 +6362,10 @@ impl AgentRuntime {
                                     "arguments": args,
                                 }),
                             );
-                            let res = self.mcp.call_namespaced_tool(name, args).await;
+                            let egress = active_provider
+                                .map(|p| p.egress_mode)
+                                .unwrap_or(cfg.egress_mode);
+                            let res = self.mcp.call_for_turn(name, args, egress).await;
                             match res {
                                 Ok((output, is_error)) => {
                                     let _ = self.audit.lock().await.append(
@@ -8423,6 +8424,11 @@ impl AgentRuntime {
                 }
             }
         }
+        if let Some(source) = self.contribution_source.get()
+            && let Some((event, payload)) = plugin_event(task_id, kind, detail)
+        {
+            source.emit_host_event(event, &payload.to_string());
+        }
         let _ = self.events_tx.send(AgentEvent {
             task_id: task_id.to_string(),
             kind: kind.to_string(),
@@ -8430,6 +8436,30 @@ impl AgentRuntime {
             detail_json: detail.to_string(),
             timestamp_ms: now_unix_ms(),
         });
+    }
+}
+
+// 并行和串行工具都经过这里。只发送事件所需的字段，过滤参数、输出和任务详情。
+fn plugin_event(task_id: &str, kind: &str, detail: &Value) -> Option<(&'static str, Value)> {
+    match kind {
+        "task_completed" | "task_failed" | "task_cancelled" => Some((
+            "session_ended",
+            json!({
+                "task_id": task_id,
+                "session_id": detail.get("session_id").and_then(Value::as_str).unwrap_or_default(),
+            }),
+        )),
+        "tool_result" => {
+            let record = detail.get("record")?;
+            Some((
+                "tool_used",
+                json!({
+                    "tool": record.get("tool_name")?.as_str()?,
+                    "is_error": record.get("is_error")?.as_bool()?,
+                }),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -10477,6 +10507,27 @@ fn truncate_utf8_tail(s: &str, max_bytes: usize) -> &str {
 mod tests {
     use super::*;
     use harnix_workspace::config::ProviderConnectionConfig;
+
+    #[test]
+    fn plugin_events_report_tool_results_and_terminal_tasks_without_private_data() {
+        let detail = json!({
+            "session_id": "s", "error": "private", "modified_files": ["secret.txt"],
+            "record": {"tool_name": "fs_read", "arguments": {"path": "secret.txt"}, "output": "private", "is_error": true}
+        });
+        for kind in ["task_completed", "task_cancelled", "task_failed"] {
+            assert_eq!(
+                plugin_event("t", kind, &detail),
+                Some(("session_ended", json!({"session_id": "s", "task_id": "t"})))
+            );
+        }
+        for kind in ["task_paused", "tool_call", "step_progress"] {
+            assert!(plugin_event("t", kind, &detail).is_none());
+        }
+        assert_eq!(
+            plugin_event("t", "tool_result", &detail),
+            Some(("tool_used", json!({"tool":"fs_read", "is_error":true})))
+        );
+    }
 
     /// 让旧的本地 HTTP mock 测试按真实连接模型运行：固定一条 mock 连接，模型走显式选择。
     fn with_mock_connection(mut cfg: AgentRuntimeConfig, url: &str) -> AgentRuntimeConfig {

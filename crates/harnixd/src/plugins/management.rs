@@ -86,11 +86,15 @@ impl PluginHost {
             || (op == Op::Preview) != (action != Action::None)
             || req.request_id.len() > 128
             || matches!(op, Op::Confirm | Op::Cancel) == req.ticket.is_empty()
-            || !matches!(op, Op::List | Op::Discover | Op::CheckUpdates) && req.cursor != 0
+            || !matches!(
+                op,
+                Op::List | Op::Discover | Op::CheckUpdates | Op::ListEdits
+            ) && req.cursor != 0
             || !matches!(op, Op::Discover)
                 && !matches!(action, Action::Install | Action::Link)
                 && (!req.source.is_empty() || !req.local_proof.is_empty() || !req.subdir.is_empty())
-            || op != Op::Confirm && !req.digest.is_empty()
+            || !matches!(op, Op::Confirm | Op::ApproveEdit | Op::RejectEdit)
+                && !req.digest.is_empty()
             || matches!(op, Op::Confirm | Op::Cancel | Op::Status)
                 && (!req.target.is_empty() || !req.argument.is_empty())
         {
@@ -105,6 +109,20 @@ impl PluginHost {
         };
         match op {
             Op::Unknown => return Err(bad()),
+            Op::ListEdits => {
+                let items = self.list_edits(ctx, &req.target);
+                if !req.target.is_empty() && items.is_empty() {
+                    return Err(PluginError::new("EDIT_STALE", "提议已失效"));
+                }
+                page(&mut resp, items, req.cursor)?;
+            }
+            Op::ApproveEdit | Op::RejectEdit => {
+                if req.target.is_empty() || req.digest.is_empty() {
+                    return Err(bad());
+                }
+                resp.revision = self.resolve_edit(ctx, req, op == Op::ApproveEdit)?;
+                resp.state = "completed".into();
+            }
             Op::List | Op::Inspect => {
                 let ledger = self.store.read_ledger()?;
                 let batch = self.store.batch(root)?;

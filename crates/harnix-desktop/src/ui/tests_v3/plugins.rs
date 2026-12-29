@@ -57,6 +57,101 @@ fn review_catalog() -> PluginCatalogResp {
     resp
 }
 #[test]
+fn runtime_command_uses_catalog_target_and_keeps_agent_draft() {
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.access.managed = false;
+    s.plugins.bind(2, "/b");
+    let mut cat = review_catalog();
+    cat.entries[0].kind = "palette_command".into();
+    cat.entries[0].title = "运行检查".into();
+    assert!(s.plugins.accept_catalog(2, "/b", cat));
+    assert!(s.plugins.commands.get("acme.review:check").is_some());
+    s.agent_prompt_input.text = "保留草稿".into();
+    s.fill_plugin_command("acme.review:check");
+    let Some(PluginRequest::Invoke(req)) = commands.next_plugin() else {
+        panic!("没有命令请求")
+    };
+    assert!(req.turn.is_none());
+    assert_eq!(req.command.unwrap().instance.unwrap().generation, 1);
+    assert_eq!(s.agent_prompt_input.text, "保留草稿");
+    assert!(s.plugins.accept_catalog(2, "/b", catalog(3)));
+    assert!(s.plugins.commands.get("acme.review:check").is_none());
+}
+
+#[test]
+fn edit_decision_needs_a_preview_from_the_current_workspace() {
+    use harnix_protocol::{ManageOp, PluginManageResp};
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    let dir = tempfile::tempdir().unwrap();
+    s.plugins.drafts_path = Some(dir.path().join("draft.json"));
+    s.client = Some(client);
+    s.snapshot.connected = true;
+    s.snapshot.plugins = true;
+    s.snapshot.distribution = true;
+    s.mode = crate::ui::AppMode::FullWorkspace;
+    s.access.managed = false;
+    s.plugins.bind(1, "/a");
+    let response = |id: String, detail: bool| {
+        let mut row = serde_json::json!({"proposal_id":"p","plugin_id":"acme.review",
+            "summary":"update","path":"a.rs","create":false});
+        if detail {
+            row["diff"] = "-old\n+new\n".into();
+            row["digest"] = "abc".into();
+        }
+        PluginReply {
+            epoch: 1,
+            root: "/a".into(),
+            id,
+            result: Ok(P::PluginManageResp(PluginManageResp {
+                op: ManageOp::ListEdits as i32,
+                items: vec![row.to_string()],
+                ..Default::default()
+            })),
+        }
+    };
+    s.refresh_plugin_edits();
+    let Some(PluginRequest::Manage(req)) = commands.next_plugin() else {
+        panic!("缺少提议列表请求")
+    };
+    assert_eq!(req.op(), ManageOp::ListEdits);
+    assert!(req.target.is_empty());
+    s.receive_plugin(response(req.request_id, false));
+    s.decide_plugin_edit("p", true);
+    assert!(commands.next_plugin().is_none());
+
+    s.query_edit("p");
+    let Some(PluginRequest::Manage(req)) = commands.next_plugin() else {
+        panic!("缺少预览请求")
+    };
+    assert_eq!(req.target, "p");
+    let preview = response(req.request_id, true);
+    s.receive_plugin(PluginReply {
+        epoch: 0,
+        ..preview.clone()
+    });
+    s.decide_plugin_edit("p", true);
+    assert!(commands.next_plugin().is_none());
+    s.receive_plugin(preview);
+    s.decide_plugin_edit("wrong", true);
+    assert!(commands.next_plugin().is_none());
+    s.decide_plugin_edit("p", true);
+    let Some(PluginRequest::Manage(req)) = commands.next_plugin() else {
+        panic!("缺少审批请求")
+    };
+    assert_eq!(req.op(), ManageOp::ApproveEdit);
+    assert_eq!(req.target, "p");
+    assert_eq!(req.digest, "abc");
+    assert_eq!(req.workspace_root, "/a");
+    s.decide_plugin_edit("p", false);
+    assert!(commands.next_plugin().is_none());
+}
+
+#[test]
 fn review_from_two_windows() {
     let mut s = state();
     let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
@@ -289,6 +384,7 @@ fn reconnect_queries_original_requests_only_in_their_workspace() {
             harnix_protocol::PluginRequestStatusResp {
                 state: "completed".into(),
                 invoke: Some(harnix_protocol::PluginInvokeResp {
+                    command_output: None,
                     turn: Some(harnix_protocol::AgentSessionTurnResp {
                         ok: true,
                         task_id: "task".into(),
@@ -1177,7 +1273,9 @@ fn svn_panel_detects_working_copy_and_refreshes_on_background_interval() {
     assert!(!s.svn_panel.detected);
 
     std::fs::create_dir(ws.join(".svn")).unwrap();
-    s.refresh_svn_status();
+    assert!(s.maybe_refresh_svn_background(
+        s.svn_panel.last_refresh.unwrap() + std::time::Duration::from_secs(31)
+    ));
     assert!(s.svn_panel.detected);
     assert_eq!(s.svn_panel.refresh_count, 1);
 
@@ -1189,6 +1287,9 @@ fn svn_panel_detects_working_copy_and_refreshes_on_background_interval() {
     // 超过 30 秒自动刷新
     s.maybe_refresh_svn_background(now + std::time::Duration::from_secs(31));
     assert_eq!(s.svn_panel.refresh_count, 2);
+    std::fs::remove_dir(ws.join(".svn")).unwrap();
+    assert!(s.maybe_refresh_svn_background(now + std::time::Duration::from_secs(62)));
+    assert!(!s.svn_panel.detected);
 }
 
 #[test]

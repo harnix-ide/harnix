@@ -98,6 +98,7 @@ fn e2e_component_wat() -> &'static str {
             (data (i32.const 96) "ctx-from-wasm")  ;; len 13
             (data (i32.const 128) "deny")          ;; len 4
             (data (i32.const 144) "blocked-by-wasm") ;; len 15
+            (data (i32.const 192) "ask")
             (data (i32.const 176) "read-failed")   ;; len 11
 
             (func (export "activate") (result i32)
@@ -157,6 +158,12 @@ fn e2e_component_wat() -> &'static str {
                 (i32.store (i32.const 900) (i32.const 15))
                 (i32.store8 (i32.const 904) (i32.const 0))
                 (i32.store8 (i32.const 916) (i32.const 0))
+                ;; UserPromptSubmit 请求确认，但不提供理由。
+                (if (i32.eq (local.get 1) (i32.const 16)) (then
+                    (i32.store (i32.const 884) (i32.const 192))
+                    (i32.store (i32.const 888) (i32.const 3))
+                    (i32.store8 (i32.const 892) (i32.const 0))
+                ))
                 (i32.const 880)
             )
 
@@ -232,6 +239,9 @@ fn e2e_component_wat() -> &'static str {
 }
 
 fn write_e2e_plugin_package(dir: &std::path::Path) {
+    // 子代理和命令各有自己的名字空间。
+    fs::create_dir_all(dir.join("agents")).unwrap();
+    fs::write(dir.join("agents/inspect.md"), "检查文件").unwrap();
     fs::create_dir_all(dir.join("schemas")).unwrap();
     let wasm = wat::parse_str(e2e_component_wat()).unwrap();
     fs::write(dir.join("plugin.wasm"), wasm).unwrap();
@@ -255,9 +265,14 @@ fn write_e2e_plugin_package(dir: &std::path::Path) {
             { "resource": "fs", "action": "read", "scope": ["hello.txt"] },
             { "resource": "storage", "action": "kv", "scope": ["last_tool"] },
             { "resource": "agent", "action": "tool.register", "scope": ["inspect_file"] },
+            { "resource": "agent", "action": "context", "scope": ["hello"] },
+            { "resource": "hook", "action": "intercept", "scope": ["PreToolUse","UserPromptSubmit"] },
+            { "resource": "events", "action": "subscribe", "scope": ["file_saved"] },
             { "resource": "ui", "action": "panel", "scope": ["drawer_tab:main_panel"] }
         ],
         "contributions": {
+            "agents": ["agents"],
+            "palette_commands": [{"id":"inspect","handler":"wasm","title":"检查文件","default_key":"ctrl+shift+i"}],
             "tools": [
                 {
                     "name": "inspect_file",
@@ -312,6 +327,7 @@ async fn connect_hello(
             features: vec![
                 FEATURE_PLUGIN_CATALOG_V1.into(),
                 FEATURE_PLUGIN_UI_V1.into(),
+                harnix_protocol::FEATURE_PLUGIN_DISTRIBUTION_V1.into(),
             ],
         },
         &mut wbuf,
@@ -467,9 +483,52 @@ async fn e2e_agent_wasm_tool_hook_context_event_grant_revoke_and_disable() {
         effect: GrantEffect::Allow,
         revoked: false,
     };
+    let source = WorkspaceSource::new(Arc::clone(&host), ws_canon.clone());
+    assert!(source.plugin_tools().is_empty());
+    assert!(!source.is_plugin_tool("acme.e2e:inspect_file"));
+    assert!(!source.has_context_plugin("acme.e2e"));
+    assert!(
+        source
+            .resolve_plugin_context("acme.e2e", "hello")
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .run_plugin_hooks("PreToolUse", "{}")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let live = RequestContext {
+        catalog_revision: host.snapshot(&ws_canon).revision,
+        ..ctx.clone()
+    };
+    assert_eq!(
+        host.invoke_wasm_tool(
+            &live,
+            "acme.e2e",
+            "inspect_file",
+            "{}",
+            "unauthorized",
+            true,
+            true
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "CAPABILITY_DENIED"
+    );
+    assert!(!host.wasm_runtime().status(&ws_canon, "acme.e2e").0);
+
     batch.grants.grants.insert(
         "acme.e2e".into(),
         vec![
+            make_grant("agent", "tool.register", "inspect_file"),
+            make_grant("agent", "context", "hello"),
+            make_grant("hook", "intercept", "PreToolUse"),
+            make_grant("hook", "intercept", "UserPromptSubmit"),
+            make_grant("events", "subscribe", "file_saved"),
             make_grant("fs", "read", "hello.txt"),
             make_grant("storage", "kv", "last_tool"),
             make_grant("ui", "panel", "drawer_tab:main_panel"),
@@ -479,7 +538,87 @@ async fn e2e_agent_wasm_tool_hook_context_event_grant_revoke_and_disable() {
         .write_workspace_grants(&ws_canon, &batch.grants)
         .unwrap();
 
-    let source = WorkspaceSource::new(Arc::clone(&host), ws_canon.clone());
+    assert!(source.has_context_plugin("acme.e2e"));
+    assert!(
+        source
+            .resolve_plugin_context("acme.e2e", "not-granted")
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .run_plugin_hooks("PostToolUse", "{}")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for args in [r#"{"note":42}"#, r#"{"note":"a","note":"b"}"#, "[]", "{"] {
+        assert_eq!(
+            host.invoke_wasm_tool(
+                &live,
+                "acme.e2e",
+                "inspect_file",
+                args,
+                "invalid",
+                true,
+                true
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "INVALID_ARGUMENTS"
+        );
+    }
+    // 核验后替换磁盘文件，运行时仍须使用已核验的字节。
+    let entry = host
+        .store()
+        .object_dir(&installed_ref.content_sha256)
+        .join("plugin.wasm");
+    let original = fs::read(&entry).unwrap();
+    let saved_mode = fs::metadata(&entry).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut writable = saved_mode.clone();
+        writable.set_readonly(false);
+        fs::set_permissions(&entry, writable).unwrap();
+    }
+    fs::write(&entry, b"modified").unwrap();
+    let runtime = host.wasm_runtime();
+    let (one, two) = tokio::join!(
+        runtime.ensure_instance(&host, &live, "acme.e2e", true, false),
+        runtime.ensure_instance(&host, &live, "acme.e2e", true, false)
+    );
+    fs::write(&entry, original).unwrap();
+    fs::set_permissions(&entry, saved_mode).unwrap();
+    let mut instance = one.unwrap();
+    assert!(Arc::ptr_eq(&instance, &two.unwrap()));
+    assert!(
+        runtime
+            .ensure_instance(&host, &ctx, "acme.e2e", true, false)
+            .await
+            .is_err()
+    );
+    let other = RequestContext {
+        user_id: "another-user".into(),
+        ..live.clone()
+    };
+    for (request, write, local) in [
+        (&live, false, false),
+        (&live, false, true),
+        (&other, false, true),
+    ] {
+        let next = runtime
+            .ensure_instance(&host, request, "acme.e2e", write, local)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&instance, &next));
+        instance = next;
+    }
 
     // 1. ToolSearch 发现并加载完整 Schema
     let specs = source.plugin_tools();
@@ -520,8 +659,22 @@ async fn e2e_agent_wasm_tool_hook_context_event_grant_revoke_and_disable() {
     assert_eq!(hook.decision, "deny");
     assert_eq!(hook.reason.as_deref(), Some("blocked-by-wasm"));
 
+    let ask = source
+        .run_plugin_hooks("UserPromptSubmit", "{}")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask.decision, "ask");
+    assert!(
+        host.run_wasm_hooks(&live, "PreToolUse", "{}", false, true)
+            .await
+            .is_err()
+    );
+
     // 4. 事件 150ms 去抖批处理投递
     source.emit_host_event("file_saved", r#"{"path":"hello.txt"}"#);
+    source.emit_host_event("file_saved", r#"{"path":"secret.txt"}"#);
+    source.emit_host_event("session_started", "{}");
     let snap = host.snapshot(&ws_canon);
     let ctx_live = RequestContext {
         catalog_revision: snap.revision,
@@ -539,6 +692,7 @@ async fn e2e_agent_wasm_tool_hook_context_event_grant_revoke_and_disable() {
     assert_eq!(delivered, 1);
 
     // 5. 撤销 fs.read 权限后，再次调用工具读取工作区文件必须立刻失败
+    source.emit_host_event("file_saved", r#"{"path":"hello.txt"}"#);
     let mut batch_rev = host.store().batch(&ws_canon).unwrap();
     if let Some(grants) = batch_rev.grants.grants.get_mut("acme.e2e") {
         for g in grants.iter_mut() {
@@ -550,6 +704,11 @@ async fn e2e_agent_wasm_tool_hook_context_event_grant_revoke_and_disable() {
     host.store()
         .write_workspace_grants(&ws_canon, &batch_rev.grants)
         .unwrap();
+    assert_eq!(
+        host.flush_all_ready_events(Instant::now() + Duration::from_secs(1))
+            .await,
+        0
+    );
     let revoked_res = source
         .invoke_plugin_tool(PluginToolCall {
             full_name: "acme.e2e:inspect_file".into(),
@@ -560,6 +719,40 @@ async fn e2e_agent_wasm_tool_hook_context_event_grant_revoke_and_disable() {
         .unwrap();
     assert!(revoked_res.is_error);
     assert_eq!(revoked_res.output, "read-failed");
+
+    let mut revoked = host.store().batch(&ws_canon).unwrap().grants;
+    revoked.grants.clear();
+    host.store()
+        .write_workspace_grants(&ws_canon, &revoked)
+        .unwrap();
+    assert!(!source.is_plugin_tool("acme.e2e:inspect_file"));
+    assert!(source.plugin_tools().is_empty());
+    assert!(
+        host.invoke_wasm_tool(
+            &live,
+            "acme.e2e",
+            "inspect_file",
+            "{}",
+            "old-catalog",
+            true,
+            true
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        source
+            .resolve_plugin_context("acme.e2e", "hello")
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .run_plugin_hooks("PreToolUse", "{}")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // 6. 停用后旧实例立即驱逐，调用返回 PLUGIN_STALE
     let _ = host
@@ -677,6 +870,81 @@ async fn e2e_dual_window_external_wasm_ui_action_and_handover() {
     };
     assert!(applied.enabled);
 
+    let P::PluginCatalogResp(catalog) = send_ctrl(
+        &mut ctrl_a,
+        30,
+        P::PluginCatalogReq(harnix_protocol::PluginCatalogReq {
+            workspace_root: ws_str.clone(),
+            known_revision: None,
+        }),
+    )
+    .await
+    else {
+        panic!("目录读取失败")
+    };
+    let command = catalog
+        .entries
+        .iter()
+        .find(|e| e.kind == "palette_command" && e.full_name == "acme.e2e:inspect")
+        .unwrap();
+    assert!(
+        catalog
+            .entries
+            .iter()
+            .any(|e| e.kind == "agent" && e.full_name == command.full_name)
+    );
+    assert_eq!(command.default_key, "ctrl+shift+i");
+    assert_eq!(command.title, "检查文件");
+    let mut req = harnix_protocol::PluginInvokeReq {
+        workspace_root: ws_str.clone(),
+        request_id: "palette-1".into(),
+        args: "{}".into(),
+        command: Some(harnix_protocol::PluginTarget {
+            full_name: command.full_name.clone(),
+            instance: command.instance.clone(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        matches!(send_ctrl(&mut ctrl_b, 31, P::PluginInvokeReq(req.clone())).await, P::Error(e) if e.code == "WORKSPACE_READ_ONLY")
+    );
+    let edits = harnix_protocol::PluginManageReq {
+        workspace_root: ws_str.clone(),
+        op: harnix_protocol::ManageOp::ListEdits as i32,
+        request_id: "edit-query-1".into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        send_ctrl(&mut ctrl_b, 36, P::PluginManageReq(edits.clone())).await,
+        P::Error(e) if e.code == "WORKSPACE_READ_ONLY"
+    ));
+    assert!(matches!(
+        send_ctrl(&mut ctrl_a, 37, P::PluginManageReq(edits)).await,
+        P::PluginManageResp(r) if r.items.is_empty()
+    ));
+    for seq in [32, 33] {
+        let reply = send_ctrl(&mut ctrl_a, seq, P::PluginInvokeReq(req.clone())).await;
+        assert!(
+            matches!(&reply, P::PluginInvokeResp(r) if r.turn.is_none() && r.command_output.as_deref()==Some("e2e_ok")),
+            "{reply:?}"
+        );
+    }
+    req.args = r#"{"other":true}"#.into();
+    assert!(
+        matches!(send_ctrl(&mut ctrl_a, 34, P::PluginInvokeReq(req.clone())).await, P::Error(e) if e.code == "REQUEST_CONFLICT")
+    );
+    req.request_id = "palette-2".into();
+    req.command
+        .as_mut()
+        .unwrap()
+        .instance
+        .as_mut()
+        .unwrap()
+        .generation += 1;
+    assert!(
+        matches!(send_ctrl(&mut ctrl_a, 35, P::PluginInvokeReq(req)).await, P::Error(e) if e.code == "PLUGIN_STALE")
+    );
+
     // 窗口 B（只读）可读取包含外部插件 main_panel 的共享快照
     let snaps_b = match send_ctrl(
         &mut ctrl_b,
@@ -707,6 +975,29 @@ async fn e2e_dual_window_external_wasm_ui_action_and_handover() {
         readonly_query: false,
     })
     .unwrap();
+
+    // 默认卡片只有第 1 版，不能自行指定新版本或把共享视图当作私有表单。
+    for (offset, revision, client_id) in [(0, 999, None), (1, 1, Some(acc_a.client_id))] {
+        let request_id = format!("invalid-ui-{offset}");
+        let mut forged = harnix_plugin::ui::parse_action_json(&act_json).unwrap();
+        forged.request_id = request_id.clone();
+        forged.identity.revision = revision;
+        forged.identity.client_id = client_id;
+        let result = send_ctrl(
+            &mut ctrl_a,
+            20 + offset,
+            P::PluginUiActionReq(PluginUiActionReq {
+                workspace_root: ws_str.clone(),
+                request_id,
+                action_json: serde_json::to_string(&forged).unwrap(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(result, P::Error(ref e) if e.code == "PLUGIN_STALE"),
+            "{result:?}"
+        );
+    }
 
     // 窗口 A 真正把 UI 动作路由到 WASM views.on-ui-action
     let act_resp = match send_ctrl(
@@ -769,7 +1060,7 @@ async fn e2e_wasm_host_callbacks_propose_edit_diagnostics_command_and_http_redir
         "api_version": "^1.0.0",
         "activation_events": ["onStartupFinished"],
         "capabilities": [
-            { "resource": "fs", "action": "write", "scope": ["src_a.rs"] },
+            { "resource": "fs", "action": "write", "scope": ["src_a.rs","sub/created.rs"] },
             { "resource": "lsp", "action": "query", "scope": ["src_a.rs"] },
             { "resource": "proc", "action": "exec", "scope": ["/bin/echo"] },
             { "resource": "net", "action": "fetch", "scope": ["127.0.0.1", "example.com"] }
@@ -836,7 +1127,7 @@ async fn e2e_wasm_host_callbacks_propose_edit_diagnostics_command_and_http_redir
     batch.grants.grants.insert(
         "acme.cb".into(),
         vec![
-            grant("fs", "write", vec!["src_a.rs"]),
+            grant("fs", "write", vec!["src_a.rs", "sub/created.rs"]),
             grant("lsp", "query", vec!["src_a.rs"]),
             grant("proc", "exec", vec!["/bin/echo"]),
             grant("net", "fetch", vec!["127.0.0.1", "example.com"]),
@@ -889,7 +1180,149 @@ async fn e2e_wasm_host_callbacks_propose_edit_diagnostics_command_and_http_redir
     );
     let proposals = host.pending_edit_proposals(&ws_canon);
     assert_eq!(proposals.len(), 1);
-    assert!(host.take_edit_proposal(&proposals[0].proposal_id).is_some());
+    use harnix_protocol::{ManageOp, PluginManageReq};
+    let list = || {
+        let response = host
+            .manage(
+                &ctx_live,
+                &PluginManageReq {
+                    op: ManageOp::ListEdits as i32,
+                    workspace_root: ws_str.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let item = serde_json::from_str::<serde_json::Value>(&response.items[0]).unwrap();
+        assert!(item.get("diff").is_none() && item.get("digest").is_none());
+        let preview = host
+            .manage(
+                &ctx_live,
+                &PluginManageReq {
+                    op: ManageOp::ListEdits as i32,
+                    target: item["proposal_id"].as_str().unwrap().into(),
+                    workspace_root: ws_str.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&preview.items[0]).unwrap()
+    };
+    let decision = |op: ManageOp, request: &str| {
+        let item = list();
+        assert!(item["diff"].as_str().unwrap().contains("-fn main()"));
+        PluginManageReq {
+            workspace_root: ws_str.clone(),
+            request_id: request.into(),
+            op: op as i32,
+            target: item["proposal_id"].as_str().unwrap().into(),
+            digest: item["digest"].as_str().unwrap().into(),
+            ..Default::default()
+        }
+    };
+    assert!(!prop_val["diff"].as_str().unwrap_or("").contains("old"));
+    let reject = decision(ManageOp::RejectEdit, "reject-1");
+    assert!(host.manage(&ctx_live, &reject).is_ok());
+    assert!(host.pending_edit_proposals(&ws_canon).is_empty());
+    assert!(
+        fs::read_to_string(ws_canon.join("src_a.rs"))
+            .unwrap()
+            .contains("old")
+    );
+    backend
+        .propose_edit("src_a.rs".into(), "new".into(), "preview".into())
+        .await
+        .unwrap();
+    let approve = decision(ManageOp::ApproveEdit, "approve-1");
+    let mut wrong = approve.clone();
+    wrong.digest = "changed".into();
+    wrong.request_id = "wrong".into();
+    assert!(host.manage(&ctx_live, &wrong).is_err());
+    let other = RequestContext {
+        user_id: "other".into(),
+        ..ctx_live.clone()
+    };
+    assert!(host.manage(&other, &approve).is_err());
+    fs::write(ws_canon.join("src_a.rs"), "fn main() { /* changed */ }").unwrap();
+    assert_eq!(
+        host.manage(&ctx_live, &approve).unwrap_err().code,
+        "EDIT_CONFLICT"
+    );
+    assert!(
+        fs::read_to_string(ws_canon.join("src_a.rs"))
+            .unwrap()
+            .contains("changed")
+    );
+    let new_content = format!("{}last line", "line\n".repeat(240));
+    backend
+        .propose_edit("src_a.rs".into(), new_content.clone(), "preview".into())
+        .await
+        .unwrap();
+    assert!(list()["diff"].as_str().unwrap().contains("+last line"));
+    let approve = decision(ManageOp::ApproveEdit, "approve-2");
+    assert_eq!(host.manage(&ctx_live, &approve).unwrap().state, "completed");
+    assert_eq!(
+        fs::read_to_string(ws_canon.join("src_a.rs")).unwrap(),
+        new_content
+    );
+    fs::write(ws_canon.join("src_a.rs"), "independent change").unwrap();
+    assert_eq!(host.manage(&ctx_live, &approve).unwrap().state, "completed");
+    assert_eq!(
+        fs::read_to_string(ws_canon.join("src_a.rs")).unwrap(),
+        "independent change"
+    );
+
+    backend
+        .propose_edit("sub/created.rs".into(), "created".into(), "new".into())
+        .await
+        .unwrap();
+    let item = list();
+    assert_eq!(item["create"], true);
+    let create = PluginManageReq {
+        workspace_root: ws_str.clone(),
+        request_id: "create-1".into(),
+        op: ManageOp::ApproveEdit as i32,
+        target: item["proposal_id"].as_str().unwrap().into(),
+        digest: item["digest"].as_str().unwrap().into(),
+        ..Default::default()
+    };
+    let transferred = RequestContext {
+        control_generation: ctx_live.control_generation + 1,
+        ..ctx_live.clone()
+    };
+    let mut stale = create.clone();
+    stale.request_id = "transferred".into();
+    assert!(host.manage(&transferred, &stale).is_err());
+    assert!(!ws_canon.join("sub/created.rs").exists());
+    host.manage(&ctx_live, &create).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_canon.join("sub/created.rs")).unwrap(),
+        "created"
+    );
+
+    #[cfg(unix)]
+    {
+        backend
+            .propose_edit("sub/created.rs".into(), "overwrite".into(), "edit".into())
+            .await
+            .unwrap();
+        let item = list();
+        fs::rename(ws_canon.join("sub"), ws_canon.join("moved")).unwrap();
+        std::os::unix::fs::symlink(ws_canon.join("moved"), ws_canon.join("sub")).unwrap();
+        let swap = PluginManageReq {
+            request_id: "symlink-swap".into(),
+            target: item["proposal_id"].as_str().unwrap().into(),
+            digest: item["digest"].as_str().unwrap().into(),
+            ..create
+        };
+        assert_eq!(
+            host.manage(&ctx_live, &swap).unwrap_err().code,
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_canon.join("moved/created.rs")).unwrap(),
+            "created"
+        );
+    }
 
     // 2. query_diagnostics_batch: 未绑定 LSP 时安全返回空列表
     let diag_json = backend
@@ -1006,7 +1439,39 @@ async fn e2e_daemon_background_events_and_ui_coalesced_push() {
     let delivered = host
         .flush_all_ready_events(Instant::now() + Duration::from_millis(200))
         .await;
-    assert_eq!(delivered, 2);
+    assert_eq!(delivered, 0);
+    let snap = host.snapshot(&ws_canon);
+    let package = &snap.resources["acme.e2e"].package.package_ref;
+    let mut batch = host.store().batch(&ws_canon).unwrap();
+    let grants = [
+        ("events", "subscribe", "file_saved"),
+        ("fs", "read", "hello.txt"),
+        ("agent", "context", "hello"),
+    ]
+    .into_iter()
+    .map(|(resource, action, target)| CapabilityGrant {
+        user_id: ctx.user_id.clone(),
+        workspace: ws_canon.to_string_lossy().into_owned(),
+        source: package.source.clone(),
+        plugin_id: package.id.clone(),
+        content_sha256: package.content_sha256.clone(),
+        resource: resource.into(),
+        action: action.into(),
+        scope: vec![target.into()],
+        effect: GrantEffect::Allow,
+        revoked: false,
+    })
+    .collect();
+    batch.grants.grants.insert(package.id.clone(), grants);
+    host.store()
+        .write_workspace_grants(&ws_canon, &batch.grants)
+        .unwrap();
+    host.emit_workspace_event(&ws_canon, "file_saved", r#"{"path":"hello.txt"}"#);
+    assert_eq!(
+        host.flush_all_ready_events(Instant::now() + Duration::from_millis(200))
+            .await,
+        1
+    );
 
     // AgentRuntime @plugin:query 仅匹配启用了上下文插件的 ID，不误伤普通 @file:line
     let rt_dir = TempDir::new("e2e-agent-ctx");

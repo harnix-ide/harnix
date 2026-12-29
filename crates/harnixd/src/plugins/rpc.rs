@@ -102,7 +102,7 @@ pub(crate) fn check_plugin_access(
 
 /// 服务端已通过访问控制门控后的插件 RPC 分发（目录、预览、应用去重、状态查询与会话调用）。
 /// 注意：预览和取消返回后立即释放写许可，等待确认期间允许正常控制权交接；
-/// `PluginInvokeReq` 将写许可交给后台 Agent 任务，运行期间阻止控制权交接。
+/// 运行时命令和修改审批持有写许可到返回。Agent 会话把许可交给后台任务。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_plugin_payload_async(
     plugins: Option<&Arc<PluginHost>>,
@@ -134,7 +134,14 @@ pub(crate) async fn handle_plugin_payload_async(
     match payload {
         P::PluginManageReq(r) => {
             let host = Arc::clone(host);
-            let hold = if r.op == harnix_protocol::ManageOp::Confirm as i32 {
+            use harnix_protocol::ManageOp;
+            let hold = if matches!(
+                r.op(),
+                ManageOp::Confirm
+                    | ManageOp::ListEdits
+                    | ManageOp::ApproveEdit
+                    | ManageOp::RejectEdit
+            ) {
                 permit
             } else {
                 drop(permit);
@@ -276,11 +283,25 @@ pub(crate) async fn handle_plugin_payload_async(
             let digest = invoke_request_digest(canon_root, &req);
             match host.requests().begin(key.clone(), digest) {
                 Ok(Admission::New) => {
-                    match agent.handle_plugin_turn(&req, events, write_permit).await {
-                        Ok(turn_resp) => {
-                            let resp = PluginInvokeResp {
-                                turn: Some(turn_resp),
-                            };
+                    let result = if req.turn.is_none() {
+                        let _hold = write_permit;
+                        host.run_palette_command(&ctx, &req)
+                            .await
+                            .map(|output| PluginInvokeResp {
+                                command_output: Some(output),
+                                turn: None,
+                            })
+                    } else {
+                        agent
+                            .handle_plugin_turn(&req, events, write_permit)
+                            .await
+                            .map(|turn| PluginInvokeResp {
+                                turn: Some(turn),
+                                command_output: None,
+                            })
+                    };
+                    match result {
+                        Ok(resp) => {
                             let _ = host
                                 .requests()
                                 .finish(&key, RequestState::CompletedInvoke(resp.clone()));

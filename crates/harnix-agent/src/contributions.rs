@@ -158,10 +158,18 @@ pub struct PluginHookOutcome {
 /// 插件托管 MCP 服务摘要（随目录快照与授权校验同步）。
 #[derive(Debug, Clone)]
 pub struct PluginMcpServerInfo {
+    pub instance_id: String,
     pub plugin_id: String,
     pub server_name: String,
     pub fingerprint: String,
     pub config: crate::mcp::McpServerConfig,
+}
+
+/// 进程由插件宿主监管。通知只写入，不等待服务器回包。
+pub trait PluginMcpStdio: Send + Sync {
+    fn exchange(&self, line: &str, reply: bool) -> Result<String, String>;
+    fn is_alive(&self) -> bool;
+    fn shutdown(&self);
 }
 
 /// 服务端插件贡献来源接口（所有方法均借用 `&self`，线程安全且与当前工作区快照同步）。
@@ -196,6 +204,15 @@ pub trait ContributionSource: Send + Sync {
     /// 导出当前工作区可进入 `ToolSearch` 懒加载目录的插件工具描述。
     fn plugin_tools(&self) -> Vec<crate::provider::ToolSpec> {
         Vec::new()
+    }
+
+    /// 模型使用的工具名要满足供应商限制。询问模式只暴露声明为只读的工具。
+    fn agent_plugin_tools(&self, _allow_write: bool) -> Vec<crate::provider::ToolSpec> {
+        self.plugin_tools()
+    }
+
+    fn plugin_tool_backend(&self, name: &str, _allow_write: bool) -> Option<&'static str> {
+        self.is_plugin_tool(name).then_some("plugin-wasm")
     }
 
     /// 判断工具名是否属于当前工作区已启用插件声明的工具。
@@ -264,23 +281,19 @@ pub trait ContributionSource: Send + Sync {
         Vec::new()
     }
 
-    /// 向插件托管的 stdio MCP 服务发送一行 JSON-RPC 请求并读取一行响应（每次校验授权与实例）。
-    fn invoke_plugin_mcp_line(
+    fn authorize_plugin_mcp(
         &self,
-        plugin_id: &str,
-        server_name: &str,
-        _request_line: &str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, ContributionError>> + Send + '_>,
-    > {
-        let pid = plugin_id.to_owned();
-        let srv = server_name.to_owned();
-        Box::pin(async move {
-            Err(ContributionError::new(
-                "MCP_NOT_FOUND",
-                format!("插件 MCP `{pid}:{srv}` 不可用"),
-            ))
-        })
+        _server: &PluginMcpServerInfo,
+        _local_only: bool,
+    ) -> Result<(), String> {
+        Err("没有可用的插件 MCP 宿主".into())
+    }
+
+    fn open_plugin_mcp_stdio(
+        &self,
+        _server: &PluginMcpServerInfo,
+    ) -> Result<Arc<dyn PluginMcpStdio>, String> {
+        Err("没有可用的插件 MCP 宿主".into())
     }
 
     /// 投递宿主事件到插件去抖队列（150ms 批量投递）。

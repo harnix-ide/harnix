@@ -6,6 +6,7 @@ use harnix_workspace::{CommandExecutionSide, CommandOwner, DynamicCommand, Dynam
 #[derive(Default)]
 pub(super) struct PluginUi {
     pub(super) management: super::plugin_settings::Management,
+    pub(super) edits: super::plugin_edits::Edits,
     pub(super) views: super::plugin_views::PluginViewStore,
     pub(super) preview: Option<(u64, PluginPreviewResp)>,
     pinned: Option<(String, PluginTarget)>,
@@ -153,7 +154,7 @@ impl PluginUi {
             if i.workspace != root || e.execution_side != "server" {
                 return false;
             }
-            if e.kind == "command" {
+            if matches!(e.kind.as_str(), "command" | "palette_command") {
                 items.push(DynamicCommand {
                     full_name: e.full_name.clone(),
                     owner: CommandOwner {
@@ -307,6 +308,10 @@ impl DesktopState {
             }
             return;
         }
+        if r.id.starts_with("edit-query-") {
+            self.receive_plugin_edits(r);
+            return;
+        }
         if r.id.starts_with("dist-") || matches!(&r.result, Ok(P::PluginManageResp(_))) {
             self.receive_management(r);
             return;
@@ -371,16 +376,14 @@ impl DesktopState {
                 };
                 self.refresh_plugins();
             }
-            Ok(P::PluginInvokeResp(resp)) => {
-                self.finish_plugin(&r.id, resp.turn.unwrap_or_default())
-            }
+            Ok(P::PluginInvokeResp(resp)) => self.finish_plugin_invoke(&r.id, resp),
             Ok(P::PluginRequestStatusResp(status)) => {
                 if let Some(apply) = status.apply {
                     self.plugins.pending.remove(&r.id);
                     self.status_notice = apply.error_message;
                     self.refresh_plugins();
-                } else if let Some(turn) = status.invoke.and_then(|s| s.turn) {
-                    self.finish_plugin(&r.id, turn);
+                } else if let Some(resp) = status.invoke {
+                    self.finish_plugin_invoke(&r.id, resp);
                 } else {
                     let message = if status.error_message.is_empty() {
                         self.tr(
@@ -590,7 +593,52 @@ impl DesktopState {
         self.plugins.role = self.plugins.target("role", &name);
         self.agent_role = name;
     }
-    pub(super) fn fill_plugin_command(&mut self, name: &str) {
+    fn finish_plugin_invoke(&mut self, id: &str, resp: harnix_protocol::PluginInvokeResp) {
+        if let Some(output) = resp.command_output {
+            self.plugins.pending.remove(id);
+            self.status_notice = if output.is_empty() {
+                self.tr("插件命令已完成", "Plugin command completed").into()
+            } else {
+                output.chars().take(512).collect()
+            };
+        } else {
+            self.finish_plugin(id, resp.turn.unwrap_or_default());
+        }
+    }
+
+    pub(super) fn fill_plugin_command(&mut self, name: &str) -> bool {
+        if let Some(command) = self.plugins.target("palette_command", name) {
+            if !self.can_manage_plugins() {
+                self.status_notice = self
+                    .tr("当前窗口没有工作区写入权", "Workspace is read-only")
+                    .into();
+                return false;
+            }
+            let Some(client) = &self.client else {
+                return false;
+            };
+            let id = request_id();
+            let root = self.plugins.root.clone();
+            self.plugins.pending.insert(
+                id.clone(),
+                Pending {
+                    phase: RequestPhase::Sent,
+                    root: root.clone(),
+                    draft: None,
+                },
+            );
+            client.request_plugin(
+                self.plugins.epoch,
+                PluginRequest::Invoke(PluginInvokeReq {
+                    workspace_root: root,
+                    command: Some(command),
+                    request_id: id,
+                    args: "{}".into(),
+                    ..Default::default()
+                }),
+            );
+            return false;
+        }
         self.plugins.pinned = self
             .plugins
             .target("command", name)
@@ -599,6 +647,7 @@ impl DesktopState {
             self.agent_prompt_input = TextEdit::new(format!("/{name} "));
             self.agent_prompt_input.focused = true;
         }
+        self.plugins.pinned.is_some()
     }
     fn plugin_command(&self, raw: &str) -> Option<PluginTarget> {
         let name = raw.split_whitespace().next()?.strip_prefix('/')?;

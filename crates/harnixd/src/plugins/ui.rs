@@ -908,6 +908,47 @@ impl PluginUiHost {
         state.shared.get(&key).map(|e| e.snapshot.clone())
     }
 
+    pub(super) fn check_action_view(
+        &self,
+        ctx: &RequestContext,
+        action: &UiAction,
+        slot: &str,
+    ) -> Result<(), PluginError> {
+        let id = &action.identity;
+        let state = self.state.lock().unwrap();
+        let root = ctx.workspace_root.clone();
+        let valid = if slot == "modal_form" {
+            state
+                .private
+                .get(&(
+                    root,
+                    ctx.client_id,
+                    id.plugin_id.clone(),
+                    id.view_id.clone(),
+                ))
+                .is_some_and(|view| view.identity == *id)
+        } else {
+            id.client_id.is_none()
+                && match state
+                    .shared
+                    .get(&(root, id.plugin_id.clone(), id.view_id.clone()))
+                {
+                    Some(entry) => entry.snapshot.identity == *id,
+                    // 尚未发布快照时，查询接口只会返回版本为 1 的默认卡片。
+                    None => {
+                        id.revision == 1
+                            && action.action_id == "refresh"
+                            && action.form_values.is_empty()
+                            && action.selected_ids.is_empty()
+                    }
+                }
+        };
+        if !valid {
+            return Err(PluginError::new("PLUGIN_STALE", "插件视图不存在或已更新"));
+        }
+        Ok(())
+    }
+
     /// 记录外部处理器完成的动作响应到去重表。
     pub fn complete_external_action(
         &self,

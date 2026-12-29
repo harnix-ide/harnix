@@ -56,6 +56,7 @@ mod rename;
 use lsp::build_drawer_lsp;
 mod model_settings;
 mod palette;
+mod plugin_edits;
 mod plugin_settings;
 mod plugin_views;
 mod plugins;
@@ -2100,43 +2101,40 @@ impl DesktopState {
     }
 
     pub(crate) fn refresh_svn_status(&mut self) {
-        if self.no_project {
+        if self.no_project || self.remote.is_some() {
             self.svn_panel = SvnPanelState::default();
             return;
         }
-        let root = std::path::PathBuf::from(self.workspace_root_str());
-        let detected = root.join(".svn").is_dir();
+        let detected = self.workspace_root.join(".svn").is_dir();
         self.svn_panel.detected = detected;
         self.svn_panel.last_refresh = Some(Instant::now());
         if detected {
             self.svn_panel.refresh_count = self.svn_panel.refresh_count.saturating_add(1);
-            self.svn_panel.summary = if self.snapshot.plugins && !self.snapshot.sftp_only {
-                self.tr(
-                    "检测到 SVN 工作副本（需启用第一方 SVN L3 插件执行命令）",
-                    "SVN working copy detected (enable first-party SVN L3 plugin)",
-                )
-                .into()
-            } else {
-                self.tr("检测到 SVN 工作副本", "SVN working copy detected")
-                    .into()
-            };
+            self.svn_panel.summary = self
+                .tr("检测到 SVN 工作副本", "SVN working copy detected")
+                .into();
         } else {
             self.svn_panel.summary.clear();
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn maybe_refresh_svn_background(&mut self, now: Instant) {
-        if !self.svn_panel.detected {
-            return;
+    pub(crate) fn maybe_refresh_svn_background(&mut self, now: Instant) -> bool {
+        if self.no_project || self.remote.is_some() {
+            let changed = self.svn_panel.detected;
+            self.svn_panel = SvnPanelState::default();
+            return changed;
         }
-        let due = self
+        if self
             .svn_panel
             .last_refresh
-            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30));
-        if due {
-            self.refresh_svn_status();
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(30))
+        {
+            return false;
         }
+        let was_detected = self.svn_panel.detected;
+        self.refresh_svn_status();
+        self.svn_panel.last_refresh = Some(now);
+        was_detected != self.svn_panel.detected
     }
 
     fn trigger_git_diff(&self, path: String, staged: bool) {
@@ -3023,7 +3021,8 @@ impl DesktopState {
             other => other,
         };
         if section == SettingsSection::Plugins {
-            self.list_management()
+            self.list_management();
+            self.refresh_plugin_edits();
         }
         self.settings_open = true;
         self.launcher_open = false;
@@ -6525,7 +6524,8 @@ fn build_settings_page(
                     s.blur_text_inputs(Some(tx));
                     s.settings_section = section;
                     if section == SettingsSection::Plugins {
-                        s.list_management()
+                        s.list_management();
+                        s.refresh_plugin_edits();
                     }
                 })
                 .child(glyph(icon, color))
@@ -7157,37 +7157,41 @@ fn build_settings_page(
                                     .child(text("撤销信任").font(style_xs).color(p.advisor)),
                             );
                     }
-                    actions = actions.child(
-                        el().key(format!("mcp-del-{}", srv.name))
-                            .disabled(!s.whole_workspace())
-                            .px(10.0)
-                            .py(6.0)
-                            .radius(p.tokens.layout.radius_sm)
-                            .fill(p.elevated)
-                            .border(1.0, p.border_subtle)
-                            .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
-                                s.blur_text_inputs(Some(tx));
-                                if s.whole_workspace()
-                                    && let Some(client) = &s.client
-                                {
-                                    client.request_agent_mcp_delete(
-                                        s.workspace_root_str(),
-                                        srv_scope_del.clone(),
-                                        srv_name_del.clone(),
-                                    );
-                                }
-                            })
-                            .child(text("删除").font(style_xs).color(p.danger)),
-                    );
-
+                    if srv.scope != "plugin" {
+                        actions = actions.child(
+                            el().key(format!("mcp-del-{}", srv.name))
+                                .disabled(!s.whole_workspace())
+                                .px(10.0)
+                                .py(6.0)
+                                .radius(p.tokens.layout.radius_sm)
+                                .fill(p.elevated)
+                                .border(1.0, p.border_subtle)
+                                .on_press(move |s: &mut DesktopState, tx: &mut Tx| {
+                                    s.blur_text_inputs(Some(tx));
+                                    if s.whole_workspace()
+                                        && let Some(client) = &s.client
+                                    {
+                                        client.request_agent_mcp_delete(
+                                            s.workspace_root_str(),
+                                            srv_scope_del.clone(),
+                                            srv_name_del.clone(),
+                                        );
+                                    }
+                                })
+                                .child(text("删除").font(style_xs).color(p.danger)),
+                        );
+                    }
                     let status = match srv.status.as_str() {
                         "running" => s.tr("已启用", "Enabled"),
+                        "blocked" => s.tr("缺少插件权限", "Plugin access denied"),
                         "untrusted" => s.tr("待确认信任", "Trust required"),
                         "fingerprint_changed" => s.tr("配置已变化", "Config changed"),
                         "circuit_open" => s.tr("已暂停保护", "Paused"),
                         _ => srv.status.as_str(),
                     };
-                    let scope = if srv.scope == "project" {
+                    let scope = if srv.scope == "plugin" {
+                        s.tr("插件清单", "Plugin manifest")
+                    } else if srv.scope == "project" {
                         ".harnix/mcp.json"
                     } else {
                         "mcp.json"
@@ -10930,8 +10934,9 @@ fn on_key(s: &mut DesktopState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_picker(Some(tx));
         }
         if s.plugins.commands.get(&cmd_id).is_some() {
-            s.fill_plugin_command(&cmd_id);
-            tx.focus("agent-prompt-input", false);
+            if s.fill_plugin_command(&cmd_id) {
+                tx.focus("agent-prompt-input", false);
+            }
         } else {
             s.execute_command(&cmd_id, Some(tx));
         }
@@ -11482,6 +11487,7 @@ fn poll_desktop(s: &mut DesktopState, _t: f64, tx: &mut Tx) -> bool {
     }
     changed |= poll_connection(s, Some(tx));
     s.poll_plugin_inputs(Instant::now());
+    changed |= s.maybe_refresh_svn_background(Instant::now());
     if let Some(text) = s.plugins.views.last_copied_text.take() {
         tx.copy(text);
     }

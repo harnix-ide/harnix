@@ -815,8 +815,23 @@ struct SupervisedEntry {
     started_once: bool,
 }
 
-type L3EntryMap =
-    std::collections::BTreeMap<(std::path::PathBuf, String), Arc<Mutex<SupervisedEntry>>>;
+impl SupervisedEntry {
+    fn crashed(&mut self, now: Instant) {
+        self.client.take();
+        self.restart_after = match self.breaker.record_crash(now) {
+            CrashAction::RestartAfter(wait) => Some(now + wait),
+            CrashAction::TripCircuitBreaker => None,
+        };
+    }
+}
+
+struct SupervisedSlot {
+    // 目录切换时只读代次，不必等正在执行的 RPC 结束。
+    generation: AtomicU64,
+    state: Mutex<SupervisedEntry>,
+}
+
+type L3EntryMap = std::collections::BTreeMap<(std::path::PathBuf, String), Arc<SupervisedSlot>>;
 
 /// 按 `(workspace_root, plugin_id)` 托管 L3 独立进程的统一监管调度器：
 /// 负责受控启动、15 秒探活、1/3/10s 退避、60 秒 3 次崩溃熔断与 4 KiB 脱敏日志。
@@ -824,6 +839,7 @@ type L3EntryMap =
 #[derive(Default)]
 pub struct L3Supervisor {
     entries: Mutex<L3EntryMap>,
+    stopping: AtomicBool,
 }
 
 impl L3Supervisor {
@@ -844,33 +860,66 @@ impl L3Supervisor {
         handshake_timeout: Duration,
     ) -> Result<String, PluginError> {
         let key = (workspace_root.to_path_buf(), plugin_id.to_owned());
-        let now = Instant::now();
-        let entry_arc = {
-            let entries = self.entries.lock().unwrap();
-            entries.get(&key).cloned()
+        // 先占用这个插件的槽位，避免并发首次调用各自拉起一个进程。
+        let slot = {
+            let mut entries = self.entries.lock().unwrap();
+            if self.stopping.load(Ordering::Acquire) {
+                return Err(PluginError::new("PLUGIN_STALE", "插件宿主正在退出"));
+            }
+            Arc::clone(entries.entry(key.clone()).or_insert_with(|| {
+                Arc::new(SupervisedSlot {
+                    generation: AtomicU64::new(generation),
+                    state: Mutex::new(SupervisedEntry {
+                        breaker: CrashSupervisorState::new(generation),
+                        client: None,
+                        restart_after: None,
+                        last_probe: Instant::now(),
+                        restart_count: 0,
+                        last_log: String::new(),
+                        started_once: false,
+                    }),
+                })
+            }))
         };
-        if let Some(arc) = &entry_arc {
-            let entry = arc.lock().unwrap();
-            if let Some(client) = &entry.client {
-                return Ok(client.instance_id().to_owned());
-            }
-            if entry.breaker.is_faulted() {
-                return Err(PluginError::new(
-                    "L3_CIRCUIT_OPEN",
-                    format!("插件 `{plugin_id}` 60 秒内崩溃过多，已触发熔断"),
-                ));
-            }
-            if let Some(after) = entry.restart_after
-                && now < after
-            {
-                return Err(PluginError::new(
-                    "L3_BACKOFF",
-                    format!(
-                        "插件 `{plugin_id}` 正在退避重启（剩余 {}ms）",
-                        after.saturating_duration_since(now).as_millis()
-                    ),
-                ));
-            }
+        let mut entry = slot.state.lock().unwrap();
+        let current = || {
+            self.entries
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|s| Arc::ptr_eq(s, &slot))
+        };
+        let previous = slot.generation.load(Ordering::Acquire);
+        if !current() || generation < previous {
+            return Err(PluginError::new("PLUGIN_STALE", "插件进程已被停用或重载"));
+        }
+        if let Some(client) = &entry.client
+            && previous == generation
+        {
+            return Ok(client.instance_id().to_owned());
+        }
+        let now = Instant::now();
+        if entry.breaker.is_faulted() {
+            return Err(PluginError::new(
+                "L3_CIRCUIT_OPEN",
+                format!("插件 `{plugin_id}` 60 秒内崩溃过多，已触发熔断"),
+            ));
+        }
+        if let Some(after) = entry.restart_after
+            && now < after
+        {
+            return Err(PluginError::new(
+                "L3_BACKOFF",
+                format!(
+                    "插件 `{plugin_id}` 正在退避重启（剩余 {}ms）",
+                    after.saturating_duration_since(now).as_millis()
+                ),
+            ));
+        }
+        if generation != previous {
+            slot.generation.store(generation, Ordering::Release);
+            entry.client.take();
+            entry.breaker = CrashSupervisorState::new(generation);
         }
         let ws_str = workspace_root.to_string_lossy().into_owned();
         let client = L3ProcessClient::spawn_sandboxed(
@@ -882,23 +931,12 @@ impl L3Supervisor {
             plugin_id,
             generation,
             handshake_timeout,
-        )?;
+        )
+        .inspect_err(|_| entry.crashed(Instant::now()))?;
+        if !current() {
+            return Err(PluginError::new("PLUGIN_STALE", "插件进程已被停用或重载"));
+        }
         let inst_id = client.instance_id().to_owned();
-        let arc = {
-            let mut entries = self.entries.lock().unwrap();
-            Arc::clone(entries.entry(key).or_insert_with(|| {
-                Arc::new(Mutex::new(SupervisedEntry {
-                    breaker: CrashSupervisorState::new(generation),
-                    client: None,
-                    restart_after: None,
-                    last_probe: now,
-                    restart_count: 0,
-                    last_log: String::new(),
-                    started_once: false,
-                }))
-            }))
-        };
-        let mut entry = arc.lock().unwrap();
         if entry.started_once {
             entry.restart_count += 1;
         }
@@ -933,7 +971,16 @@ impl L3Supervisor {
                     format!("插件 `{plugin_id}` L3 进程未启动"),
                 )
             })?;
-        let mut entry = entry_arc.lock().unwrap();
+        let mut entry = entry_arc.state.lock().unwrap();
+        if !self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|s| Arc::ptr_eq(s, &entry_arc))
+        {
+            return Err(PluginError::new("PLUGIN_STALE", "插件进程已被停用或重载"));
+        }
         if entry.breaker.is_faulted() {
             return Err(PluginError::new(
                 "L3_CIRCUIT_OPEN",
@@ -954,29 +1001,22 @@ impl L3Supervisor {
                 "L3_PROCESS_CRASHED"
                     | "L3_DISCONNECTED"
                     | "L3_WRITE_FAILED"
+                    | "L3_INVALID_CHUNK"
                     | "L3_TIMEOUT"
                     | "RESULT_UNKNOWN"
             )
         {
-            let _ = entry.client.take();
-            match entry.breaker.record_crash(Instant::now()) {
-                CrashAction::RestartAfter(wait) => {
-                    entry.restart_after = Some(Instant::now() + wait);
-                }
-                CrashAction::TripCircuitBreaker => {
-                    entry.restart_after = None;
-                }
-            }
+            entry.crashed(Instant::now());
         }
         res
     }
 
     pub fn probe_all(&self, now: Instant) -> usize {
-        let snapshot: Vec<Arc<Mutex<SupervisedEntry>>> =
+        let snapshot: Vec<Arc<SupervisedSlot>> =
             self.entries.lock().unwrap().values().cloned().collect();
         let mut probed = 0usize;
         for arc in snapshot {
-            let Ok(mut entry) = arc.try_lock() else {
+            let Ok(mut entry) = arc.state.try_lock() else {
                 continue;
             };
             if now.saturating_duration_since(entry.last_probe) < HEALTH_PROBE_INTERVAL {
@@ -993,32 +1033,39 @@ impl L3Supervisor {
             let res = client.health_ping(Duration::from_secs(2));
             entry.last_log = client.recent_stderr();
             if res.is_err() {
-                let _ = entry.client.take();
-                match entry.breaker.record_crash(now) {
-                    CrashAction::RestartAfter(wait) => entry.restart_after = Some(now + wait),
-                    CrashAction::TripCircuitBreaker => entry.restart_after = None,
-                }
+                entry.crashed(now);
             }
         }
         probed
     }
 
+    pub fn shutdown_all(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let removed = std::mem::take(&mut *self.entries.lock().unwrap());
+        for slot in removed.into_values() {
+            if let Ok(mut entry) = slot.state.lock() {
+                entry.client.take();
+            }
+        }
+    }
+
     pub fn sync_catalog(&self, catalog: &super::scope::WorkspaceCatalog) {
         let ws = &catalog.workspace_root;
-        let removed: Vec<Arc<Mutex<SupervisedEntry>>> = {
+        let removed: Vec<Arc<SupervisedSlot>> = {
             let mut entries = self.entries.lock().unwrap();
             let stale_keys: Vec<_> = entries
-                .keys()
-                .filter(|(root, pid)| {
+                .iter()
+                .filter(|((root, pid), slot)| {
                     root == ws
                         && !catalog.instances.get(pid).is_some_and(|cur| {
-                            matches!(
-                                cur.state,
-                                harnix_plugin::State::Loaded | harnix_plugin::State::Active
-                            )
+                            cur.reference.generation == slot.generation.load(Ordering::Acquire)
+                                && matches!(
+                                    cur.state,
+                                    harnix_plugin::State::Loaded | harnix_plugin::State::Active
+                                )
                         })
                 })
-                .cloned()
+                .map(|(key, _)| key.clone())
                 .collect();
             stale_keys
                 .into_iter()
@@ -1026,7 +1073,7 @@ impl L3Supervisor {
                 .collect()
         };
         for arc in removed {
-            if let Ok(mut entry) = arc.lock() {
+            if let Ok(mut entry) = arc.state.lock() {
                 let _ = entry.client.take();
             }
         }
@@ -1037,7 +1084,7 @@ impl L3Supervisor {
         let Some(arc) = self.entries.lock().unwrap().get(&key).cloned() else {
             return L3RuntimeStatus::default();
         };
-        match arc.try_lock() {
+        match arc.state.try_lock() {
             Ok(entry) => {
                 let log = entry
                     .client
@@ -1059,5 +1106,213 @@ impl L3Supervisor {
                 redacted_log: String::new(),
             },
         }
+    }
+}
+
+impl super::PluginHost {
+    /// 先按清单和当前授权构造启动参数。重启也走这里，不沿用旧的授权。
+    fn process_launch(
+        &self,
+        ctx: &super::RequestContext,
+        id: &str,
+    ) -> Result<ProcessLaunch, PluginError> {
+        if !self.runtimes.process {
+            return Err(PluginError::new("RUNTIME_UNAVAILABLE", "未开启进程插件"));
+        }
+        let root = &ctx.workspace_root;
+        let lease = self.scopes.begin_use(root, id)?;
+        let snap = self.snapshot(root);
+        let instance = &snap
+            .instances
+            .get(id)
+            .ok_or_else(super::batch::stale)?
+            .reference;
+        let pkg = &snap
+            .resources
+            .get(id)
+            .ok_or_else(super::batch::stale)?
+            .package;
+        let config = pkg
+            .manifest
+            .runtime
+            .as_ref()
+            .and_then(|r| r.process.as_ref())
+            .ok_or_else(|| PluginError::new("RUNTIME_UNAVAILABLE", "没有进程入口"))?;
+        if config.transport != "stdio" {
+            return Err(PluginError::new(
+                "RUNTIME_UNAVAILABLE",
+                "自动启动只支持 stdio 传输",
+            ));
+        }
+        let entry =
+            harnix_plugin::normalize_rel_path(&config.entry).ok_or_else(super::batch::invalid)?;
+        self.require_grant(
+            ctx,
+            id,
+            harnix_plugin::Action {
+                resource: "proc".into(),
+                action: "exec".into(),
+                target: entry.clone(),
+                requires_write_control: true,
+                is_text_declaration_only: false,
+            },
+        )?;
+        if !harnix_plugin::capability::allows_command(
+            &pkg.manifest.capabilities,
+            &entry,
+            &config.args,
+        ) {
+            return Err(PluginError::new(
+                "CAPABILITY_DENIED",
+                "进程启动参数不在声明范围内",
+            ));
+        }
+        let protocol = L3Protocol::parse(&config.protocol).map_err(|_| super::batch::invalid())?;
+        let token = self
+            .scopes
+            .cancel_token(root, &instance.instance_id)
+            .ok_or_else(super::batch::stale)?;
+        Ok(ProcessLaunch {
+            _lease: lease,
+            token,
+            store: Arc::clone(&self.store),
+            supervisor: Arc::clone(&self.l3_supervisor),
+            user: ctx.user_id.clone(),
+            reference: pkg.package_ref.clone(),
+            root: root.clone(),
+            generation: instance.generation,
+            entry,
+            args: config.args.clone(),
+            protocol,
+        })
+    }
+
+    pub(super) async fn call_process(
+        &self,
+        ctx: &super::RequestContext,
+        id: &str,
+        method: &'static str,
+        params: String,
+    ) -> Result<L3CallResult, PluginError> {
+        let launch = self.process_launch(ctx, id)?;
+        tokio::task::spawn_blocking(move || {
+            launch.ensure()?;
+            launch.supervisor.call_plugin(
+                &launch.root,
+                &launch.reference.id,
+                method,
+                &params,
+                5000,
+                true,
+                Some(&launch.token),
+            )
+        })
+        .await
+        .map_err(|e| PluginError::new("L3_JOIN_ERROR", e.to_string()))?
+    }
+
+    /// 只重启进程，不重发导致退出的请求。
+    pub fn maintain_processes(&self, now: Instant) {
+        let supervisor = &self.l3_supervisor;
+        supervisor.probe_all(now);
+        let due: Vec<_> = supervisor
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, slot)| {
+                let state = slot.state.try_lock().ok()?;
+                state
+                    .restart_after
+                    .filter(|when| *when <= now)
+                    .map(|_| (key.clone(), slot.clone()))
+            })
+            .collect();
+        for ((root, id), slot) in due {
+            let ctx = super::RequestContext {
+                user_id: super::current_host_user(),
+                client_id: 0,
+                catalog_revision: self.snapshot(&root).revision,
+                control_generation: self.current_control_gen_fn(0)(&root),
+                workspace_root: root.clone(),
+            };
+            let result = self.process_launch(&ctx, &id).and_then(|launch| {
+                if launch.generation != slot.generation.load(Ordering::Acquire) {
+                    return Err(super::batch::stale());
+                }
+                launch.ensure()
+            });
+            if let Err(e) = result {
+                if e.code != "L3_BACKOFF"
+                    && let Ok(mut state) = slot.state.try_lock()
+                    && state.restart_after.is_some_and(|t| t <= now)
+                {
+                    state.restart_after = None;
+                }
+                let _ = self.journal.record(
+                    "plugin_process_restart",
+                    &ctx.user_id,
+                    &root,
+                    &id,
+                    "failed",
+                    serde_json::json!({"error":e.code}),
+                );
+            }
+        }
+    }
+}
+
+struct ProcessLaunch {
+    _lease: super::scope::UseLease,
+    token: Arc<AtomicBool>,
+    store: Arc<super::store::Store>,
+    supervisor: Arc<L3Supervisor>,
+    user: String,
+    reference: harnix_plugin::PackageRef,
+    root: std::path::PathBuf,
+    generation: u64,
+    entry: String,
+    args: Vec<String>,
+    protocol: L3Protocol,
+}
+impl ProcessLaunch {
+    fn ensure(&self) -> Result<(), PluginError> {
+        let id = &self.reference.id;
+        let batch = self.store.batch(&self.root)?;
+        let ledger = self.store.read_ledger()?;
+        let record = batch
+            .selected
+            .get(id)
+            .and_then(|key| ledger.records.get(key))
+            .ok_or_else(super::batch::stale)?;
+        if record.package != self.reference || self.token.load(Ordering::Acquire) {
+            return Err(super::batch::stale());
+        }
+        self.store
+            .verify_record(record, batch.approvals.get(id).copied().unwrap_or_default())?;
+        let dir = self.store.object_dir(&self.reference.content_sha256);
+        let program = dir.join(&self.entry);
+        let private = super::sandbox::plugin_private_dir(
+            self.store.home(),
+            &self.user,
+            &self.root,
+            id,
+            &self.reference.source,
+        )?;
+        let policy = PluginSandboxPolicy::for_plugin(dir, private, &self.root, self.store.home());
+        if self.token.load(Ordering::Acquire) {
+            return Err(super::batch::stale());
+        }
+        self.supervisor.ensure_running_sandboxed(
+            &self.root,
+            id,
+            program.to_str().ok_or_else(super::batch::invalid)?,
+            &self.args,
+            &policy,
+            self.protocol,
+            self.generation,
+            Duration::from_secs(5),
+        )?;
+        Ok(())
     }
 }

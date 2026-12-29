@@ -4,6 +4,8 @@
 //! - 分页：支持 `nextCursor` 自动分页（上限 20 页）；
 //! - 安全：来源指纹锁定（D46 / FR-F31）、人工显式授信、能力门禁、D60 出境校验、SSRF 防护与故障熔断。
 
+mod plugin;
+use crate::contributions::ContributionSource;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io;
@@ -231,6 +233,8 @@ impl McpServerConfig {
 /// 信任锁文件条目（D46 / FR-F31，存储于 `<state_dir>/mcp_trust.json`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpTrustRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_enabled: Option<bool>,
     pub fingerprint: String,
     pub trusted: bool,
     pub trusted_at_ms: u64,
@@ -467,6 +471,7 @@ fn is_link_local_or_metadata(ip: IpAddr) -> bool {
 }
 
 enum McpTransportClient {
+    Plugin(Box<plugin::Client>),
     Stdio(Box<McpStdioClient>),
     Http(McpHttpClient),
 }
@@ -474,6 +479,7 @@ enum McpTransportClient {
 impl McpTransportClient {
     fn shared(&self) -> &Arc<McpSharedState> {
         match self {
+            Self::Plugin(c) => &c.shared,
             Self::Stdio(c) => &c.shared,
             Self::Http(c) => &c.shared,
         }
@@ -481,6 +487,7 @@ impl McpTransportClient {
 
     async fn is_alive(&self) -> bool {
         match self {
+            Self::Plugin(c) => c.is_alive(),
             Self::Stdio(c) => c.is_alive().await,
             Self::Http(_) => true,
         }
@@ -488,6 +495,7 @@ impl McpTransportClient {
 
     async fn shutdown(&self) {
         match self {
+            Self::Plugin(c) => c.shutdown().await,
             Self::Stdio(c) => c.shutdown().await,
             Self::Http(c) => c.shutdown().await,
         }
@@ -495,6 +503,7 @@ impl McpTransportClient {
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         match self {
+            Self::Plugin(c) => c.request(method, params).await,
             Self::Stdio(c) => c.request(method, params).await,
             Self::Http(c) => c.request(method, params).await,
         }
@@ -502,6 +511,7 @@ impl McpTransportClient {
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         match self {
+            Self::Plugin(c) => c.notify(method, params).await,
             Self::Stdio(c) => c.notify(method, params).await,
             Self::Http(c) => c.notify(method, params).await,
         }
@@ -1064,12 +1074,17 @@ impl McpHttpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let raw_bytes = resp
-            .bytes()
+        let mut resp = resp;
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("读取 HTTP MCP 响应失败: {e}"))?;
-        if raw_bytes.len() > MAX_HTTP_BODY_BYTES {
-            return Err("HTTP MCP 响应体积超过 4 MiB 上限".to_string());
+            .map_err(|e| format!("读取 HTTP MCP 响应失败: {e}"))?
+        {
+            if raw_bytes.len() + chunk.len() > MAX_HTTP_BODY_BYTES {
+                return Err("HTTP MCP 响应体积超过 4 MiB 上限".to_string());
+            }
+            raw_bytes.extend_from_slice(&chunk);
         }
         let text = std::str::from_utf8(&raw_bytes)
             .map_err(|_| "HTTP MCP 响应不是合法 UTF-8 文本".to_string())?;
@@ -1079,6 +1094,9 @@ impl McpHttpClient {
         } else {
             let msg: Value = serde_json::from_str(text)
                 .map_err(|e| format!("解析 HTTP MCP JSON 响应失败: {e}"))?;
+            if msg["id"] != req_id || msg["jsonrpc"] != "2.0" {
+                return Err("HTTP MCP 返回的协议版本或请求号不匹配".into());
+            }
             extract_jsonrpc_result(&msg, method)
         }
     }
@@ -1242,9 +1260,17 @@ async fn fetch_tools_list(
             .cloned()
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        let namespaced_name = if let McpTransportClient::Plugin(c) = client {
+            if !c.allows_tool(tool_name) {
+                continue;
+            }
+            c.tool_name(tool_name)
+        } else {
+            format_namespaced_tool(server_name, tool_name)
+        };
         discovered.push(McpDiscoveredTool {
             name: tool_name.to_string(),
-            namespaced_name: format_namespaced_tool(server_name, tool_name),
+            namespaced_name,
             description: desc,
             input_schema,
         });
@@ -1470,6 +1496,8 @@ fn format_prompt_result(result: &Value) -> String {
 }
 
 struct ManagedServerState {
+    plugin: Option<plugin::Binding>,
+    blocked: Option<String>,
     config: McpServerConfig,
     fingerprint: String,
     client: Option<Arc<McpTransportClient>>,
@@ -1496,7 +1524,9 @@ pub struct McpManager {
     state_dir: PathBuf,
     user_config_dir: Option<PathBuf>,
     degrade_policy: DegradePolicy,
-    egress_mode: std::sync::Mutex<DataEgressMode>,
+    egress_mode: Arc<std::sync::Mutex<DataEgressMode>>,
+    plugin_source: std::sync::OnceLock<Arc<dyn ContributionSource>>,
+    starting: Mutex<()>,
     sampling_handler: std::sync::Mutex<Option<McpSamplingHandler>>,
     inner: Mutex<McpInner>,
 }
@@ -1512,10 +1542,16 @@ impl McpManager {
             state_dir,
             user_config_dir,
             degrade_policy: DegradePolicy::FailClosed,
-            egress_mode: std::sync::Mutex::new(DataEgressMode::LocalOnly),
+            egress_mode: Arc::new(std::sync::Mutex::new(DataEgressMode::LocalOnly)),
+            plugin_source: std::sync::OnceLock::new(),
+            starting: Mutex::new(()),
             sampling_handler: std::sync::Mutex::new(None),
             inner: Mutex::new(McpInner::default()),
         }
+    }
+
+    pub fn set_plugin_source(&self, source: Arc<dyn ContributionSource>) {
+        let _ = self.plugin_source.set(source);
     }
 
     pub fn with_degrade_policy(mut self, policy: DegradePolicy) -> Self {
@@ -1585,12 +1621,34 @@ impl McpManager {
         for (name, entry) in read_mcp_file(&self.project_mcp_path()) {
             merged.insert(name.clone(), entry_to_config(name, "project", entry));
         }
+        merged.retain(|name, _| !name.starts_with("plugin/"));
         merged
     }
 
     async fn sync_from_disk_locked(&self, inner: &mut McpInner) {
         inner.trust_records = self.load_trust_records();
-        let configs = self.load_merged_configs();
+        let mut configs = self.load_merged_configs();
+        let mut plugins = BTreeMap::new();
+        if let Some(source) = self.plugin_source.get() {
+            for server in source.plugin_mcp_servers() {
+                let name = format!("plugin/{}/{}", server.plugin_id, server.server_name);
+                let mut cfg = server.config.clone();
+                cfg.name = name.clone();
+                cfg.scope = "plugin".into();
+                if let Some(rec) = inner.trust_records.get(&name) {
+                    cfg.enabled &= rec.plugin_enabled.unwrap_or(true);
+                }
+                configs.insert(name.clone(), cfg);
+                plugins.insert(
+                    name,
+                    plugin::Binding {
+                        source: source.clone(),
+                        server,
+                        egress: self.egress_mode.clone(),
+                    },
+                );
+            }
+        }
 
         let existing_names: Vec<String> = inner.servers.keys().cloned().collect();
         for name in existing_names {
@@ -1603,38 +1661,46 @@ impl McpManager {
         }
 
         for (name, cfg) in configs {
-            let fp = compute_server_fingerprint(&cfg, &self.workspace_root);
+            let plugin = plugins.remove(&name);
+            let fp = plugin
+                .as_ref()
+                .map(|b| b.server.fingerprint.clone())
+                .unwrap_or_else(|| compute_server_fingerprint(&cfg, &self.workspace_root));
             let is_trusted_valid = is_trust_valid(inner.trust_records.get(&name), &fp);
 
+            let blocked = plugin
+                .as_ref()
+                .filter(|_| is_trusted_valid && cfg.enabled)
+                .and_then(|b| b.authorize().err());
             if let Some(existing) = inner.servers.get_mut(&name) {
-                let fp_changed = existing.fingerprint != fp;
-                let disabled_now = !cfg.enabled || !is_trusted_valid;
+                let fp_changed = existing.fingerprint != fp
+                    || existing.plugin.as_ref().map(|p| &p.server.instance_id)
+                        != plugin.as_ref().map(|p| &p.server.instance_id);
+                let disabled_now = !cfg.enabled || !is_trusted_valid || blocked.is_some();
                 if fp_changed || disabled_now {
                     if let Some(client) = existing.client.take() {
                         client.shutdown().await;
                     }
+                    existing.tools.clear();
+                    existing.resources.clear();
+                    existing.resource_templates.clear();
+                    existing.prompts.clear();
                     if fp_changed {
-                        existing.tools.clear();
-                        existing.resources.clear();
-                        existing.resource_templates.clear();
-                        existing.prompts.clear();
                         existing.consecutive_failures = 0;
                         existing.circuit_open = false;
                         existing.last_error = None;
                     }
-                    if !is_trusted_valid || !cfg.enabled {
-                        existing.tools.clear();
-                        existing.resources.clear();
-                        existing.resource_templates.clear();
-                        existing.prompts.clear();
-                    }
                 }
+                existing.plugin = plugin;
+                existing.blocked = blocked;
                 existing.config = cfg;
                 existing.fingerprint = fp;
             } else {
                 inner.servers.insert(
                     name,
                     ManagedServerState {
+                        plugin,
+                        blocked,
                         config: cfg,
                         fingerprint: fp,
                         client: None,
@@ -1654,6 +1720,7 @@ impl McpManager {
     }
 
     async fn ensure_started_all(&self) {
+        let _starting = self.starting.lock().await;
         struct DirtyRefresh {
             name: String,
             fp: String,
@@ -1666,10 +1733,7 @@ impl McpManager {
         let egress_mode = self.current_egress_mode();
         let sampling_handler = self.current_sampling_handler();
 
-        let (candidates, dirty_clients): (
-            Vec<(String, McpServerConfig, String)>,
-            Vec<DirtyRefresh>,
-        ) = {
+        let (candidates, dirty_clients) = {
             let mut inner = self.inner.lock().await;
             self.sync_from_disk_locked(&mut inner).await;
 
@@ -1685,6 +1749,7 @@ impl McpManager {
                 if !is_trust_valid(trust_rec, &st.fingerprint)
                     || !st.config.enabled
                     || st.circuit_open
+                    || st.blocked.is_some()
                 {
                     continue;
                 }
@@ -1708,7 +1773,12 @@ impl McpManager {
                     }
                     _ => {
                         st.client = None;
-                        spawn_list.push((name.clone(), st.config.clone(), st.fingerprint.clone()));
+                        spawn_list.push((
+                            name.clone(),
+                            st.config.clone(),
+                            st.fingerprint.clone(),
+                            st.plugin.clone(),
+                        ));
                     }
                 }
             }
@@ -1757,8 +1827,10 @@ impl McpManager {
             }
         }
 
-        for (name, cfg, fp) in candidates {
+        for (name, cfg, fp, binding) in candidates {
+            let instance = binding.as_ref().map(|b| b.server.instance_id.clone());
             let init_res = initialize_mcp_client(
+                binding,
                 &cfg,
                 &self.workspace_root,
                 &self.state_dir,
@@ -1769,13 +1841,20 @@ impl McpManager {
             .await;
 
             let mut inner = self.inner.lock().await;
+            let trusted = is_trust_valid(inner.trust_records.get(&name), &fp);
             let Some(st) = inner.servers.get_mut(&name) else {
                 if let Ok((client, _, _, _, _)) = init_res {
                     client.shutdown().await;
                 }
                 continue;
             };
-            if st.fingerprint != fp || !st.config.enabled || st.circuit_open {
+            if !trusted
+                || st.fingerprint != fp
+                || !st.config.enabled
+                || st.circuit_open
+                || st.blocked.is_some()
+                || st.plugin.as_ref().map(|b| &b.server.instance_id) != instance.as_ref()
+            {
                 if let Ok((client, _, _, _, _)) = init_res {
                     client.shutdown().await;
                 }
@@ -1834,6 +1913,9 @@ impl McpManager {
                 "MCP 服务 `{server_name}` 已熔断（连续失败 >= {CIRCUIT_BREAKER_THRESHOLD} 次），请在设置中重置"
             ));
         }
+        if st.plugin.is_some() {
+            return Err("插件 MCP 仅提供清单已授权的工具调用".into());
+        }
         if let Some(cap) = required_capability
             && !capability_allows(&st.config.capabilities, cap, false)
         {
@@ -1889,9 +1971,16 @@ impl McpManager {
 
     /// 返回当前处于信任+启用+未熔断+运行中的 MCP 服务暴露的全部工具定义。
     pub async fn list_active_tool_specs(&self) -> Vec<ToolSpec> {
+        let (mut regular, plugins) = self.tool_specs_by_source().await;
+        regular.extend(plugins);
+        regular
+    }
+
+    pub(crate) async fn tool_specs_by_source(&self) -> (Vec<ToolSpec>, Vec<ToolSpec>) {
         self.ensure_started_all().await;
         let inner = self.inner.lock().await;
         let mut specs = Vec::new();
+        let mut plugins = Vec::new();
         for (name, st) in &inner.servers {
             let trust_rec = inner.trust_records.get(name);
             if !is_trust_valid(trust_rec, &st.fingerprint)
@@ -1902,19 +1991,31 @@ impl McpManager {
                 continue;
             }
             for tool in &st.tools {
+                if !inner
+                    .tool_index
+                    .get(&tool.namespaced_name)
+                    .is_some_and(|(server, local)| server == name && *local == tool.name)
+                {
+                    continue;
+                }
                 let desc = if tool.description.is_empty() {
                     format!("[MCP:{name}] {}", tool.name)
                 } else {
                     format!("[MCP:{name}] {}", tool.description)
                 };
-                specs.push(ToolSpec {
+                let target = if st.plugin.is_some() {
+                    &mut plugins
+                } else {
+                    &mut specs
+                };
+                target.push(ToolSpec {
                     name: tool.namespaced_name.clone(),
                     description: desc,
                     input_schema: tool.input_schema.clone(),
                 });
             }
         }
-        specs
+        (specs, plugins)
     }
 
     /// 通过命名空间工具名调用对应的 MCP 工具，含监管计数与熔断保护。
@@ -2095,6 +2196,9 @@ impl McpManager {
         mut cfg: McpServerConfig,
     ) -> Result<McpServerSnapshot, String> {
         let name = cfg.name.trim().to_string();
+        if name.starts_with("plugin/") || cfg.scope == "plugin" {
+            return Err("插件 MCP 由插件清单管理".into());
+        }
         if name.is_empty() {
             return Err("MCP 服务名称不能为空".to_string());
         }
@@ -2176,23 +2280,25 @@ impl McpManager {
         let (mut cfg, fp) = target_cfg;
 
         cfg.enabled = enabled;
-        let target_path = if cfg.scope == "user" {
-            self.user_mcp_path()
-                .unwrap_or_else(|| self.project_mcp_path())
-        } else {
-            self.project_mcp_path()
-        };
-        let mut schema = read_mcp_file_schema(&target_path);
-        if let Some(entry) = schema.mcp_servers.get_mut(name) {
-            entry.enabled = enabled;
-            let _ = write_mcp_file_schema(&target_path, &schema);
+        if cfg.scope != "plugin" {
+            let target_path = if cfg.scope == "user" {
+                self.user_mcp_path()
+                    .unwrap_or_else(|| self.project_mcp_path())
+            } else {
+                self.project_mcp_path()
+            };
+            let mut schema = read_mcp_file_schema(&target_path);
+            if let Some(entry) = schema.mcp_servers.get_mut(name) {
+                entry.enabled = enabled;
+                let _ = write_mcp_file_schema(&target_path, &schema);
+            }
         }
-
         {
             let mut inner = self.inner.lock().await;
             inner.trust_records.insert(
                 name.to_string(),
                 McpTrustRecord {
+                    plugin_enabled: (cfg.scope == "plugin").then_some(enabled),
                     fingerprint: fp,
                     trusted,
                     trusted_at_ms: now_unix_ms(),
@@ -2207,6 +2313,10 @@ impl McpManager {
                 st.consecutive_failures = 0;
                 st.circuit_open = false;
                 st.last_error = None;
+                if st.plugin.is_some() {
+                    st.config.enabled =
+                        enabled && st.plugin.as_ref().is_some_and(|b| b.server.config.enabled);
+                }
                 if (!trusted || !enabled)
                     && let Some(c) = st.client.take()
                 {
@@ -2230,6 +2340,9 @@ impl McpManager {
 
     /// 删除指定作用域下的 MCP 服务并停止其连接/子进程。
     pub async fn delete_server(&self, scope: &str, name: &str) -> Result<bool, String> {
+        if scope == "plugin" || name.starts_with("plugin/") {
+            return Err("请在插件设置中停用或卸载插件".into());
+        }
         let norm_scope = McpServerConfig::normalized_scope(scope);
         let target_path = if norm_scope == "user" {
             self.user_mcp_path()
@@ -2276,6 +2389,7 @@ impl McpManager {
 }
 
 async fn initialize_mcp_client(
+    binding: Option<plugin::Binding>,
     cfg: &McpServerConfig,
     workspace_root: &Path,
     state_dir: &Path,
@@ -2292,7 +2406,12 @@ async fn initialize_mcp_client(
     ),
     String,
 > {
-    let client = if cfg.normalized_transport() == "http" {
+    let is_plugin = binding.is_some();
+    let client = if let Some(binding) = binding {
+        McpTransportClient::Plugin(Box::new(
+            plugin::Client::connect(binding, egress_mode).await?,
+        ))
+    } else if cfg.normalized_transport() == "http" {
         McpTransportClient::Http(McpHttpClient::connect(cfg, egress_mode).await?)
     } else {
         McpTransportClient::Stdio(Box::new(
@@ -2313,10 +2432,10 @@ async fn initialize_mcp_client(
             json!({
                 "protocolVersion": "2025-03-26",
                 "clientInfo": { "name": "harnix", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": {
+                "capabilities": if is_plugin { json!({}) } else { json!({
                     "roots": { "listChanged": true },
                     "sampling": {}
-                }
+                }) }
             }),
         )
         .await;
@@ -2327,13 +2446,20 @@ async fn initialize_mcp_client(
             return Err(e);
         }
     };
-    let _ = client.notify("notifications/initialized", json!({})).await;
+    if let Err(e) = client.notify("notifications/initialized", json!({})).await
+        && is_plugin
+    {
+        client.shutdown().await;
+        return Err(e);
+    }
 
     let srv_caps = init_val.get("capabilities").unwrap_or(&Value::Null);
     let has_explicit_caps =
         srv_caps.is_object() && !srv_caps.as_object().is_none_or(|m| m.is_empty());
 
-    let tools = if !has_explicit_caps || srv_caps.get("tools").is_some() {
+    let tools = if (!has_explicit_caps || srv_caps.get("tools").is_some())
+        && (!is_plugin || capability_allows(&cfg.capabilities, "tools", false))
+    {
         match fetch_tools_list(&cfg.name, &client).await {
             Ok(t) => t,
             Err(e) => {
@@ -2346,13 +2472,13 @@ async fn initialize_mcp_client(
     };
 
     let (resources, resource_templates) =
-        if !has_explicit_caps || srv_caps.get("resources").is_some() {
+        if !is_plugin && (!has_explicit_caps || srv_caps.get("resources").is_some()) {
             fetch_resources_lists(&client).await
         } else {
             (Vec::new(), Vec::new())
         };
 
-    let prompts = if !has_explicit_caps || srv_caps.get("prompts").is_some() {
+    let prompts = if !is_plugin && (!has_explicit_caps || srv_caps.get("prompts").is_some()) {
         fetch_prompts_list(&client).await
     } else {
         Vec::new()
@@ -2555,6 +2681,9 @@ fn resolve_server_status(st: &ManagedServerState, trust_record: Option<&McpTrust
     if !st.config.enabled {
         return "disabled".to_string();
     }
+    if st.blocked.is_some() {
+        return "blocked".into();
+    }
     if st.circuit_open {
         return "circuit_open".to_string();
     }
@@ -2569,6 +2698,7 @@ fn resolve_server_status(st: &ManagedServerState, trust_record: Option<&McpTrust
 
 fn rebuild_tool_index(inner: &mut McpInner) {
     inner.tool_index.clear();
+    let mut conflicts = std::collections::HashSet::new();
     for (server_name, st) in &inner.servers {
         let trust_rec = inner.trust_records.get(server_name);
         if !is_trust_valid(trust_rec, &st.fingerprint)
@@ -2579,12 +2709,19 @@ fn rebuild_tool_index(inner: &mut McpInner) {
             continue;
         }
         for tool in &st.tools {
-            inner.tool_index.insert(
-                tool.namespaced_name.clone(),
-                (server_name.clone(), tool.name.clone()),
-            );
+            if inner
+                .tool_index
+                .insert(
+                    tool.namespaced_name.clone(),
+                    (server_name.clone(), tool.name.clone()),
+                )
+                .is_some()
+            {
+                conflicts.insert(tool.namespaced_name.clone());
+            }
         }
     }
+    inner.tool_index.retain(|name, _| !conflicts.contains(name));
 }
 
 fn build_snapshots(inner: &McpInner) -> Vec<McpServerSnapshot> {
@@ -2626,7 +2763,7 @@ fn build_snapshots(inner: &McpInner) -> Vec<McpServerSnapshot> {
                 status,
                 fingerprint: st.fingerprint.clone(),
                 consecutive_failures: st.consecutive_failures,
-                last_error: st.last_error.clone(),
+                last_error: st.blocked.clone().or_else(|| st.last_error.clone()),
                 tools,
                 resources: st.resources.clone(),
                 resource_templates: st.resource_templates.clone(),

@@ -2979,6 +2979,7 @@ mod v2_tests {
                 })),
             }),
             control_envelope::Payload::PluginInvokeResp(PluginInvokeResp {
+                command_output: None,
                 turn: Some(AgentSessionTurnResp {
                     session_id: "sess-1".into(),
                     task_id: "task-1".into(),
@@ -2993,6 +2994,7 @@ mod v2_tests {
                 state: "completed".into(),
                 apply: None,
                 invoke: Some(PluginInvokeResp {
+                    command_output: None,
                     turn: Some(AgentSessionTurnResp {
                         session_id: "sess-1".into(),
                         task_id: "task-1".into(),

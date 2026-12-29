@@ -32,7 +32,7 @@ pub struct ResolvedPluginMcp {
 use harnix_agent::sandbox::policy::SandboxChild;
 
 type McpKey = (PathBuf, String, String);
-type Exchange = (String, mpsc::Sender<Result<String, PluginError>>);
+type Exchange = (String, bool, mpsc::Sender<Result<String, PluginError>>);
 
 struct ManagedMcp {
     child: SandboxChild,
@@ -60,22 +60,36 @@ impl ManagedMcp {
         let revoked = Arc::clone(&cancel);
         // 每个进程独立读写，等待响应时不占用进程表的锁。
         std::thread::spawn(move || {
-            for (request, reply) in rx {
+            for (request, expects_reply, reply) in rx {
                 if revoked.load(Ordering::Acquire) {
                     break;
                 }
                 let result = (|| -> io::Result<String> {
                     writeln!(stdin, "{request}")?;
                     stdin.flush()?;
-                    let mut line = String::new();
-                    stdout
-                        .by_ref()
-                        .take(harnix_protocol::MAX_FRAME_BYTES as u64 + 1)
-                        .read_line(&mut line)?;
-                    if line.len() > harnix_protocol::MAX_FRAME_BYTES || !line.ends_with('\n') {
-                        return Err(io::Error::other("MCP 响应过长或提前结束"));
+                    if !expects_reply {
+                        return Ok(String::new());
                     }
-                    Ok(line)
+                    // 服务器可以先发通知。限制累计大小和帧数，避免通知淹没真正的响应。
+                    let mut frames = String::new();
+                    for _ in 0..32 {
+                        let start = frames.len();
+                        let remaining = harnix_protocol::MAX_FRAME_BYTES - start;
+                        stdout
+                            .by_ref()
+                            .take(remaining as u64 + 1)
+                            .read_line(&mut frames)?;
+                        let line = &frames[start..];
+                        if line.len() > remaining || !line.ends_with('\n') {
+                            return Err(io::Error::other("MCP 响应过长或提前结束"));
+                        }
+                        if !serde_json::from_str::<Value>(line)
+                            .is_ok_and(|v| v.get("id").is_none() && v.get("method").is_some())
+                        {
+                            return Ok(frames);
+                        }
+                    }
+                    Err(io::Error::other("MCP 连续通知过多"))
                 })()
                 .map_err(|e| PluginError::new("MCP_IO", e.to_string()));
                 let failed = result.is_err();
@@ -171,8 +185,8 @@ pub fn parse_plugin_mcp_servers(
     }
     let mut out = Vec::new();
     for (name, val) in map {
-        if name.trim().is_empty() {
-            return Err(PluginError::new("INVALID_MCP", "MCP 服务名不能为空"));
+        if name.trim().is_empty() || name.contains('/') || name.chars().any(char::is_control) {
+            return Err(PluginError::new("INVALID_MCP", "MCP 服务名无效"));
         }
         let mut cfg_val = val.clone();
         if let Some(obj) = cfg_val.as_object_mut() {
@@ -230,7 +244,18 @@ impl PluginHost {
         let plugin_root = self
             .store
             .object_dir(&pkg.package.package_ref.content_sha256);
-        parse_plugin_mcp_servers(bytes, rel, &plugin_root, root)
+        let mut servers = parse_plugin_mcp_servers(bytes, rel, &plugin_root, root)?;
+        for server in &mut servers {
+            let identity = json!([
+                plugin_id,
+                server.server_name,
+                pkg.package.package_ref.source,
+                pkg.package.package_ref.content_sha256,
+                server.fingerprint
+            ]);
+            server.fingerprint = super::journal::sha256_hex(identity.to_string().as_bytes());
+        }
+        Ok(servers)
     }
 
     /// 校验 HTTP/SSE 插件 MCP 的 `net.fetch` 授权与 D60 出境策略。
@@ -335,6 +360,20 @@ impl PluginHost {
                 "MCP 程序或参数未获授权",
             ));
         }
+        let batch = self.store.batch(root)?;
+        let ledger = self.store.read_ledger()?;
+        let record = batch
+            .selected
+            .get(plugin_id)
+            .and_then(|key| ledger.records.get(key))
+            .ok_or_else(super::batch::stale)?;
+        if record.package != pkg.package.package_ref {
+            return Err(super::batch::stale());
+        }
+        self.store.verify_record(
+            record,
+            batch.approvals.get(plugin_id).copied().unwrap_or_default(),
+        )?;
         let plugin_root = self
             .store
             .object_dir(&pkg.package.package_ref.content_sha256);
@@ -386,6 +425,18 @@ impl PluginHost {
         server_name: &str,
         request_line: &str,
     ) -> Result<String, PluginError> {
+        self.exchange_mcp(root, plugin_id, server_name, request_line, true, None)
+    }
+
+    fn exchange_mcp(
+        &self,
+        root: &Path,
+        plugin_id: &str,
+        server_name: &str,
+        request_line: &str,
+        expects_reply: bool,
+        expected_pid: Option<u32>,
+    ) -> Result<String, PluginError> {
         self.check_running(root, plugin_id)?;
         if request_line.contains(['\n', '\r'])
             || request_line.len() > harnix_protocol::MAX_FRAME_BYTES
@@ -408,9 +459,12 @@ impl PluginHost {
                 .running
                 .get(&key)
                 .ok_or_else(|| PluginError::new("MCP_NOT_RUNNING", "MCP 进程未启动"))?;
+            if expected_pid.is_some_and(|pid| pid != process.child.id()) {
+                return Err(super::batch::stale());
+            }
             process
                 .sender
-                .try_send((request_line.into(), reply))
+                .try_send((request_line.into(), expects_reply, reply))
                 .map_err(|_| PluginError::new("MCP_BUSY", "MCP 进程忙或已关闭"))?;
             (
                 Arc::clone(&process.cancel),
@@ -518,5 +572,158 @@ impl PluginHost {
             return Err(PluginError::new("CAPABILITY_DENIED", reason));
         }
         Ok(())
+    }
+}
+
+use harnix_agent::{PluginMcpServerInfo, contributions::PluginMcpStdio};
+
+impl PluginHost {
+    pub(super) fn authorize_agent_mcp(
+        &self,
+        root: &Path,
+        server: &PluginMcpServerInfo,
+        local_only: bool,
+    ) -> Result<(), PluginError> {
+        let id = &server.plugin_id;
+        let user = super::current_host_user();
+        let snap = self.snapshot(root);
+        if !snap
+            .instances
+            .get(id)
+            .is_some_and(|inst| inst.reference.instance_id == server.instance_id)
+        {
+            return Err(super::batch::stale());
+        }
+        if server.config.normalized_transport() == "http" {
+            self.authorize_plugin_mcp_http(
+                root,
+                &user,
+                id,
+                &server.server_name,
+                &server.fingerprint,
+                local_only,
+            )?;
+        } else {
+            let current = self
+                .resolve_plugin_mcp_servers(root, id)?
+                .into_iter()
+                .find(|s| {
+                    s.server_name == server.server_name && s.fingerprint == server.fingerprint
+                })
+                .ok_or_else(super::batch::stale)?;
+            let cfg = &current.config;
+            let pkg = &snap
+                .resources
+                .get(id)
+                .ok_or_else(super::batch::stale)?
+                .package;
+            if !cfg.enabled
+                || cfg.transport != "stdio"
+                || !Path::new(&cfg.command).is_absolute()
+                || !harnix_plugin::capability::allows_command(
+                    &pkg.manifest.capabilities,
+                    &cfg.command,
+                    &cfg.args,
+                )
+            {
+                return Err(PluginError::new(
+                    "CAPABILITY_DENIED",
+                    "插件 MCP 程序路径或参数无效",
+                ));
+            }
+            self.check_capability_allow(root, &user, id, "proc", "exec", &cfg.command)?;
+        }
+        if self.snapshot(root).revision != snap.revision {
+            return Err(super::batch::stale());
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_agent_mcp(
+        self: &Arc<Self>,
+        root: &Path,
+        server: &PluginMcpServerInfo,
+    ) -> Result<Arc<dyn PluginMcpStdio>, PluginError> {
+        let id = &server.plugin_id;
+        let _lease = self.scopes.begin_use(root, id)?;
+        self.authorize_agent_mcp(root, server, true)?;
+        let user = super::current_host_user();
+        self.start_plugin_mcp_stdio(root, &user, id, &server.server_name, &server.fingerprint)?;
+        let key = (root.to_path_buf(), id.clone(), server.server_name.clone());
+        let pid = self
+            .mcp_processes
+            .lock()
+            .unwrap()
+            .running
+            .get(&key)
+            .ok_or_else(super::batch::stale)?
+            .child
+            .id();
+        Ok(Arc::new(AgentMcpSession {
+            host: self.clone(),
+            key,
+            pid,
+            server: server.clone(),
+        }))
+    }
+}
+
+// 旧连接回收时，不能终止重载后同名的新进程。
+struct AgentMcpSession {
+    host: Arc<PluginHost>,
+    key: McpKey,
+    pid: u32,
+    server: PluginMcpServerInfo,
+}
+
+impl PluginMcpStdio for AgentMcpSession {
+    fn exchange(&self, line: &str, reply: bool) -> Result<String, String> {
+        let (root, id, name) = &self.key;
+        let control = self.host.current_control_gen_fn(0);
+        let generation = control(root);
+        let _lease = self
+            .host
+            .scopes
+            .begin_use(root, id)
+            .map_err(|e| e.message)?;
+        self.host
+            .authorize_agent_mcp(root, &self.server, true)
+            .map_err(|e| e.message)?;
+        let result = self
+            .host
+            .exchange_mcp(root, id, name, line, reply, Some(self.pid))
+            .map_err(|e| e.message)?;
+        if control(root) != generation {
+            return Err("工作区控制权已变更".into());
+        }
+        self.host
+            .authorize_agent_mcp(root, &self.server, true)
+            .map_err(|e| e.message)?;
+        Ok(result)
+    }
+    fn is_alive(&self) -> bool {
+        let mut registry = self.host.mcp_processes.lock().unwrap();
+        registry.running.get_mut(&self.key).is_some_and(|p| {
+            p.child.id() == self.pid
+                && !p.cancel.load(Ordering::Acquire)
+                && matches!(p.child.try_wait_code(), Ok(None))
+        })
+    }
+    fn shutdown(&self) {
+        let mut registry = self.host.mcp_processes.lock().unwrap();
+        if registry
+            .running
+            .get(&self.key)
+            .is_some_and(|p| p.child.id() == self.pid)
+        {
+            let child = registry.running.remove(&self.key);
+            drop(registry);
+            drop(child);
+        }
+    }
+}
+impl Drop for AgentMcpSession {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

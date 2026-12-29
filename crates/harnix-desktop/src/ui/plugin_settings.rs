@@ -71,8 +71,11 @@ impl DesktopState {
             && !self.snapshot.sftp_only
             && !self.plugins.root.is_empty()
     }
-    fn send_management(&mut self, mut r: Req) {
-        if !self.show_distribution() {
+    pub(super) fn send_management(&mut self, mut r: Req) {
+        if !self.show_distribution()
+            || matches!(r.op(), Op::Confirm | Op::ApproveEdit | Op::RejectEdit)
+                && self.plugins.management.original.is_some()
+        {
             return;
         }
         let Some(client) = &self.client else { return };
@@ -83,7 +86,7 @@ impl DesktopState {
         if r.op == Op::Preview as i32 {
             r.expected_revision = Some(self.plugins.catalog.revision)
         }
-        if r.op == Op::Confirm as i32 {
+        if matches!(r.op(), Op::Confirm | Op::ApproveEdit | Op::RejectEdit) {
             self.plugins.management.original = Some(r.request_id.clone());
             let _ = self.plugins.save_drafts();
         }
@@ -171,6 +174,9 @@ impl DesktopState {
                     self.plugins.management.original = None;
                     let _ = self.plugins.save_drafts();
                 }
+                if e.code.starts_with("EDIT_") || e.code == "INVALID_PATH" {
+                    self.refresh_plugin_edits();
+                }
                 self.status_notice = e.message;
                 return;
             }
@@ -178,7 +184,10 @@ impl DesktopState {
         };
         let op = response.op();
         if response.revision < self.plugins.catalog.revision
-            && !matches!(op, Op::Confirm | Op::Status)
+            && !matches!(
+                op,
+                Op::Confirm | Op::Status | Op::ApproveEdit | Op::RejectEdit
+            )
         {
             return;
         }
@@ -228,6 +237,21 @@ impl DesktopState {
                     .collect()
             }
             Op::Preview => m.preview = Some(response),
+            Op::ApproveEdit | Op::RejectEdit => {
+                m.original = None;
+                let _ = self.plugins.save_drafts();
+                self.status_notice = if op == Op::ApproveEdit {
+                    self.tr("已应用插件修改", "Plugin edit applied")
+                } else {
+                    self.tr("已拒绝插件修改", "Plugin edit rejected")
+                }
+                .into();
+                self.refresh_plugin_edits();
+                if op == Op::ApproveEdit {
+                    self.files_changed();
+                    self.trigger_git_status();
+                }
+            }
             Op::Confirm | Op::Status => {
                 if response.state == "completed" {
                     m.original = None;
@@ -236,17 +260,24 @@ impl DesktopState {
                     let _ = m;
                     let _ = self.plugins.save_drafts();
                     self.refresh_plugins();
-                    self.list_management()
+                    self.list_management();
+                    self.refresh_plugin_edits();
                 } else {
+                    let failed = response.state == "failed";
                     m.detail = response.items;
-                    self.status_notice = response.state
+                    self.status_notice = response.state;
+                    if failed {
+                        m.original = None;
+                        let _ = self.plugins.save_drafts();
+                        self.refresh_plugin_edits();
+                    }
                 }
             }
             _ => {}
         }
     }
 }
-fn button(
+pub(super) fn button(
     key: String,
     label: &str,
     p: &Palette,
@@ -302,7 +333,10 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
         "dist-refresh".into(),
         s.tr("刷新", "Refresh"),
         p,
-        |s, _| s.list_management(),
+        |s, _| {
+            s.list_management();
+            s.refresh_plugin_edits();
+        },
     ));
     if s.whole_workspace() {
         actions = actions
@@ -397,6 +431,11 @@ pub(super) fn build_plugin_settings(s: &DesktopState, p: &Palette) -> El {
         }
     }
     view = view.child(actions);
+    if s.whole_workspace()
+        && let Some(edits) = super::plugin_edits::build(s, p)
+    {
+        view = view.child(edits);
+    }
     if s.whole_workspace() {
         let field_style = ui_text(12., 400., 16.);
         let mut src_bar = row().w_full().gap(6.).center_y();

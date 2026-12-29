@@ -379,38 +379,32 @@ impl ContributionSource for WorkspaceSource {
     }
 
     fn plugin_tools(&self) -> Vec<harnix_agent::provider::ToolSpec> {
-        if !self.host.runtimes().wasm {
-            return Vec::new();
-        }
-        #[cfg(feature = "wasm-plugins")]
-        {
-            super::wasm::deferred_plugin_tool_specs(self.host.store(), &self.workspace_root)
-        }
-        #[cfg(not(feature = "wasm-plugins"))]
-        {
-            Vec::new()
-        }
+        self.host
+            .list_agent_tools(&self.workspace_root, false, true)
+    }
+
+    fn agent_plugin_tools(&self, allow_write: bool) -> Vec<harnix_agent::provider::ToolSpec> {
+        self.host
+            .list_agent_tools(&self.workspace_root, true, allow_write)
     }
 
     fn is_plugin_tool(&self, name: &str) -> bool {
-        let Some((pid, tool_name)) = name.split_once(':') else {
-            return false;
-        };
-        let catalog = self.host.snapshot(&self.workspace_root);
-        let Some(pkg) = catalog.resources.get(pid) else {
-            return false;
-        };
-        catalog
-            .instances
-            .get(pid)
-            .is_some_and(|i| matches!(i.state, State::Loaded | State::Active))
-            && pkg
-                .package
-                .manifest
-                .contributions
-                .tools
-                .iter()
-                .any(|t| t.name == tool_name && t.handler == Some(harnix_plugin::HandlerKind::Wasm))
+        self.host
+            .agent_tool_target(&self.workspace_root, name, true)
+            .is_some()
+    }
+
+    fn plugin_tool_backend(&self, name: &str, allow_write: bool) -> Option<&'static str> {
+        if !name.starts_with("plugin__") || name.contains(':') {
+            return None;
+        }
+        let target = self
+            .host
+            .agent_tool_target(&self.workspace_root, name, allow_write)?;
+        Some(match target.handler {
+            harnix_plugin::HandlerKind::Wasm => "plugin-wasm",
+            harnix_plugin::HandlerKind::Process => "plugin-process",
+        })
     }
 
     fn invoke_plugin_tool(
@@ -424,50 +418,64 @@ impl ContributionSource for WorkspaceSource {
         >,
     > {
         Box::pin(async move {
-            let Some((pid, tool_name)) = call.full_name.split_once(':') else {
-                return Err(ContributionError::new(
-                    "INVALID_TARGET",
-                    format!("插件工具名 `{}` 缺少命名空间", call.full_name),
-                ));
-            };
-            #[cfg(feature = "wasm-plugins")]
-            {
-                let snap = self.host.snapshot(&self.workspace_root);
-                let control_gen = self.host.current_control_gen_fn(0)(&self.workspace_root);
-                let ctx = super::RequestContext {
-                    user_id: super::current_host_user(),
-                    client_id: 0,
-                    workspace_root: self.workspace_root.clone(),
-                    catalog_revision: snap.revision,
-                    control_generation: control_gen,
-                };
-                let out = self
+            if let Some((id, _)) = call.full_name.split_once(':')
+                && !self
                     .host
-                    .invoke_wasm_tool(
-                        &ctx,
-                        pid,
-                        tool_name,
-                        &call.arguments_json,
-                        &call.call_id,
-                        true,
-                        true,
-                    )
-                    .await
-                    .map_err(|e| ContributionError::new(e.code, e.message))?;
-                Ok(PluginToolResult {
-                    output: out.content,
-                    is_error: out.is_error,
-                    ui_card_json: out.ui_card_json,
-                })
-            }
-            #[cfg(not(feature = "wasm-plugins"))]
+                    .snapshot(&self.workspace_root)
+                    .instances
+                    .contains_key(id)
             {
-                let _ = (pid, tool_name);
-                Err(ContributionError::new(
-                    "RUNTIME_UNAVAILABLE",
-                    "当前构建未启用 WASM 运行时",
-                ))
+                return Err(ContributionError::new("PLUGIN_STALE", "插件实例已失效"));
             }
+            let target = self
+                .host
+                .agent_tool_target(&self.workspace_root, &call.full_name, true)
+                .ok_or_else(|| {
+                    ContributionError::new("CAPABILITY_DENIED", "插件工具未授权或已失效")
+                })?;
+            let ctx = super::RequestContext {
+                user_id: super::current_host_user(),
+                client_id: 0,
+                workspace_root: self.workspace_root.clone(),
+                catalog_revision: target.revision,
+                control_generation: self.host.current_control_gen_fn(0)(&self.workspace_root),
+            };
+            let _lease = self
+                .host
+                .scopes()
+                .begin_use(&self.workspace_root, &target.id)
+                .map_err(|e| ContributionError::new(e.code, e.message))?;
+            match target.handler {
+                harnix_plugin::HandlerKind::Process => {
+                    self.host.invoke_process_tool(&ctx, &target, &call).await
+                }
+                harnix_plugin::HandlerKind::Wasm => {
+                    #[cfg(feature = "wasm-plugins")]
+                    {
+                        self.host
+                            .invoke_wasm_tool(
+                                &ctx,
+                                &target.id,
+                                &target.local,
+                                &call.arguments_json,
+                                &call.call_id,
+                                true,
+                                true,
+                            )
+                            .await
+                            .map(|out| PluginToolResult {
+                                output: out.content,
+                                is_error: out.is_error,
+                                ui_card_json: out.ui_card_json,
+                            })
+                    }
+                    #[cfg(not(feature = "wasm-plugins"))]
+                    {
+                        Err(PluginError::new("RUNTIME_UNAVAILABLE", "未编译 WASM 支持"))
+                    }
+                }
+            }
+            .map_err(|e| ContributionError::new(e.code, e.message))
         })
     }
 
@@ -560,11 +568,24 @@ impl ContributionSource for WorkspaceSource {
                     if let Some(c) = dec.additional_context {
                         extra_ctx.push(c);
                     }
-                    if updated_input.is_none()
-                        && let Some(raw_in) = dec.updated_input_json
-                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_in)
-                    {
-                        updated_input = Some(parsed);
+                    if let Some(raw) = dec.updated_input_json {
+                        let invalid = || {
+                            ContributionError::new(
+                                "HOOK_INVALID_OUTPUT",
+                                "插件 Hook 修改的参数必须是 JSON 对象",
+                            )
+                        };
+                        harnix_plugin::manifest::check_json_duplicate_keys(
+                            raw.as_bytes(),
+                            "updated_input",
+                        )
+                        .map_err(|_| invalid())?;
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&raw).map_err(|_| invalid())?;
+                        if !parsed.is_object() {
+                            return Err(invalid());
+                        }
+                        updated_input.get_or_insert(parsed);
                     }
                     match dec.decision.as_str() {
                         "deny" | "block" => {
@@ -577,7 +598,9 @@ impl ContributionSource for WorkspaceSource {
                             }));
                         }
                         "ask" => {
-                            has_ask = dec.reason;
+                            has_ask.get_or_insert_with(|| {
+                                dec.reason.unwrap_or_else(|| "插件请求确认".into())
+                            });
                         }
                         _ => {}
                     }
@@ -606,20 +629,27 @@ impl ContributionSource for WorkspaceSource {
     }
 
     fn has_context_plugin(&self, plugin_id: &str) -> bool {
-        if !self.host.runtimes().wasm {
-            return false;
+        #[cfg(feature = "wasm-plugins")]
+        if self.host.runtimes().wasm {
+            let snap = self.host.snapshot(&self.workspace_root);
+            return snap.instances.contains_key(plugin_id)
+                && self
+                    .host
+                    .store()
+                    .batch(&self.workspace_root)
+                    .ok()
+                    .and_then(|b| {
+                        super::tools::ToolAccess::wasm(
+                            &snap,
+                            &b.grants,
+                            &super::current_host_user(),
+                            plugin_id,
+                        )
+                    })
+                    .is_some_and(|access| access.has_context());
         }
-        let snap = self.host.snapshot(&self.workspace_root);
-        snap.instances
-            .get(plugin_id)
-            .is_some_and(|i| matches!(i.state, State::Loaded | State::Active))
-            && snap.resources.get(plugin_id).is_some_and(|p| {
-                p.package
-                    .manifest
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|r| r.wasm.is_some())
-            })
+        let _ = plugin_id;
+        false
     }
 
     fn resolve_plugin_context(
@@ -675,6 +705,7 @@ impl ContributionSource for WorkspaceSource {
             {
                 for item in list {
                     out.push(harnix_agent::PluginMcpServerInfo {
+                        instance_id: inst.reference.instance_id.clone(),
                         plugin_id: pid.clone(),
                         server_name: item.server_name,
                         fingerprint: item.fingerprint,
@@ -686,50 +717,23 @@ impl ContributionSource for WorkspaceSource {
         out
     }
 
-    fn invoke_plugin_mcp_line(
+    fn authorize_plugin_mcp(
         &self,
-        plugin_id: &str,
-        server_name: &str,
-        request_line: &str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, ContributionError>> + Send + '_>,
-    > {
-        let pid = plugin_id.to_owned();
-        let srv = server_name.to_owned();
-        let req_line = request_line.to_owned();
-        Box::pin(async move {
-            let host = Arc::clone(&self.host);
-            let root = self.workspace_root.clone();
-            let user_id = super::current_host_user();
-            let control_gen_before = host.current_control_gen_fn(0)(&root);
-            tokio::task::spawn_blocking(move || {
-                if !host.is_plugin_mcp_running(&root, &pid, &srv) {
-                    let server = host
-                        .resolve_plugin_mcp_servers(&root, &pid)
-                        .map_err(|e| ContributionError::new(e.code, e.message))?
-                        .into_iter()
-                        .find(|s| s.server_name == srv)
-                        .ok_or_else(|| {
-                            ContributionError::new(
-                                "MCP_NOT_FOUND",
-                                format!("找不到插件 MCP `{pid}:{srv}`"),
-                            )
-                        })?;
-                    host.start_plugin_mcp_stdio(&root, &user_id, &pid, &srv, &server.fingerprint)
-                        .map_err(|e| ContributionError::new(e.code, e.message))?;
-                }
-                if host.current_control_gen_fn(0)(&root) != control_gen_before {
-                    return Err(ContributionError::new(
-                        "WORKSPACE_READ_ONLY",
-                        "控制权代次已变更，已中止本次插件 MCP 调用",
-                    ));
-                }
-                host.exchange_plugin_mcp_line(&root, &pid, &srv, &req_line)
-                    .map_err(|e| ContributionError::new(e.code, e.message))
-            })
-            .await
-            .map_err(|e| ContributionError::new("MCP_JOIN_ERROR", e.to_string()))?
-        })
+        server: &harnix_agent::PluginMcpServerInfo,
+        local_only: bool,
+    ) -> Result<(), String> {
+        self.host
+            .authorize_agent_mcp(&self.workspace_root, server, local_only)
+            .map_err(|e| e.message)
+    }
+
+    fn open_plugin_mcp_stdio(
+        &self,
+        server: &harnix_agent::PluginMcpServerInfo,
+    ) -> Result<Arc<dyn harnix_agent::contributions::PluginMcpStdio>, String> {
+        self.host
+            .open_agent_mcp(&self.workspace_root, server)
+            .map_err(|e| e.message)
     }
 
     fn emit_host_event(&self, kind: &str, payload_json: &str) {

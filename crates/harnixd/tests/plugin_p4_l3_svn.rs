@@ -648,21 +648,31 @@ fn l3_supervisor_lifecycle_probe_and_circuit_breaker() {
     let args = vec!["--protocol".into(), "protobuf-v1".into(), "--mock".into()];
 
     let sup = L3Supervisor::new();
-    let id1 = sup
-        .ensure_running_sandboxed(
+    let start = |generation| {
+        sup.ensure_running_sandboxed(
             &ws.0,
             "harnix.svn",
             &copy.to_string_lossy(),
             &args,
             &policy,
             L3Protocol::ProtobufV1,
-            1,
+            generation,
             Duration::from_secs(3),
         )
-        .unwrap();
+    };
+    let id1 = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| start(1).unwrap());
+        let id = start(1).unwrap();
+        assert_eq!(id, pending.join().unwrap());
+        id
+    });
     assert!(!id1.is_empty());
     let st = sup.status(&ws.0, "harnix.svn");
     assert!(st.running && !st.faulted && st.restart_count == 0);
+    let id2 = start(2).unwrap();
+    assert_ne!(id1, id2);
+    assert_eq!(start(1).unwrap_err().code, "PLUGIN_STALE");
+    assert_eq!(id2, start(2).unwrap());
 
     // 触发 15s 探活
     let probed = sup.probe_all(std::time::Instant::now() + Duration::from_secs(16));
@@ -698,6 +708,8 @@ fn l3_supervisor_lifecycle_probe_and_circuit_breaker() {
         )
         .unwrap_err();
     assert_eq!(backoff_err.code, "L3_BACKOFF");
+    sup.shutdown_all();
+    assert_eq!(start(3).unwrap_err().code, "PLUGIN_STALE");
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -869,3 +881,283 @@ fn l3_supervisor_status_does_not_block_during_inflight_call() {
     cancel.store(true, Ordering::Release);
     caller.join().unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn installed_process_command_needs_grant_restarts_without_replay_and_stops_on_disable() {
+    use harnix_agent::{ContributionSource, PluginToolCall};
+    use harnix_plugin::ui::{UiAction, UiViewIdentity};
+    use harnix_protocol::{PluginApplyReq, PluginInvokeReq, PluginTarget, PluginUiActionReq};
+    use harnixd::plugins::{PluginHost, RequestContext, RuntimeCapabilities, current_host_user};
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new("process-home");
+    let pkg = TempDir::new("process-source");
+    let ws = TempDir::new("process-workspace");
+    let root = ws.0.canonicalize().unwrap();
+    let path = root.display().to_string();
+    fs::write(pkg.0.join("harnix-plugin.json"),json!({
+        "schema_version":1, "id":"test.worker","name":"worker","version":"1.0.0","api_version":"^1.0.0",
+        "capabilities":[
+            {"resource":"proc","action":"exec","scope":["worker"]},
+            {"resource":"ui","action":"panel","scope":["drawer_tab:counter"]},
+            {"resource":"agent","action":"tool.register","scope":["inspect","write"]}
+        ],
+        "contributions":{
+            "palette_commands":[{"id":"count","title":"计数","handler":"process"}],
+            "tools":[{"name":"inspect","summary":"检查计数","read_only":true,"handler":"process","input_schema":"args.json"},
+                {"name":"write","summary":"更新计数","read_only":false,"handler":"process"}],
+            "views":[{"id":"counter","slot":"drawer_tab","title":"计数","handler":"process"}]
+        },
+        "runtime":{"process":{"entry":"worker","args":[],"protocol":"jsonrpc-2.0:ndjson","transport":"stdio"}}
+    }).to_string()).unwrap();
+    fs::write(
+        pkg.0.join("args.json"),
+        json!({"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}})
+            .to_string(),
+    )
+    .unwrap();
+    // 只用 shell 内置命令处理握手和请求。每次收到 crash 就追加一行再退出。
+    fs::write(pkg.0.join("worker"),r#"#!/bin/sh
+read -r hello || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","method":"harnix/handshake_resp","params":{"accepted":true,"protocol_version":1,"api_version":"1.0.0","interfaces":["commands","views","tools"],"max_message_bytes":4096,"error":""}}'
+while IFS= read -r request; do
+    case "$request" in
+        *crash*) printf 'x\n' >> crashes; exit 1 ;;
+        *commands.run_command*|*views.on_ui_action*|*tools.invoke_tool*) ;;
+        *) exit 2 ;;
+    esac
+    id=${request#*\"id\":}
+    id=${id%%,*}
+    case "$request" in
+        *tools.invoke_tool*)
+            case "$request" in *inspect*tool-1*|*tool-1*inspect*) ;; *) exit 3 ;; esac
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"result_json":"%s"}}\n' "$id" '{\"content\":\"inspected\",\"is_error\":false}'
+            continue ;;
+    esac
+    count=0
+    if [ -f crashes ]; then while read -r x; do count=$((count+1)); done < crashes; fi
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"result_json":"%s"}}\n' "$id" "$count"
+done
+"#).unwrap();
+    fs::set_permissions(pkg.0.join("worker"), fs::Permissions::from_mode(0o700)).unwrap();
+    let host =
+        Arc::new(PluginHost::open_with_runtimes(&home.0, RuntimeCapabilities::all()).unwrap());
+    let mut ctx = RequestContext {
+        user_id: current_host_user(),
+        workspace_root: root.clone(),
+        client_id: 1,
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let preview = host.preview(&ctx, &pkg.0).unwrap();
+    host.apply(
+        &ctx,
+        &PluginApplyReq {
+            workspace_root: path.clone(),
+            request_id: "install".into(),
+            ticket: preview.ticket,
+            action: "install_enable".into(),
+            expected_revision: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let snap = host.snapshot(&root);
+    ctx.catalog_revision = snap.revision;
+    let id = "test.worker";
+    let package = &snap.resources[id].package.package_ref;
+    let mut req = PluginInvokeReq {
+        workspace_root: path.clone(),
+        args: "{}".into(),
+        request_id: "test".into(),
+        command: Some(PluginTarget {
+            full_name: "test.worker:count".into(),
+            instance: snap.entries[0].instance.clone(),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        host.run_palette_command(&ctx, &req).await.unwrap_err().code,
+        "CAPABILITY_DENIED"
+    );
+    let mut grants = host.store().batch(&root).unwrap().grants;
+    grants.grants.insert(
+        id.into(),
+        vec![harnix_plugin::CapabilityGrant {
+            user_id: ctx.user_id.clone(),
+            workspace: path.clone(),
+            source: package.source.clone(),
+            content_sha256: package.content_sha256.clone(),
+            plugin_id: id.into(),
+            resource: "proc".into(),
+            action: "exec".into(),
+            scope: vec!["worker".into()],
+            effect: harnix_plugin::GrantEffect::Allow,
+            revoked: false,
+        }],
+    );
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    let source = harnixd::plugins::agent::WorkspaceSource::new(host.clone(), root.clone());
+    let call = |args: &str| PluginToolCall {
+        full_name: "test.worker:inspect".into(),
+        call_id: "tool-1".into(),
+        arguments_json: args.into(),
+    };
+    assert!(source.plugin_tools().is_empty());
+    assert!(
+        source
+            .invoke_plugin_tool(call(r#"{"count":1}"#))
+            .await
+            .is_err()
+    );
+    let tool_grant = harnix_plugin::CapabilityGrant {
+        resource: "agent".into(),
+        action: "tool.register".into(),
+        scope: vec!["inspect".into()],
+        ..grants.grants[id][0].clone()
+    };
+    grants.grants.get_mut(id).unwrap().push(tool_grant);
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    let tools = source.plugin_tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "test.worker:inspect");
+    assert!(source.is_plugin_tool(&tools[0].name));
+    assert_eq!(
+        source
+            .invoke_plugin_tool(call("{}"))
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_ARGUMENTS"
+    );
+    assert!(!host.l3_supervisor().status(&root, id).running);
+    // 只有启动授权时，不能把视图操作发给进程。
+    let instance = &snap.instances[id].reference;
+    let refresh = PluginUiActionReq {
+        workspace_root: path.clone(),
+        request_id: "refresh-1".into(),
+        action_json: serde_json::to_string(&UiAction {
+            request_id: "refresh-1".into(),
+            identity: UiViewIdentity {
+                workspace_id: path.clone(),
+                plugin_id: id.into(),
+                instance_id: instance.instance_id.clone(),
+                generation: instance.generation,
+                view_id: "counter".into(),
+                client_id: None,
+                revision: 1,
+            },
+            action_id: "refresh".into(),
+            form_values: Default::default(),
+            selected_ids: vec![],
+            readonly_query: false,
+        })
+        .unwrap(),
+    };
+    assert_eq!(
+        host.handle_ui_action_async(&ctx, &refresh)
+            .await
+            .unwrap_err()
+            .code,
+        "CAPABILITY_DENIED"
+    );
+    assert!(!host.l3_supervisor().status(&root, id).running);
+    let panel = harnix_plugin::CapabilityGrant {
+        resource: "ui".into(),
+        action: "panel".into(),
+        scope: vec!["drawer_tab:counter".into()],
+        ..grants.grants[id][0].clone()
+    };
+    grants.grants.get_mut(id).unwrap().push(panel);
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    assert!(
+        host.handle_ui_action_async(&ctx, &refresh)
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert!(host.l3_supervisor().status(&root, id).running);
+    assert_eq!(host.run_palette_command(&ctx, &req).await.unwrap(), "0");
+    assert_eq!(host.l3_supervisor().status(&root, id).restart_count, 0);
+    let result = source
+        .invoke_plugin_tool(call(r#"{"count":1}"#))
+        .await
+        .unwrap();
+    assert_eq!(result.output, "inspected");
+    assert!(!result.is_error);
+    grants.grants.get_mut(id).unwrap()[1]
+        .scope
+        .push("write".into());
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    assert_eq!(source.agent_plugin_tools(true).len(), 2);
+    let mut readonly = source.agent_plugin_tools(false);
+    assert_eq!(readonly.len(), 1);
+    let alias = readonly.remove(0).name;
+    let write = source
+        .agent_plugin_tools(true)
+        .into_iter()
+        .find(|t| t.name != alias)
+        .unwrap();
+    assert!(source.plugin_tool_backend(&write.name, false).is_none());
+    assert_eq!(
+        source.plugin_tool_backend(&write.name, true),
+        Some("plugin-process")
+    );
+    let rt = harnix_agent::runtime::AgentRuntime::open(
+        root.clone(),
+        home.0.join("state"),
+        home.0.join("ckpt"),
+        Default::default(),
+    )
+    .unwrap();
+    rt.set_contribution_source(Arc::new(harnixd::plugins::agent::WorkspaceSource::new(
+        host.clone(),
+        root.clone(),
+    )))
+    .unwrap();
+    plugin_tool_agent::exercise(&rt, &root, &alias, json!({"count":1}), "inspected").await;
+    rt.shutdown().await;
+    grants.grants.get_mut(id).unwrap()[1].revoked = true;
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    assert!(source.plugin_tools().is_empty());
+    assert!(
+        source
+            .invoke_plugin_tool(call(r#"{"count":1}"#))
+            .await
+            .is_err()
+    );
+    req.args = r#"{"crash":true}"#.into();
+    assert_eq!(
+        host.run_palette_command(&ctx, &req).await.unwrap_err().code,
+        "RESULT_UNKNOWN"
+    );
+    assert!(!host.l3_supervisor().status(&root, id).running);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    host.maintain_processes(Instant::now());
+    assert_eq!(host.l3_supervisor().status(&root, id).restart_count, 1);
+    req.args = "{}".into();
+    assert_eq!(host.run_palette_command(&ctx, &req).await.unwrap(), "1");
+    host.apply(
+        &ctx,
+        &PluginApplyReq {
+            workspace_root: path,
+            action: "disable".into(),
+            request_id: "disable".into(),
+            package: Some(harnix_protocol::PluginPackageIdentityProto {
+                plugin_id: id.into(),
+                source: package.source.clone(),
+                version: package.version.clone(),
+                content_sha256: package.content_sha256.clone(),
+            }),
+            expected_revision: Some(ctx.catalog_revision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!host.l3_supervisor().status(&root, id).running);
+    assert!(host.snapshot(&root).entries.is_empty());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/plugin_tool_agent.rs"]
+mod plugin_tool_agent;

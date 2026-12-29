@@ -69,21 +69,41 @@ impl PluginEventBatcher {
     }
 
     pub fn enqueue(&self, scope: EventScopeKey, event: PendingHostEvent, now: Instant) {
+        let limits = WasmLimits::default();
+        if event.payload_json.len() + event.kind.len()
+            > limits.max_response_bytes / limits.max_batch_items
+        {
+            return;
+        }
         let mut queues = self.queues.lock().unwrap();
         let entry = queues.entry(scope).or_insert_with(|| ScopeQueue {
             first_enqueued_at: now,
             events: VecDeque::new(),
         });
+        if entry.events.len() >= limits.max_batch_items {
+            entry.events.pop_front();
+        }
         entry.events.push_back(event);
     }
 
     /// 取出已到达 150ms 去抖窗口的事件批次。
     pub fn take_ready(&self, now: Instant) -> Vec<(EventScopeKey, Vec<PendingHostEvent>)> {
+        self.take_ready_for(now, None)
+    }
+
+    pub fn take_ready_for(
+        &self,
+        now: Instant,
+        workspace: Option<&Path>,
+    ) -> Vec<(EventScopeKey, Vec<PendingHostEvent>)> {
         let window = Duration::from_millis(EVENT_BATCH_DEBOUNCE_MS);
         let mut queues = self.queues.lock().unwrap();
         let ready_keys: Vec<_> = queues
             .iter()
-            .filter(|(_, q)| now.saturating_duration_since(q.first_enqueued_at) >= window)
+            .filter(|(k, q)| {
+                workspace.is_none_or(|root| root == k.workspace_root)
+                    && now.saturating_duration_since(q.first_enqueued_at) >= window
+            })
             .map(|(k, _)| k.clone())
             .collect();
         let mut out = Vec::with_capacity(ready_keys.len());
@@ -143,10 +163,11 @@ struct LiveInstance {
 }
 
 struct LiveWasmEntry {
+    context: super::RequestContext,
+    has_write_control: bool,
+    local_only: bool,
     instance_id: String,
     generation: u64,
-    control_generation: u64,
-    client_id: u64,
     instance: Arc<WasmPluginInstance>,
 }
 
@@ -158,6 +179,7 @@ pub struct WasmRuntimeHost {
     engine: Mutex<Option<Arc<WasmEngine>>>,
     instances: Mutex<BTreeMap<(PathBuf, String), LiveWasmEntry>>,
     breakers: Mutex<BreakerMap>,
+    loading: super::RequestLocks<(PathBuf, String)>,
     pub event_batcher: PluginEventBatcher,
 }
 
@@ -202,7 +224,7 @@ impl WasmRuntimeHost {
     /// 目录变更（停用、切换、热重载、撤销）时驱逐失效实例并清空旧事件队列。
     pub fn sync_catalog(&self, catalog: &super::scope::WorkspaceCatalog) {
         let ws = &catalog.workspace_root;
-        let mut stale_ids = Vec::new();
+        let mut stale = Vec::new();
         {
             let mut instances = self.instances.lock().unwrap();
             instances.retain(|(root, pid), entry| {
@@ -217,13 +239,17 @@ impl WasmRuntimeHost {
                         && cur.reference.generation == entry.generation
                 });
                 if !keep {
-                    stale_ids.push(pid.clone());
+                    stale.push(Arc::clone(&entry.instance));
                 }
                 keep
             });
         }
-        for pid in stale_ids {
-            self.event_batcher.clear_instance(ws, &pid);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            for instance in stale {
+                runtime.spawn(async move {
+                    let _ = instance.deactivate().await;
+                });
+            }
         }
         // 也清空尚未实例化的被停用插件事件
         let mut queues = self.event_batcher.queues.lock().unwrap();
@@ -232,7 +258,10 @@ impl WasmRuntimeHost {
                 return true;
             }
             catalog.instances.get(&k.plugin_id).is_some_and(|cur| {
-                cur.reference.instance_id == k.instance_id
+                matches!(
+                    cur.state,
+                    harnix_plugin::State::Loaded | harnix_plugin::State::Active
+                ) && cur.reference.instance_id == k.instance_id
                     && cur.reference.generation == k.generation
             })
         });
@@ -253,8 +282,11 @@ impl WasmRuntimeHost {
                 "当前宿主未启用 L2 WASM 运行时",
             ));
         }
+        let key = (ctx.workspace_root.clone(), plugin_id.to_owned());
+        // 同一插件并发首次调用时只激活一次。等待期间目录和控制权都可能变化。
+        let _guard = self.loading.acquire(key.clone()).await;
         host.check_running(&ctx.workspace_root, plugin_id)?;
-        let snap = host.snapshot(&ctx.workspace_root);
+        let snap = host.checked_wasm_catalog(ctx)?;
         let active = snap.instances.get(plugin_id).ok_or_else(|| {
             PluginError::new(
                 "PLUGIN_STALE",
@@ -277,12 +309,12 @@ impl WasmRuntimeHost {
             ));
         };
 
-        let key = (ctx.workspace_root.clone(), plugin_id.to_owned());
         if let Some(entry) = self.instances.lock().unwrap().get(&key)
             && entry.instance_id == active.reference.instance_id
             && entry.generation == active.reference.generation
-            && entry.control_generation == ctx.control_generation
-            && entry.client_id == ctx.client_id
+            && entry.context == *ctx
+            && entry.has_write_control == has_write_control
+            && entry.local_only == local_only
             && !entry.instance.is_faulted()
         {
             return Ok(Arc::clone(&entry.instance));
@@ -290,20 +322,18 @@ impl WasmRuntimeHost {
 
         let norm_entry = harnix_plugin::normalize_rel_path(&wasm_cfg.entry)
             .ok_or_else(|| PluginError::new("INVALID_WASM_ENTRY", "WASM 入口路径非法"))?;
-        let exists = pkg.files.iter().any(|f| f.fact.path == norm_entry);
-        if !exists {
-            return Err(PluginError::new(
-                "INVALID_WASM_ENTRY",
-                format!("WASM 入口 `{norm_entry}` 不在已核验文件清单中"),
-            ));
-        }
-        let obj_dir = host
-            .store()
-            .object_dir(&pkg.package.package_ref.content_sha256);
-        let wasm_path = obj_dir.join(&norm_entry);
-        let wasm_bytes = fs::read(&wasm_path).map_err(|e| {
-            PluginError::new("WASM_LOAD_FAILED", format!("读取 WASM 入口失败: {e}"))
-        })?;
+        // 只执行目录核验过的内容。磁盘上的同名文件可能已变更。
+        let wasm_bytes = &pkg
+            .files
+            .iter()
+            .find(|f| f.fact.path == norm_entry)
+            .ok_or_else(|| {
+                PluginError::new(
+                    "INVALID_WASM_ENTRY",
+                    format!("WASM 入口 `{norm_entry}` 不在已核验文件清单中"),
+                )
+            })?
+            .bytes;
 
         let mut backend = host.wasm_backend(ctx, plugin_id, has_write_control, local_only)?;
         if let Some(live) = backend.live.as_mut() {
@@ -316,7 +346,7 @@ impl WasmRuntimeHost {
         let inst = Arc::new(
             WasmPluginInstance::load_and_activate_with_breaker(
                 &engine,
-                &wasm_bytes,
+                wasm_bytes,
                 limits,
                 Arc::new(backend),
                 breaker,
@@ -325,13 +355,15 @@ impl WasmRuntimeHost {
             .map_err(|e| PluginError::new("WASM_LOAD_FAILED", e.to_string()))?,
         );
 
+        host.checked_wasm_catalog(ctx)?;
         self.instances.lock().unwrap().insert(
             key,
             LiveWasmEntry {
                 instance_id: active.reference.instance_id.clone(),
                 generation: active.reference.generation,
-                control_generation: ctx.control_generation,
-                client_id: ctx.client_id,
+                context: ctx.clone(),
+                has_write_control,
+                local_only,
                 instance: Arc::clone(&inst),
             },
         );
@@ -339,7 +371,111 @@ impl WasmRuntimeHost {
     }
 }
 
+use super::tools::ToolAccess;
+impl ToolAccess {
+    pub(super) fn wasm(
+        catalog: &super::scope::WorkspaceCatalog,
+        grants: &super::store::WorkspaceGrantsRecord,
+        user: &str,
+        id: &str,
+    ) -> Option<Self> {
+        catalog
+            .resources
+            .get(id)?
+            .package
+            .manifest
+            .runtime
+            .as_ref()?
+            .wasm
+            .as_ref()?;
+        Self::new(catalog, grants, user, id)
+    }
+
+    /// 只转发白名单字段。会话结束详情里可能含有路径、命令和错误原文。
+    pub(super) fn event_payload(&self, kind: &str, payload: &serde_json::Value) -> Option<String> {
+        if !self.allows("events", "subscribe", kind) {
+            return None;
+        }
+        let data = match kind {
+            "file_saved" | "diagnostics_updated" => {
+                let path = Path::new(payload.get("path")?.as_str()?);
+                let path = if path.is_absolute() {
+                    path.strip_prefix(&self.0.workspace).ok()?
+                } else {
+                    path
+                };
+                let path = harnix_plugin::normalize_rel_path(path.to_str()?)?;
+                let allowed = if kind == "file_saved" {
+                    self.allows("fs", "read", &path)
+                } else {
+                    self.allows("lsp", "query", &path)
+                };
+                if !allowed {
+                    return None;
+                }
+                json!({"path":path})
+            }
+            "git_head_changed" if self.allows("vcs", "read", "status") => {
+                json!({"action":payload.get("action")?.as_str()?})
+            }
+            "session_started" | "session_ended" => {
+                json!({"task_id":payload.get("task_id").and_then(|v| v.as_str()),
+                       "session_id":payload.get("session_id").and_then(|v| v.as_str())})
+            }
+            "tool_used" => {
+                json!({"tool":payload.get("tool")?.as_str()?, "is_error":payload.get("is_error")?.as_bool()?})
+            }
+            _ => return None,
+        };
+        Some(data.to_string())
+    }
+
+    pub(super) fn has_context(&self) -> bool {
+        self.0
+            .grants
+            .iter()
+            .filter(|g| g.resource == "agent" && g.action == "context")
+            .flat_map(|g| &g.scope)
+            .any(|target| self.allows("agent", "context", target))
+    }
+}
+
 impl super::PluginHost {
+    fn require_agent_cap(
+        &self,
+        ctx: &super::RequestContext,
+        id: &str,
+        action: &str,
+        target: &str,
+    ) -> Result<(), PluginError> {
+        let snap = self.checked_wasm_catalog(ctx)?;
+        let grants = self.store.batch(&ctx.workspace_root)?.grants;
+        let access =
+            ToolAccess::wasm(&snap, &grants, &ctx.user_id, id).ok_or_else(super::batch::stale)?;
+        if !access.allows("agent", action, target) {
+            return Err(PluginError::new(
+                "CAPABILITY_DENIED",
+                format!("插件 {id} 没有对应的 agent.{action} 授权"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn checked_wasm_catalog(
+        &self,
+        ctx: &super::RequestContext,
+    ) -> Result<Arc<super::scope::WorkspaceCatalog>, PluginError> {
+        let catalog = self.snapshot(&ctx.workspace_root);
+        if ctx.catalog_revision != catalog.revision
+            || ctx.workspace_root != catalog.workspace_root
+            || (self.current_control_gen_fn(ctx.control_generation))(&ctx.workspace_root)
+                != ctx.control_generation
+        {
+            return Err(super::batch::stale());
+        }
+        Ok(catalog)
+    }
+
     /// 从当前工作区的安装记录和连接取得权限。切换实例后旧回调立即失效。
     pub fn wasm_backend(
         &self,
@@ -349,7 +485,7 @@ impl super::PluginHost {
         local_only: bool,
     ) -> Result<DaemonHostBackend, PluginError> {
         self.check_running(&ctx.workspace_root, id)?;
-        let snap = self.snapshot(&ctx.workspace_root);
+        let snap = self.checked_wasm_catalog(ctx)?;
         let instance = &snap
             .instances
             .get(id)
@@ -360,12 +496,11 @@ impl super::PluginHost {
             .get(id)
             .ok_or_else(super::batch::stale)?
             .package;
-        if snap.revision != ctx.catalog_revision
-            || !pkg
-                .manifest
-                .runtime
-                .as_ref()
-                .is_some_and(|rt| rt.wasm.is_some())
+        if !pkg
+            .manifest
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.wasm.is_some())
         {
             return Err(super::batch::stale());
         }
@@ -444,6 +579,8 @@ impl super::PluginHost {
                 format!("插件 `{plugin_id}` 未声明 WASM 工具 `{tool_name}`"),
             ));
         };
+        self.require_agent_cap(ctx, plugin_id, "tool.register", tool_name)?;
+        super::tools::validate_args(pkg, tool_decl, args_json)?;
         if !tool_decl.read_only && !has_write_control {
             return Err(PluginError::new(
                 "WORKSPACE_READ_ONLY",
@@ -454,6 +591,7 @@ impl super::PluginHost {
             .wasm_runtime
             .ensure_instance(self, ctx, plugin_id, has_write_control, local_only)
             .await?;
+        self.require_agent_cap(ctx, plugin_id, "tool.register", tool_name)?;
         let out = inst
             .invoke_tool(&ToolCall {
                 name: tool_name.to_owned(),
@@ -462,6 +600,7 @@ impl super::PluginHost {
             })
             .await
             .map_err(|e| PluginError::new("WASM_CALL_FAILED", e.to_string()))?;
+        self.require_agent_cap(ctx, plugin_id, "tool.register", tool_name)?;
         Ok(out)
     }
 
@@ -496,6 +635,7 @@ impl super::PluginHost {
         inst.on_ui_action(&payload)
             .await
             .map_err(|e| PluginError::new("WASM_UI_ACTION_FAILED", e.to_string()))?;
+        self.checked_wasm_catalog(ctx)?;
         Ok(self
             .ui
             .get_shared_snapshot(&ctx.workspace_root, pid, &action.identity.view_id))
@@ -510,16 +650,21 @@ impl super::PluginHost {
         has_write_control: bool,
         local_only: bool,
     ) -> Result<String, PluginError> {
+        self.require_agent_cap(ctx, plugin_id, "context", query)?;
         let inst = self
             .wasm_runtime
             .ensure_instance(self, ctx, plugin_id, has_write_control, local_only)
             .await?;
-        inst.resolve_context(query)
+        self.require_agent_cap(ctx, plugin_id, "context", query)?;
+        let text = inst
+            .resolve_context(query)
             .await
-            .map_err(|e| PluginError::new("WASM_CONTEXT_FAILED", e.to_string()))
+            .map_err(|e| PluginError::new("WASM_CONTEXT_FAILED", e.to_string()))?;
+        self.require_agent_cap(ctx, plugin_id, "context", query)?;
+        Ok(text)
     }
 
-    /// 对当前工作区所有已启用且声明了 `runtime.wasm` 的插件执行 `hooks.on-hook`。
+    /// 只有获得指定事件拦截权的插件才能收到 Hook 内容。
     pub async fn run_wasm_hooks(
         &self,
         ctx: &super::RequestContext,
@@ -531,30 +676,39 @@ impl super::PluginHost {
         if !self.runtimes.wasm {
             return Ok(Vec::new());
         }
-        let snap = self.snapshot(&ctx.workspace_root);
-        let wasm_ids: Vec<String> = snap
-            .resources
-            .iter()
-            .filter(|(pid, pkg)| {
-                snap.instances.contains_key(*pid)
-                    && pkg
-                        .package
-                        .manifest
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|r| r.wasm.is_some())
-            })
-            .map(|(pid, _)| pid.clone())
-            .collect();
+        let snap = self.checked_wasm_catalog(ctx)?;
         let mut decisions = Vec::new();
-        for pid in wasm_ids {
-            let Ok(inst) = self
-                .wasm_runtime
-                .ensure_instance(self, ctx, &pid, has_write_control, local_only)
-                .await
-            else {
+        for (pid, pkg) in &snap.resources {
+            if !pkg
+                .package
+                .manifest
+                .capabilities
+                .iter()
+                .any(|c| c.resource == "hook" && c.action == "intercept")
+            {
                 continue;
+            }
+            let allowed = || -> Result<bool, PluginError> {
+                let grants = self.store.batch(&ctx.workspace_root)?.grants;
+                Ok(ToolAccess::wasm(&snap, &grants, &ctx.user_id, pid)
+                    .is_some_and(|a| a.allows("hook", "intercept", event_kind)))
             };
+            if !allowed()? {
+                continue;
+            }
+            if !has_write_control {
+                return Err(PluginError::new(
+                    "WORKSPACE_READ_ONLY",
+                    "拦截型 Hook 需要工作区写入权",
+                ));
+            }
+            let inst = self
+                .wasm_runtime
+                .ensure_instance(self, ctx, pid, has_write_control, local_only)
+                .await?;
+            if !allowed()? {
+                continue;
+            }
             match inst
                 .on_hook(&HookEvent {
                     kind: event_kind.to_owned(),
@@ -562,8 +716,18 @@ impl super::PluginHost {
                 })
                 .await
             {
-                Ok(dec) => decisions.push(dec),
-                Err(harnix_plugin_wasm::WasmError::MissingExport(_)) => {}
+                Ok(dec) => {
+                    if !matches!(dec.decision.as_str(), "allow" | "ask" | "deny" | "block") {
+                        return Err(PluginError::new(
+                            "HOOK_INVALID_OUTPUT",
+                            "插件 Hook 返回了未知决定",
+                        ));
+                    }
+                    self.checked_wasm_catalog(ctx)?;
+                    if allowed()? {
+                        decisions.push(dec);
+                    }
+                }
                 Err(e) => {
                     return Err(PluginError::new("WASM_HOOK_FAILED", e.to_string()));
                 }
@@ -580,89 +744,97 @@ impl super::PluginHost {
         has_write_control: bool,
         local_only: bool,
     ) -> Result<usize, PluginError> {
-        let ready = self.wasm_runtime.event_batcher.take_ready(now);
-        let snap = self.snapshot(&ctx.workspace_root);
-        let mut delivered = 0usize;
+        self.checked_wasm_catalog(ctx)?;
+        let ready = self
+            .wasm_runtime
+            .event_batcher
+            .take_ready_for(now, Some(&ctx.workspace_root));
+        let mut delivered = 0;
         for (scope, events) in ready {
-            if scope.workspace_root != ctx.workspace_root {
-                continue;
-            }
-            let Some(active) = snap.instances.get(&scope.plugin_id) else {
-                continue;
-            };
-            if active.reference.instance_id != scope.instance_id
-                || active.reference.generation != scope.generation
-            {
-                continue;
-            }
-            let Ok(inst) = self
-                .wasm_runtime
-                .ensure_instance(self, ctx, &scope.plugin_id, has_write_control, local_only)
-                .await
-            else {
-                continue;
-            };
-            let batch: Vec<HostEvent> = events
-                .into_iter()
-                .map(|e| HostEvent {
-                    kind: e.kind,
-                    timestamp_ms: e.timestamp_ms,
-                    payload_json: e.payload_json,
-                })
-                .collect();
-            let count = batch.len();
-            if inst.on_events_batch(&batch).await.is_ok() {
-                delivered += count;
-            }
+            delivered += self
+                .deliver_events(ctx, scope, events, has_write_control, local_only)
+                .await;
         }
         Ok(delivered)
     }
 
-    /// 跨工作区冲刷达到 150ms 去抖窗口的插件事件批次（供后台定时任务调用）。
+    /// 后台投递没有客户端写控制权。
     pub async fn flush_all_ready_events(&self, now: Instant) -> usize {
         if !self.runtimes.wasm {
             return 0;
         }
-        let ready = self.wasm_runtime.event_batcher.take_ready(now);
-        let mut delivered = 0usize;
-        for (scope, events) in ready {
-            let snap = self.snapshot(&scope.workspace_root);
-            let Some(active) = snap.instances.get(&scope.plugin_id) else {
-                continue;
-            };
-            if active.reference.instance_id != scope.instance_id
-                || active.reference.generation != scope.generation
-            {
-                continue;
-            }
+        let mut delivered = 0;
+        for (scope, events) in self.wasm_runtime.event_batcher.take_ready(now) {
             let ctx = super::RequestContext {
                 user_id: super::current_host_user(),
                 client_id: 0,
                 workspace_root: scope.workspace_root.clone(),
-                catalog_revision: snap.revision,
+                catalog_revision: self.snapshot(&scope.workspace_root).revision,
                 control_generation: self.current_control_gen_fn(0)(&scope.workspace_root),
             };
-            let Ok(inst) = self
-                .wasm_runtime
-                .ensure_instance(self, &ctx, &scope.plugin_id, true, true)
-                .await
-            else {
-                continue;
-            };
-            let batch: Vec<HostEvent> = events
-                .into_iter()
-                .map(|e| HostEvent {
-                    kind: e.kind,
-                    timestamp_ms: e.timestamp_ms,
-                    payload_json: e.payload_json,
-                })
-                .collect();
-            let count = batch.len();
-            if inst.on_events_batch(&batch).await.is_ok() {
-                delivered += count;
-            }
+            delivered += self.deliver_events(&ctx, scope, events, false, true).await;
         }
         delivered
+    }
+
+    async fn deliver_events(
+        &self,
+        ctx: &super::RequestContext,
+        scope: EventScopeKey,
+        events: Vec<PendingHostEvent>,
+        has_write_control: bool,
+        local_only: bool,
+    ) -> usize {
+        let Ok(snap) = self.checked_wasm_catalog(ctx) else {
+            return 0;
+        };
+        let Some(active) = snap.instances.get(&scope.plugin_id) else {
+            return 0;
+        };
+        if active.reference.instance_id != scope.instance_id
+            || active.reference.generation != scope.generation
+        {
+            return 0;
+        }
+        // 入队后可能已撤权，不能复用当时的授权。
+        let Ok(grants) = self.store.batch(&ctx.workspace_root) else {
+            return 0;
+        };
+        let Some(access) = ToolAccess::wasm(&snap, &grants.grants, &ctx.user_id, &scope.plugin_id)
+        else {
+            return 0;
+        };
+        let batch: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| {
+                let payload = serde_json::from_str(&event.payload_json).ok()?;
+                let payload_json = access.event_payload(&event.kind, &payload)?;
+                Some(HostEvent {
+                    kind: event.kind,
+                    timestamp_ms: event.timestamp_ms,
+                    payload_json,
+                })
+            })
+            .collect();
+        if batch.is_empty() {
+            return 0;
+        }
+        let Ok(inst) = self
+            .wasm_runtime
+            .ensure_instance(self, ctx, &scope.plugin_id, has_write_control, local_only)
+            .await
+        else {
+            return 0;
+        };
+        if self.store.batch(&ctx.workspace_root).is_ok_and(|current| {
+            current.grants.grants.get(&scope.plugin_id)
+                == grants.grants.grants.get(&scope.plugin_id)
+        }) && inst.on_events_batch(&batch).await.is_ok()
+        {
+            batch.len()
+        } else {
+            0
+        }
     }
 
     /// 按 `activation_events`（`*`、`onStartupFinished` 或精确匹配 `event`）自动激活 WASM 插件。
@@ -693,7 +865,7 @@ impl super::PluginHost {
                         .manifest
                         .activation_events
                         .iter()
-                        .any(|ev| ev == "*" || ev == "onStartupFinished" || ev == event)
+                        .any(|ev| ev == "*" || ev == event)
             })
             .map(|(pid, _)| pid.clone())
             .collect();
@@ -992,22 +1164,19 @@ fn is_forbidden_ssrf_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
 
 fn build_simple_unified_diff(rel_path: &str, old: &str, new: &str) -> String {
     let mut out = format!("--- a/{rel_path}\n+++ b/{rel_path}\n");
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
     out.push_str(&format!(
         "@@ -1,{} +1,{} @@\n",
-        old_lines.len(),
-        new_lines.len()
+        old.lines().count(),
+        new.lines().count()
     ));
-    for line in old_lines.iter().take(200) {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in new_lines.iter().take(200) {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
+    for (prefix, text) in [('-', old), ('+', new)] {
+        for line in text.split_inclusive('\n') {
+            out.push(prefix);
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        }
     }
     out
 }
@@ -1066,66 +1235,81 @@ impl HostBackend for DaemonHostBackend {
             self.check_cap("fs", "write", &path, true)?;
             let norm = harnix_plugin::normalize_rel_path(&path)
                 .ok_or_else(|| "提议修改路径非法，只允许工作区相对路径".to_string())?;
-            if new_content.len() > 256 * 1024 {
-                return Err("提议修改内容超过 256 KiB 上限".into());
+            if new_content.len() > super::edits::MAX_BYTES || summary.len() > 4096 {
+                return Err("提议内容超过 256 KiB 或摘要超过 4 KiB".into());
             }
-            let canon_root = self
-                .workspace_root
-                .canonicalize()
-                .map_err(|e| e.to_string())?;
-            let mut prefix = canon_root.clone();
-            for comp in Path::new(&norm).components() {
-                prefix.push(comp);
-                match prefix.symlink_metadata() {
-                    Ok(meta) if meta.is_symlink() => {
-                        return Err("禁止通过符号链接提议修改工作区外文件".into());
-                    }
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(e.to_string());
-                    }
-                    _ => {}
-                }
-            }
-            let target = canon_root.join(&norm);
-            let old_content = match target.symlink_metadata() {
-                Ok(meta) if meta.is_file() => {
-                    let canon = target.canonicalize().map_err(|e| e.to_string())?;
-                    if canon != target {
-                        return Err("禁止通过符号链接提议修改工作区外文件".into());
-                    }
-                    fs::read_to_string(canon).unwrap_or_default()
-                }
-                Ok(_) => return Err("提议目标不是普通文件".into()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(e.to_string()),
+            let live = self.live.as_ref().ok_or("当前宿主不支持修改审批")?;
+            let store = live.edit_proposals.as_ref().ok_or("审批队列不可用")?;
+            let original =
+                super::edits::read_original(&self.workspace_root, &norm).map_err(|e| e.message)?;
+            let old = original.as_deref().unwrap_or_default();
+            let diff = build_simple_unified_diff(&norm, old, &new_content);
+            // 只有写授权的插件不能从差异反推出原文。
+            let response_diff = if self.check_cap("fs", "read", &norm, false).is_ok() {
+                diff.clone()
+            } else {
+                build_simple_unified_diff(&norm, "", &new_content)
             };
-            let diff = build_simple_unified_diff(&norm, &old_content, &new_content);
-            let mut rand = [0u8; 6];
-            let _ = getrandom::fill(&mut rand);
-            let proposal_id = format!(
-                "edit-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                rand[0], rand[1], rand[2], rand[3], rand[4], rand[5]
+            let mut rand = [0u8; 16];
+            getrandom::fill(&mut rand).map_err(|e| e.to_string())?;
+            let proposal_id = format!("edit-{}", super::journal::sha256_hex(&rand));
+            let digest = super::journal::sha256_hex(
+                json!([
+                    proposal_id,
+                    self.instance.instance_id,
+                    self.instance.generation,
+                    live.generation,
+                    self.package.content_sha256,
+                    norm,
+                    original,
+                    new_content,
+                    summary
+                ])
+                .to_string()
+                .as_bytes(),
             );
-            if let Some(store) = self.live.as_ref().and_then(|l| l.edit_proposals.as_ref()) {
+            {
                 let mut map = store.lock().unwrap();
-                let ws_count = map
+                if !self.current() {
+                    return Err("插件实例或控制权已变化".into());
+                }
+                map.retain(|_, p| {
+                    p.workspace_root != self.workspace_root
+                        || p.control_generation == live.generation
+                });
+                if map
                     .values()
-                    .filter(|p| p.workspace_root == canon_root)
-                    .count();
-                if ws_count >= 64 {
+                    .filter(|p| p.workspace_root == self.workspace_root)
+                    .count()
+                    >= 64
+                {
                     return Err("待审批修改提议已达上限（64 条）".into());
                 }
                 map.insert(
                     proposal_id.clone(),
                     super::PluginEditProposal {
                         proposal_id: proposal_id.clone(),
-                        workspace_root: canon_root,
+                        workspace_root: self.workspace_root.clone(),
                         plugin_id: self.package.id.clone(),
+                        user_id: self.user_id.clone(),
+                        instance: self.instance.clone(),
+                        control_generation: live.generation,
                         path: norm.clone(),
+                        original,
                         new_content,
                         summary: summary.clone(),
-                        diff: diff.clone(),
+                        diff,
+                        digest,
                     },
+                );
+            }
+            if let Some(push) = &live.ui_push {
+                push.notify_view_updated(
+                    &self.ui,
+                    &self.workspace_root,
+                    &self.package.id,
+                    "*",
+                    Instant::now(),
                 );
             }
             let _ = self.journal.record(
@@ -1145,7 +1329,7 @@ impl HostBackend for DaemonHostBackend {
                 "status": "pending_approval",
                 "path": norm,
                 "summary": summary,
-                "diff": diff,
+                "diff": response_diff,
             }))
             .map_err(|e| e.to_string())
         })
@@ -1355,7 +1539,7 @@ impl HostBackend for DaemonHostBackend {
                 } else {
                     initial_origin = Some(this_origin);
                 }
-                self.check_cap("net", "fetch", &host, false)?;
+                self.check_cap("net", "fetch", &host, true)?;
                 let is_loop = is_loopback_url(&cur_url);
                 if self.local_only && !is_loop {
                     let _ = self.journal.record(
@@ -1605,26 +1789,16 @@ pub fn deferred_plugin_tool_specs(store: &Store, workspace_root: &Path) -> Vec<T
     let Ok(pkgs) = store.recover(workspace_root) else {
         return Vec::new();
     };
-    let mut specs = Vec::new();
-    for pkg in pkgs {
-        let manifest = &pkg.package.manifest;
-        for tool in &manifest.contributions.tools {
-            let full_name = format!("{}:{}", manifest.id, tool.name);
-            let input_schema = match &tool.input_schema {
-                Some(path) => match super::verify::tool_schema(path, &pkg.files) {
-                    Ok(schema) => schema,
-                    Err(_) => continue,
-                },
-                None => json!({ "type": "object", "properties": {} }),
-            };
-            specs.push(ToolSpec {
-                name: full_name,
-                description: tool.summary.clone(),
-                input_schema,
-            });
-        }
-    }
-    specs
+    pkgs.iter()
+        .flat_map(|pkg| {
+            pkg.package
+                .manifest
+                .contributions
+                .tools
+                .iter()
+                .filter_map(|tool| super::tools::tool_spec(pkg, tool))
+        })
+        .collect()
 }
 
 /// 从字节流加载并激活一个受控 WASM 插件实例。

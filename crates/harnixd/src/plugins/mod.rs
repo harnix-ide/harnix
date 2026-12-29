@@ -20,8 +20,10 @@ pub mod agent;
 pub mod approval;
 pub mod author;
 pub mod batch;
+mod commands;
 pub mod config;
 pub mod development;
+mod edits;
 pub mod hooks;
 pub mod import;
 pub mod journal;
@@ -36,11 +38,34 @@ pub mod source;
 pub mod store;
 pub mod svn;
 pub mod switch;
+mod tools;
 pub mod ui;
 pub mod updates;
 pub mod verify;
 #[cfg(feature = "wasm-plugins")]
 pub mod wasm;
+
+/// 只让操作同一对象的请求排队。最后一个等待者离开后，锁可以释放。
+#[derive(Default)]
+struct RequestLocks<K>(
+    std::sync::Mutex<std::collections::BTreeMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+);
+
+impl<K: Ord> RequestLocks<K> {
+    async fn acquire(&self, key: K) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.0.lock().unwrap();
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let slot = locks.entry(key).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+}
 
 /// 本机导入入口专用证明文件名（位于私有 runtime 目录，随服务启动轮换、停机清理）。
 pub const PLUGIN_IMPORT_TOKEN_FILENAME: &str = "plugin-import.token";
@@ -284,6 +309,11 @@ pub struct PluginEditProposal {
     pub new_content: String,
     pub summary: String,
     pub diff: String,
+    user_id: String,
+    instance: harnix_plugin::InstanceRef,
+    control_generation: u64,
+    original: Option<String>,
+    digest: String,
 }
 
 pub(crate) type EditProposalMap =
@@ -383,12 +413,14 @@ pub struct PluginHost {
     scopes: Arc<ScopeManager>,
     ui: Arc<ui::PluginUiHost>,
     ui_push: Arc<UiPushCoordinator>,
+    ui_actions: RequestLocks<(PathBuf, u64)>,
     #[cfg(feature = "wasm-plugins")]
     wasm_runtime: Arc<wasm::WasmRuntimeHost>,
     l3_supervisor: Arc<process::L3Supervisor>,
     mcp_processes: Arc<std::sync::Mutex<mcp::ManagedMcpRegistry>>,
     lsp: RwLock<Option<Arc<crate::lsp::LspManager>>>,
     edit_proposals: Arc<EditProposalMap>,
+    edit_write: std::sync::Mutex<()>,
     notify_catalog: RwLock<Option<NotifyCatalogFn>>,
     control_gen: RwLock<Option<ControlGenFn>>,
     import_proof: RwLock<Option<String>>,
@@ -424,19 +456,87 @@ impl PluginHost {
             scopes,
             ui: Arc::new(ui::PluginUiHost::new()),
             ui_push: Arc::new(UiPushCoordinator::default()),
+            ui_actions: RequestLocks::default(),
             #[cfg(feature = "wasm-plugins")]
             wasm_runtime: Arc::new(wasm::WasmRuntimeHost::new()),
             l3_supervisor: Arc::new(process::L3Supervisor::new()),
             mcp_processes: Arc::new(std::sync::Mutex::new(mcp::ManagedMcpRegistry::default())),
             lsp: RwLock::new(None),
             edit_proposals: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            edit_write: std::sync::Mutex::new(()),
             notify_catalog: RwLock::new(None),
             control_gen: RwLock::new(None),
             import_proof: RwLock::new(None),
         })
     }
 
-    /// 返回 L3 独立进程统一监管调度器。
+    fn require_grant(
+        &self,
+        ctx: &RequestContext,
+        id: &str,
+        action: harnix_plugin::Action,
+    ) -> Result<(), PluginError> {
+        self.check_running(&ctx.workspace_root, id)?;
+        let snap = self.snapshot(&ctx.workspace_root);
+        if snap.revision != ctx.catalog_revision
+            || snap.workspace_root != ctx.workspace_root
+            || self.current_control_gen_fn(ctx.control_generation)(&ctx.workspace_root)
+                != ctx.control_generation
+        {
+            return Err(batch::stale());
+        }
+        let pkg = &snap.resources.get(id).ok_or_else(batch::stale)?.package;
+        let instance = &snap.instances.get(id).ok_or_else(batch::stale)?.reference;
+        let batch = self.store.batch(&ctx.workspace_root)?;
+        let (decision, reason) = harnix_plugin::decide_with_reason(
+            &harnix_plugin::CallContext {
+                user_id: ctx.user_id.clone(),
+                workspace: batch.canonical_root,
+                package: pkg.package_ref.clone(),
+                target_instance: instance.clone(),
+                active_instance: Some(instance.clone()),
+                has_workspace_access: true,
+                has_write_control: true,
+                caller_allows: true,
+                manifest_capabilities: pkg.manifest.capabilities.clone(),
+                grants: batch.grants.grants.get(id).cloned().unwrap_or_default(),
+                host_policy_denies: vec![],
+                agent_limits: Default::default(),
+                interactive: false,
+            },
+            &action,
+        );
+        if decision != harnix_plugin::Decision::Allow {
+            return Err(PluginError::new("CAPABILITY_DENIED", reason));
+        }
+        Ok(())
+    }
+
+    fn require_view_grant(
+        &self,
+        ctx: &RequestContext,
+        plugin_id: &str,
+        slot: &str,
+        view: &str,
+    ) -> Result<(), PluginError> {
+        self.require_grant(
+            ctx,
+            plugin_id,
+            harnix_plugin::Action {
+                resource: "ui".into(),
+                action: if slot == "statusbar_item" {
+                    "statusbar"
+                } else {
+                    "panel"
+                }
+                .into(),
+                target: format!("{slot}:{view}"),
+                requires_write_control: false,
+                is_text_declaration_only: false,
+            },
+        )
+    }
+
     pub fn l3_supervisor(&self) -> &Arc<process::L3Supervisor> {
         &self.l3_supervisor
     }
@@ -465,12 +565,7 @@ impl PluginHost {
             .collect()
     }
 
-    /// 取出并消费指定修改提议（审批流使用）。
-    pub fn take_edit_proposal(&self, proposal_id: &str) -> Option<PluginEditProposal> {
-        self.edit_proposals.lock().unwrap().remove(proposal_id)
-    }
-
-    /// 向工作区所有已启用的 WASM 插件事件队列投递一条宿主事件（150ms 去抖批处理）。
+    /// 只给订阅事件且有权读取内容的插件入队。
     pub fn emit_workspace_event(&self, workspace_root: &Path, kind: &str, payload_json: &str) {
         #[cfg(feature = "wasm-plugins")]
         if self.runtimes.wasm {
@@ -482,17 +577,21 @@ impl PluginHost {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
+            if snap.instances.is_empty() {
+                return;
+            }
+            let Ok(payload) = serde_json::from_str(payload_json) else {
+                return;
+            };
+            let Ok(batch) = self.store.batch(&canon) else {
+                return;
+            };
+            let user = current_host_user();
             for (pid, inst) in &snap.instances {
-                if matches!(
-                    inst.state,
-                    harnix_plugin::State::Loaded | harnix_plugin::State::Active
-                ) && snap.resources.get(pid).is_some_and(|p| {
-                    p.package
-                        .manifest
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|r| r.wasm.is_some())
-                }) {
+                if let Some(payload_json) =
+                    tools::ToolAccess::wasm(&snap, &batch.grants, &user, pid)
+                        .and_then(|access| access.event_payload(kind, &payload))
+                {
                     self.wasm_runtime.event_batcher.enqueue(
                         wasm::EventScopeKey {
                             workspace_root: canon.clone(),
@@ -503,7 +602,7 @@ impl PluginHost {
                         wasm::PendingHostEvent {
                             kind: kind.to_owned(),
                             timestamp_ms: ts,
-                            payload_json: payload_json.to_owned(),
+                            payload_json,
                         },
                         std::time::Instant::now(),
                     );
@@ -932,6 +1031,11 @@ impl PluginHost {
         ctx: &RequestContext,
         req: &harnix_protocol::PluginUiActionReq,
     ) -> Result<harnix_protocol::PluginUiActionResp, PluginError> {
+        // 同一窗口的重试要等前一次执行完，才能从去重表取到结果。
+        let _guard = self
+            .ui_actions
+            .acquire((ctx.workspace_root.clone(), ctx.client_id))
+            .await;
         match self.ui.prepare_action(ctx, req)? {
             ui::PreparedUiAction::Done(resp) => {
                 if let Ok(action) = harnix_plugin::ui::parse_action_json(&req.action_json) {
@@ -953,18 +1057,13 @@ impl PluginHost {
                 let Some(active) = snap.instances.get(&action.identity.plugin_id) else {
                     return Err(PluginError::new("PLUGIN_STALE", "目标插件未启用或已卸载"));
                 };
-                if active.reference.instance_id != action.identity.instance_id
+                if snap.revision != ctx.catalog_revision
+                    || self.current_control_gen_fn(ctx.control_generation)(&ctx.workspace_root)
+                        != ctx.control_generation
+                    || active.reference.instance_id != action.identity.instance_id
                     || active.reference.generation != action.identity.generation
                 {
                     return Err(PluginError::new("PLUGIN_STALE", "插件视图实例已过期"));
-                }
-                if let Some(existing) = self.ui.get_shared_snapshot(
-                    &ctx.workspace_root,
-                    &action.identity.plugin_id,
-                    &action.identity.view_id,
-                ) && existing.identity.revision != action.identity.revision
-                {
-                    return Err(PluginError::new("PLUGIN_STALE", "插件视图版本已更新"));
                 }
                 let pkg = snap
                     .resources
@@ -978,26 +1077,33 @@ impl PluginHost {
                     .iter()
                     .find(|v| v.id == action.identity.view_id)
                     .ok_or_else(|| PluginError::new("PLUGIN_STALE", "插件视图声明不存在"))?;
+                self.ui.check_action_view(ctx, &action, &view_decl.slot)?;
+                self.check_running(&ctx.workspace_root, &action.identity.plugin_id)?;
                 match view_decl.handler {
                     Some(harnix_plugin::HandlerKind::Process) if self.runtimes.process => {
+                        self.require_view_grant(
+                            ctx,
+                            &action.identity.plugin_id,
+                            &view_decl.slot,
+                            &view_decl.id,
+                        )?;
                         let params_json = serde_json::to_string(&*action)
                             .map_err(|e| PluginError::new("UI_INVALID_ACTION", e.to_string()))?;
-                        let ws = ctx.workspace_root.clone();
-                        let pid = action.identity.plugin_id.clone();
-                        let sup = Arc::clone(&self.l3_supervisor);
-                        let res = tokio::task::spawn_blocking(move || {
-                            sup.call_plugin(
-                                &ws,
-                                &pid,
+                        let res = self
+                            .call_process(
+                                ctx,
+                                &action.identity.plugin_id,
                                 "views.on_ui_action",
-                                &params_json,
-                                5_000,
-                                true,
-                                None,
+                                params_json,
                             )
-                        })
-                        .await
-                        .map_err(|e| PluginError::new("L3_JOIN_ERROR", e.to_string()))??;
+                            .await?;
+                        if self.snapshot(&ctx.workspace_root).revision != ctx.catalog_revision
+                            || self.current_control_gen_fn(ctx.control_generation)(
+                                &ctx.workspace_root,
+                            ) != ctx.control_generation
+                        {
+                            return Err(PluginError::new("PLUGIN_STALE", "插件或控制权已变化"));
+                        }
                         let mut snapshot_json = String::new();
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&res.result_json)
                             && let Some(raw_snap) =
@@ -1034,49 +1140,12 @@ impl PluginHost {
                                     "L3 返回的视图快照不属于当前实例或未在清单中声明",
                                 ));
                             }
-                            let batch = self.store.batch(&ctx.workspace_root)?;
-                            let cap_ctx = harnix_plugin::CallContext {
-                                user_id: ctx.user_id.clone(),
-                                workspace: active.reference.workspace.clone(),
-                                package: pkg.package.package_ref.clone(),
-                                target_instance: active.reference.clone(),
-                                active_instance: Some(active.reference.clone()),
-                                has_workspace_access: true,
-                                has_write_control: true,
-                                manifest_capabilities: pkg.package.manifest.capabilities.clone(),
-                                grants: batch
-                                    .grants
-                                    .grants
-                                    .get(&action.identity.plugin_id)
-                                    .cloned()
-                                    .unwrap_or_default(),
-                                host_policy_denies: Vec::new(),
-                                caller_allows: true,
-                                agent_limits: harnix_plugin::AgentLimits::default(),
-                                interactive: false,
-                            };
-                            let ui_action_name =
-                                if parsed.slot == harnix_plugin::ui::UiSlot::StatusbarItem {
-                                    "statusbar"
-                                } else {
-                                    "panel"
-                                };
-                            let (dec, reason) = harnix_plugin::decide_with_reason(
-                                &cap_ctx,
-                                &harnix_plugin::Action {
-                                    resource: "ui".into(),
-                                    action: ui_action_name.into(),
-                                    target: format!("{slot_str}:{}", parsed.identity.view_id),
-                                    requires_write_control: false,
-                                    is_text_declaration_only: false,
-                                },
-                            );
-                            if dec != harnix_plugin::Decision::Allow {
-                                return Err(PluginError::new(
-                                    "CAPABILITY_DENIED",
-                                    format!("L3 视图能力受限：{reason}"),
-                                ));
-                            }
+                            self.require_view_grant(
+                                ctx,
+                                &action.identity.plugin_id,
+                                slot_str,
+                                &parsed.identity.view_id,
+                            )?;
                             self.ui.register_view(&ctx.workspace_root, parsed)?;
                             snapshot_json = raw_snap.to_owned();
                         }
@@ -1153,6 +1222,13 @@ impl PluginHost {
         #[cfg(feature = "wasm-plugins")]
         self.wasm_runtime.sync_catalog(&catalog);
         self.l3_supervisor.sync_catalog(&catalog);
+        self.edit_proposals.lock().unwrap().retain(|_, edit| {
+            edit.workspace_root != canon_root
+                || catalog
+                    .instances
+                    .get(&edit.plugin_id)
+                    .is_some_and(|i| i.reference == edit.instance)
+        });
         if self.runtimes.declarative_ui {
             self.ui.catalog_changed(&catalog);
             self.notify_ui_view_updated(canon_root, "*", "*", std::time::Instant::now());

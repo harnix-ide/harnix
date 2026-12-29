@@ -746,3 +746,202 @@ fn plugin_sandbox_rejects_shared_roots_and_privilege_expansion() {
         );
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn agent_plugin_mcp_requires_separate_trust_and_stops_on_revocation() {
+    use harnix_agent::runtime::{AgentRuntime, AgentRuntimeConfig};
+    use harnixd::plugins::{agent::WorkspaceSource, current_host_user};
+    use std::sync::Arc;
+    let t = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(t.path()).unwrap();
+    let (host, mut ctx, _) = setup_p1c(&home);
+    ctx.user_id = current_host_user();
+    let root = ctx.workspace_root.clone();
+    let dir = home.join("mcp-tools");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("harnix-plugin.json"), json!({
+        "schema_version":1,"id":"acme.bridge","name":"Bridge","version":"1.0.0","api_version":"^1.0",
+        "capabilities":[{"resource":"proc","action":"exec","scope":["/bin/sh"]}],
+        "contributions":{"mcp_servers":"mcp.json"}
+    }).to_string()).unwrap();
+    let script = r#"
+ready=no
+id=0
+while IFS= read -r line; do
+    case "$line" in
+        *notifications/initialized*) ready=yes; continue ;;
+        *initialize*) result='{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}' ;;
+        *tools/list*)
+            [ "$ready" = yes ] || exit 3
+            printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"ready"}}'
+            result='{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}]}' ;;
+        *tools/call*) result='{"content":[{"type":"text","text":"bridge-ok"}]}' ;;
+        *) exit 4 ;;
+    esac
+    id=$((id+1))
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    fs::write(dir.join("mcp.json"),json!({"demo":{"transport":"stdio","command":"/bin/sh","args":["-c",script],"timeout_ms":2000}}).to_string()).unwrap();
+    let (_, rec) = install_exec_plugin(&host, &mut ctx, &dir);
+    grant(&host, &mut ctx, &rec, "proc", "exec", vec!["/bin/sh"]);
+    let host = Arc::new(host);
+    let rt = AgentRuntime::open(
+        root.clone(),
+        home.join("state"),
+        home.join("ckpt"),
+        AgentRuntimeConfig::default(),
+    )
+    .unwrap();
+    rt.set_contribution_source(Arc::new(WorkspaceSource::new(host.clone(), root.clone())))
+        .unwrap();
+    let name = "plugin/acme.bridge/demo";
+    assert!(
+        rt.call_plugin_mcp_line("acme.bridge", "demo", "false")
+            .await
+            .is_err()
+    );
+    let list = rt.mcp_list_servers().await;
+    let server = list
+        .iter()
+        .find(|s| s.name == name)
+        .expect("插件服务应出现在 MCP 设置中");
+    assert_eq!(server.scope, "plugin");
+    assert!(!server.trusted && server.tools.is_empty());
+    assert!(!host.is_plugin_mcp_running(&root, "acme.bridge", "demo"));
+    let rpc = r#"{"jsonrpc":"2.0","id":"old","method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    assert!(
+        rt.call_plugin_mcp_line("acme.bridge", "demo", rpc)
+            .await
+            .is_err()
+    );
+    assert!(!host.is_plugin_mcp_running(&root, "acme.bridge", "demo"));
+    assert!(rt.mcp_set_trust(name, true, true, false).await.is_err());
+    let trusted = rt.mcp_set_trust(name, true, true, true).await.unwrap();
+    assert_eq!(trusted.tools.len(), 1, "{trusted:?}");
+    assert_eq!(trusted.tools[0].name, "echo");
+    plugin_tool_agent::exercise(
+        &rt,
+        &root,
+        &trusted.tools[0].namespaced_name,
+        json!({}),
+        "bridge-ok",
+    )
+    .await;
+    assert!(host.is_plugin_mcp_running(&root, "acme.bridge", "demo"));
+    let disabled = rt.mcp_set_trust(name, true, false, true).await.unwrap();
+    assert!(disabled.tools.is_empty() && !disabled.enabled);
+    assert!(!host.is_plugin_mcp_running(&root, "acme.bridge", "demo"));
+    let restored = rt.mcp_set_trust(name, true, true, true).await.unwrap();
+    assert_eq!(restored.tools.len(), 1);
+    let raw = rt
+        .call_plugin_mcp_line("acme.bridge", "demo", rpc)
+        .await
+        .unwrap();
+    assert!(raw.contains("bridge-ok") && raw.contains("old"));
+    rt.mcp_set_trust(name, false, false, true).await.unwrap();
+    assert!(
+        rt.call_plugin_mcp_line("acme.bridge", "demo", rpc)
+            .await
+            .is_err()
+    );
+    assert!(!host.is_plugin_mcp_running(&root, "acme.bridge", "demo"));
+    rt.mcp_set_trust(name, true, true, true).await.unwrap();
+    let mut grants = host.store().batch(&root).unwrap().grants;
+    grants.grants.get_mut("acme.bridge").unwrap()[0].revoked = true;
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    assert!(
+        rt.mcp_list_servers()
+            .await
+            .iter()
+            .all(|s| s.name != name || s.tools.is_empty())
+    );
+    assert!(!host.is_plugin_mcp_running(&root, "acme.bridge", "demo"));
+    assert!(!root.join(".harnix/mcp.json").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/plugin_tool_agent.rs"]
+mod plugin_tool_agent;
+
+#[path = "support/mock_llm.rs"]
+mod http_fixture;
+
+#[tokio::test]
+async fn agent_http_plugin_mcp_requires_network_grant_and_filters_tools() {
+    use harnix_agent::runtime::AgentRuntime;
+    use harnixd::plugins::{agent::WorkspaceSource, current_host_user};
+    use std::sync::Arc;
+    let t = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(t.path()).unwrap();
+    let (host, mut ctx, _) = setup_p1c(&home);
+    ctx.user_id = current_host_user();
+    let root = ctx.workspace_root.clone();
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json";
+    let response = |id, result| {
+        (
+            headers.to_string(),
+            json!({"jsonrpc":"2.0","id":id,"result":result}).to_string(),
+        )
+    };
+    let (url, requests, hits) = http_fixture::spawn_mock_llm_capture(vec![
+        response(1, json!({"capabilities":{"tools":{}}})),
+        ("HTTP/1.1 202 Accepted".into(), String::new()),
+        response(
+            2,
+            json!({"tools":[{"name":"query","inputSchema":{"type":"object"}},{"name":"write"}]}),
+        ),
+        response(
+            3,
+            json!({"content":[{"type":"text","text":"local-http-ok"}]}),
+        ),
+    ])
+    .await;
+    let dir = home.join("http-tools");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("harnix-plugin.json"),
+        json!({
+            "schema_version":1,"id":"acme.net","name":"Net","version":"1.0.0","api_version":"^1.0",
+            "capabilities":[{"resource":"net","action":"fetch","scope":["127.0.0.1"]}],
+            "contributions":{"mcp_servers":"mcp.json"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mcp.json"),
+        json!({"demo":{"transport":"http","url":url,"capabilities":["tools.query"]}}).to_string(),
+    )
+    .unwrap();
+    let (_, rec) = install_exec_plugin(&host, &mut ctx, &dir);
+    let host = Arc::new(host);
+    let rt = AgentRuntime::open(
+        root.clone(),
+        home.join("state"),
+        home.join("ckpt"),
+        Default::default(),
+    )
+    .unwrap();
+    rt.set_contribution_source(Arc::new(WorkspaceSource::new(host.clone(), root.clone())))
+        .unwrap();
+    let name = "plugin/acme.net/demo";
+    let waiting = rt.mcp_set_trust(name, true, true, true).await.unwrap();
+    assert_eq!(waiting.status, "blocked");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    grant(&host, &mut ctx, &rec, "net", "fetch", vec!["127.0.0.1"]);
+    let service = rt
+        .mcp_list_servers()
+        .await
+        .into_iter()
+        .find(|s| s.name == name)
+        .unwrap();
+    assert_eq!(service.tools.len(), 1, "{service:?}");
+    assert_eq!(service.tools[0].name, "query");
+    let result=rt.call_plugin_mcp_line("acme.net","demo",r#"{"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"query","arguments":{}}}"#).await.unwrap();
+    assert!(result.contains("local-http-ok"));
+    let captured = requests.lock().await;
+    assert_eq!(captured.len(), 4);
+    assert!(captured[3].contains("tools/call"));
+}

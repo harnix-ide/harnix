@@ -1,119 +1,123 @@
 # 插件系统实现核对与修复记录
 
-2026-12-29 · Harnix 0.3.2 · 基于 `643c091` 和本次工作区修复
+2026-12-30 · Harnix 0.3.2 · 核对到 `3f214b3`，含本轮工作区修复
 
 ## 现在可以用什么
 
-桌面端能运行内置 L1 模块。默认服务端能管理 L0 声明包，并把命令、技能和角色交给 Agent。安装一个带 Hook、MCP、WASM、独立进程或自定义视图的包，普通服务端会返回 `RUNTIME_UNAVAILABLE`。
+桌面端能运行内置 L1 模块。服务端默认只接受 L0 声明包，可管理插件、执行文本命令和使用技能、角色。带执行入口或自定义视图的包默认会被拒绝。这个默认值没有改。
 
-[服务端入口](../../crates/harnixd/src/lib.rs)调用 `RuntimeCapabilities::declarative_only()`。[运行时开关](../../crates/harnixd/src/plugins/mod.rs)把后面的阶段分开。Cargo 默认编译了 WASM 支持，启动时仍要由宿主显式开启。即使开启全部开关，Agent、编辑器与插件之间还有几段调用没有接上。
+[服务端启动参数](../../crates/harnixd/src/main.rs)和[运行时开关](../../crates/harnixd/src/plugins/mod.rs)支持 `--plugin-runtimes` 和 `HARNIX_PLUGIN_RUNTIMES`。按需选择 `hooks_mcp`、`declarative_ui`、`wasm`、`process`。WASM 还需要编译时启用 `wasm-plugins`。打开开关后，插件仍须声明能力并取得授权。
 
-本次保留默认开关。按 [FR-B1 至 FR-B13](../requirements/plugins.md)、[插件设计第 6.4 节](../design/plugin-system-v2.md)和[桌面发布计划](../requirements/desktop-release.md)，V1 先交付内置模块。内部开发文档排在桌面正式版后，第三方执行环境和 SVN 属于 V2。
+按[插件需求 FR-B1 至 B13](../requirements/plugins.md)、[分阶段验收条件](../design/plugin-system-v2.md)和[桌面发布计划](../requirements/desktop-release.md)，V1 先交付内置模块。内部开发文档排在桌面正式版后，外部运行时和 SVN 按 V2 验收。
 
-## 分阶段核对
+## 从调用入口核对进度
 
-| 阶段和需求 | 已接通或可以单独验证 | 还缺什么 |
+| 范围 | 已有实现 | 还缺什么 |
 | --- | --- | --- |
-| [L1 内部模块](../../crates/harnix-workspace/src/modules.rs) · B1、B5、B13 | `ModuleHost` 注册字数统计，命令面板能调用，设置页列出模块和预算。 | 升级时不会自动生成重编译清单。未见按调用预算限流或告警的逻辑。 |
-| [P0 契约](plugin-p0.md) · B2、B3、B6、B9 | 清单、依赖图、能力、锁文件、WIT、协议及无界面测试。访问控制区分订阅、只读和写入权。 | 兼容前两个次版本的承诺从 1.0 开始。静态检查无法证明实际组件能激活和执行。 |
-| [P1a 声明包](plugin-p1a.md) · B1、B10、B11 | 本地目录导入、工作区命令、角色、技能、快捷键建议及冲突恢复。主题支持强调色，高亮查询覆盖 Rust、Go。 | 没有通用的插件菜单和可执行命令回调。重新连接服务端后可查请求结果，退出桌面进程后不会恢复未决草稿。 |
-| [P1b 分发](plugin-p1b.md) · B3、B4、B8、B12 | [CLI](../../crates/harnix-desktop/src/plugin_cli.rs)和设置页支持预览、确认、授权与回退。服务端有多版本锁定、Git、离线包、静态索引、验签、撤销、三级配置和开发链接。 | 开发链接有显式重载入口。作者工具以声明包为主。未验证线上索引、真实远程工作区的安装与回退。 |
-| [P1c 可执行声明](plugin-p1c.md) · B3、B4、B9 | 命令 Hook、MCP 标准输入输出、HTTP 出网判断及 macOS 插件沙箱可单独验证。 | Agent 的工具调用未自动执行插件 Hook，常规 MCP 管理器未自动加载插件配置。Linux 只有 bwrap 参数，Windows 只有隔离策略描述。两者实际启动时拒绝执行。 |
-| [P2 界面](plugin-p2.md) · B3、B4、B10 | 内置示例跑通 5 个槽位、14 类控件、双连接权限、快照、补丁与私有表单。 | 外部插件可以声明视图，缺少运行时快照时只显示占位。外部动作未分发给组件或进程。缺跨窗口实时推送，33 毫秒合并逻辑还没接入发送端。 |
-| [P3 WASM](plugin-p3.md) · B2、B3、B4、B13 | Wasmtime 能独立加载工具组件和完整组件。文件读取、私有存储、事件合并、工具描述及内部 Rust SDK 有测试。 | 启用插件后不会自动激活组件。Agent 实际工具调用、编辑器事件和视图回调没有接通。Git、诊断、提议修改、命令执行、HTTP、状态栏更新未接后端。 |
-| [P4 进程与 SVN](plugin-p4.md) · B4、B7、[D5 至 D7](../requirements/vcs.md) | 标准输入输出支持 protobuf 和 JSON-RPC，含握手、分块、超时、取消及崩溃处理。SVN 封装了首版 13 项命令，另有差异摘要。 | 缺自动启动、定期探活、重启和熔断的统一调度。未接本地套接字或命名管道。真实 SVN 调用没有在途取消，缺桌面版本控制入口和后台刷新。 |
+| [L1 内置模块](../../crates/harnix-workspace/src/modules.rs) · B1、B5、B13 | 字数统计可从命令面板运行。模块宿主能记耗时、告警、限流和生成重编译清单。 | 清单生成只有测试调用，未接升级或发布流程。 |
+| [P0 数据契约](plugin-p0.md) · B2、B3、B6、B9 | 清单、依赖图、授权、锁文件、WIT、协议和无界面测试。 | 1.0 后才承诺兼容前两个次版本。 |
+| [P1a 声明包](plugin-p1a.md) · B1、B10、B11 | 本地导入、工作区命令、角色、技能、键位建议和冲突恢复。命令面板和快捷键可以执行声明了回调的 WASM、L3 命令。 | 主题只支持强调色，高亮查询只覆盖 Rust、Go。桌面端调用运行时命令时传空参数对象。 |
+| [P1b 分发](plugin-p1b.md) · B3、B4、B8、B12 | [CLI](../../crates/harnix-desktop/src/plugin_cli.rs)和设置页能预览、确认、按范围授权、撤销和回退。支持 Git、离线包、静态索引、验签、锁定版本、三级配置和开发链接。桌面端能恢复未决草稿。 | [作者工具](../../crates/harnixd/src/plugins/author.rs)以声明包为主。线上索引和真实远端安装、回退还需实测。 |
+| [P1c Hook 和 MCP](plugin-p1c.md) · B3、B4、B9 | [Agent](../../crates/harnix-agent/src/runtime/hooks.rs)会执行命令型和 WASM Hook。[MCP 管理器](../../crates/harnix-agent/src/mcp.rs)接收插件声明，按服务单独授信。Agent 能搜索和调用插件的 stdio、HTTP/SSE 工具。 | 插件 MCP 只开放工具。资源、提示词、根目录查询和模型采样没有接入。Windows 缺真机验收。 |
+| [P2 界面](plugin-p2.md) · B3、B4、B10 | 内置示例覆盖 5 个槽位、14 类控件。支持共享快照、私有表单、补丁、跨窗口合并通知和外部 WASM、L3 动作。L3 进程可以在首次操作时启动。 | 外部视图未发布快照时只有默认卡片。未实测滚动 60fps。 |
+| [P3 WASM](plugin-p3.md) · B2、B3、B4、B13 | [Agent](../../crates/harnix-agent/src/runtime.rs)在非 Plan 模式接入 ToolSearch。工具、上下文、Hook、宿主事件和视图会按需加载真实组件。支持文件读取、KV、Git、诊断、命令和 HTTP。用户可在设置页预览、批准或拒绝修改。 | 待审批内容只保存在内存中。`activate_matching_plugins` 尚未接到启动事件。已开始的会话不会随插件目录版本更新工具描述。 |
+| [P4 进程与 SVN](plugin-p4.md) · B4、B7、[D5 至 D7](../requirements/vcs.md) | [进程客户端](../../crates/harnixd/src/plugins/process.rs)支持双协议、标准输入输出、Unix 套接字、限时、分块和取消。[Agent 工具](../../crates/harnixd/src/plugins/tools.rs)、视图和命令共用同一进程。宿主按需启动进程，定期探活，失败后退避重启或熔断。[SVN 服务](../../crates/harnixd/src/plugins/svn.rs)实现了 13 项命令。 | 自动启动目前只支持 `stdio`，Windows 命名管道未接。桌面端只检测本地工作副本，未通过插件查询状态、查看差异或提交。 |
 
-### 容易误判的几个地方
+对外 SDK、官方市场、第三方格式导入和 Web 渲染器另行排期。L2 和 L3 的冷启动预算还需在发布环境实测。
 
-- [桌面设置页](../../crates/harnix-desktop/src/ui/plugin_settings.rs)里的授权、撤销按钮只发送能力名。要限定到某个目录，目前需用 CLI 的 `--capability` 和 `--scope`。设置页显示包文件总大小和最近的错误信息，缺运行时资源用量、重启次数和完整日志。
-- [Agent 插件入口](../../crates/harnixd/src/plugins/agent.rs)已经能取命令、技能和角色。普通会话没有调用 [with_plugin_tools](../../crates/harnix-agent/src/runtime/tool_search.rs)，也没有把 `@<plugin_id>:<query>` 送到 WASM 上下文接口。工具描述测试通过后，还需要验证真正执行时的权限。
-- [MCP 辅助接口](../../crates/harnixd/src/plugins/mcp.rs)按宿主身份和插件授权检查。接入普通会话时还要传入发起连接的控制权和 Agent 限制，验证交接期间的在途调用。HTTP 目前做地址和出网策略预检，实际发送时还要核对解析结果和每次重定向。
-- [事件队列](../../crates/harnixd/src/plugins/wasm.rs)提供 150 毫秒去抖。还没接文件保存、诊断更新、Git HEAD 变化和会话事件。只看到队列里的测试事件不能确认编辑器事件已经送达插件。
+## 在 Agent 里使用插件工具
 
-现有的 LSP、普通 MCP 和 Agent 命令沙箱分别有自己的调用路径。它们的测试不能代替插件专用隔离测试。公开 SDK、官方市场、第三方格式导入、Web 渲染器以及 SVN 的 merge 和 externals 都在当前验收范围外。
+1. 启动 `harnixd` 时选择所需运行时。例如同时启用两类工具可用 `--plugin-runtimes hooks_mcp,process`。服务端的默认开关没有变。
+2. 在插件页安装、启用插件，核对并授予清单中的权限。L3 工具要有 `agent.tool.register` 和入口程序的 `proc.exec`。插件 MCP 进程需要 `proc.exec`，HTTP 服务需要对应主机的 `net.fetch`，还受网络和本机模式限制。
+3. 对于 MCP，在“扩展与 MCP”里找到 `plugin/<插件 ID>/<服务名>`，核对程序、参数、来源指纹后确认信任。停用和撤销信任不改工作区的 `mcp.json`。更换来源、包内容、程序或服务配置后需要重新核对信任。
+4. 开始新的 Agent 回合。工具摘要先进入 `tool_search`，选中后才加载完整的参数定义。Plan 不提供插件工具。Advisor 只提供声明为只读的 L3 和 WASM 工具。MCP 按服务信任和工具许可范围开放。工具名绑定插件实例，重载、停用或撤权后旧名称不能继续执行。
 
-### 当前 L1 重编译清单
+[插件 MCP](../../crates/harnix-agent/src/mcp/plugin.rs)沿用 MCP 管理器的握手、分页和故障熔断。标准输入输出进程由[服务端插件沙箱](../../crates/harnixd/src/plugins/mcp.rs)启动。`capabilities` 可用 `tools.query` 只开放名为 `query` 的工具，或用 `tools` 允许全部工具。没有指定时按普通 MCP 的默认配置处理。
+
+L3 工具在 `contributions.tools` 中声明 `handler` 为 `process`。服务端检查输入是否为符合声明的 JSON 对象。请求方法为 `tools.invoke_tool`，参数为 `name`、`arguments_json` 和 `call_id`。`result_json` 内的 JSON 对象用 `content` 返回文本，用 `is_error` 标记错误。返回内容上限为 1 MiB。下面是只读工具的清单片段，可与下方的 `worker` 进程配置一起使用。
+
+```json
+{
+  "capabilities": [
+    {"resource": "proc", "action": "exec", "scope": ["worker"]},
+    {"resource": "agent", "action": "tool.register", "scope": ["inspect"]}
+  ],
+  "contributions": {
+    "tools": [{"name": "inspect", "summary": "检查计数", "read_only": true, "handler": "process"}]
+  }
+}
+```
+
+## 命令、审批和进程怎么用
+
+- **命令**。在 `contributions.palette_commands` 指定 `handler` 为 `wasm` 或 `process`。启用插件后，命令面板显示标题和全名。快捷键按现有冲突规则注册。WASM 命令沿用本机模式，不能直接出网。运行时命令保留 Agent 草稿，停用时从目录移除。[服务端](../../crates/harnixd/src/plugins/commands.rs)核对实例、代次、工作区、写入权和参数。[调用协议](../../crates/harnix-protocol/src/messages/plugins.rs)复用 `PluginInvokeReq`，不带 `turn`，返回 `command_output`。相同请求号不会重复执行。
+- **审批**。在完整工作区打开[设置 → 插件](../../crates/harnix-desktop/src/ui/plugin_edits.rs)。需要启用分发管理并持有整个工作区写入权。先取摘要，点“查看差异”再取完整内容，每页 60 行。可拒绝或批准写入。原文件和新内容各限 256 KiB，每个工作区最多保留 64 条待批提议。控制权交接、实例失效或服务端重启后，要重新提交提议。
+- **L3 进程**。开启 `process` 运行时，给清单中的入口授予 `proc.exec`。视图还需开启 `declarative_ui` 并授权相应槽位。第一次调用时核验安装包和参数，再在插件沙箱里握手。每 15 秒探活。进程退出后只重启进程，不重发上次操作。停用、重载和服务端关闭会清理旧进程。
+
+[进程集成测试](../../crates/harnixd/tests/plugin_p4_l3_svn.rs)采用下面的清单片段。程序 `worker` 随包提供。命令方法是 `commands.run_command`，参数包含 `command_id` 和 `args`，回复使用 `result_json`。视图方法是 `views.on_ui_action`。
+
+```json
+{
+  "capabilities": [{"resource": "proc", "action": "exec", "scope": ["worker"]}],
+  "contributions": {
+    "palette_commands": [{"id": "count", "title": "计数", "handler": "process"}]
+  },
+  "runtime": {
+    "process": {"entry": "worker", "args": [], "protocol": "jsonrpc-2.0:ndjson", "transport": "stdio"}
+  }
+}
+```
+
+## 本轮修复
+
+| 复现的问题 | 修复方式和验证 |
+| --- | --- |
+| 插件 MCP 旧接口能绕过信任直接启动进程。插件工具发现只检查 WASM 入口。 | 旧接口和会话共用已授信连接。[MCP 测试](../../crates/harnixd/tests/plugin_p1c.rs)核对未信任、缺少出网授权、停用、恢复和撤销。L3 工具可在不编译 WASM 的构建中运行。两类工具都经过[本机模拟模型的完整会话](../../crates/harnixd/tests/support/plugin_tool_agent.rs)，检查搜索、调用和结果回传。 |
+| 运行时命令缺少目录项，注册时还需区分同名子代理。 | [目录](../../crates/harnixd/src/plugins/scope.rs)按贡献类型区分名字。同一插件的文本命令和运行时命令不能重名。双窗口测试覆盖目录、只读限制、重试和重载后的旧实例。 |
+| 旧差异只保留前 200 行，只有写权限的插件也能从差异里读取原文。 | 审批人可查看完整差异。插件没有读取授权时只收到自己提交的文本。[写入前](../../crates/harnixd/src/plugins/edits.rs)复核提议摘要、用户、控制权、实例、授权、路径和原文。用同目录临时文件提交，新建时禁止覆盖。测试覆盖独立修改、符号链接替换、重复请求和拒绝。 |
+| 进程探活可能延迟界面推送，崩溃后缺少自动重启。 | [服务端](../../crates/harnixd/src/lib.rs)单独调度探活和重启。测试插件写入一行后退出，重启后仍只有一行。 |
+| 未授权的工具能被检索、调用，未授权的插件也能读取上下文查询和 Hook 内容。 | [Agent 桥接](../../crates/harnixd/src/plugins/agent.rs)和[WASM 宿主](../../crates/harnixd/src/plugins/wasm.rs)按当前用户、工作区、包来源、内容摘要、声明和授权范围判断。工具参数拒绝重复键和不符合 Schema 的输入。撤权后旧工具也不能调用。 |
+| WASM 缓存可能沿用上次的用户、写入权或出网策略。加载时会重读已核验目录里的可变文件。 | 缓存核对连接、用户、目录、控制权和权限参数。同一插件首次并发加载只激活一次。执行核验时保留的字节。[端到端测试](../../crates/harnixd/tests/plugin_e2e_flow.rs)覆盖磁盘文件替换、身份切换、撤权、停用和过期视图。 |
+| Hook 返回 `ask` 且没有理由时会放行，已授权的拦截器加载失败时可能被跳过。 | 保留确认要求。拒绝无效决定和无效修改参数。调用失败交给 Agent 的拦截规则处理。 |
+| 冲刷一个工作区会丢掉其他工作区的事件。未订阅的插件也能收到文件路径和会话详情。 | [事件队列](../../crates/harnixd/tests/plugin_p3_wasm.rs)按工作区取出，150 毫秒内每个实例保留最近 64 条。入队和投递检查订阅及读取权限。后台无写入权。会话事件只传标识，工具结果只传名称和错误标记。 |
+| 文件保存冲突、Git 暂存和查询会触发变更通知。Agent 任务完成时漏发结束事件，普通工具调用也没通知插件。 | [服务端](../../crates/harnixd/src/lib.rs)检查操作类型和结果。[Agent](../../crates/harnix-agent/src/runtime.rs)统一处理串行和并行工具结果，完成、失败、取消都发结束通知，暂停不发。 |
+| 外部 UI 可以伪造默认卡片版本或私有身份，重复点击可能在第一次执行完之前再次进入插件。 | [视图宿主](../../crates/harnixd/src/plugins/ui.rs)核对实际快照和接收窗口。默认卡片只接受第 1 版的无参数刷新。同一窗口按顺序检查和处理请求。 |
+| 两次并发启动得到不同的 L3 进程，热重载可能继续使用旧进程。 | 启动前先按工作区和插件占位。代次变化后重新启动，拒绝过时代次。损坏的分块会让监管器清理已关闭的连接。[进程测试](../../crates/harnixd/tests/plugin_p4_l3_svn.rs)覆盖并发启动、代次、探活和崩溃退避。 |
+| 桌面 SVN 后台检测仅在测试中调用，远程路径还会被当成本机路径。 | [桌面轮询](../../crates/harnix-desktop/src/ui.rs)每 30 秒检查本地根目录的 `.svn`，可识别新建和移除。远程工作区不检查本机同名路径。[桌面测试](../../crates/harnix-desktop/src/ui/tests_v3/plugins.rs) |
+
+## 当前 L1 重编译清单
 
 | IDE 版本 | Rust | 模块 | 所属 crate | 发布时怎么处理 |
 | --- | --- | --- | --- | --- |
 | 0.3.2 | 1.100.1 | `harnix.module.word_stats` | `harnix-workspace` | 与桌面端一起编译和发布，命令为 `module.word_stats.run`。 |
 
-## 这次修了什么
+## 此前已经修复的相关问题
 
-| 问题 | 改动与回归测试 |
-| --- | --- |
-| 显式开启的能力在导入时被拒绝，重新启动时又可能沿用旧能力。 | 导入、变更、恢复按当前宿主检查。停用、切换与策略撤销统一使旧实例失效，清理进程和视图。[管理测试](../../crates/harnixd/tests/plugin_management.rs)和[运行时测试](../../crates/harnixd/tests/plugin_p1c.rs)覆盖重新打开和撤销。 |
-| 授权整个工作区后，撤销子目录仍可通过通配符读取。 | 保存子目录的拒绝范围并优先执行。区分授权中的 `workspace/` 和真实同名目录。命令及参数须同时匹配同一条声明。[权限测试](../../crates/harnix-plugin/tests/policy.rs) |
-| Hook 可以在没有写入权时运行，前面的询问会盖过后面的拒绝。MCP 等响应时会阻塞进程表，连续读行可能丢数据。 | 先核对控制权，拒绝优先。分开处理输入、标准输出和错误输出，保留行缓冲，限制输出和等待时间，撤权停止旧进程。[Hook 与 MCP 测试](../../crates/harnixd/tests/plugin_p1c.rs) |
-| 两个窗口复用请求号会串表单，保存的私有备注曾进入共享面板。旧快照和已关闭视图也可能留在客户端。 | 去重绑定连接、工作区、用户和动作内容。私有备注断线即清。拒绝旧版本，按全量快照清理控件。没有处理器的外部动作明确报错。[双窗口测试](../../crates/harnixd/tests/plugin_p2_ui.rs) |
-| 打开文件和复制按钮只更新内部状态，输入框只显示文本。 | 接入编辑器跳转、剪贴板和 Rune 输入控件，限制本地文件范围。用输入法组词和提交事件验证防抖及补丁刷新。[桌面测试](../../crates/harnix-desktop/src/ui/tests_v3/plugins.rs) |
-| WASM 停用失败后继续清理可能触发宿主异常。缺失导出、过期回调和工具参数文件也没有正确处理。 | 加载时检查必需导出和宿主函数参数数量。只在调用成功后清理，时钟随实例存活。回调绑定实例和控制权，文件及私有存储限制大小与路径。工具参数从已核验的包内文件读取并校验。[组件测试](../../crates/harnix-plugin-wasm/tests/wasm_runtime.rs)和[服务端测试](../../crates/harnixd/tests/plugin_p3_wasm.rs) |
-| 进程通信可能接受不兼容的握手、超限消息或乱序分块。SVN 路径解析失败时会扩大操作范围，写入后回查失败也可能报成功。 | 协商帧大小，检查分块顺序与总量，提前取消的请求不下发。用 `roxmltree` 解析多行 XML，检查本地路径及参数，保留看似文件头的差异行。写入后无法核实时返回 `RESULT_UNKNOWN`，不重放。[协议测试](../../crates/harnix-plugin/tests/l3_protocol.rs)和[进程与 SVN 测试](../../crates/harnixd/tests/plugin_p4_l3_svn.rs) |
+- [授权与撤销](../../crates/harnix-plugin/tests/policy.rs)覆盖子目录拒绝优先、真实目录名和命令参数范围。[安装管理](../../crates/harnixd/tests/plugin_management.rs)覆盖包切换、恢复与旧实例失效。
+- [Hook 与 MCP](../../crates/harnixd/tests/plugin_p1c.rs)覆盖拒绝优先、写入权、行缓冲和撤权停止。[专用沙箱](../../crates/harnixd/src/plugins/sandbox.rs)限制工作区、私有目录和子进程访问。
+- [界面测试](../../crates/harnixd/tests/plugin_p2_ui.rs)覆盖连接间的请求去重、私有表单隔离、断开清理与重新获取快照。桌面端支持文件跳转、剪贴板、输入法和草稿恢复。
+- [组件测试](../../crates/harnix-plugin-wasm/tests/wasm_runtime.rs)覆盖导出校验、调用限额和异常清理。服务端还检查提议修改的父目录、HTTP 重定向、命令参数和工作目录。
+- [进程和 SVN 测试](../../crates/harnixd/tests/plugin_p4_l3_svn.rs)覆盖握手、消息上限、乱序分块、取消、路径检查和提交后回查。写入结果未知时禁止自动重放。
 
 ## 后续验收顺序
 
-1. 先补 Linux 和 Windows 的插件专用启动路径，在三平台验证读写、外联、子进程和撤权。底层进程客户端还接受无沙箱调用，不能把这个测试入口直接接到第三方安装包。
-2. 从安装一个测试插件开始，走完启用、工具检索、实际调用、交接控制权、撤权、热重载和停用。确认旧实例不能提交结果，同时验证两个窗口能看到相同的共享视图。
-3. 单独验证 SVN 的执行权限。现有插件沙箱默认禁止读工作区和启动子进程，真实 SVN 需要受控的工作副本访问和 CLI 调用。用临时仓库验证完整差异、提交后回查、取消和断线，确认没有重复提交。
+1. 补 Windows 真机隔离测试，验证越权读写、外联、子进程和撤权回收。复查 Agent 的调用者限制能否传递到每个宿主回调。
+2. 让已开始的回合跟随目录变更更新工具描述。用真实桌面窗口验证命令、长差异翻页、审批和控制权交接。
+3. 让桌面端通过第一方 SVN 沙箱调用插件。用临时仓库从桌面端执行状态、差异、日志和提交，核对取消和断线不会重复提交。
 
-## 跨平台隔离与调用链路补齐
-
-在保留默认 `RuntimeCapabilities::declarative_only()` 不变的前提下，本轮补齐了 Linux/Windows 插件专用隔离路径，并打通了显式开启运行时后的 Agent、WASM 与插件 UI 实际调用链路。
-
-| 方面 | 改动与测试 |
-| --- | --- |
-| Linux 插件隔离 | [linux.rs](../../crates/harnixd/src/plugins/sandbox/linux.rs) 使用 Bubblewrap 隔离文件系统和网络，并通过 fd 3 传入 seccomp 过滤禁止 `fork`/`vfork`/非线程 `clone`/`clone3`/`socket`/`io_uring`/`unshare`/`setns`/`mount`/`ptrace`/`bpf`；同时拒绝私有目录与工作区重叠。已在 `harnix-test` Linux 虚拟机实测通过 `plugin_p1c`（10 项）与 `plugin_p4_l3_svn`（12 项）。 |
-| Windows 插件隔离 | [harnix-win-sandbox](../../crates/harnix-win-sandbox/src/lib.rs) 抽出共享的 `ensure_named_profile_sid` 与 `launch_appcontainer_process`，新增 `spawn_plugin`：使用独立插件 AppContainer 配置 `harnix.pl.<sha256_32>`（不授予工具或网络能力 SID），校验 `package_dir`/`private_dir` 不重叠、拒绝 `.cmd`/`.bat`，仅给包目录只读执行与私有目录读写删权限（不触碰工作区），并设 Job Object `ActiveProcessLimit = 1`。原有 Agent `spawn`/`spawn_piped` 行为不变。已通过 `x86_64-pc-windows-msvc` 目标 `cargo check` 和 `clippy -D warnings`。 |
-| 导入开关校验 | [import.rs](../../crates/harnixd/src/plugins/import.rs) 去掉了对可执行条目的写死拒绝，改为按当前宿主 `ensure_manifest_runtime_supported` 检查；默认宿主仍返回 `RUNTIME_UNAVAILABLE`，显式开启全部能力时可正常安装并启用。 |
-| WASM 实例生命周期与真实宿主回调 | [wasm.rs](../../crates/harnixd/src/plugins/wasm.rs) 新增 `WasmRuntimeHost`（按 `(workspace, plugin_id)` 缓存实例、熔断器复用、`control_generation` 与 `client_id` 边界检查、目录变更驱逐旧实例并清空旧事件队列）；停用/未启用返回统一错误码 `PLUGIN_STALE`；`check_cap` 改为动态读取当前工作区授权，撤权立即生效；补齐真实 `query_git_status` 与 `update_statusbar`。 |
-| Agent 与插件 UI 实链打通 | [contributions.rs](../../crates/harnix-agent/src/contributions.rs)、[runtime.rs](../../crates/harnix-agent/src/runtime.rs)、[hooks.rs](../../crates/harnix-agent/src/runtime/hooks.rs) 与 [agent.rs](../../crates/harnixd/src/plugins/agent.rs) 接通 `ToolSearch` 懒加载、`invoke_plugin_tool`、`PreToolUse` Hook（拒绝优先）、`resolve_plugin_context` 与 150ms 事件去抖投递。[ui.rs](../../crates/harnixd/src/plugins/ui.rs)、[mod.rs](../../crates/harnixd/src/plugins/mod.rs) 与 [rpc.rs](../../crates/harnixd/src/plugins/rpc.rs) 接通 `handle_ui_action_async`，将外部 `wasm` 视图动作分发给 `views.on-ui-action` 并写入去重缓存。 |
-| 端到端回归测试 | 新增 [plugin_e2e_flow.rs](../../crates/harnixd/tests/plugin_e2e_flow.rs)（2 项）：覆盖默认拒绝、安装启用、授权、`ToolSearch`、真实 WAT 组件读工作区文件与写私有 KV、上下文解析、Hook 拦截、150ms 事件批处理、动态撤权、停用返回 `PLUGIN_STALE`，以及双窗口外部 WASM UI 动作分发与控制权交接。 |
-
-## 本机可做的 6 块收尾（2026-12-29）
-
-在保留默认 `RuntimeCapabilities::declarative_only()` 不变的前提下，本轮把此前列出的本机可做 6 块全部补齐：
-
-| 模块 | 改动与测试 |
-| --- | --- |
-| 1. Agent 全生命周期接入 | [agent.rs](../../crates/harnixd/src/plugins/agent.rs) 与 [runtime/hooks.rs](../../crates/harnix-agent/src/runtime/hooks.rs) 合并命令型 Hook 与 WASM Hook（拒绝优先，透传 `updated_input` 和 `additional_context`），覆盖 `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`PreCompact`/`Stop`；[runtime.rs](../../crates/harnix-agent/src/runtime.rs) 接通 `@<plugin_id>:<query>` 上下文展开（不误伤 `@file:line`）、插件托管 MCP 列表与逐次鉴权调用、`session_started`/`session_ended` 事件；[lib.rs](../../crates/harnixd/src/lib.rs) 在 `FsWrite`/`GitAction`/`LspDocSync`/`LspQuery(diagnostics)` 后投递真实事件，并由后台定时任务每 ~70ms 冲刷达到 150ms 窗口的事件批次。 |
-| 2. WASM 剩余回调与激活 | [wasm.rs](../../crates/harnixd/src/plugins/wasm.rs) 实现 `propose_edit`（生成 unified diff 并入审批队列，不直接改工作区文件）、`query_diagnostics_batch`（接入 `LspManager`）、`run_allowed_command`（走 `PluginSandbox::run`）、`http_fetch`（DNS SSRF 拦截 + 最多 5 跳逐跳重查授权/D60/IP + 响应体限额），并新增 `activate_matching_plugins`（`activation_events`）与 `run_wasm_command`（`palette_commands`）。 |
-| 3. UI 跨窗口推送、L3 动作与设置页 | 协议新增可选字段 `WorkspaceAccess.plugin_ui_changed`（tag 11），服务端通过 33ms 合并窗口主动推送变更，桌面端 [access.rs](../../crates/harnix-desktop/src/ui/access.rs) 收到后自动刷新快照；`handle_ui_action_async` 支持分发 `HandlerKind::Process` 到 `L3Supervisor`；`Op::Inspect` 返回 `runtime` 运行态（WASM/L3/MCP 状态、重启次数与 4 KiB 脱敏日志）；[plugin_settings.rs](../../crates/harnix-desktop/src/ui/plugin_settings.rs) 支持输入授权范围（`cap@scope`）并展示运行态；[plugins.rs](../../crates/harnix-desktop/src/ui/plugins.rs) 支持桌面草稿与未决请求号持久化（Unix `0600`）并在 `bind()` 按工作区恢复。 |
-| 4. L3 监管调度、Unix Socket 与 SVN | [process.rs](../../crates/harnixd/src/plugins/process.rs) 收口无沙箱启动为 `#[doc(hidden)] spawn_unsandboxed_for_test`（生产入口 `spawn_sandboxed` 强制沙箱），新增 `L3Supervisor`（受控启动、15s 定期探活、1/3/10s 退避、60s 3 次崩溃熔断、4 KiB 脱敏日志、目录变更回收）和 `connect_unix_socket` 本地 Unix 域套接字传输；[sandbox.rs](../../crates/harnixd/src/plugins/sandbox.rs) 与 [linux.rs](../../crates/harnixd/src/plugins/sandbox/linux.rs) 新增私有 `first_party_vcs` 受控策略 `for_first_party_vcs`（仅放行第一方 VCS 工作副本读写与 CLI 子进程，保持禁网与敏感目录拒绝，第三方 `for_plugin` 仍禁止子进程）；[svn.rs](../../crates/harnixd/src/plugins/svn.rs) 与 [harnix-svn-plugin.rs](../../crates/harnixd/src/bin/harnix-svn-plugin.rs) 改为工作线程执行并接通 `L3Cancel` 在途杀进程；桌面端 [ui.rs](../../crates/harnix-desktop/src/ui.rs) 增加 `.svn` 工作副本检测、刷新按钮与 30s 后台刷新。 |
-| 5. L1 预算监控与重编译清单 | [modules.rs](../../crates/harnix-workspace/src/modules.rs) 统计模块调用耗时，超预算记录告警，连续 3 次超预算暂时限流 5s，并提供 `recompile_manifest` 与 Markdown 清单导出。 |
-| 6. 开发期运行时开关 | [mod.rs](../../crates/harnixd/src/plugins/mod.rs) 新增 `RuntimeCapabilities::parse_csv`，[main.rs](../../crates/harnixd/src/main.rs) 支持 `--plugin-runtimes` / `HARNIX_PLUGIN_RUNTIMES`（未设置时仍默认 `declarative_only()`）。 |
-
-## 自审修复（10 项安全、并发与持久化问题）
-
-在 `2ba4f67` 与 `3997c31` 之后，自审又查出 10 项实际问题并逐一修复、补齐回归测试：
-
-1. **`propose_edit` 父目录符号链接绕过**（[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：目标文件尚不存在时，逐级用 `symlink_metadata()` 检查所有祖先目录，阻断符号链接逃逸。
-2. **`http_fetch` DNS 重绑定、跨源泄密与流式上限**（[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：拒绝 URL 内嵌凭据；逐跳通过 `.resolve(&host, addrs[0]).no_proxy()` 固定已核验 IP 并禁用代理；跨源重定向剥离 `Authorization`、`Proxy-Authorization`、`Cookie`；先查 `Content-Length` 再用 `chunk()` 增量累计并硬截断响应体。
-3. **`run_allowed_command` 参数与工作目录收口**（[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：补充 `allows_command` 检查 `args_allow`，并明确拒绝非空 `cwd`。
-4. **L3 视图动作返回值归属与授权校验**（[mod.rs](../../crates/harnixd/src/plugins/mod.rs)）：`handle_ui_action_async` 对 `HandlerKind::Process` 返回的 `snapshot_json` 逐项核对工作区、插件、实例、代次、`client_id`、清单声明以及 `ui.panel`/`ui.statusbar` 授权后再注册视图。
-5. **第一方 VCS 沙箱重叠校验**（[sandbox.rs](../../crates/harnixd/src/plugins/sandbox.rs)）：`checked_policy` 与 `build_linux_bwrap_args` 新增 `allowed_workspace_rw` 与受保护目录及系统运行库目录的重叠检查。
-6. **`L3Supervisor` 锁粒度拆分**（[process.rs](../../crates/harnixd/src/plugins/process.rs)）：改为按插件持有独立 `Arc<Mutex<SupervisedEntry>>`，避免单插件阻塞调用或探活锁住全局表，`status()` 与 `probe_all()` 使用 `try_lock`。
-7. **SVN 在途取消透传到全部命令**（[svn.rs](../../crates/harnixd/src/plugins/svn.rs)）：把 `cancel` 透传到全部 13 条真实 `svn.*` 方法的 `exec_cancellable`，不再只覆盖探测方法。
-8. **拦截型插件 Hook 异常改为默认拒绝**（[runtime/hooks.rs](../../crates/harnix-agent/src/runtime/hooks.rs)）：`PreToolUse` 和 `UserPromptSubmit` 调用插件 Hook 出错时 fail-closed 拦截；`PreCompact`、`Stop`、`PostToolUse` 出错时追加告警上下文。
-9. **桌面草稿多工作区合并与恢复**（[plugins.rs](../../crates/harnix-desktop/src/ui/plugins.rs)、[plugin_settings.rs](../../crates/harnix-desktop/src/ui/plugin_settings.rs)、[plugin_views.rs](../../crates/harnix-desktop/src/ui/plugin_views.rs)）：`save_drafts()` 先读盘合并仅更新当前工作区条目；完成或明确失败清理 `original` 后同步落盘；`bind()` 始终读取目标工作区的草稿；快照挂载时一次性恢复 `restored_view_inputs`。
-10. **后台 WASM 视图更新主动推送**（[mod.rs](../../crates/harnixd/src/plugins/mod.rs)、[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs)）：抽出 `UiPushCoordinator` 注入 `LiveInstance`，让后台 `publish_view` 和 `update_statusbar` 也走 33ms 合并推送。
-
-## 本次验证
-
-在 macOS x86_64 上跑全量自动化测试（插件沙箱使用真实 Seatbelt，双窗口和 L3 传输使用本地 Unix 套接字，WASM 使用真实 WAT 编译组件，HTTP 重定向使用本机回环服务，SVN 在途取消使用模拟脚本）；Linux 隔离与第一方 VCS 沙箱在 Lima `harnix-test` 虚拟机中实测通过；Windows 仅完成交叉编译与静态检查。
-
-仍未实测项：
-- 在真实 Windows 系统上运行 `spawn_plugin` 与 `plugin_tests`。
-- 本机未安装 `svn`/`svnadmin`，未验证真实 SVN 命令行与远程仓库。
-- 未手动操作 GPU 桌面窗口或测量滚动帧率。
-- 未在真实 SSH 远端主机上复测插件流程。
+## 本轮验证
 
 | 检查 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 通过 |
-| `cargo clippy --offline --workspace --all-targets -- -D warnings` | 通过（0 警告） |
-| `cargo check --offline --locked -p harnixd --no-default-features` | 通过（0 警告） |
-| `cargo check` / `clippy -- -D warnings` (`x86_64-pc-windows-msvc`, `harnix-win-sandbox --tests`) | 通过（0 警告） |
-| Linux 虚拟机 `harnix-test`：`plugin_p1c` + `plugin_p4_l3_svn` | 28 个通过（10 + 18），0 个失败 |
-| macOS `cargo test --offline --workspace --all-features` | 684 个通过，0 个失败，1 个按仓库标记跳过（`m2_services::lsp_real_rust_analyzer_nfr_p6_cached_goto` 在 `--test-threads=2` 并行时与同文件 `rust-analyzer` 用例争用 CPU 超时 5 秒，单独重跑 8.70s 通过） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过 |
+| `cargo check --offline --locked -p harnixd --no-default-features` | 通过 |
+| macOS · `RUST_TEST_THREADS=1 cargo test --workspace --all-features` | 690 项通过，0 项失败，1 项按仓库标记跳过。18 个 `tests/plugin_*.rs` 文件里的 123 项集成测试和 23 项桌面插件单元测试全部通过。 |
+| Linux 虚拟机 `harnix-test` | 未启用 WASM 编译特性。`plugin_p1c` 12 项和 `plugin_p4_l3_svn` 19 项全部通过 |
+| Windows 交叉检查 | `harnix-win-sandbox --tests` 的 check 和 Clippy 通过。完整服务端在 `ring` 编译时找不到 Windows 头文件 `assert.h`，没有完成交叉编译。 |
 
-全量测试中，桌面和服务端的 18 个 `tests/plugin_*.rs` 文件共 120 个用例全部通过（含 `plugin_e2e_flow.rs` 5 项、`plugin_p4_l3_svn.rs` 18 项）；桌面单元测试 `tests_v3::plugins` 21 项通过。
+单独重跑了 `plugin_e2e_flow`、`plugin_p1c` 和 `plugin_p4_l3_svn`，36 项全部通过。标准输入输出 MCP 和 L3 分别使用本机模拟模型运行 Execute 和 Plan 回合。Execute 先搜索，再调用，并把工具结果带到下一轮。Plan 的工具列表和提示词里都没有这两个工具。HTTP MCP 用本机回环服务验证，缺少 `net.fetch` 时没有发出请求。
+
+此前并行全量测试中，`lsp_real_rust_analyzer_nfr_p6_cached_goto` 的首次查询超过了 5 秒。先前单跑进程测试时也有两次握手超时。串行复测全部通过，没有改动超时门槛。唯一默认跳过的是 `index::tests::bench_20050_files_cold_refresh_and_first_search`。
+
+macOS 使用本机沙箱、本地套接字、真实 WASM 组件和本机回环 HTTP 服务。模型、MCP、L3 和 SVN 使用测试服务、程序和脚本。本轮没有在 Windows 真机、真实 SVN 仓库、SSH 远端或 GPU 桌面窗口验收。

@@ -289,7 +289,7 @@ pub struct PluginApplyResp {
     pub plugin_id: String,
 }
 
-/// 按插件实例调用命令或角色并启动 Agent 会话轮次（tag 116）。
+/// turn 为空时直接调用命令面板处理器，其他请求启动 Agent 会话轮次（tag 116）。
 #[derive(Clone, PartialEq, Message)]
 pub struct PluginInvokeReq {
     #[prost(string, tag = "1")]
@@ -311,6 +311,9 @@ pub struct PluginInvokeReq {
 pub struct PluginInvokeResp {
     #[prost(message, optional, tag = "1")]
     pub turn: Option<AgentSessionTurnResp>,
+    /// 命令面板回调返回的文本，不进入 Agent 会话。
+    #[prost(string, optional, tag = "2")]
+    pub command_output: Option<String>,
 }
 
 /// 查询在途或已完成的插件业务请求状态（tag 118）。
@@ -362,6 +365,9 @@ pub enum ManageOp {
     Confirm = 6,
     Cancel = 7,
     Status = 8,
+    ListEdits = 9,
+    ApproveEdit = 10,
+    RejectEdit = 11,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]

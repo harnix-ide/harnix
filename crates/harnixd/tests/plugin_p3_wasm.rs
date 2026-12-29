@@ -264,6 +264,37 @@ fn event_batcher_debounces_150ms_and_clears_on_reload() {
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].1.len(), 2);
 
+    // 单工作区冲刷不能取走另一个工作区的事件。积压过多时保留最新的一批。
+    let other = EventScopeKey {
+        workspace_root: "/ws/b".into(),
+        ..scope_v1.clone()
+    };
+    for scope in [&scope_v1, &other] {
+        for timestamp_ms in 0..100 {
+            batcher.enqueue(
+                scope.clone(),
+                PendingHostEvent {
+                    kind: "file_saved".into(),
+                    timestamp_ms,
+                    payload_json: "{}".into(),
+                },
+                t0,
+            );
+        }
+    }
+    let now = t0 + Duration::from_secs(1);
+    let a = batcher.take_ready_for(now, Some(&scope_v1.workspace_root));
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].0, scope_v1);
+    assert_eq!(
+        a[0].1.len(),
+        harnix_plugin_wasm::WasmLimits::default().max_batch_items
+    );
+    assert_eq!(a[0].1.last().unwrap().timestamp_ms, 99);
+    let b = batcher.take_ready(now);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].0, other);
+
     // 重载清空旧实例事件
     batcher.enqueue(
         scope_v1,

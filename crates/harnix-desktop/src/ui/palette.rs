@@ -22,8 +22,9 @@ impl Target {
             Self::Import => s.choose_plugin(tx),
             Self::Manage(action, package) => s.manage_plugin(action, package.clone()),
             Self::Plugin(name) => {
-                s.fill_plugin_command(name);
-                tx.focus("agent-prompt-input", false);
+                if s.fill_plugin_command(name) {
+                    tx.focus("agent-prompt-input", false);
+                }
             }
             Self::Command(id) => s.execute_command(id, Some(tx)),
             Self::Session(id) => s.select_session(id.clone()),
@@ -114,8 +115,12 @@ fn items(s: &DesktopState) -> Vec<Item> {
     }
     for command in s.plugins.commands.search(&q) {
         items.push(Item {
-            title: format!("/{}", command.full_name),
-            description: command.source_label.clone(),
+            title: if command.title.is_empty() {
+                format!("/{}", command.full_name)
+            } else {
+                command.title.clone()
+            },
+            description: format!("{} · {}", command.source_label, command.full_name),
             target: Target::Plugin(command.full_name.clone()),
         });
     }

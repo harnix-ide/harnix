@@ -780,7 +780,12 @@ fn build_workspace_catalog(
                 .unwrap_or_default();
             PluginCatalogEntryProto {
                 full_name: e.full_name.clone(),
-                kind: kind_to_wire(e.kind).to_string(),
+                kind: if extra.runtime_command {
+                    "palette_command"
+                } else {
+                    kind_to_wire(e.kind)
+                }
+                .to_string(),
                 local_name: e.local_name.clone(),
                 title: e.title.clone(),
                 source_label: e.source_label.clone(),
@@ -815,6 +820,7 @@ fn build_workspace_catalog(
 
 #[derive(Debug, Clone, Default)]
 struct ExtraEntryMeta {
+    runtime_command: bool,
     description: String,
     default_key: String,
     theme_overlay: Option<PluginThemeOverlayProto>,
@@ -877,7 +883,41 @@ fn extract_package_contributions(
         });
     }
 
-    // Commands
+    // 运行时命令和文本命令共用全名和键位，只有前者可以直接执行。
+    for cmd in &c.palette_commands {
+        if let Some(key) = cmd.default_key.as_deref().filter(|k| !k.trim().is_empty())
+            && !cmd_keys.contains_key(&cmd.id)
+        {
+            cmd_keys.insert(cmd.id.clone(), key.into());
+            keybindings.push(PluginKeybindingProto {
+                command: format!("{plugin_id}:{}", cmd.id),
+                chord: key.into(),
+                instance: Some(to_proto_instance(instance)),
+                source_label: source_label.into(),
+            });
+        }
+        if cmd.handler.is_none() {
+            continue;
+        }
+        out.push(Contribution {
+            plugin_id: plugin_id.clone(),
+            kind: ContributionKind::Command,
+            local_name: cmd.id.clone(),
+            title: cmd.title.clone(),
+            source_label: source_label.into(),
+            side: ExecutionSide::Server,
+            instance: instance.clone(),
+        });
+        meta.insert(
+            (ContributionKind::Command, format!("{plugin_id}:{}", cmd.id)),
+            ExtraEntryMeta {
+                runtime_command: true,
+                description: manifest.name.clone(),
+                default_key: cmd_keys.get(&cmd.id).cloned().unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    }
     for dir in &c.commands {
         let prefix = dir.trim_end_matches('/');
         for rec in &pkg.files {
@@ -887,11 +927,18 @@ fn extract_package_contributions(
                 && let Some(stem) = rest.strip_suffix(".md")
             {
                 let full_name = format!("{plugin_id}:{stem}");
+                let palette = c.palette_commands.iter().find(|c| c.id == stem);
+                if palette.is_some_and(|c| c.handler.is_some()) {
+                    return Err(PluginError::new(
+                        "DUPLICATE_CONTRIBUTION",
+                        format!("文本命令和运行时命令同名 {full_name}"),
+                    ));
+                }
                 out.push(Contribution {
                     plugin_id: plugin_id.clone(),
                     kind: ContributionKind::Command,
                     local_name: stem.to_string(),
-                    title: format!("/{full_name}"),
+                    title: palette.map_or_else(|| format!("/{full_name}"), |c| c.title.clone()),
                     source_label: source_label.to_string(),
                     side: ExecutionSide::Server,
                     instance: instance.clone(),

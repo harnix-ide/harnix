@@ -287,16 +287,27 @@ pub async fn run_daemon_until_with_runtimes(
                 if host.runtimes().wasm && ticks.is_multiple_of(2) {
                     let _ = host.flush_all_ready_events(now).await;
                 }
-                if host.runtimes().process && ticks.is_multiple_of(428) {
-                    let h = Arc::clone(&host);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        h.l3_supervisor().probe_all(Instant::now())
-                    })
-                    .await;
-                }
             }
         })
     });
+    // 探活和重启可能等到超时，不能拖慢视图更新。
+    let process_ticker = state
+        .plugins
+        .clone()
+        .filter(|host| host.runtimes().process)
+        .map(|host| {
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    let h = Arc::clone(&host);
+                    let _ =
+                        tokio::task::spawn_blocking(move || h.maintain_processes(Instant::now()))
+                            .await;
+                }
+            })
+        });
 
     let mut ext_rx = external_shutdown;
     loop {
@@ -335,6 +346,13 @@ pub async fn run_daemon_until_with_runtimes(
     cron_handle.abort();
     if let Some(h) = plugin_ticker {
         h.abort();
+    }
+    if let Some(h) = process_ticker {
+        h.abort();
+    }
+    if let Some(host) = &state.plugins {
+        let supervisor = Arc::clone(host.l3_supervisor());
+        tokio::task::spawn_blocking(move || supervisor.shutdown_all()).await?;
     }
     state.pty.shutdown_all();
     state.lsp.shutdown_all().await;
@@ -796,7 +814,13 @@ async fn dispatch_non_plugin_control_payload(
         },
         Some(control_envelope::Payload::GitActionReq(req)) => match handle_git_action(&req).await {
             Ok(resp) => {
-                if let Some(host) = &st.plugins {
+                if resp.ok
+                    && matches!(
+                        req.action.as_str(),
+                        "commit" | "commit_signed" | "branch_create" | "checkout"
+                    )
+                    && let Some(host) = &st.plugins
+                {
                     let payload = serde_json::json!({ "action": req.action }).to_string();
                     host.emit_workspace_event(
                         Path::new(&req.workspace_root),
@@ -814,7 +838,9 @@ async fn dispatch_non_plugin_control_payload(
         },
         Some(control_envelope::Payload::LspDocSyncReq(req)) => match st.lsp.doc_sync(&req).await {
             Ok(resp) => {
-                if let Some(host) = &st.plugins {
+                if resp.ok
+                    && let Some(host) = &st.plugins
+                {
                     let payload = serde_json::json!({ "path": req.file_path }).to_string();
                     host.emit_workspace_event(
                         Path::new(&req.workspace_root),
@@ -864,7 +890,10 @@ async fn dispatch_non_plugin_control_payload(
         Some(control_envelope::Payload::FsWriteReq(req)) => {
             match handle_fs_write(&req, &st.events) {
                 Ok(resp) => {
-                    if let Some(host) = &st.plugins {
+                    if resp.ok
+                        && !resp.conflict
+                        && let Some(host) = &st.plugins
+                    {
                         let payload = serde_json::json!({ "path": req.rel_path }).to_string();
                         host.emit_workspace_event(
                             Path::new(&req.workspace_root),
