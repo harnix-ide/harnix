@@ -16,7 +16,7 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | `docs/history.md` | 历史记录：被推翻的假设、OQ 收口、变更记录、命名史实。不代表现行口径 |
 | `docs/requirements/overview.md` | 定位、用户、范围、能力总览 |
 | `docs/requirements/platform.md` | 平台条文（FR-A）和现行命名标识 |
-| `docs/requirements/plugins.md` | 插件条文（FR-B） |
+| [插件需求](requirements/plugins.md) | 插件条文（FR-B） |
 | `docs/requirements/editor.md` | 编辑器条文（FR-C）和语言矩阵 |
 | `docs/requirements/vcs.md` | 版本控制条文（FR-D） |
 | `docs/requirements/debugging.md` | 调试条文（FR-E） |
@@ -28,8 +28,9 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | `docs/requirements/risks.md` | 风险登记册 R1-R48 |
 | `docs/design/architecture.md` | 系统分层、进程、选型清单 |
 | `docs/design/protocol.md` | 客户端与 Server 协议 |
-| `docs/design/plugins.md` | 插件运行时机制、SVN 插件实现定案 |
-| `docs/design/plugin-system-v2.md` | V2 全量插件系统架构总规格（L0–L3 统一宿主、WIT/L3 协议、声明式 UI、多源分发与 P1–P4 路线） |
+| [插件运行时](design/plugins.md) | 插件运行时机制、SVN 插件实现定案 |
+| [V2 插件系统设计](design/plugin-system-v2.md) | L0–L3、来源信任、权限、热重载、WIT、跨端协议与 P0–P4 验收 |
+| [插件系统开发任务](superpowers/plans/2026-12-27-plugin-system-tasks.md) | [落地方案](superpowers/specs/2026-12-27-plugin-system-rollout-design.md)、P0、P1a 和 P1b 的任务清单与验收编号 |
 | `docs/design/editor.md` | 编辑器内核机制（输入状态、IME 对接、接口边界） |
 | `docs/design/agent.md` | provider 差异处理、命令权限十二点、沙箱与构建通路、MCP 托管 |
 | `docs/design/remote.md` | SSH 传输底座与通道映射 |
@@ -67,7 +68,7 @@ Harnix 是一个跨平台、插件化的 AI 原生远程开发环境：一个无
 | 逐字许可证原文 | 上游发布的许可证文件原文，不做任何措辞改动，以保证 SPDX 识别与法务引用准确 |
 | IDE Server / harnixd | 无头 Rust 进程，承载全部业务能力 |
 | 瘦客户端 | 仅渲染与采集输入的客户端（桌面 / 移动） |
-| L1 / L2 / L3 插件 | 原生内嵌 / WASM 组件 / 进程外插件 |
+| L0 / L1 / L2 / L3 | 声明包 / 内置模块 / WASM 组件 / 独立进程 |
 | 能力（Capability） | (资源, 动作, 作用域) 三元组，插件权限单位 |
 | 受控求值 | 仅允许白名单目标求值的调试操作 |
 | 顾问模式 | 与执行模式同权限，但产出以建议形式落地、需人工确认的 Agent 工作模式 |

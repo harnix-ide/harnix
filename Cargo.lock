@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-agent"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures",
  "getrandom 0.3.4",
@@ -797,14 +797,14 @@ dependencies = [
 
 [[package]]
 name = "harnix-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "harnix-desktop"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "getrandom 0.3.4",
  "harnix-core",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-editor"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "crop",
  "harnix-core",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-plugin"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "prost",
  "semver",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-plugin-sdk"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "harnix-plugin",
  "serde",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-plugin-wasm"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "harnix-plugin",
  "harnix-plugin-sdk",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-protocol"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures",
  "proptest",
@@ -890,11 +890,11 @@ dependencies = [
 
 [[package]]
 name = "harnix-theme"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "harnix-win-sandbox"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sha2",
  "tempfile",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "harnix-workspace"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "harnix-editor",
  "serde",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "harnixd"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "command-fds",
  "flate2",

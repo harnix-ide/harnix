@@ -1,6 +1,6 @@
 # 插件系统实现核对与修复记录
 
-2026-12-30 · Harnix 0.3.2 · 核对到 `3f214b3`，含本轮工作区修复
+2026-12-30 · Harnix 0.3.3 · 核对到 `d22b304`（含 P0–P4、续补与复查修复）
 
 ## 现在可以用什么
 
@@ -89,7 +89,7 @@ L3 工具在 `contributions.tools` 中声明 `handler` 为 `process`。服务端
 
 | IDE 版本 | Rust | 模块 | 所属 crate | 发布时怎么处理 |
 | --- | --- | --- | --- | --- |
-| 0.3.2 | 1.100.1 | `harnix.module.word_stats` | `harnix-workspace` | 与桌面端一起编译和发布，命令为 `module.word_stats.run`。 |
+| 0.3.3 | 1.100.1 | `harnix.module.word_stats` | `harnix-workspace` | 与桌面端一起编译和发布，命令为 `module.word_stats.run`。 |
 
 ## 此前已经修复的相关问题
 

@@ -1,6 +1,6 @@
 # Harnix V2 插件系统架构设计规格
 
-2026-12-27 评审修订。本文规定 V2 的实现与验收条件。2026-12-28 已实现 [P0](../reports/plugin-p0.md) 和 [P1a](../reports/plugin-p1a.md)，其余阶段尚未交付。V1 仍只提供第一方 L1 模块。[桌面版发布计划](../requirements/desktop-release.md)不变。下文 P0–P4 仅指插件系统内部的开发顺序。
+2026-12-27 评审修订。本文规定 V2 的实现与验收条件。截至 2026-12-30（`v0.3.3`），[P0](../reports/plugin-p0.md)–[P4](../reports/plugin-p4.md) 以及跨平台隔离、Agent/WASM/UI 接入、WASM 启动事件自动激活、第一方 SVN 插件桌面端全流程与复查修复（见[插件验收报告](../reports/plugin-review.md)）均已实现并通过自动化验收。宿主默认仍保持 `declarative_only`，可通过 `--plugin-runtimes` 显式启用。Windows 真机运行时、真实系统 `svn`/`svnadmin` CLI 与远端 SVN 仓库、桌面 GPU 窗口手工点击和 SSH 远端工作区尚待真机验证。V1 仍只提供第一方 L1 模块。[桌面版发布计划](../requirements/desktop-release.md)不变。下文 P0–P4 仅指插件系统内部的开发顺序。
 
 依据为[插件需求 FR-B1–B13](../requirements/plugins.md)、[决策 D04、D05、D24、D34、D36、D37、D39、D46、D60、D64、D65、D67、D69](../decisions.md)。SVN 命令处理见[插件运行时](plugins.md)。
 

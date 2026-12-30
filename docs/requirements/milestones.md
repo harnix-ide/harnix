@@ -48,13 +48,13 @@ OQ-5 现状为 1 人 + AI 开发、零既有代码资产（v0.25 修订）。v0.
 | 全局搜索 | ripgrep 全文检索（V1）+ workspace symbol | 自研 trigram 索引、跨仓库索引、语义搜索 | 单路径保正确性（D47 v0.19） |
 | 三级配置体系 | 用户 / 项目 / 工作区 | 组织级策略下发 | 与 OQ-7 一致（D36） |
 | 项目级指令文件 + MCP 托管 | 完整 | 完整 MCP client（resources / prompts / sampling） | Agent 生态入口（D31 / D32） |
-| 插件运行时 L1 / L2 / L3 | V1 仅 L1 内部模块（M1，静态链接 trait 解耦） | L2（WASM）与 L3（进程外二进制协议）整体移入 V2 | V1 无对外生态且 LSP/DAP/MCP 已走各自标准协议，不做无人用的 WASM/L3 宿主（D05/D39 v0.37） |
+| 插件运行时 L0–L3 | V1 仅 L1 内部模块（M1，静态链接 trait 解耦） | [V2 插件路线](../design/plugin-system-v2.md)分阶段交付 L0 声明包、L2 WASM 和 L3 进程外宿主 | LSP、DAP、MCP 保留独立协议，见 D05、D39 |
 | 插件 SDK + 示例 | V1 只保 L1 内部模块约定 | L2/L3 示例、对外 SDK、插件市场与签名分发 | 先稳内核与核心模块（D39） |
 | 自动更新器 | 内置手动更新（验签+原子替换+回滚），第三阶段 M4b-3 实现 | 渠道灰度与差分包 | 灰度入 V2（D44 v0.19）；与 M4a 首发线关系（自动更新不进首发关键路径） |
 | LSP（Rust、Go 第一批优先；TS/JS、Python 第二批） | 四语言分两批（Rust/Go 先，TS/JS、Python 跟进） | 其他语言 | 按工作区隔离实例；RA 过程宏执行面随第一批进入（D65） |
 | 调试 DAP | 第三阶段提供通用 DAP 客户端，先支持第一批语言的人工调试。此前可在终端使用 LLDB 或 GDB | 四语言全适配、Agent 调试衔接、更多调试器 | 衔接随多 Agent 入 V2 |
 | Git | 完整 | — | 核心内置 |
-| SVN 插件 | —（整体入 V2） | 命令行封装最小集（FR-D6），只探测系统 svn 并引导安装；merge / externals 等 | 路径见 [4.4.1](../design/plugins.md)（D37）；FR-D5–D7 保留作 V2 规格 |
+| SVN 插件 | —（整体入 V2） | 首版按 FR-D6 封装系统 svn，缺失时引导安装。merge 和 externals 后续另排 | 路径见 [4.4.1](../design/plugins.md)（D37）；FR-D5–D7 保留作 V2 规格 |
 | 终端 | `harnixd` 托管 PTY + shell 集成（断线天然存活） | tmux 集成、GPU 图形协议 | OQ-10 定案入 V2 |
 | SSH / 远程 | 系统 `ssh` 单隧道 + `harnixd` 应用层 `yamux` 复用（UDS 转发） | `russh` 可选后端、跳板机矩阵、批量主机管理 | 业务全收进 `harnixd`（D43 v0.37） |
 | 文件传输 | `harnixd` 统一传输流（大文件分片/断点续传 + 纯 SSH 工具模式） | 目录同步差异合并 | 进权限与审计流（FR-G9） |

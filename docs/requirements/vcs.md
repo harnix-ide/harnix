@@ -11,11 +11,11 @@
 | FR-D3 | 合并冲突三向视图 | 与 agent 产生的补丁共用同一 diff 引擎 |
 | FR-D4 | 大仓库性能 | 10 万文件仓库状态刷新 <3s（后台） |
 | FR-D5 | SVN 由第一方自研并以插件形式交付；实现路径定为**命令行封装**（4.4.1 定案；v0.27 整体入 V2，本条作 V2 规格保留） | 插件可用 FR-D6 的最小功能集；插件缺失时核心功能不受影响，UI 有明确引导 |
-| FR-D6 | SVN V1 最小功能集：checkout / update / status / diff / log / commit / revert / resolve / info / ls / add / delete / move | merge 与 externals 不在 V1；状态刷新后台化，不阻塞 UI |
-| FR-D7 | SVN 插件以 CLI 后端实现，输出解析仅使用 --xml | 禁止解析本地化的人类可读输出；解析失败必须显式报错而非猜测 |
+| FR-D6 | V2 首版 SVN 插件支持 checkout / update / status / diff / log / commit / revert / resolve / info / ls / add / delete / move | 状态刷新在后台执行。首版不包含 merge 和 externals |
+| FR-D7 | SVN 插件封装系统 CLI | 状态、信息和日志用 XML。变更清单与完整差异分别验收，后者要能显示增删行。写操作核对退出码并回查状态。解析失败或结果未知时明确提示，禁止猜测本地化输出或自动重试提交 |
 
 **约束**
 
 - D18 / OQ-3：SVN 不进核心，但由第一方自研并以插件交付；核心 VCS 抽象必须允许插件注册新的版本控制系统。
-- SVN 实现路径已于 v0.4 定案（4.4.1）：**V1 走命令行封装，只探测系统 svn 并引导安装、不内置二进制（v0.19 修订）**，插件内以 SvnBackend 抽象隔离，为 V2 的原生实现保留替换点。
+- SVN 插件在 V2 交付。只探测系统 `svn` 并引导安装，插件内用 `SvnBackend` 隔离 CLI。详见 D37 和[实现约定](../design/plugins.md)。
 - Git 凭据交给系统凭据管理器，不进 Server 明文存储。
