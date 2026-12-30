@@ -404,7 +404,10 @@ impl UiPushCoordinator {
 
 type L3ActionCancelMap = Arc<
     std::sync::Mutex<
-        std::collections::BTreeMap<(PathBuf, String), Arc<std::sync::atomic::AtomicBool>>,
+        std::collections::BTreeMap<
+            (PathBuf, String),
+            std::collections::BTreeMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+        >,
     >,
 >;
 
@@ -1037,36 +1040,110 @@ impl PluginHost {
             .unwrap_or_else(|| Arc::new(move |_| fallback))
     }
 
+    /// 对第一方 `harnix.svn` 的 UI、命令和工具操作执行细粒度 `vcs.read` / `vcs.write` 授权校验（未知操作 fail-closed）。
+    pub(super) fn require_svn_vcs_grant(
+        &self,
+        ctx: &RequestContext,
+        plugin_id: &str,
+        op: &str,
+    ) -> Result<(), PluginError> {
+        if plugin_id != svn_ui::SVN_PLUGIN_ID {
+            return Ok(());
+        }
+        let (action, target, requires_write_control) = match op {
+            "select_mode" | "filter" | "cancel" => return Ok(()),
+            "refresh" | "status" | "probe" | "svn.status" | "svn.probe" | "svn_status"
+            | "svn_probe" => ("read", "status", false),
+            "info" | "svn.info" | "svn_info" => ("read", "info", false),
+            "diff" | "svn.diff" | "svn.diff_summarize" | "svn_diff" | "svn_diff_summarize" => {
+                ("read", "diff", false)
+            }
+            "log" | "svn.log" | "svn_log" => ("read", "log", false),
+            "ls" | "svn.ls" | "svn_ls" => ("read", "ls", false),
+            "commit" | "svn.commit" => ("write", "commit", true),
+            "update" | "svn.update" => ("write", "update", true),
+            "add" | "svn.add" => ("write", "add", true),
+            "revert" | "svn.revert" => ("write", "revert", true),
+            "resolve" | "svn.resolve" => ("write", "resolve", true),
+            "delete" | "svn.delete" => ("write", "delete", true),
+            "move" | "svn.move" => ("write", "move", true),
+            "checkout" | "svn.checkout" => ("write", "checkout", true),
+            other => {
+                return Err(PluginError::new(
+                    "CAPABILITY_DENIED",
+                    format!("未知 SVN 操作 `{other}`，已拒绝执行"),
+                ));
+            }
+        };
+        self.require_grant(
+            ctx,
+            plugin_id,
+            harnix_plugin::Action {
+                resource: "vcs".into(),
+                action: action.into(),
+                target: target.into(),
+                requires_write_control,
+                is_text_declaration_only: false,
+            },
+        )
+    }
+
     /// 异步处理声明式插件 UI 动作（内置示范面板直接处理，外部 WASM/L3 视图分发给对应运行时）。
     pub async fn handle_ui_action_async(
         &self,
         ctx: &RequestContext,
         req: &harnix_protocol::PluginUiActionReq,
     ) -> Result<harnix_protocol::PluginUiActionResp, PluginError> {
-        // `cancel` 走快路径：不排队等正在阻塞的慢操作释放 `ui_actions` 锁。
+        // `cancel` 走快路径：严格核对请求与实例身份，不排队等正在阻塞的慢操作释放 `ui_actions` 锁。
         if let Ok(action) = harnix_plugin::ui::parse_action_json(&req.action_json)
             && action.action_id == "cancel"
         {
             let snap = self.snapshot(&ctx.workspace_root);
-            if let (Some(active), Some(pkg)) = (
-                snap.instances.get(&action.identity.plugin_id),
-                snap.resources.get(&action.identity.plugin_id),
-            ) && snap.revision == ctx.catalog_revision
-                && self.current_control_gen_fn(ctx.control_generation)(&ctx.workspace_root)
-                    == ctx.control_generation
-                && active.reference.instance_id == action.identity.instance_id
-                && active.reference.generation == action.identity.generation
-                && action.identity.workspace_id == ctx.workspace_root.to_string_lossy()
-                && let Some(view_decl) = pkg
-                    .package
-                    .manifest
-                    .contributions
-                    .views
-                    .iter()
-                    .find(|v| v.id == action.identity.view_id)
-                && view_decl.handler == Some(harnix_plugin::HandlerKind::Process)
+            let view_decl = snap
+                .resources
+                .get(&action.identity.plugin_id)
+                .and_then(|pkg| {
+                    pkg.package
+                        .manifest
+                        .contributions
+                        .views
+                        .iter()
+                        .find(|v| v.id == action.identity.view_id)
+                });
+            if view_decl.is_some_and(|v| v.handler == Some(harnix_plugin::HandlerKind::Process))
                 && self.runtimes.process
             {
+                let req_id = if !req.request_id.trim().is_empty() {
+                    req.request_id.trim()
+                } else {
+                    action.request_id.trim()
+                };
+                if req_id.is_empty()
+                    || req_id.len() > 128
+                    || (!action.request_id.is_empty() && action.request_id != req_id)
+                {
+                    return Err(PluginError::new(
+                        "INVALID_REQUEST",
+                        "取消请求号缺失、过长或不一致",
+                    ));
+                }
+                let view_decl = view_decl.unwrap();
+                let expected_client = (view_decl.slot == "modal_form").then_some(ctx.client_id);
+                let active = snap
+                    .instances
+                    .get(&action.identity.plugin_id)
+                    .ok_or_else(|| PluginError::new("PLUGIN_STALE", "目标插件未启用或已卸载"))?;
+                if snap.revision != ctx.catalog_revision
+                    || self.current_control_gen_fn(ctx.control_generation)(&ctx.workspace_root)
+                        != ctx.control_generation
+                    || active.reference.instance_id != action.identity.instance_id
+                    || active.reference.generation != action.identity.generation
+                    || action.identity.workspace_id != ctx.workspace_root.to_string_lossy()
+                    || action.identity.client_id != expected_client
+                {
+                    return Err(PluginError::new("PLUGIN_STALE", "插件视图实例已过期"));
+                }
+                self.check_running(&ctx.workspace_root, &action.identity.plugin_id)?;
                 self.require_view_grant(
                     ctx,
                     &action.identity.plugin_id,
@@ -1140,6 +1217,11 @@ impl PluginHost {
                             &action.identity.plugin_id,
                             &view_decl.slot,
                             &view_decl.id,
+                        )?;
+                        self.require_svn_vcs_grant(
+                            ctx,
+                            &action.identity.plugin_id,
+                            &action.action_id,
                         )?;
                         let params_json = serde_json::to_string(&*action)
                             .map_err(|e| PluginError::new("UI_INVALID_ACTION", e.to_string()))?;
@@ -1235,7 +1317,12 @@ impl PluginHost {
                             {
                                 for raw_extra in extras.iter().filter_map(|v| v.as_str()) {
                                     if !raw_extra.is_empty() {
-                                        updated_views.push(validate_and_register(raw_extra)?);
+                                        match validate_and_register(raw_extra) {
+                                            Ok(vid) => updated_views.push(vid),
+                                            // 缺少附属槽位（如状态栏）授权时只跳过该附属视图，不影响主视图返回。
+                                            Err(err) if err.code == "CAPABILITY_DENIED" => {}
+                                            Err(err) => return Err(err),
+                                        }
                                     }
                                 }
                             }

@@ -78,6 +78,10 @@ impl PluginSandboxPolicy {
         policy.first_party_vcs = true;
         policy
     }
+
+    pub fn is_first_party_vcs(&self) -> bool {
+        self.first_party_vcs
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -20,7 +20,20 @@ pub const SVN_PANEL_VIEW_ID: &str = "svn.panel";
 pub const SVN_BRANCH_VIEW_ID: &str = "svn.branch";
 
 const MAX_DIFF_LINES: usize = 300;
+const MAX_DIFF_LINE_CHARS: usize = 512;
+const MAX_TEXT_CHARS: usize = 2048;
+const MAX_LOG_MSG_CHARS: usize = 256;
 const MAX_TABLE_ROWS: usize = 200;
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let clipped: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
 
 /// 单个 L3 插件进程内保存的 SVN 视图会话状态。
 #[derive(Debug, Default)]
@@ -330,6 +343,9 @@ pub fn handle_ui_action<B: SvnBackend>(
         "select_mode" => {
             session.notice = format!("冲突策略已切换为 {}", session.effective_accept());
         }
+        "cancel" => {
+            session.notice = "当前没有正在运行的 SVN 操作".into();
+        }
         "filter" => {}
         other => {
             return Err(SvnError::InvalidArgument(format!(
@@ -427,7 +443,7 @@ pub fn build_panel_snapshot(
                     key: "svn_error_text".into(),
                     visible: true,
                     primitive: UiPrimitive::Text {
-                        value: session.error.clone(),
+                        value: clip_chars(&session.error, MAX_TEXT_CHARS),
                         tone: SemanticTone::Danger,
                         bold: false,
                     },
@@ -464,7 +480,7 @@ pub fn build_panel_snapshot(
             key: "svn_notice_text".into(),
             visible: true,
             primitive: UiPrimitive::Text {
-                value: session.notice.clone(),
+                value: clip_chars(&session.notice, MAX_TEXT_CHARS),
                 tone: SemanticTone::Success,
                 bold: false,
             },
@@ -690,7 +706,7 @@ pub fn build_panel_snapshot(
                     },
                     old_line: line.old_line,
                     new_line: line.new_line,
-                    text: line.text.clone(),
+                    text: clip_chars(&line.text, MAX_DIFF_LINE_CHARS),
                 });
             }
         }
@@ -714,7 +730,10 @@ pub fn build_panel_snapshot(
                 cells: vec![
                     format!("r{}", entry.revision),
                     entry.author.clone(),
-                    entry.msg.lines().next().unwrap_or_default().to_owned(),
+                    clip_chars(
+                        entry.msg.lines().next().unwrap_or_default(),
+                        MAX_LOG_MSG_CHARS,
+                    ),
                 ],
                 tone: SemanticTone::Primary,
             })

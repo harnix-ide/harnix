@@ -2106,13 +2106,6 @@ impl DesktopState {
             .views
             .shared
             .get(&("harnix.svn".to_owned(), "svn.panel".to_owned()))
-            .or_else(|| {
-                self.plugins
-                    .views
-                    .shared
-                    .values()
-                    .find(|v| v.identity.view_id == "svn.panel")
-            })
     }
 
     pub(crate) fn svn_branch_label(&self) -> Option<&str> {
@@ -2120,14 +2113,7 @@ impl DesktopState {
             .plugins
             .views
             .shared
-            .get(&("harnix.svn".to_owned(), "svn.branch".to_owned()))
-            .or_else(|| {
-                self.plugins
-                    .views
-                    .shared
-                    .values()
-                    .find(|v| v.identity.view_id == "svn.branch")
-            })?;
+            .get(&("harnix.svn".to_owned(), "svn.branch".to_owned()))?;
         match &snap.root.primitive {
             harnix_plugin::ui::UiPrimitive::Badge { label, .. } => Some(label.as_str()),
             harnix_plugin::ui::UiPrimitive::Text { value, .. } => Some(value.as_str()),
@@ -2166,20 +2152,41 @@ impl DesktopState {
             }
             return false;
         };
-        self.send_plugin_ui_action(
-            identity,
-            action_id.to_owned(),
-            std::collections::BTreeMap::new(),
-            Vec::new(),
-        );
+        let mut form_values = std::collections::BTreeMap::new();
+        if !matches!(action_id, "refresh" | "cancel") {
+            for ((pid, vid, name), field) in &self.plugins.views.inputs {
+                if pid == &identity.plugin_id && vid == &identity.view_id {
+                    form_values.insert(name.clone(), field.edit.text.clone());
+                }
+            }
+        }
+        self.send_plugin_ui_action(identity, action_id.to_owned(), form_values, Vec::new());
         true
     }
 
     pub(crate) fn refresh_svn_status(&mut self) {
-        if self.no_project || self.remote.is_some() {
+        if self.no_project {
             self.svn_panel.detected = false;
             self.svn_panel.summary.clear();
             self.svn_panel.last_refresh = Some(Instant::now());
+            return;
+        }
+        if self.remote.is_some() {
+            // 远程工作区不探测本机同名 .svn 目录，但远端已启用插件时仍可刷新远端视图。
+            self.svn_panel.detected = false;
+            self.svn_panel.last_refresh = Some(Instant::now());
+            if self.svn_plugin_active() {
+                self.svn_panel.refresh_count = self.svn_panel.refresh_count.saturating_add(1);
+                self.svn_panel.summary = self
+                    .svn_branch_label()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.tr("SVN 插件已就绪", "SVN plugin ready").into());
+                if self.snapshot.connected && self.can_edit() && self.svn_plugin_view().is_some() {
+                    self.trigger_svn_plugin_action("refresh");
+                }
+            } else {
+                self.svn_panel.summary.clear();
+            }
             return;
         }
         let detected = self.workspace_root.join(".svn").is_dir();

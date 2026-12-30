@@ -966,6 +966,16 @@ impl super::PluginHost {
         workspace_root: &Path,
         events: &[String],
     ) -> Vec<String> {
+        self.auto_activate_workspace_events_filtered(workspace_root, events, None)
+            .await
+    }
+
+    pub async fn auto_activate_workspace_events_filtered(
+        &self,
+        workspace_root: &Path,
+        events: &[String],
+        plugin_filter: Option<&str>,
+    ) -> Vec<String> {
         if !self.runtimes.wasm || events.is_empty() {
             return Vec::new();
         }
@@ -983,6 +993,9 @@ impl super::PluginHost {
         };
         let mut targets = Vec::new();
         for (pid, pkg) in &snap.resources {
+            if plugin_filter.is_some_and(|only| pid != only) {
+                continue;
+            }
             let Some(inst) = snap.instances.get(pid) else {
                 continue;
             };
@@ -1041,14 +1054,19 @@ impl super::PluginHost {
             {
                 continue;
             }
-            self.wasm_runtime
-                .record_attempt(&canon, &pid, &inst_id, generation, &matched_event);
             match self
                 .wasm_runtime
                 .ensure_instance(self, &ctx, &pid, false, true)
                 .await
             {
                 Ok(_) => {
+                    self.wasm_runtime.record_attempt(
+                        &canon,
+                        &pid,
+                        &inst_id,
+                        generation,
+                        &matched_event,
+                    );
                     let _ = self.journal.record(
                         "wasm_auto_activated",
                         &user_id,
@@ -1060,6 +1078,16 @@ impl super::PluginHost {
                     activated.push(pid);
                 }
                 Err(err) => {
+                    // 目录并发变更导致的瞬时过时不锁死重试，后续事件仍可重新尝试。
+                    if err.code != "PLUGIN_STALE" {
+                        self.wasm_runtime.record_attempt(
+                            &canon,
+                            &pid,
+                            &inst_id,
+                            generation,
+                            &matched_event,
+                        );
+                    }
                     let _ = self.journal.record(
                         "wasm_auto_activated",
                         &user_id,
@@ -1129,7 +1157,9 @@ impl super::PluginHost {
                 }
             }
         }
-        self.auto_activate_workspace_events(&canon, &events).await
+        let only = (!plugin_filter.is_empty()).then_some(plugin_filter);
+        self.auto_activate_workspace_events_filtered(&canon, &events, only)
+            .await
     }
 
     pub fn spawn_auto_activate(self: &Arc<Self>, workspace_root: PathBuf, events: Vec<String>) {

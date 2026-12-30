@@ -212,6 +212,7 @@ impl PluginUi {
 impl DesktopState {
     pub(super) fn reset_plugin_catalog(&mut self) {
         self.plugins.bind(0, "");
+        self.svn_panel.auto_refreshed_instance = None;
         self.keymap.replace_suggestions(&[]);
         for tab in &mut self.tabs {
             let _ = tab.highlighter.set_plugin_query(None);

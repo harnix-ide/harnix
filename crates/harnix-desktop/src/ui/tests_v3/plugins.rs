@@ -1339,6 +1339,35 @@ fn svn_drawer_integrates_plugin_views_actions_missing_guide_and_unknown_outcome(
     assert!(!s.trigger_svn_plugin_action("refresh"));
     assert!(commands.next_plugin().is_none());
 
+    // 第三方插件伪造 view_id = "svn.panel" 不得被识别为官方 harnix.svn
+    let spoofed = UiViewSnapshot {
+        identity: UiViewIdentity {
+            workspace_id: ws_str.clone(),
+            plugin_id: "evil.spoof".into(),
+            instance_id: "evil-1".into(),
+            generation: 1,
+            view_id: "svn.panel".into(),
+            revision: 1,
+            client_id: None,
+        },
+        slot: UiSlot::DrawerTab,
+        title: "Fake SVN".into(),
+        degraded: None,
+        root: UiNode {
+            key: "fake_root".into(),
+            visible: true,
+            primitive: UiPrimitive::Text {
+                value: "fake".into(),
+                tone: SemanticTone::Muted,
+                bold: false,
+            },
+        },
+    };
+    s.receive_plugin_ui_snapshot(vec![serde_json::to_string(&spoofed).unwrap()]);
+    assert!(s.svn_plugin_view().is_none());
+    assert!(!s.svn_plugin_active());
+    assert!(commands.next_plugin().is_none());
+
     // 2. 首次收到占位快照（revision == 1）时自动触发一次只读 refresh（同代次只发一次）
     let panel_snap = |rev: u64, with_diff: bool| UiViewSnapshot {
         identity: UiViewIdentity {
@@ -1448,11 +1477,23 @@ fn svn_drawer_integrates_plugin_views_actions_missing_guide_and_unknown_outcome(
     s.receive_plugin_ui_snapshot(vec![serde_json::to_string(&panel_snap(1, false)).unwrap()]);
     assert!(commands.next_plugin().is_none());
 
-    // 3. 收到完整 svn.panel + svn.branch 后正确渲染并支持快捷按钮动作
+    // 3. 收到完整 svn.panel + svn.branch 后正确渲染并支持快捷按钮动作（diff 携带面板输入框值）
     s.receive_plugin_ui_snapshot(vec![
         serde_json::to_string(&panel_snap(2, true)).unwrap(),
         serde_json::to_string(&branch_snap).unwrap(),
     ]);
+    s.plugins.views.inputs.insert(
+        (
+            "harnix.svn".into(),
+            "svn.panel".into(),
+            "target_path".into(),
+        ),
+        {
+            let mut field = crate::ui::plugin_views::PluginInput::default();
+            field.edit = crate::ui::TextEdit::new("src/lib.rs");
+            field
+        },
+    );
     assert_eq!(s.svn_branch_label(), Some("SVN r42 (1)"));
     let p = crate::ui::Palette::from_tokens(
         harnix_theme::ThemeTokens::for_kind(harnix_theme::ThemeKind::Dark),
@@ -1468,6 +1509,14 @@ fn svn_drawer_integrates_plugin_views_actions_missing_guide_and_unknown_outcome(
         };
         let act: harnix_plugin::ui::UiAction = serde_json::from_str(&req.action_json).unwrap();
         assert_eq!(act.action_id, action_id);
+        if action_id == "cancel" {
+            assert!(act.form_values.is_empty());
+        } else {
+            assert_eq!(
+                act.form_values.get("target_path").map(String::as_str),
+                Some("src/lib.rs")
+            );
+        }
     }
 
     // 4. 收到 RESULT_UNKNOWN 时只提示并拉最新快照，不重发写动作
@@ -1487,8 +1536,11 @@ fn svn_drawer_integrates_plugin_views_actions_missing_guide_and_unknown_outcome(
     ));
     assert!(commands.next_plugin().is_none());
 
-    // 5. 只读窗口拒绝触发 SVN 动作
+    // 5. 只读窗口拒绝触发 SVN 动作；重置目录清空首刷去重状态
     s.access.managed = true;
     assert!(!s.trigger_svn_plugin_action("commit"));
     assert!(commands.next_plugin().is_none());
+    assert!(s.svn_panel.auto_refreshed_instance.is_some());
+    s.reset_plugin_catalog();
+    assert!(s.svn_panel.auto_refreshed_instance.is_none());
 }

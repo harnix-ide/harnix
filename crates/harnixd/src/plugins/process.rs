@@ -826,6 +826,7 @@ struct SupervisedEntry {
     restart_count: u64,
     last_log: String,
     started_once: bool,
+    first_party_vcs: bool,
 }
 
 impl SupervisedEntry {
@@ -890,6 +891,7 @@ impl L3Supervisor {
                         restart_count: 0,
                         last_log: String::new(),
                         started_once: false,
+                        first_party_vcs: policy.is_first_party_vcs(),
                     }),
                 })
             }))
@@ -908,8 +910,16 @@ impl L3Supervisor {
         }
         if let Some(client) = &entry.client
             && previous == generation
+            && entry.first_party_vcs == policy.is_first_party_vcs()
         {
             return Ok(client.instance_id().to_owned());
+        }
+        let sandbox_changed = entry.client.is_some()
+            && previous == generation
+            && entry.first_party_vcs != policy.is_first_party_vcs();
+        if sandbox_changed {
+            // 权限升降级（如撤销 vcs 授权）必须立刻停掉旧进程，不能沿用旧沙箱。
+            entry.client.take();
         }
         let now = Instant::now();
         if entry.breaker.is_faulted() {
@@ -956,6 +966,7 @@ impl L3Supervisor {
         entry.started_once = true;
         entry.restart_after = None;
         entry.last_probe = now;
+        entry.first_party_vcs = policy.is_first_party_vcs();
         entry.client = Some(client);
         Ok(inst_id)
     }
@@ -1230,11 +1241,14 @@ impl super::PluginHost {
         plugin_id: &str,
     ) -> bool {
         let key = (workspace_root.to_path_buf(), plugin_id.to_owned());
-        if let Some(flag) = self.l3_action_cancels.lock().unwrap().get(&key) {
-            flag.store(true, Ordering::Release);
-            return true;
+        let mut hit = false;
+        if let Some(flags) = self.l3_action_cancels.lock().unwrap().get(&key) {
+            for flag in flags.values() {
+                flag.store(true, Ordering::Release);
+                hit = true;
+            }
         }
-        false
+        hit
     }
 
     pub(super) async fn call_process(
@@ -1257,35 +1271,39 @@ impl super::PluginHost {
         deadline_ms: u64,
         side_effectful: bool,
     ) -> Result<L3CallResult, PluginError> {
+        static NEXT_CANCEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let launch = self.process_launch(ctx, id)?;
         let action_cancel = Arc::new(AtomicBool::new(false));
+        let call_id = NEXT_CANCEL_ID.fetch_add(1, Ordering::Relaxed);
         let cancel_key = (launch.root.clone(), launch.reference.id.clone());
         let cancels_map = Arc::clone(&self.l3_action_cancels);
         cancels_map
             .lock()
             .unwrap()
-            .insert(cancel_key.clone(), Arc::clone(&action_cancel));
+            .entry(cancel_key.clone())
+            .or_default()
+            .insert(call_id, Arc::clone(&action_cancel));
         tokio::task::spawn_blocking(move || {
             struct Guard {
                 map: super::L3ActionCancelMap,
                 key: (std::path::PathBuf, String),
-                flag: Arc<AtomicBool>,
+                call_id: u64,
             }
             impl Drop for Guard {
                 fn drop(&mut self) {
                     let mut map = self.map.lock().unwrap();
-                    if map
-                        .get(&self.key)
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &self.flag))
-                    {
-                        map.remove(&self.key);
+                    if let Some(inner) = map.get_mut(&self.key) {
+                        inner.remove(&self.call_id);
+                        if inner.is_empty() {
+                            map.remove(&self.key);
+                        }
                     }
                 }
             }
             let _guard = Guard {
                 map: cancels_map,
                 key: cancel_key,
-                flag: Arc::clone(&action_cancel),
+                call_id,
             };
             launch.ensure()?;
             let cancels: [&AtomicBool; 2] = [&launch.token, &action_cancel];
@@ -1367,10 +1385,12 @@ struct ProcessLaunch {
     args: Vec<String>,
     protocol: L3Protocol,
 }
-/// 仅对通过宿主信任公钥验签、匹配 `required_publishers` 官方来源且获授工作区 VCS 权限的第一方 `harnix.svn` 放行受控沙箱。
+/// 仅对通过宿主信任公钥验签、匹配 `required_publishers` 官方来源且经策略判定获授工作区 VCS 权限的第一方 `harnix.svn` 放行受控沙箱。
 pub fn is_verified_first_party_vcs(
     verify_policy: &super::verify::VerifyPolicy,
     verified: &super::verify::VerifiedPackage,
+    user_id: &str,
+    workspace_root: &str,
     grants: &[harnix_plugin::CapabilityGrant],
 ) -> bool {
     let manifest = &verified.package.manifest;
@@ -1383,21 +1403,45 @@ pub fn is_verified_first_party_vcs(
     {
         return false;
     }
-    let declares_vcs = manifest
+    let dummy_ref = harnix_plugin::InstanceRef {
+        workspace: workspace_root.to_owned(),
+        plugin_id: manifest.id.clone(),
+        instance_id: "vcs-policy-check".to_owned(),
+        generation: 1,
+    };
+    let call_ctx = harnix_plugin::CallContext {
+        user_id: user_id.to_owned(),
+        workspace: workspace_root.to_owned(),
+        package: verified.package.package_ref.clone(),
+        target_instance: dummy_ref.clone(),
+        active_instance: Some(dummy_ref),
+        has_workspace_access: true,
+        has_write_control: true,
+        caller_allows: true,
+        manifest_capabilities: manifest.capabilities.clone(),
+        grants: grants.to_vec(),
+        host_policy_denies: vec![],
+        agent_limits: harnix_plugin::AgentLimits::default(),
+        interactive: false,
+    };
+    manifest
         .capabilities
         .iter()
-        .any(|c| c.resource == "vcs" && matches!(c.action.as_str(), "read" | "write"));
-    if !declares_vcs {
-        return false;
-    }
-    grants.iter().any(|g| {
-        g.resource == "vcs"
-            && matches!(g.action.as_str(), "read" | "write")
-            && g.effect == harnix_plugin::GrantEffect::Allow
-            && !g.revoked
-            && g.plugin_id == manifest.id
-            && g.content_sha256 == verified.package.package_ref.content_sha256
-    })
+        .filter(|c| c.resource == "vcs" && matches!(c.action.as_str(), "read" | "write"))
+        .any(|c| {
+            c.scope.iter().any(|target| {
+                harnix_plugin::decide(
+                    &call_ctx,
+                    &harnix_plugin::Action {
+                        resource: "vcs".into(),
+                        action: c.action.clone(),
+                        target: target.clone(),
+                        requires_write_control: c.action == "write",
+                        is_text_declaration_only: false,
+                    },
+                ) == harnix_plugin::Decision::Allow
+            })
+        })
 }
 
 impl ProcessLaunch {
@@ -1432,7 +1476,13 @@ impl ProcessLaunch {
             .get(id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let policy = if is_verified_first_party_vcs(&verify_policy, &verified, plugin_grants) {
+        let policy = if is_verified_first_party_vcs(
+            &verify_policy,
+            &verified,
+            &self.user,
+            &batch.canonical_root,
+            plugin_grants,
+        ) {
             PluginSandboxPolicy::for_first_party_vcs(dir, private, &self.root, self.store.home())
         } else {
             PluginSandboxPolicy::for_plugin(dir, private, &self.root, self.store.home())

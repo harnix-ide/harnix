@@ -77,15 +77,17 @@ impl PluginHost {
                     Err(PluginError::new("RUNTIME_UNAVAILABLE", "未编译 WASM 支持"))
                 }
             }
-            HandlerKind::Process => self
-                .call_process(
+            HandlerKind::Process => {
+                self.require_svn_vcs_grant(ctx, id, name)?;
+                self.call_process(
                     ctx,
                     id,
                     "commands.run_command",
                     json!({"command_id": name, "args": value}).to_string(),
                 )
                 .await
-                .map(|out| out.result_json),
+                .map(|out| out.result_json)
+            }
         };
         let result = result.and_then(|output| {
             current()?;

@@ -150,3 +150,18 @@ macOS 使用本机沙箱、本地套接字、真实 WASM 组件和本机回环 H
 | macOS 全量串行测试（`RUST_TEST_THREADS=1 cargo test --offline --workspace --all-features --no-fail-fast`） | 696 项通过，0 项失败，1 项默认跳过。19 个 `tests/plugin_*.rs` 共 128 项集成测试（含新增 [plugin_wasm_activation.rs](../../crates/harnixd/tests/plugin_wasm_activation.rs) 3 项和 [plugin_p4_l3_svn.rs](../../crates/harnixd/tests/plugin_p4_l3_svn.rs) 21 项）及 24 项桌面插件单元测试全部通过。 |
 
 仍未在本机实测：Windows 真机运行时、真实系统 `svn` / `svnadmin` CLI 与远端 SVN 仓库、桌面 GPU 窗口手工点击、SSH 远端工作区。
+
+## 自查与修复（针对 `25028dd`）
+
+复查发现并修掉了 7 处真实问题：
+
+1. **第一方 SVN 权限与沙箱降级热重启**
+   - [process.rs](../../crates/harnixd/src/plugins/process.rs) 的 `is_verified_first_party_vcs` 改走 `harnix_plugin::decide`，绑定 `user_id`、`workspace_root`、`package_ref` 并尊重 `GrantEffect::Deny` 拒绝优先。
+   - `L3Supervisor::ensure_running_sandboxed` 记录 `first_party_vcs`，同代次策略变更（比如撤销 `vcs` 权限）时立即停掉旧进程并按新沙箱重启。Linux `bwrap` 与 macOS Seatbelt 实测降级后，`svn-entry` 的子进程 `fork` 都被直接拦截。
+   - [mod.rs](../../crates/harnixd/src/plugins/mod.rs)、[commands.rs](../../crates/harnixd/src/plugins/commands.rs)、[tools.rs](../../crates/harnixd/src/plugins/tools.rs) 统一在执行前调用 `require_svn_vcs_grant`，按读写操作核对 `vcs.read` / `vcs.write`，未知操作直接拒绝。
+2. **并发 L3 取消标记互相覆盖**：`l3_action_cancels` 改为按 `(workspace_root, plugin_id)` 存多条 `(call_id, flag)`，并发命令/工具不会顶掉慢 UI 动作的取消标记；`cancel` 动作会置位该插件所有在途请求。
+3. **`cancel` 快路径身份校验收紧**：[mod.rs](../../crates/harnixd/src/plugins/mod.rs) 显式校验请求号、工作区、实例代次、`client_id` 归属、运行状态和视图授权，过期身份直接返回 `PLUGIN_STALE`，不再静默滑落；[svn_ui.rs](../../crates/harnixd/src/plugins/svn_ui.rs) 兜底处理空转 `cancel`。
+4. **附属快照授权降级与超长单行截断**：缺少附属槽位（如 `statusbar_item:svn.branch`）授权时只跳过附属视图，不影响主面板返回，伪造快照仍严格拒绝；[svn_ui.rs](../../crates/harnixd/src/plugins/svn_ui.rs) 对 diff 单行（512 字符）、错误/提示（2048 字符）和日志首行（256 字符）做安全截断，300 KiB 单行 diff 仍可通过 256 KiB 帧校验。
+5. **WASM 自动激活范围与瞬时过时**：[wasm.rs](../../crates/harnixd/src/plugins/wasm.rs) 的 `activate_for_views` 带 `plugin_filter` 时只激活目标插件，不再顺带触发其他声明 `"*"` 的插件；因 `PLUGIN_STALE` 失败时不写入 `auto_attempted`，避免永久锁死。
+6. **桌面端 SVN 归属校验、表单同步与远程刷新**：[桌面端 ui.rs](../../crates/harnix-desktop/src/ui.rs) 的 `svn_plugin_view` / `svn_branch_label` 只认 `plugin_id == "harnix.svn"`；`diff` / `log` 等快捷按钮会携带面板输入框的当前表单值；远程工作区不查本机 `.svn` 但远端启用插件时仍可刷新；[plugins.rs](../../crates/harnix-desktop/src/ui/plugins.rs) 在 `reset_plugin_catalog` 时清空 `auto_refreshed_instance`。
+7. **回归测试**：在 [plugin_p4_l3_svn.rs](../../crates/harnixd/tests/plugin_p4_l3_svn.rs)、[plugin_wasm_activation.rs](../../crates/harnixd/tests/plugin_wasm_activation.rs) 和 [plugins.rs](../../crates/harnix-desktop/src/ui/tests_v3/plugins.rs) 补齐上述全部断言。复跑验证：`fmt`、`clippy --workspace --all-targets -- -D warnings`、`harnixd --no-default-features`、Windows `harnix-win-sandbox --tests` check/clippy 均 0 警告通过；Linux 虚拟机 `plugin_p1c` 12 项 + `plugin_p4_l3_svn` 21 项全过；macOS 全量串行测试 **696 项通过，0 项失败，1 项默认跳过**（19 个 `tests/plugin_*.rs` 共 128 项集成测试，桌面插件单测 24 项）。

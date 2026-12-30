@@ -271,7 +271,8 @@ impl PluginHost {
                     requires_write_control: !tool.read_only,
                     is_text_declaration_only: false,
                 },
-            )
+            )?;
+            self.require_svn_vcs_grant(ctx, id, &tool.name)
         };
         check()?;
         validate_args(pkg, tool, &call.arguments_json)?;

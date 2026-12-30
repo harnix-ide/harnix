@@ -1342,6 +1342,45 @@ fn svn_ui_handles_full_lifecycle_missing_guide_and_unknown_outcome() {
             .unwrap()
             .contains("SVN 未知")
     );
+
+    // 4. 超长 300 KiB 单行 diff 被安全截断，快照仍通过 256 KiB 帧上限校验
+    struct HugeDiffBackend;
+    impl SvnBackend for HugeDiffBackend {
+        fn probe(&self) -> Result<harnixd::plugins::svn::SvnProbeInfo, SvnError> {
+            Ok(harnixd::plugins::svn::SvnProbeInfo {
+                binary: "mock-svn".into(),
+                version_line: "1.14".into(),
+            })
+        }
+        fn exec(
+            &self,
+            _ws: &std::path::Path,
+            _args: &[String],
+            _timeout: Duration,
+        ) -> Result<harnixd::plugins::svn::SvnRawOutput, SvnError> {
+            let huge = "x".repeat(300 * 1024);
+            Ok(harnixd::plugins::svn::SvnRawOutput {
+                exit_code: 0,
+                stdout: format!("Index: app.min.js\n@@ -1,1 +1,1 @@\n+{huge}\n"),
+                stderr: String::new(),
+            })
+        }
+    }
+    let huge_svc = SvnService::new(HugeDiffBackend);
+    let huge_out = handle_ui_action(
+        &huge_svc,
+        &ws.0,
+        &mut session,
+        &make_action(6, "diff", BTreeMap::new()),
+        None,
+    )
+    .unwrap();
+    let huge_snap_json = huge_out["snapshot_json"].as_str().unwrap();
+    assert!(huge_snap_json.len() < harnix_plugin::ui::MAX_UI_FRAME_BYTES);
+    assert!(huge_snap_json.contains('…'));
+    assert!(
+        validate_snapshot(&harnix_plugin::ui::parse_snapshot_json(huge_snap_json).unwrap()).is_ok()
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1620,7 +1659,13 @@ esac
     let ledger = host.store().read_ledger().unwrap();
     let rec = ledger.records.get(&batch.selected["harnix.svn"]).unwrap();
     let verified = host.store().verify_record(rec, 0).unwrap();
-    assert!(!is_verified_first_party_vcs(&verify_pol, &verified, &[]));
+    assert!(!is_verified_first_party_vcs(
+        &verify_pol,
+        &verified,
+        &ctx.user_id,
+        &ws_str,
+        &[]
+    ));
 
     // 核验：第三方策略即使伪造 id 也绝不放行第一方 VCS 沙箱
     let third_party_pol = harnixd::plugins::verify::VerifyPolicy::third_party(&pkg_ref.source);
@@ -1654,16 +1699,58 @@ esac
     assert!(!is_verified_first_party_vcs(
         &third_party_pol,
         &verified,
+        &ctx.user_id,
+        &ws_str,
         &all_grants
     ));
     assert!(is_verified_first_party_vcs(
         &verify_pol,
         &verified,
+        &ctx.user_id,
+        &ws_str,
         &all_grants
     ));
+    // 跨用户 / 跨工作区授权不得放行；显式 Deny 覆盖 Allow 不得放行
+    assert!(!is_verified_first_party_vcs(
+        &verify_pol,
+        &verified,
+        "other-user",
+        &ws_str,
+        &all_grants
+    ));
+    assert!(!is_verified_first_party_vcs(
+        &verify_pol,
+        &verified,
+        &ctx.user_id,
+        "/other-workspace",
+        &all_grants
+    ));
+    let mut denied_grants = all_grants.clone();
+    denied_grants.push(harnix_plugin::CapabilityGrant {
+        effect: harnix_plugin::GrantEffect::Deny,
+        ..make_grant("vcs", "read", vec!["*"])
+    });
+    denied_grants.push(harnix_plugin::CapabilityGrant {
+        effect: harnix_plugin::GrantEffect::Deny,
+        ..make_grant("vcs", "write", vec!["*"])
+    });
+    assert!(!is_verified_first_party_vcs(
+        &verify_pol,
+        &verified,
+        &ctx.user_id,
+        &ws_str,
+        &denied_grants
+    ));
 
+    // 只授 vcs.read + ui.panel（无 vcs.write、无 ui.statusbar）：
+    // refresh 允许且跳过无授权的附属状态栏快照，commit 必须返回 CAPABILITY_DENIED。
+    let read_only_grants = vec![
+        make_grant("proc", "exec", vec!["svn-entry"]),
+        make_grant("vcs", "read", vec!["status", "diff", "log", "info"]),
+        make_grant("ui", "panel", vec!["drawer_tab:svn.panel"]),
+    ];
     let mut grants = batch.grants;
-    grants.grants.insert("harnix.svn".into(), all_grants);
+    grants.grants.insert("harnix.svn".into(), read_only_grants);
     host.store().write_workspace_grants(&root, &grants).unwrap();
 
     // 1. 首次查询返回带刷新按钮的占位快照
@@ -1719,8 +1806,26 @@ esac
         }
     };
 
-    // 2. 真实通过受控沙箱执行 refresh -> diff -> log -> commit -> update
-    let r1 = send_ui(1, "refresh", BTreeMap::new()).await.unwrap();
+    // 2. 先在只读权限下验证：refresh 放行且跳过未授权的附属状态栏，commit 被 CAPABILITY_DENIED 拦截
+    let r_ro = send_ui(1, "refresh", BTreeMap::new()).await.unwrap();
+    assert!(r_ro.snapshot_json.contains("src_a.rs"));
+    assert!(
+        host.ui()
+            .get_shared_snapshot(&root, "harnix.svn", "svn.branch")
+            .is_none(),
+        "without ui.statusbar grant, extra snapshot must not be registered"
+    );
+    let mut ro_form = BTreeMap::new();
+    ro_form.insert("commit_message".into(), "should fail".into());
+    assert_eq!(
+        send_ui(2, "commit", ro_form).await.unwrap_err().code,
+        "CAPABILITY_DENIED"
+    );
+
+    // 补充完整授权后继续真实走通 refresh -> diff -> log -> commit -> update
+    grants.grants.insert("harnix.svn".into(), all_grants);
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    let r1 = send_ui(2, "refresh", BTreeMap::new()).await.unwrap();
     assert!(r1.snapshot_json.contains("src_a.rs"));
     assert!(r1.snapshot_json.contains("r10"));
     let branch_1 = host
@@ -1729,16 +1834,16 @@ esac
         .unwrap();
     assert!(format!("{branch_1:?}").contains("SVN r10 (1)"));
 
-    let r2 = send_ui(2, "diff", BTreeMap::new()).await.unwrap();
+    let r2 = send_ui(3, "diff", BTreeMap::new()).await.unwrap();
     assert!(r2.snapshot_json.contains("println!(\\\"new\\\")"));
     assert!(r2.snapshot_json.contains("println!(\\\"old\\\")"));
 
-    let r3 = send_ui(3, "log", BTreeMap::new()).await.unwrap();
+    let r3 = send_ui(4, "log", BTreeMap::new()).await.unwrap();
     assert!(r3.snapshot_json.contains("initial commit"));
 
     let mut form = BTreeMap::new();
     form.insert("commit_message".into(), "first real commit".into());
-    let r4 = send_ui(4, "commit", form).await.unwrap();
+    let r4 = send_ui(5, "commit", form).await.unwrap();
     assert!(r4.snapshot_json.contains("r11"));
     assert!(root.join(".svn-state/committed").is_file());
     let branch_2 = host
@@ -1747,7 +1852,7 @@ esac
         .unwrap();
     assert!(format!("{branch_2:?}").contains("SVN r11"));
 
-    let r5 = send_ui(5, "update", BTreeMap::new()).await.unwrap();
+    let r5 = send_ui(6, "update", BTreeMap::new()).await.unwrap();
     assert!(r5.snapshot_json.contains("r12"));
 
     // 3. 面板命令和 Agent 只读工具均可正常走通
@@ -1781,12 +1886,42 @@ esac
     assert!(!tool_out.is_error);
     assert!(tool_out.output.contains("entries"));
 
+    // 过时代次 cancel 快路径必须返回 PLUGIN_STALE，而不是静默返回 accepted=false
+    let stale_cancel_err = host
+        .handle_ui_action_async(
+            &ctx,
+            &PluginUiActionReq {
+                workspace_root: ws_str.clone(),
+                request_id: "stale-cancel".into(),
+                action_json: serde_json::to_string(&UiAction {
+                    request_id: "stale-cancel".into(),
+                    identity: UiViewIdentity {
+                        workspace_id: ws_str.clone(),
+                        plugin_id: "harnix.svn".into(),
+                        instance_id: "wrong-instance".into(),
+                        generation: inst_ref.generation,
+                        view_id: "svn.panel".into(),
+                        revision: 7,
+                        client_id: None,
+                    },
+                    action_id: "cancel".into(),
+                    form_values: BTreeMap::new(),
+                    selected_ids: vec![],
+                    readonly_query: false,
+                })
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_cancel_err.code, "PLUGIN_STALE");
+
     // 4. 在途取消快路径：慢 SVN 操作运行期间发 cancel 动作能立即中止且不阻塞
     fs::write(root.join(".svn-slow"), "1").unwrap();
-    let slow_task = tokio::spawn(send_ui(6, "refresh", BTreeMap::new()));
+    let slow_task = tokio::spawn(send_ui(7, "refresh", BTreeMap::new()));
     tokio::time::sleep(Duration::from_millis(120)).await;
     let cancel_t0 = Instant::now();
-    let cancel_resp = send_ui(6, "cancel", BTreeMap::new()).await.unwrap();
+    let cancel_resp = send_ui(7, "cancel", BTreeMap::new()).await.unwrap();
     assert!(cancel_resp.accepted);
     assert!(cancel_t0.elapsed() < Duration::from_secs(2));
     let slow_res = slow_task.await.unwrap().unwrap();
@@ -1796,4 +1931,102 @@ esac
         slow_res.snapshot_json
     );
     let _ = fs::remove_file(root.join(".svn-slow"));
+
+    // 5. 撤销全部 vcs 权限后，旧的受控沙箱进程必须被替换，再调用 vcs 操作被拒
+    grants.grants.insert(
+        "harnix.svn".into(),
+        vec![
+            make_grant("proc", "exec", vec!["svn-entry"]),
+            make_grant("ui", "panel", vec!["drawer_tab:svn.panel"]),
+        ],
+    );
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+    assert_eq!(
+        send_ui(8, "refresh", BTreeMap::new())
+            .await
+            .unwrap_err()
+            .code,
+        "CAPABILITY_DENIED"
+    );
+    // 仍能走 cancel（无需 vcs 权限），且此时进程重启会落回普通插件沙箱（不再是 first_party_vcs）
+    assert!(!is_verified_first_party_vcs(
+        &verify_pol,
+        &verified,
+        &ctx.user_id,
+        &ws_str,
+        &grants.grants["harnix.svn"]
+    ));
+    let _ = send_ui(8, "cancel", BTreeMap::new()).await.unwrap();
+
+    // 验证同代次沙箱策略从 first_party_vcs 降级为普通插件沙箱时会立刻换新进程实例
+    let old_dir = host.store().object_dir(&pkg_ref.content_sha256);
+    let old_entry = old_dir.join("svn-entry");
+    let old_priv = harnixd::plugins::sandbox::plugin_private_dir(
+        host.store().home(),
+        &ctx.user_id,
+        &root,
+        "harnix.svn",
+        &pkg_ref.source,
+    )
+    .unwrap();
+    let fp_pol = harnixd::plugins::sandbox::PluginSandboxPolicy::for_first_party_vcs(
+        old_dir.clone(),
+        old_priv.clone(),
+        &root,
+        host.store().home(),
+    );
+    let plain_pol = harnixd::plugins::sandbox::PluginSandboxPolicy::for_plugin(
+        old_dir.clone(),
+        old_priv,
+        &root,
+        host.store().home(),
+    );
+    let direct_bin = old_dir.join("harnix-svn-plugin");
+    let direct_args = vec![
+        "--protocol".to_owned(),
+        "protobuf-v1".to_owned(),
+        "--mock".to_owned(),
+    ];
+    let id_fp = host
+        .l3_supervisor()
+        .ensure_running_sandboxed(
+            &root,
+            "harnix.svn",
+            direct_bin.to_str().unwrap(),
+            &direct_args,
+            &fp_pol,
+            L3Protocol::ProtobufV1,
+            inst_ref.generation,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let id_plain = host
+        .l3_supervisor()
+        .ensure_running_sandboxed(
+            &root,
+            "harnix.svn",
+            direct_bin.to_str().unwrap(),
+            &direct_args,
+            &plain_pol,
+            L3Protocol::ProtobufV1,
+            inst_ref.generation,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_ne!(id_fp, id_plain);
+    // 降级回普通插件沙箱后，依赖子进程 fork 的 svn-entry 包装脚本也必须被隔离拦截
+    let fork_err = host
+        .l3_supervisor()
+        .ensure_running_sandboxed(
+            &root,
+            "harnix.svn",
+            old_entry.to_str().unwrap(),
+            &[],
+            &plain_pol,
+            L3Protocol::ProtobufV1,
+            inst_ref.generation.saturating_add(1),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+    assert_eq!(fork_err.code, "L3_HANDSHAKE_FAILED");
 }

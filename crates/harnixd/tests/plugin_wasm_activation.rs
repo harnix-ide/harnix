@@ -441,6 +441,25 @@ async fn auto_activation_handles_startup_contains_fault_isolation_and_declarativ
             .await
             .is_empty()
     );
+
+    // activate_for_views 指定 plugin_filter 时，不能顺带激活其他声明 "*" 的无关插件
+    install_wasm_plugin(
+        &host,
+        &ws_canon,
+        "acme.wildcard",
+        vec!["*"],
+        &minimal_wasm(false),
+    );
+    assert!(
+        host.activate_for_views(&ws_canon, "acme.lang_rs", "any_view")
+            .await
+            .is_empty()
+    );
+    let _ = fs::write(ws_canon.join("noop.txt"), "ok");
+    assert_eq!(
+        host.activate_for_workspace_open(&ws_canon).await,
+        vec!["acme.wildcard"]
+    );
 }
 
 #[tokio::test]
