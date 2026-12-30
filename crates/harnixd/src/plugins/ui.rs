@@ -829,14 +829,45 @@ impl PluginUiHost {
                         root: UiNode {
                             key: format!("{}_root", view.id),
                             visible: true,
-                            primitive: UiPrimitive::Text {
-                                value: if slot == UiSlot::StatusbarItem {
-                                    view.title.chars().take(16).collect()
-                                } else {
-                                    format!("插件视图 {} 已挂载", view.title)
-                                },
-                                tone: SemanticTone::Muted,
-                                bold: false,
+                            primitive: if matches!(slot, UiSlot::DrawerTab | UiSlot::SidebarSection)
+                                && view.handler.is_some()
+                            {
+                                UiPrimitive::Stack {
+                                    direction: StackDirection::Horizontal,
+                                    gap: 6,
+                                    children: vec![
+                                        UiNode {
+                                            key: format!("{}_placeholder", view.id),
+                                            visible: true,
+                                            primitive: UiPrimitive::Text {
+                                                value: format!("插件视图 {} 已挂载", view.title),
+                                                tone: SemanticTone::Muted,
+                                                bold: false,
+                                            },
+                                        },
+                                        UiNode {
+                                            key: format!("{}_refresh_btn", view.id),
+                                            visible: true,
+                                            primitive: UiPrimitive::Button {
+                                                label: "刷新".into(),
+                                                action_id: "refresh".into(),
+                                                tone: SemanticTone::Accent,
+                                                disabled: false,
+                                                semantics: UiButtonAction::Emit,
+                                            },
+                                        },
+                                    ],
+                                }
+                            } else {
+                                UiPrimitive::Text {
+                                    value: if slot == UiSlot::StatusbarItem {
+                                        view.title.chars().take(16).collect()
+                                    } else {
+                                        format!("插件视图 {} 已挂载", view.title)
+                                    },
+                                    tone: SemanticTone::Muted,
+                                    bold: false,
+                                }
                             },
                         },
                     };

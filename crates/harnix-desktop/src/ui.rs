@@ -451,6 +451,7 @@ pub struct SvnPanelState {
     pub last_refresh: Option<Instant>,
     pub refresh_count: u64,
     pub summary: String,
+    pub auto_refreshed_instance: Option<(String, u64)>,
 }
 
 pub struct DesktopState {
@@ -2100,19 +2101,108 @@ impl DesktopState {
         }
     }
 
+    pub(crate) fn svn_plugin_view(&self) -> Option<&harnix_plugin::ui::UiViewSnapshot> {
+        self.plugins
+            .views
+            .shared
+            .get(&("harnix.svn".to_owned(), "svn.panel".to_owned()))
+            .or_else(|| {
+                self.plugins
+                    .views
+                    .shared
+                    .values()
+                    .find(|v| v.identity.view_id == "svn.panel")
+            })
+    }
+
+    pub(crate) fn svn_branch_label(&self) -> Option<&str> {
+        let snap = self
+            .plugins
+            .views
+            .shared
+            .get(&("harnix.svn".to_owned(), "svn.branch".to_owned()))
+            .or_else(|| {
+                self.plugins
+                    .views
+                    .shared
+                    .values()
+                    .find(|v| v.identity.view_id == "svn.branch")
+            })?;
+        match &snap.root.primitive {
+            harnix_plugin::ui::UiPrimitive::Badge { label, .. } => Some(label.as_str()),
+            harnix_plugin::ui::UiPrimitive::Text { value, .. } => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn svn_plugin_active(&self) -> bool {
+        self.svn_plugin_view().is_some()
+            || self.plugins.catalog.entries.iter().any(|e| {
+                e.instance
+                    .as_ref()
+                    .is_some_and(|i| i.plugin_id == "harnix.svn")
+            })
+    }
+
+    pub(crate) fn trigger_svn_plugin_action(&mut self, action_id: &str) -> bool {
+        if !self.snapshot.connected {
+            self.status_notice = self
+                .tr("请先连接工作区服务", "Connect to a workspace first")
+                .into();
+            return false;
+        }
+        if !self.can_edit() {
+            self.readonly_notice();
+            return false;
+        }
+        let Some(identity) = self.svn_plugin_view().map(|v| v.identity.clone()) else {
+            if self.svn_panel.detected {
+                self.status_notice = self
+                    .tr(
+                        "检测到 SVN 工作副本，请先在设置中启用 SVN 插件",
+                        "SVN working copy detected; enable the SVN plugin in Settings",
+                    )
+                    .into();
+            }
+            return false;
+        };
+        self.send_plugin_ui_action(
+            identity,
+            action_id.to_owned(),
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+        );
+        true
+    }
+
     pub(crate) fn refresh_svn_status(&mut self) {
         if self.no_project || self.remote.is_some() {
-            self.svn_panel = SvnPanelState::default();
+            self.svn_panel.detected = false;
+            self.svn_panel.summary.clear();
+            self.svn_panel.last_refresh = Some(Instant::now());
             return;
         }
         let detected = self.workspace_root.join(".svn").is_dir();
         self.svn_panel.detected = detected;
         self.svn_panel.last_refresh = Some(Instant::now());
-        if detected {
+        if detected || self.svn_plugin_active() {
             self.svn_panel.refresh_count = self.svn_panel.refresh_count.saturating_add(1);
-            self.svn_panel.summary = self
-                .tr("检测到 SVN 工作副本", "SVN working copy detected")
-                .into();
+            if self.svn_plugin_active() {
+                self.svn_panel.summary = self
+                    .svn_branch_label()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.tr("SVN 插件已就绪", "SVN plugin ready").into());
+                if self.snapshot.connected && self.can_edit() && self.svn_plugin_view().is_some() {
+                    self.trigger_svn_plugin_action("refresh");
+                }
+            } else {
+                self.svn_panel.summary = self
+                    .tr(
+                        "检测到 SVN 工作副本 · 未启用插件",
+                        "SVN working copy detected · plugin disabled",
+                    )
+                    .into();
+            }
         } else {
             self.svn_panel.summary.clear();
         }
@@ -2121,7 +2211,9 @@ impl DesktopState {
     pub(crate) fn maybe_refresh_svn_background(&mut self, now: Instant) -> bool {
         if self.no_project || self.remote.is_some() {
             let changed = self.svn_panel.detected;
-            self.svn_panel = SvnPanelState::default();
+            self.svn_panel.detected = false;
+            self.svn_panel.summary.clear();
+            self.svn_panel.last_refresh = Some(now);
             return changed;
         }
         if self
@@ -10306,23 +10398,52 @@ fn build_drawer_git(
                         ),
                 ),
         );
-    if s.svn_panel.detected {
-        panel = panel.child(
-            row()
-                .key("drawer-svn-banner")
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .justify_between()
-                .center_y()
-                .radius(p.tokens.layout.radius_sm)
-                .fill(p.elevated)
-                .border(1.0, p.border_subtle)
-                .child(
-                    text(s.svn_panel.summary.clone())
-                        .font(style_xs)
-                        .color(p.fg_secondary),
-                )
+    if s.svn_panel.detected || s.svn_plugin_active() {
+        let svn_active = s.svn_plugin_active();
+        let label = if svn_active {
+            s.svn_branch_label()
+                .map(str::to_owned)
+                .unwrap_or_else(|| s.tr("SVN 插件已就绪", "SVN plugin ready").into())
+        } else if !s.svn_panel.summary.is_empty() {
+            s.svn_panel.summary.clone()
+        } else {
+            s.tr(
+                "检测到 SVN 工作副本 · 未启用插件",
+                "SVN working copy detected · plugin disabled",
+            )
+            .into()
+        };
+        let mut actions = row().gap(4.).center_y();
+        if svn_active {
+            for (key, title, act) in [
+                (
+                    "svn-refresh-btn",
+                    s.tr("刷新 SVN", "Refresh SVN"),
+                    "refresh",
+                ),
+                ("svn-diff-btn", s.tr("差异", "Diff"), "diff"),
+                ("svn-log-btn", s.tr("日志", "Log"), "log"),
+                ("svn-cancel-btn", s.tr("取消", "Cancel"), "cancel"),
+            ] {
+                let action_id = act.to_owned();
+                actions = actions.child(
+                    el().key(key)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.panel)
+                        .on_press(move |s: &mut DesktopState, _tx: &mut Tx| {
+                            if action_id == "refresh" {
+                                s.refresh_svn_status();
+                            } else {
+                                s.trigger_svn_plugin_action(&action_id);
+                            }
+                        })
+                        .child(text(title).font(style_xs).color(p.fg_primary)),
+                );
+            }
+        } else {
+            actions = actions
                 .child(
                     el().key("svn-refresh-btn")
                         .px(6.0)
@@ -10333,11 +10454,41 @@ fn build_drawer_git(
                             s.refresh_svn_status();
                         })
                         .child(
-                            text(s.tr("刷新 SVN", "Refresh SVN"))
+                            text(s.tr("重新检测", "Re-check"))
                                 .font(style_xs)
                                 .color(p.fg_primary),
                         ),
-                ),
+                )
+                .child(
+                    el().key("svn-open-plugins-btn")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(p.tokens.layout.radius_sm)
+                        .fill(p.accent_soft)
+                        .on_press(|s: &mut DesktopState, _tx: &mut Tx| {
+                            s.open_settings(SettingsSection::Plugins);
+                        })
+                        .child(
+                            text(s.tr("插件设置", "Plugin settings"))
+                                .font(style_xs)
+                                .color(p.accent),
+                        ),
+                );
+        }
+        panel = panel.child(
+            row()
+                .key("drawer-svn-banner")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .justify_between()
+                .center_y()
+                .gap(6.0)
+                .radius(p.tokens.layout.radius_sm)
+                .fill(p.elevated)
+                .border(1.0, p.border_subtle)
+                .child(text(label).font(style_xs).color(p.fg_secondary))
+                .child(actions),
         );
     }
     panel = panel.child(

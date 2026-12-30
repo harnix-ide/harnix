@@ -37,6 +37,7 @@ pub mod scope;
 pub mod source;
 pub mod store;
 pub mod svn;
+pub mod svn_ui;
 pub mod switch;
 mod tools;
 pub mod ui;
@@ -401,6 +402,12 @@ impl UiPushCoordinator {
     }
 }
 
+type L3ActionCancelMap = Arc<
+    std::sync::Mutex<
+        std::collections::BTreeMap<(PathBuf, String), Arc<std::sync::atomic::AtomicBool>>,
+    >,
+>;
+
 /// `harnixd` 持有的用户级插件宿主：串联导入预览、不可变存储、工作区目录与防篡改审计。
 pub struct PluginHost {
     pub(crate) distribution_enabled: bool,
@@ -417,6 +424,7 @@ pub struct PluginHost {
     #[cfg(feature = "wasm-plugins")]
     wasm_runtime: Arc<wasm::WasmRuntimeHost>,
     l3_supervisor: Arc<process::L3Supervisor>,
+    l3_action_cancels: L3ActionCancelMap,
     mcp_processes: Arc<std::sync::Mutex<mcp::ManagedMcpRegistry>>,
     lsp: RwLock<Option<Arc<crate::lsp::LspManager>>>,
     edit_proposals: Arc<EditProposalMap>,
@@ -439,6 +447,9 @@ impl PluginHost {
     ) -> Result<Self, PluginError> {
         let store = Arc::new(Store::open_with_runtimes(home, runtimes)?);
         let mut importer = Importer::new(store.staging_dir());
+        if runtimes.process {
+            importer.limits = import::ImportLimits::for_process_runtime();
+        }
         importer.runtimes = runtimes;
         let importer = Arc::new(importer);
         let journal = Arc::new(AuditJournal::open(home)?);
@@ -460,6 +471,7 @@ impl PluginHost {
             #[cfg(feature = "wasm-plugins")]
             wasm_runtime: Arc::new(wasm::WasmRuntimeHost::new()),
             l3_supervisor: Arc::new(process::L3Supervisor::new()),
+            l3_action_cancels: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             mcp_processes: Arc::new(std::sync::Mutex::new(mcp::ManagedMcpRegistry::default())),
             lsp: RwLock::new(None),
             edit_proposals: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
@@ -1025,12 +1037,54 @@ impl PluginHost {
             .unwrap_or_else(|| Arc::new(move |_| fallback))
     }
 
-    /// 异步处理声明式插件 UI 动作（内置示范面板直接处理，外部 WASM 视图分发给组件）。
+    /// 异步处理声明式插件 UI 动作（内置示范面板直接处理，外部 WASM/L3 视图分发给对应运行时）。
     pub async fn handle_ui_action_async(
         &self,
         ctx: &RequestContext,
         req: &harnix_protocol::PluginUiActionReq,
     ) -> Result<harnix_protocol::PluginUiActionResp, PluginError> {
+        // `cancel` 走快路径：不排队等正在阻塞的慢操作释放 `ui_actions` 锁。
+        if let Ok(action) = harnix_plugin::ui::parse_action_json(&req.action_json)
+            && action.action_id == "cancel"
+        {
+            let snap = self.snapshot(&ctx.workspace_root);
+            if let (Some(active), Some(pkg)) = (
+                snap.instances.get(&action.identity.plugin_id),
+                snap.resources.get(&action.identity.plugin_id),
+            ) && snap.revision == ctx.catalog_revision
+                && self.current_control_gen_fn(ctx.control_generation)(&ctx.workspace_root)
+                    == ctx.control_generation
+                && active.reference.instance_id == action.identity.instance_id
+                && active.reference.generation == action.identity.generation
+                && action.identity.workspace_id == ctx.workspace_root.to_string_lossy()
+                && let Some(view_decl) = pkg
+                    .package
+                    .manifest
+                    .contributions
+                    .views
+                    .iter()
+                    .find(|v| v.id == action.identity.view_id)
+                && view_decl.handler == Some(harnix_plugin::HandlerKind::Process)
+                && self.runtimes.process
+            {
+                self.require_view_grant(
+                    ctx,
+                    &action.identity.plugin_id,
+                    &view_decl.slot,
+                    &view_decl.id,
+                )?;
+                let cancelled =
+                    self.cancel_process_action(&ctx.workspace_root, &action.identity.plugin_id);
+                return Ok(harnix_protocol::PluginUiActionResp {
+                    accepted: cancelled,
+                    snapshot_json: String::new(),
+                    patch_json: String::new(),
+                    private_modal_json: String::new(),
+                    private_toast_json: String::new(),
+                    client_effect_json: String::new(),
+                });
+            }
+        }
         // 同一窗口的重试要等前一次执行完，才能从去重表取到结果。
         let _guard = self
             .ui_actions
@@ -1089,12 +1143,25 @@ impl PluginHost {
                         )?;
                         let params_json = serde_json::to_string(&*action)
                             .map_err(|e| PluginError::new("UI_INVALID_ACTION", e.to_string()))?;
+                        let side_effectful = matches!(
+                            action.action_id.as_str(),
+                            "commit"
+                                | "update"
+                                | "add"
+                                | "delete"
+                                | "move"
+                                | "revert"
+                                | "resolve"
+                                | "checkout"
+                        );
                         let res = self
-                            .call_process(
+                            .call_process_with_options(
                                 ctx,
                                 &action.identity.plugin_id,
                                 "views.on_ui_action",
                                 params_json,
+                                30_000,
+                                side_effectful,
                             )
                             .await?;
                         if self.snapshot(&ctx.workspace_root).revision != ctx.catalog_revision
@@ -1104,66 +1171,132 @@ impl PluginHost {
                         {
                             return Err(PluginError::new("PLUGIN_STALE", "插件或控制权已变化"));
                         }
-                        let mut snapshot_json = String::new();
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&res.result_json)
-                            && let Some(raw_snap) =
-                                val.get("snapshot_json").and_then(|v| v.as_str())
-                        {
-                            let parsed =
-                                harnix_plugin::ui::parse_snapshot_json(raw_snap).map_err(|e| {
-                                    PluginError::new("UI_INVALID_SNAPSHOT", e.to_string())
-                                })?;
-                            let slot_str = match parsed.slot {
-                                harnix_plugin::ui::UiSlot::ModalForm => "modal_form",
-                                harnix_plugin::ui::UiSlot::DrawerTab => "drawer_tab",
-                                harnix_plugin::ui::UiSlot::SidebarSection => "sidebar_section",
-                                harnix_plugin::ui::UiSlot::StatusbarItem => "statusbar_item",
-                                harnix_plugin::ui::UiSlot::AgentToolCard => "agent_tool_card",
-                                harnix_plugin::ui::UiSlot::Toast => "toast",
+                        let validate_and_register =
+                            |raw_snap: &str| -> Result<String, PluginError> {
+                                let parsed = harnix_plugin::ui::parse_snapshot_json(raw_snap)
+                                    .map_err(|e| {
+                                        PluginError::new("UI_INVALID_SNAPSHOT", e.to_string())
+                                    })?;
+                                let slot_str = match parsed.slot {
+                                    harnix_plugin::ui::UiSlot::ModalForm => "modal_form",
+                                    harnix_plugin::ui::UiSlot::DrawerTab => "drawer_tab",
+                                    harnix_plugin::ui::UiSlot::SidebarSection => "sidebar_section",
+                                    harnix_plugin::ui::UiSlot::StatusbarItem => "statusbar_item",
+                                    harnix_plugin::ui::UiSlot::AgentToolCard => "agent_tool_card",
+                                    harnix_plugin::ui::UiSlot::Toast => "toast",
+                                };
+                                let expected_client =
+                                    parsed.slot.is_private().then_some(ctx.client_id);
+                                let declared_ok =
+                                    pkg.package.manifest.contributions.views.iter().any(|v| {
+                                        v.slot == slot_str
+                                            && v.id == parsed.identity.view_id
+                                            && v.handler
+                                                == Some(harnix_plugin::HandlerKind::Process)
+                                    });
+                                if parsed.identity.workspace_id != active.reference.workspace
+                                    || parsed.identity.plugin_id != action.identity.plugin_id
+                                    || parsed.identity.instance_id != active.reference.instance_id
+                                    || parsed.identity.generation != active.reference.generation
+                                    || parsed.identity.client_id != expected_client
+                                    || !declared_ok
+                                {
+                                    return Err(PluginError::new(
+                                        "UI_INVALID_SNAPSHOT",
+                                        "L3 返回的视图快照不属于当前实例或未在清单中声明",
+                                    ));
+                                }
+                                self.require_view_grant(
+                                    ctx,
+                                    &action.identity.plugin_id,
+                                    slot_str,
+                                    &parsed.identity.view_id,
+                                )?;
+                                let view_id = parsed.identity.view_id.clone();
+                                self.ui.register_view(&ctx.workspace_root, parsed)?;
+                                Ok(view_id)
                             };
-                            let expected_client = parsed.slot.is_private().then_some(ctx.client_id);
-                            let declared_ok =
-                                pkg.package.manifest.contributions.views.iter().any(|v| {
-                                    v.slot == slot_str
-                                        && v.id == parsed.identity.view_id
-                                        && v.handler == Some(harnix_plugin::HandlerKind::Process)
-                                });
-                            if parsed.identity.workspace_id != active.reference.workspace
-                                || parsed.identity.plugin_id != action.identity.plugin_id
-                                || parsed.identity.instance_id != active.reference.instance_id
-                                || parsed.identity.generation != active.reference.generation
-                                || parsed.identity.client_id != expected_client
-                                || !declared_ok
+                        let mut snapshot_json = String::new();
+                        let mut private_modal_json = String::new();
+                        let mut private_toast_json = String::new();
+                        let mut client_effect_json = String::new();
+                        let mut updated_views = Vec::new();
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&res.result_json)
+                        {
+                            if let Some(raw_snap) =
+                                val.get("snapshot_json").and_then(|v| v.as_str())
+                                && !raw_snap.is_empty()
                             {
-                                return Err(PluginError::new(
-                                    "UI_INVALID_SNAPSHOT",
-                                    "L3 返回的视图快照不属于当前实例或未在清单中声明",
-                                ));
+                                updated_views.push(validate_and_register(raw_snap)?);
+                                snapshot_json = raw_snap.to_owned();
                             }
-                            self.require_view_grant(
-                                ctx,
-                                &action.identity.plugin_id,
-                                slot_str,
-                                &parsed.identity.view_id,
-                            )?;
-                            self.ui.register_view(&ctx.workspace_root, parsed)?;
-                            snapshot_json = raw_snap.to_owned();
+                            if let Some(extras) =
+                                val.get("extra_snapshots_json").and_then(|v| v.as_array())
+                            {
+                                for raw_extra in extras.iter().filter_map(|v| v.as_str()) {
+                                    if !raw_extra.is_empty() {
+                                        updated_views.push(validate_and_register(raw_extra)?);
+                                    }
+                                }
+                            }
+                            if let Some(raw_modal) =
+                                val.get("private_modal_json").and_then(|v| v.as_str())
+                                && !raw_modal.is_empty()
+                            {
+                                updated_views.push(validate_and_register(raw_modal)?);
+                                private_modal_json = raw_modal.to_owned();
+                            }
+                            if let Some(raw_toast) =
+                                val.get("private_toast_json").and_then(|v| v.as_str())
+                                && !raw_toast.is_empty()
+                            {
+                                updated_views.push(validate_and_register(raw_toast)?);
+                                private_toast_json = raw_toast.to_owned();
+                            }
+                            if let Some(raw_effect) =
+                                val.get("client_effect_json").and_then(|v| v.as_str())
+                                && !raw_effect.is_empty()
+                            {
+                                let effect: harnix_plugin::ui::UiButtonAction =
+                                    serde_json::from_str(raw_effect).map_err(|_| {
+                                        PluginError::new(
+                                            "UI_INVALID_ACTION",
+                                            "L3 返回的客户端动作格式无效",
+                                        )
+                                    })?;
+                                harnix_plugin::ui::validate_button_action(&effect).map_err(
+                                    |e| PluginError::new("UI_INVALID_ACTION", e.to_string()),
+                                )?;
+                                client_effect_json = raw_effect.to_owned();
+                            }
                         }
                         let resp = harnix_protocol::PluginUiActionResp {
                             accepted: true,
                             snapshot_json,
                             patch_json: String::new(),
-                            private_modal_json: String::new(),
-                            private_toast_json: String::new(),
-                            client_effect_json: String::new(),
+                            private_modal_json,
+                            private_toast_json,
+                            client_effect_json,
                         };
                         self.ui.complete_external_action(dedup_key, digest, &resp);
-                        self.notify_ui_view_updated(
-                            &ctx.workspace_root,
-                            &action.identity.plugin_id,
-                            &action.identity.view_id,
-                            std::time::Instant::now(),
-                        );
+                        let now = std::time::Instant::now();
+                        if updated_views.is_empty() {
+                            self.notify_ui_view_updated(
+                                &ctx.workspace_root,
+                                &action.identity.plugin_id,
+                                &action.identity.view_id,
+                                now,
+                            );
+                        } else {
+                            for vid in updated_views {
+                                self.notify_ui_view_updated(
+                                    &ctx.workspace_root,
+                                    &action.identity.plugin_id,
+                                    &vid,
+                                    now,
+                                );
+                            }
+                        }
                         Ok(resp)
                     }
                     Some(harnix_plugin::HandlerKind::Wasm) if self.runtimes.wasm => {

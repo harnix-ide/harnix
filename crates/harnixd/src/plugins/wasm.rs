@@ -1,6 +1,6 @@
 //! 服务端 L2 WASM 插件集成：授权校验的宿主回调、D60 出口拦截、私有 KV、150ms 事件去抖与 ToolSearch 接入。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -172,6 +172,7 @@ struct LiveWasmEntry {
 }
 
 type BreakerMap = BTreeMap<(PathBuf, String), Arc<Mutex<FaultCircuitBreaker>>>;
+type AutoAttemptMap = BTreeMap<(PathBuf, String), (String, u64, BTreeSet<String>)>;
 
 /// 托管 L2 WASM 引擎与按 `(workspace, plugin_id)` 隔离的活跃实例表。
 #[derive(Default)]
@@ -179,6 +180,7 @@ pub struct WasmRuntimeHost {
     engine: Mutex<Option<Arc<WasmEngine>>>,
     instances: Mutex<BTreeMap<(PathBuf, String), LiveWasmEntry>>,
     breakers: Mutex<BreakerMap>,
+    auto_attempted: Mutex<AutoAttemptMap>,
     loading: super::RequestLocks<(PathBuf, String)>,
     pub event_batcher: PluginEventBatcher,
 }
@@ -221,6 +223,65 @@ impl WasmRuntimeHost {
         (loaded, faulted)
     }
 
+    pub fn is_instance_loaded(
+        &self,
+        ws: &Path,
+        plugin_id: &str,
+        instance_id: &str,
+        generation: u64,
+    ) -> bool {
+        let key = (ws.to_path_buf(), plugin_id.to_owned());
+        self.instances.lock().unwrap().get(&key).is_some_and(|e| {
+            e.instance_id == instance_id && e.generation == generation && !e.instance.is_faulted()
+        })
+    }
+
+    pub fn is_faulted(&self, ws: &Path, plugin_id: &str) -> bool {
+        let key = (ws.to_path_buf(), plugin_id.to_owned());
+        self.breakers
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|b| b.lock().unwrap().is_faulted())
+    }
+
+    fn already_attempted(
+        &self,
+        ws: &Path,
+        plugin_id: &str,
+        inst_id: &str,
+        generation: u64,
+        event: &str,
+    ) -> bool {
+        let key = (ws.to_path_buf(), plugin_id.to_owned());
+        self.auto_attempted
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|(id, g, evs)| id == inst_id && *g == generation && evs.contains(event))
+    }
+
+    fn record_attempt(
+        &self,
+        ws: &Path,
+        plugin_id: &str,
+        inst_id: &str,
+        generation: u64,
+        event: &str,
+    ) {
+        let key = (ws.to_path_buf(), plugin_id.to_owned());
+        let mut map = self.auto_attempted.lock().unwrap();
+        let entry = map
+            .entry(key)
+            .or_insert_with(|| (inst_id.to_owned(), generation, BTreeSet::new()));
+        if entry.0 != inst_id || entry.1 != generation {
+            entry.0 = inst_id.to_owned();
+            entry.1 = generation;
+            entry.2.clear();
+        }
+        entry.2.insert(event.to_owned());
+    }
+
     /// 目录变更（停用、切换、热重载、撤销）时驱逐失效实例并清空旧事件队列。
     pub fn sync_catalog(&self, catalog: &super::scope::WorkspaceCatalog) {
         let ws = &catalog.workspace_root;
@@ -251,7 +312,22 @@ impl WasmRuntimeHost {
                 });
             }
         }
-        // 也清空尚未实例化的被停用插件事件
+        // 也清空尚未实例化的被停用插件事件与自动激活重试记录
+        self.auto_attempted
+            .lock()
+            .unwrap()
+            .retain(|(root, pid), (inst_id, generation, _)| {
+                if root != ws {
+                    return true;
+                }
+                catalog.instances.get(pid).is_some_and(|cur| {
+                    matches!(
+                        cur.state,
+                        harnix_plugin::State::Loaded | harnix_plugin::State::Active
+                    ) && cur.reference.instance_id == *inst_id
+                        && cur.reference.generation == *generation
+                })
+            });
         let mut queues = self.event_batcher.queues.lock().unwrap();
         queues.retain(|k, _| {
             if &k.workspace_root != ws {
@@ -837,7 +913,8 @@ impl super::PluginHost {
         }
     }
 
-    /// 按 `activation_events`（`*`、`onStartupFinished` 或精确匹配 `event`）自动激活 WASM 插件。
+    /// 按 `activation_events`（`*`、`onStartupFinished`、`onWorkspaceOpen`、`onWorkspaceContains:<path>`、
+    /// `onLanguage:<lang>`、`onCommand:<id>`、`onView:<id>`、`onTool:<name>`）激活匹配的 WASM 插件。
     pub async fn activate_matching_plugins(
         &self,
         ctx: &super::RequestContext,
@@ -853,19 +930,23 @@ impl super::PluginHost {
             .resources
             .iter()
             .filter(|(pid, pkg)| {
-                snap.instances.contains_key(*pid)
-                    && pkg
-                        .package
-                        .manifest
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|r| r.wasm.is_some())
+                snap.instances.get(*pid).is_some_and(|i| {
+                    matches!(
+                        i.state,
+                        harnix_plugin::State::Loaded | harnix_plugin::State::Active
+                    )
+                }) && pkg
+                    .package
+                    .manifest
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.wasm.is_some())
                     && pkg
                         .package
                         .manifest
                         .activation_events
                         .iter()
-                        .any(|ev| ev == "*" || ev == event)
+                        .any(|ev| matches_activation_event(&ctx.workspace_root, ev, event))
             })
             .map(|(pid, _)| pid.clone())
             .collect();
@@ -877,6 +958,192 @@ impl super::PluginHost {
             activated.push(pid);
         }
         Ok(activated)
+    }
+
+    /// 容错的后台自动激活：使用只读上下文，不覆写已有活跃实例，单个插件失败不影响其他插件。
+    pub async fn auto_activate_workspace_events(
+        &self,
+        workspace_root: &Path,
+        events: &[String],
+    ) -> Vec<String> {
+        if !self.runtimes.wasm || events.is_empty() {
+            return Vec::new();
+        }
+        let canon = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let snap = self.snapshot(&canon);
+        let user_id = super::current_host_user();
+        let ctx = super::RequestContext {
+            user_id: user_id.clone(),
+            client_id: 0,
+            workspace_root: canon.clone(),
+            catalog_revision: snap.revision,
+            control_generation: self.current_control_gen_fn(0)(&canon),
+        };
+        let mut targets = Vec::new();
+        for (pid, pkg) in &snap.resources {
+            let Some(inst) = snap.instances.get(pid) else {
+                continue;
+            };
+            if !matches!(
+                inst.state,
+                harnix_plugin::State::Loaded | harnix_plugin::State::Active
+            ) {
+                continue;
+            }
+            if pkg
+                .package
+                .manifest
+                .runtime
+                .as_ref()
+                .is_none_or(|r| r.wasm.is_none())
+            {
+                continue;
+            }
+            if self.wasm_runtime.is_instance_loaded(
+                &canon,
+                pid,
+                &inst.reference.instance_id,
+                inst.reference.generation,
+            ) || self.wasm_runtime.is_faulted(&canon, pid)
+            {
+                continue;
+            }
+            let matched = events.iter().find(|trigger| {
+                !self.wasm_runtime.already_attempted(
+                    &canon,
+                    pid,
+                    &inst.reference.instance_id,
+                    inst.reference.generation,
+                    trigger,
+                ) && pkg
+                    .package
+                    .manifest
+                    .activation_events
+                    .iter()
+                    .any(|declared| matches_activation_event(&canon, declared, trigger))
+            });
+            if let Some(matched_event) = matched {
+                targets.push((
+                    pid.clone(),
+                    inst.reference.instance_id.clone(),
+                    inst.reference.generation,
+                    matched_event.clone(),
+                ));
+            }
+        }
+        let mut activated = Vec::new();
+        for (pid, inst_id, generation, matched_event) in targets {
+            if self
+                .wasm_runtime
+                .is_instance_loaded(&canon, &pid, &inst_id, generation)
+            {
+                continue;
+            }
+            self.wasm_runtime
+                .record_attempt(&canon, &pid, &inst_id, generation, &matched_event);
+            match self
+                .wasm_runtime
+                .ensure_instance(self, &ctx, &pid, false, true)
+                .await
+            {
+                Ok(_) => {
+                    let _ = self.journal.record(
+                        "wasm_auto_activated",
+                        &user_id,
+                        &canon,
+                        &pid,
+                        "ok",
+                        json!({ "event": matched_event }),
+                    );
+                    activated.push(pid);
+                }
+                Err(err) => {
+                    let _ = self.journal.record(
+                        "wasm_auto_activated",
+                        &user_id,
+                        &canon,
+                        &pid,
+                        "failed",
+                        json!({ "event": matched_event, "error": err.code }),
+                    );
+                }
+            }
+        }
+        activated
+    }
+
+    pub async fn activate_for_workspace_open(&self, workspace_root: &Path) -> Vec<String> {
+        let events = vec!["onWorkspaceOpen".to_owned(), "onStartupFinished".to_owned()];
+        self.auto_activate_workspace_events(workspace_root, &events)
+            .await
+    }
+
+    pub async fn activate_for_language(
+        &self,
+        workspace_root: &Path,
+        path_or_lang: &str,
+    ) -> Vec<String> {
+        let Some(event) = language_activation_event(path_or_lang) else {
+            return Vec::new();
+        };
+        self.auto_activate_workspace_events(workspace_root, &[event])
+            .await
+    }
+
+    pub async fn activate_for_views(
+        &self,
+        workspace_root: &Path,
+        plugin_filter: &str,
+        view_filter: &str,
+    ) -> Vec<String> {
+        if !self.runtimes.wasm {
+            return Vec::new();
+        }
+        let canon = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let snap = self.snapshot(&canon);
+        let mut events = Vec::new();
+        for (pid, pkg) in &snap.resources {
+            if !plugin_filter.is_empty() && pid != plugin_filter {
+                continue;
+            }
+            if pkg
+                .package
+                .manifest
+                .runtime
+                .as_ref()
+                .is_none_or(|r| r.wasm.is_none())
+            {
+                continue;
+            }
+            for view in &pkg.package.manifest.contributions.views {
+                if !view_filter.is_empty() && view.id != view_filter {
+                    continue;
+                }
+                let ev = format!("onView:{}", view.id);
+                if !events.contains(&ev) {
+                    events.push(ev);
+                }
+            }
+        }
+        self.auto_activate_workspace_events(&canon, &events).await
+    }
+
+    pub fn spawn_auto_activate(self: &Arc<Self>, workspace_root: PathBuf, events: Vec<String>) {
+        if !self.runtimes.wasm || events.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let host = Arc::clone(self);
+            handle.spawn(async move {
+                let _ = host
+                    .auto_activate_workspace_events(&workspace_root, &events)
+                    .await;
+            });
+        }
     }
 
     /// 调用已启用 WASM 插件在 `contributions.palette_commands` 中声明的命令。
@@ -918,6 +1185,83 @@ impl super::PluginHost {
             .await
             .map_err(|e| PluginError::new("WASM_COMMAND_FAILED", e.to_string()))
     }
+}
+
+/// 校验工作区相对路径是否存在，且路径中每一级都不是符号链接、最终路径不逃逸工作区。
+pub fn workspace_contains_safe(workspace_root: &Path, rel_path: &str) -> bool {
+    let Some(norm) = harnix_plugin::normalize_rel_path(rel_path) else {
+        return false;
+    };
+    let Ok(canon_root) = workspace_root.canonicalize() else {
+        return false;
+    };
+    let mut cur = canon_root.clone();
+    for part in norm.split('/') {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    cur.canonicalize()
+        .is_ok_and(|canon| canon.starts_with(&canon_root))
+}
+
+/// 根据文件路径扩展名映射到规范语言 ID。
+pub fn language_from_path(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "go" => Some("go"),
+        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "py" | "pyi" => Some("python"),
+        "json" => Some("json"),
+        "toml" => Some("toml"),
+        "md" | "markdown" => Some("markdown"),
+        "yaml" | "yml" => Some("yaml"),
+        "c" | "h" => Some("c"),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some("cpp"),
+        "sh" | "bash" | "zsh" => Some("shell"),
+        "sql" => Some("sql"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
+        _ => None,
+    }
+}
+
+/// 将文件路径或语言 ID 转换为 `onLanguage:<lang>` 触发事件。
+pub fn language_activation_event(path_or_lang: &str) -> Option<String> {
+    let trimmed = path_or_lang.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(lang) = language_from_path(trimmed) {
+        return Some(format!("onLanguage:{lang}"));
+    }
+    if !trimmed.contains(['/', '\\', '.'])
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Some(format!("onLanguage:{}", trimmed.to_ascii_lowercase()));
+    }
+    None
+}
+
+/// 判断清单声明的激活事件是否匹配本次宿主触发事件。
+pub fn matches_activation_event(workspace_root: &Path, declared: &str, trigger: &str) -> bool {
+    if declared == "*" {
+        return true;
+    }
+    if let Some(rel) = declared.strip_prefix("onWorkspaceContains:") {
+        if trigger == "onWorkspaceOpen" || trigger == "onStartupFinished" || trigger == declared {
+            return workspace_contains_safe(workspace_root, rel);
+        }
+        return false;
+    }
+    declared == trigger
 }
 
 impl DaemonHostBackend {

@@ -833,7 +833,15 @@ async fn dispatch_non_plugin_control_payload(
             Err(msg) => error_payload("GIT_ACTION_FAILED", msg),
         },
         Some(control_envelope::Payload::LspEnsureReq(req)) => match st.lsp.ensure(&req).await {
-            Ok(resp) => control_envelope::Payload::LspEnsureResp(resp),
+            Ok(resp) => {
+                #[cfg(feature = "wasm-plugins")]
+                if let Some(host) = &st.plugins
+                    && let Some(ev) = crate::plugins::wasm::language_activation_event(&req.language)
+                {
+                    host.spawn_auto_activate(PathBuf::from(&req.workspace_root), vec![ev]);
+                }
+                control_envelope::Payload::LspEnsureResp(resp)
+            }
             Err(msg) => error_payload("LSP_ENSURE_FAILED", msg),
         },
         Some(control_envelope::Payload::LspDocSyncReq(req)) => match st.lsp.doc_sync(&req).await {
@@ -847,6 +855,12 @@ async fn dispatch_non_plugin_control_payload(
                         "diagnostics_updated",
                         &payload,
                     );
+                    #[cfg(feature = "wasm-plugins")]
+                    if let Some(ev) =
+                        crate::plugins::wasm::language_activation_event(&req.file_path)
+                    {
+                        host.spawn_auto_activate(PathBuf::from(&req.workspace_root), vec![ev]);
+                    }
                 }
                 control_envelope::Payload::LspDocSyncResp(resp)
             }
@@ -884,7 +898,15 @@ async fn dispatch_non_plugin_control_payload(
             Err(msg) => error_payload("FS_LIST_FAILED", msg),
         },
         Some(control_envelope::Payload::FsReadReq(req)) => match handle_fs_read(&req) {
-            Ok(resp) => control_envelope::Payload::FsReadResp(resp),
+            Ok(resp) => {
+                #[cfg(feature = "wasm-plugins")]
+                if let Some(host) = &st.plugins
+                    && let Some(ev) = crate::plugins::wasm::language_activation_event(&req.rel_path)
+                {
+                    host.spawn_auto_activate(PathBuf::from(&req.workspace_root), vec![ev]);
+                }
+                control_envelope::Payload::FsReadResp(resp)
+            }
             Err(msg) => error_payload("FS_READ_FAILED", msg),
         },
         Some(control_envelope::Payload::FsWriteReq(req)) => {

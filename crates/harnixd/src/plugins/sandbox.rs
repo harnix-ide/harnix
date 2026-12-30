@@ -189,6 +189,9 @@ pub fn build_macos_plugin_sbpl(
              (allow file-write* (subpath (param \"WORKSPACE_RW\")))\n",
         );
     }
+    if policy.first_party_vcs {
+        sbpl.push_str("(allow file-read* (subpath \"/opt/homebrew\") (subpath \"/usr/local\"))\n");
+    }
     if policy.allow_subprocess {
         sbpl.push_str("(allow process-fork)\n");
     }

@@ -293,9 +293,22 @@ impl DesktopState {
                     self.refresh_plugin_views();
                 }
                 Err(err) => {
-                    self.status_notice = err.message;
-                    if err.code == "PLUGIN_STALE" {
+                    if matches!(
+                        err.code.as_str(),
+                        "RESULT_UNKNOWN" | "REQUEST_STATE_UNKNOWN"
+                    ) {
+                        self.status_notice = self
+                            .tr(
+                                "操作结果未知，不会自动重试，请刷新状态核对",
+                                "Operation outcome unknown; will not auto-retry. Refresh status to verify.",
+                            )
+                            .into();
                         self.refresh_plugin_views();
+                    } else {
+                        self.status_notice = err.message;
+                        if err.code == "PLUGIN_STALE" {
+                            self.refresh_plugin_views();
+                        }
                     }
                 }
                 _ => {}
@@ -601,6 +614,7 @@ impl DesktopState {
             } else {
                 output.chars().take(512).collect()
             };
+            self.refresh_plugin_views();
         } else {
             self.finish_plugin(id, resp.turn.unwrap_or_default());
         }

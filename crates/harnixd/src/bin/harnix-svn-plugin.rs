@@ -12,6 +12,7 @@ use harnix_plugin::l3::{
     MAX_L3_MESSAGE_BYTES, encode_frame, try_decode_frame,
 };
 use harnixd::plugins::svn::{MockSvnBackend, SvnBackend, SvnService, SystemSvnBackend};
+use harnixd::plugins::svn_ui::{self, SvnUiSession};
 use serde_json::Value;
 
 enum AnyBackend {
@@ -141,7 +142,12 @@ fn main() {
                 accepted,
                 protocol_version: L3_PROTOCOL_VERSION,
                 api_version: "1.0.0".into(),
-                interfaces: vec!["svn".into()],
+                interfaces: vec![
+                    "svn".into(),
+                    "views".into(),
+                    "commands".into(),
+                    "tools".into(),
+                ],
                 max_message_bytes: limit as u32,
                 error: if accepted {
                     String::new()
@@ -163,6 +169,7 @@ fn main() {
         AnyBackend::System(SystemSvnBackend::new(svn_bin))
     };
     let svc = Arc::new(SvnService::new(backend));
+    let ui_session = Arc::new(Mutex::new(SvnUiSession::default()));
     let out_shared = Arc::new(Mutex::new(stdout));
     let inflight: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
 
@@ -225,14 +232,62 @@ fn main() {
                 let flag = Arc::new(AtomicBool::new(false));
                 inflight.lock().unwrap().insert(req.id, Arc::clone(&flag));
                 let svc_bg = Arc::clone(&svc);
+                let ui_bg = Arc::clone(&ui_session);
                 let out_bg = Arc::clone(&out_shared);
                 let inflight_bg = Arc::clone(&inflight);
                 let ws_bg = ws.clone();
                 std::thread::spawn(move || {
                     let params: Value =
                         serde_json::from_str(&req.params_json).unwrap_or(Value::Null);
-                    let res =
-                        svc_bg.dispatch_with_cancel(&ws_bg, &req.method, &params, Some(&flag));
+                    let res = match req.method.as_str() {
+                        "views.on_ui_action" => {
+                            let parsed =
+                                serde_json::from_value::<harnix_plugin::ui::UiAction>(params)
+                                    .map_err(|e| {
+                                        harnixd::plugins::svn::SvnError::InvalidArgument(
+                                            e.to_string(),
+                                        )
+                                    });
+                            parsed.and_then(|action| {
+                                let mut session = ui_bg.lock().unwrap();
+                                svn_ui::handle_ui_action(
+                                    &svc_bg,
+                                    &ws_bg,
+                                    &mut session,
+                                    &action,
+                                    Some(&flag),
+                                )
+                                .map(|val| (val.to_string(), None))
+                            })
+                        }
+                        "commands.run_command" => {
+                            let cmd_id = params
+                                .get("command_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let args = params
+                                .get("args")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            svn_ui::handle_command(&svc_bg, &ws_bg, cmd_id, &args, Some(&flag))
+                        }
+                        "tools.invoke_tool" => {
+                            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                            let arguments_json = params
+                                .get("arguments_json")
+                                .and_then(Value::as_str)
+                                .unwrap_or("{}");
+                            let out = svn_ui::handle_tool(
+                                &svc_bg,
+                                &ws_bg,
+                                name,
+                                arguments_json,
+                                Some(&flag),
+                            );
+                            Ok((out.to_string(), None))
+                        }
+                        _ => svc_bg.dispatch_with_cancel(&ws_bg, &req.method, &params, Some(&flag)),
+                    };
                     inflight_bg.lock().unwrap().remove(&req.id);
                     let mut out = out_bg.lock().unwrap();
                     let resp = match res {

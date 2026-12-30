@@ -147,13 +147,25 @@ pub(crate) async fn handle_plugin_payload_async(
                 drop(permit);
                 None
             };
+            #[cfg(feature = "wasm-plugins")]
+            let op = r.op();
+            let host_bg = Arc::clone(&host);
             match tokio::task::spawn_blocking(move || {
                 let _guard = hold;
-                host.manage(&ctx, &r)
+                host_bg.manage(&ctx, &r)
             })
             .await
             {
-                Ok(Ok(resp)) => P::PluginManageResp(resp),
+                Ok(Ok(resp)) => {
+                    #[cfg(feature = "wasm-plugins")]
+                    if op == ManageOp::Confirm && host.runtimes().wasm {
+                        host.spawn_auto_activate(
+                            canon_root.to_path_buf(),
+                            vec!["onWorkspaceOpen".into(), "onStartupFinished".into()],
+                        );
+                    }
+                    P::PluginManageResp(resp)
+                }
                 Ok(Err(e)) => P::Error(ErrorResp {
                     code: e.code,
                     message: e.message,
@@ -166,9 +178,22 @@ pub(crate) async fn handle_plugin_payload_async(
         }
         // 只读查询绝不创建业务请求记录，也不触发模型发现
         P::PluginCatalogReq(req) => {
+            #[cfg(feature = "wasm-plugins")]
+            if host.runtimes().wasm {
+                host.spawn_auto_activate(
+                    canon_root.to_path_buf(),
+                    vec!["onWorkspaceOpen".into(), "onStartupFinished".into()],
+                );
+            }
             P::PluginCatalogResp(host.catalog_proto(canon_root, req.known_revision))
         }
         P::PluginUiSnapshotReq(req) => {
+            #[cfg(feature = "wasm-plugins")]
+            if host.runtimes().wasm {
+                let _ = host
+                    .activate_for_views(canon_root, &req.plugin_id, &req.view_id)
+                    .await;
+            }
             match host
                 .ui()
                 .query_snapshots(&ctx, &req, &host.snapshot(canon_root))
@@ -235,6 +260,13 @@ pub(crate) async fn handle_plugin_payload_async(
                         let _ = host
                             .requests()
                             .finish(&key, RequestState::CompletedApply(resp.clone()));
+                        #[cfg(feature = "wasm-plugins")]
+                        if resp.enabled && host.runtimes().wasm {
+                            host.spawn_auto_activate(
+                                canon_root.to_path_buf(),
+                                vec!["onWorkspaceOpen".into(), "onStartupFinished".into()],
+                            );
+                        }
                         P::PluginApplyResp(resp)
                     }
                     Err(err) => {

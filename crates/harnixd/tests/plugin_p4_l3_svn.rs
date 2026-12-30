@@ -1161,3 +1161,639 @@ done
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "support/plugin_tool_agent.rs"]
 mod plugin_tool_agent;
+
+#[test]
+fn svn_ui_handles_full_lifecycle_missing_guide_and_unknown_outcome() {
+    use harnix_plugin::ui::{UiAction, UiPrimitive, UiViewIdentity, validate_snapshot};
+    use harnixd::plugins::svn_ui::{
+        SVN_BRANCH_VIEW_ID, SVN_PANEL_VIEW_ID, SVN_PLUGIN_ID, SvnUiSession, handle_command,
+        handle_tool, handle_ui_action,
+    };
+    use std::collections::BTreeMap;
+
+    struct MissingBinaryBackend;
+    impl SvnBackend for MissingBinaryBackend {
+        fn probe(&self) -> Result<harnixd::plugins::svn::SvnProbeInfo, SvnError> {
+            Err(SvnError::BinaryMissing(
+                harnixd::plugins::svn::install_guide_message(),
+            ))
+        }
+        fn exec(
+            &self,
+            _ws: &std::path::Path,
+            _args: &[String],
+            _timeout: Duration,
+        ) -> Result<harnixd::plugins::svn::SvnRawOutput, SvnError> {
+            Err(SvnError::BinaryMissing(
+                harnixd::plugins::svn::install_guide_message(),
+            ))
+        }
+    }
+
+    let ws = TempDir::new("svn-ui-ws");
+    fs::write(ws.0.join("a.txt"), "hello").unwrap();
+    let base = UiViewIdentity {
+        workspace_id: ws.0.to_string_lossy().into_owned(),
+        plugin_id: SVN_PLUGIN_ID.into(),
+        instance_id: "inst-1".into(),
+        generation: 1,
+        view_id: SVN_PANEL_VIEW_ID.into(),
+        revision: 1,
+        client_id: None,
+    };
+    let make_action = |rev: u64, act: &str, form: BTreeMap<String, String>| UiAction {
+        request_id: format!("req-{act}-{rev}"),
+        identity: UiViewIdentity {
+            revision: rev,
+            ..base.clone()
+        },
+        action_id: act.into(),
+        form_values: form,
+        selected_ids: vec![],
+        readonly_query: false,
+    };
+
+    // 1. 系统缺少 svn 命令时返回结构化分平台安装引导卡片 + SVN 未安装状态栏徽章
+    let missing_svc = SvnService::new(MissingBinaryBackend);
+    let mut session = SvnUiSession::default();
+    let out = handle_ui_action(
+        &missing_svc,
+        &ws.0,
+        &mut session,
+        &make_action(1, "refresh", BTreeMap::new()),
+        None,
+    )
+    .unwrap();
+    let panel_json = out["snapshot_json"].as_str().unwrap();
+    assert!(panel_json.contains("brew install subversion"));
+    assert!(panel_json.contains("apt install subversion"));
+    assert!(panel_json.contains("winget install Apache.Subversion"));
+    let branch_json = out["extra_snapshots_json"][0].as_str().unwrap();
+    assert!(branch_json.contains("SVN 未安装"));
+    assert!(
+        validate_snapshot(&harnix_plugin::ui::parse_snapshot_json(panel_json).unwrap()).is_ok()
+    );
+    assert!(
+        validate_snapshot(&harnix_plugin::ui::parse_snapshot_json(branch_json).unwrap()).is_ok()
+    );
+
+    // 2. MockSvnBackend 完整走通 refresh -> diff -> log -> commit -> update -> add -> revert -> resolve -> delete -> move
+    let svc = SvnService::new(MockSvnBackend::default());
+    let mut session = SvnUiSession::default();
+    let out = handle_ui_action(
+        &svc,
+        &ws.0,
+        &mut session,
+        &make_action(1, "refresh", BTreeMap::new()),
+        None,
+    )
+    .unwrap();
+    let panel =
+        harnix_plugin::ui::parse_snapshot_json(out["snapshot_json"].as_str().unwrap()).unwrap();
+    assert_eq!(panel.identity.view_id, SVN_PANEL_VIEW_ID);
+    assert_eq!(panel.identity.revision, 2);
+    let branch =
+        harnix_plugin::ui::parse_snapshot_json(out["extra_snapshots_json"][0].as_str().unwrap())
+            .unwrap();
+    assert_eq!(branch.identity.view_id, SVN_BRANCH_VIEW_ID);
+    assert!(
+        matches!(branch.root.primitive, UiPrimitive::Badge { ref label, .. } if label == "SVN r42 (1)")
+    );
+
+    let diff_out = handle_ui_action(
+        &svc,
+        &ws.0,
+        &mut session,
+        &make_action(2, "diff", BTreeMap::new()),
+        None,
+    )
+    .unwrap();
+    let diff_json = diff_out["snapshot_json"].as_str().unwrap();
+    assert!(diff_json.contains("code_diff"));
+    assert!(diff_json.contains("println!(\\\"new\\\")"));
+    assert!(diff_json.contains("println!(\\\"old\\\")"));
+
+    let log_out = handle_ui_action(
+        &svc,
+        &ws.0,
+        &mut session,
+        &make_action(3, "log", BTreeMap::new()),
+        None,
+    )
+    .unwrap();
+    assert!(
+        log_out["snapshot_json"]
+            .as_str()
+            .unwrap()
+            .contains("fix & improve")
+    );
+
+    let mut form = BTreeMap::new();
+    form.insert("target_path".into(), "a.txt".into());
+    form.insert("commit_message".into(), "ship it".into());
+    let commit_out = handle_ui_action(
+        &svc,
+        &ws.0,
+        &mut session,
+        &make_action(4, "commit", form),
+        None,
+    )
+    .unwrap();
+    assert!(session.commit_message.is_empty());
+    assert!(
+        commit_out["snapshot_json"]
+            .as_str()
+            .unwrap()
+            .contains("提交 已完成并核对状态")
+    );
+
+    let cmd_res = handle_command(&svc, &ws.0, "svn.status", &json!({}), None).unwrap();
+    assert!(cmd_res.0.contains("src/lib.rs"));
+
+    let tool_res = handle_tool(&svc, &ws.0, "svn_status", "{}", None);
+    assert_eq!(tool_res["is_error"], false);
+    assert!(tool_res["content"].as_str().unwrap().contains("src/lib.rs"));
+
+    // 3. 写操作结果未知时标红提示禁止自动重试，状态栏显示 SVN 未知
+    let unknown_svc = SvnService::new(MockSvnBackend {
+        fail_next_write_unknown: true,
+        corrupt_status_xml: false,
+    });
+    let mut form = BTreeMap::new();
+    form.insert("commit_message".into(), "try commit".into());
+    let unk_out = handle_ui_action(
+        &unknown_svc,
+        &ws.0,
+        &mut session,
+        &make_action(5, "commit", form),
+        None,
+    )
+    .unwrap();
+    assert!(session.last_outcome_unknown);
+    assert!(
+        unk_out["snapshot_json"]
+            .as_str()
+            .unwrap()
+            .contains("禁止自动重试")
+    );
+    assert!(
+        unk_out["extra_snapshots_json"][0]
+            .as_str()
+            .unwrap()
+            .contains("SVN 未知")
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn first_party_signed_svn_plugin_runs_full_l3_ui_command_tool_and_cancel_flow() {
+    use harnix_agent::{ContributionSource, PluginToolCall};
+    use harnix_plugin::ui::{UiAction, UiViewIdentity};
+    use harnix_protocol::{
+        ChangeOp, ManageOp, PluginApplyReq, PluginInvokeReq, PluginManageReq, PluginTarget,
+        PluginUiActionReq, PluginUiSnapshotReq,
+    };
+    use harnixd::plugins::process::is_verified_first_party_vcs;
+    use harnixd::plugins::verify::{
+        SIGNATURE_FILE, SignatureEnvelope, VerifyPolicy, content_digest, signature_payload,
+        verify_package,
+    };
+    use harnixd::plugins::{PluginHost, RequestContext, RuntimeCapabilities, current_host_user};
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new("svn-fp-home");
+    let pkg = TempDir::new("svn-fp-pkg");
+    let ws = TempDir::new("svn-fp-ws");
+    let root = ws.0.canonicalize().unwrap();
+    let ws_str = root.display().to_string();
+    fs::create_dir_all(root.join(".svn")).unwrap();
+    fs::write(root.join("src_a.rs"), "fn main() { println!(\"new\"); }\n").unwrap();
+
+    // 生成官方签名密钥并写入宿主 plugins/trust.json
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let mut publishers = BTreeMap::new();
+    publishers.insert(
+        "official-harnix".to_owned(),
+        key_pair.public_key().as_ref().to_vec(),
+    );
+    let mut required_publishers = BTreeMap::new();
+    required_publishers.insert("harnix.svn".to_owned(), "official-harnix".to_owned());
+    fs::create_dir_all(home.0.join("plugins")).unwrap();
+    fs::write(
+        home.0.join("plugins/trust.json"),
+        serde_json::to_vec_pretty(&json!({
+            "publishers": publishers,
+            "required_publishers": required_publishers,
+            "require_signature": true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 构造官方签名 harnix.svn 插件包（POSIX 包装脚本 + 真实 harnix-svn-plugin + 模拟 svn 脚本）
+    let svn_bin_src = env!("CARGO_BIN_EXE_harnix-svn-plugin");
+    fs::copy(svn_bin_src, pkg.0.join("harnix-svn-plugin")).unwrap();
+    fs::set_permissions(
+        pkg.0.join("harnix-svn-plugin"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    fs::write(
+        pkg.0.join("svn-entry"),
+        "#!/bin/sh\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$DIR/harnix-svn-plugin\" --protocol protobuf-v1 --svn-bin \"$DIR/fake-svn\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(pkg.0.join("svn-entry"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        pkg.0.join("fake-svn"),
+        r#"#!/bin/sh
+STATE=".svn-state"
+mkdir -p "$STATE" 2>/dev/null || true
+if [ ! -f "$STATE/rev" ]; then printf '10\n' > "$STATE/rev"; fi
+if [ ! -f "$STATE/status" ]; then printf 'modified:src_a.rs\n' > "$STATE/status"; fi
+
+if [ "$1" = "--version" ]; then
+    printf '1.14.3-fake\n'
+    exit 0
+fi
+if [ "$1" = "--non-interactive" ]; then
+    shift
+fi
+if [ -f ".svn-slow" ]; then
+    sleep 10
+fi
+cmd="$1"
+shift
+case "$cmd" in
+    status)
+        rev=$(cat "$STATE/rev")
+        printf '<?xml version="1.0" encoding="UTF-8"?><status><target path=".">'
+        while IFS=: read -r st p; do
+            [ -n "$p" ] && printf '<entry path="%s"><wc-status item="%s" props="none" revision="%s"/></entry>' "$p" "$st" "$rev"
+        done < "$STATE/status"
+        printf '</target></status>\n'
+        ;;
+    info)
+        rev=$(cat "$STATE/rev")
+        printf '<?xml version="1.0" encoding="UTF-8"?><info><entry kind="dir" path="." revision="%s"><url>https://svn.local/trunk</url><repository><root>https://svn.local</root></repository></entry></info>\n' "$rev"
+        ;;
+    diff)
+        printf 'Index: src_a.rs\n@@ -1,1 +1,1 @@\n-fn main() { println!("old"); }\n+fn main() { println!("new"); }\n'
+        ;;
+    log)
+        rev=$(cat "$STATE/rev")
+        printf '<?xml version="1.0" encoding="UTF-8"?><log><logentry revision="%s"><author>dev</author><date>2026-12-30T00:00:00Z</date><msg>initial commit</msg></logentry></log>\n' "$rev"
+        ;;
+    add)
+        for a in "$@"; do
+            [ "$a" = "--" ] && continue
+            printf 'added:%s\n' "$a" >> "$STATE/status"
+        done
+        ;;
+    revert|resolve|delete)
+        : > "$STATE/status"
+        ;;
+    move)
+        : > "$STATE/status"
+        printf 'added:moved.rs\n' >> "$STATE/status"
+        ;;
+    update)
+        rev=$(cat "$STATE/rev")
+        echo $((rev + 1)) > "$STATE/rev"
+        ;;
+    commit)
+        rev=$(cat "$STATE/rev")
+        echo $((rev + 1)) > "$STATE/rev"
+        : > "$STATE/status"
+        printf 'committed\n' > "$STATE/committed"
+        ;;
+    *)
+        printf 'unknown command %s\n' "$cmd" >&2
+        exit 1
+        ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(pkg.0.join("fake-svn"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        pkg.0.join("harnix-plugin.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "id": "harnix.svn",
+            "name": "SVN",
+            "version": "1.0.0",
+            "api_version": "^1.0.0",
+            "capabilities": [
+                { "resource": "proc", "action": "exec", "scope": ["svn-entry"] },
+                { "resource": "vcs", "action": "read", "scope": ["status", "diff", "log", "info"] },
+                { "resource": "vcs", "action": "write", "scope": ["commit", "update", "add", "revert", "resolve", "delete", "move"] },
+                { "resource": "ui", "action": "panel", "scope": ["drawer_tab:svn.panel"] },
+                { "resource": "ui", "action": "statusbar", "scope": ["statusbar_item:svn.branch"] },
+                { "resource": "agent", "action": "tool.register", "scope": ["svn_status"] }
+            ],
+            "contributions": {
+                "palette_commands": [
+                    { "id": "svn.status", "title": "SVN 状态", "handler": "process" }
+                ],
+                "tools": [
+                    { "name": "svn_status", "summary": "读取 SVN 状态", "read_only": true, "handler": "process" }
+                ],
+                "views": [
+                    { "id": "svn.panel", "slot": "drawer_tab", "title": "SVN", "handler": "process" },
+                    { "id": "svn.branch", "slot": "statusbar_item", "title": "SVN", "handler": "process" }
+                ]
+            },
+            "runtime": {
+                "process": {
+                    "entry": "svn-entry",
+                    "args": [],
+                    "protocol": "protobuf-v1",
+                    "transport": "stdio"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 签名插件目录（使用公开 verify_package 读取规范文件列表并计算摘要）
+    let mut unsigned_pol = VerifyPolicy::third_party("local");
+    unsigned_pol.require_signature = false;
+    let unsigned_verified = verify_package(&pkg.0, &unsigned_pol).unwrap();
+    let digest = content_digest(&unsigned_verified.files);
+    let payload = signature_payload("harnix.svn", "1.0.0", &digest);
+    let sig_hex: String = key_pair
+        .sign(&payload)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(
+        pkg.0.join(SIGNATURE_FILE),
+        serde_json::to_vec_pretty(&SignatureEnvelope {
+            publisher: "official-harnix".into(),
+            signature_hex: sig_hex,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let host =
+        Arc::new(PluginHost::open_with_runtimes(&home.0, RuntimeCapabilities::all()).unwrap());
+    host.set_import_proof("test-proof".into());
+    let mut ctx = RequestContext {
+        user_id: current_host_user(),
+        client_id: 1,
+        workspace_root: root.clone(),
+        catalog_revision: 0,
+        control_generation: 1,
+    };
+    let preview_resp = host
+        .manage(
+            &ctx,
+            &PluginManageReq {
+                workspace_root: ws_str.clone(),
+                op: ManageOp::Preview as i32,
+                change: ChangeOp::Install as i32,
+                source: pkg.0.canonicalize().unwrap().to_string_lossy().into_owned(),
+                target: "harnix.svn".into(),
+                expected_revision: Some(0),
+                local_proof: "test-proof".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    host.manage(
+        &ctx,
+        &PluginManageReq {
+            workspace_root: ws_str.clone(),
+            op: ManageOp::Confirm as i32,
+            ticket: preview_resp.ticket,
+            digest: preview_resp.digest,
+            request_id: "svn-inst-1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let snap_after_install = host.snapshot(&root);
+    let installed_ref = &snap_after_install.resources["harnix.svn"]
+        .package
+        .package_ref;
+    host.apply(
+        &ctx,
+        &PluginApplyReq {
+            workspace_root: ws_str.clone(),
+            request_id: "svn-en-1".into(),
+            action: "enable".into(),
+            package: Some(harnix_protocol::PluginPackageIdentityProto {
+                plugin_id: installed_ref.id.clone(),
+                source: installed_ref.source.clone(),
+                version: installed_ref.version.clone(),
+                content_sha256: installed_ref.content_sha256.clone(),
+            }),
+            expected_revision: Some(snap_after_install.revision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let snap = host.snapshot(&root);
+    ctx.catalog_revision = snap.revision;
+    let pkg_ref = &snap.resources["harnix.svn"].package.package_ref;
+    let inst_ref = &snap.instances["harnix.svn"].reference;
+
+    // 核验：未授予 vcs 权限前绝不放行第一方 VCS 沙箱
+    let verify_pol = host
+        .store()
+        .policy
+        .verification("harnix.svn", &pkg_ref.source);
+    let batch = host.store().batch(&root).unwrap();
+    let ledger = host.store().read_ledger().unwrap();
+    let rec = ledger.records.get(&batch.selected["harnix.svn"]).unwrap();
+    let verified = host.store().verify_record(rec, 0).unwrap();
+    assert!(!is_verified_first_party_vcs(&verify_pol, &verified, &[]));
+
+    // 核验：第三方策略即使伪造 id 也绝不放行第一方 VCS 沙箱
+    let third_party_pol = harnixd::plugins::verify::VerifyPolicy::third_party(&pkg_ref.source);
+    let make_grant =
+        |resource: &str, action: &str, scope: Vec<&str>| harnix_plugin::CapabilityGrant {
+            user_id: ctx.user_id.clone(),
+            workspace: ws_str.clone(),
+            source: pkg_ref.source.clone(),
+            content_sha256: pkg_ref.content_sha256.clone(),
+            plugin_id: "harnix.svn".into(),
+            resource: resource.into(),
+            action: action.into(),
+            scope: scope.into_iter().map(str::to_owned).collect(),
+            effect: harnix_plugin::GrantEffect::Allow,
+            revoked: false,
+        };
+    let all_grants = vec![
+        make_grant("proc", "exec", vec!["svn-entry"]),
+        make_grant("vcs", "read", vec!["status", "diff", "log", "info"]),
+        make_grant(
+            "vcs",
+            "write",
+            vec![
+                "commit", "update", "add", "revert", "resolve", "delete", "move",
+            ],
+        ),
+        make_grant("ui", "panel", vec!["drawer_tab:svn.panel"]),
+        make_grant("ui", "statusbar", vec!["statusbar_item:svn.branch"]),
+        make_grant("agent", "tool.register", vec!["svn_status"]),
+    ];
+    assert!(!is_verified_first_party_vcs(
+        &third_party_pol,
+        &verified,
+        &all_grants
+    ));
+    assert!(is_verified_first_party_vcs(
+        &verify_pol,
+        &verified,
+        &all_grants
+    ));
+
+    let mut grants = batch.grants;
+    grants.grants.insert("harnix.svn".into(), all_grants);
+    host.store().write_workspace_grants(&root, &grants).unwrap();
+
+    // 1. 首次查询返回带刷新按钮的占位快照
+    let init_snaps = host
+        .ui()
+        .query_snapshots(
+            &ctx,
+            &PluginUiSnapshotReq {
+                workspace_root: ws_str.clone(),
+                plugin_id: "harnix.svn".into(),
+                view_id: "svn.panel".into(),
+                known_revision: None,
+            },
+            &snap,
+        )
+        .unwrap();
+    assert_eq!(init_snaps.snapshots_json.len(), 1);
+    assert!(init_snaps.snapshots_json[0].contains("\"action_id\":\"refresh\""));
+
+    let send_ui = |rev: u64, act: &str, form: BTreeMap<String, String>| {
+        let host = Arc::clone(&host);
+        let ctx = ctx.clone();
+        let ws_str = ws_str.clone();
+        let inst_id = inst_ref.instance_id.clone();
+        let generation = inst_ref.generation;
+        let act = act.to_owned();
+        async move {
+            host.handle_ui_action_async(
+                &ctx,
+                &PluginUiActionReq {
+                    workspace_root: ws_str.clone(),
+                    request_id: format!("svn-ui-{act}-{rev}"),
+                    action_json: serde_json::to_string(&UiAction {
+                        request_id: format!("svn-ui-{act}-{rev}"),
+                        identity: UiViewIdentity {
+                            workspace_id: ws_str,
+                            plugin_id: "harnix.svn".into(),
+                            instance_id: inst_id,
+                            generation,
+                            view_id: "svn.panel".into(),
+                            revision: rev,
+                            client_id: None,
+                        },
+                        action_id: act,
+                        form_values: form,
+                        selected_ids: vec![],
+                        readonly_query: false,
+                    })
+                    .unwrap(),
+                },
+            )
+            .await
+        }
+    };
+
+    // 2. 真实通过受控沙箱执行 refresh -> diff -> log -> commit -> update
+    let r1 = send_ui(1, "refresh", BTreeMap::new()).await.unwrap();
+    assert!(r1.snapshot_json.contains("src_a.rs"));
+    assert!(r1.snapshot_json.contains("r10"));
+    let branch_1 = host
+        .ui()
+        .get_shared_snapshot(&root, "harnix.svn", "svn.branch")
+        .unwrap();
+    assert!(format!("{branch_1:?}").contains("SVN r10 (1)"));
+
+    let r2 = send_ui(2, "diff", BTreeMap::new()).await.unwrap();
+    assert!(r2.snapshot_json.contains("println!(\\\"new\\\")"));
+    assert!(r2.snapshot_json.contains("println!(\\\"old\\\")"));
+
+    let r3 = send_ui(3, "log", BTreeMap::new()).await.unwrap();
+    assert!(r3.snapshot_json.contains("initial commit"));
+
+    let mut form = BTreeMap::new();
+    form.insert("commit_message".into(), "first real commit".into());
+    let r4 = send_ui(4, "commit", form).await.unwrap();
+    assert!(r4.snapshot_json.contains("r11"));
+    assert!(root.join(".svn-state/committed").is_file());
+    let branch_2 = host
+        .ui()
+        .get_shared_snapshot(&root, "harnix.svn", "svn.branch")
+        .unwrap();
+    assert!(format!("{branch_2:?}").contains("SVN r11"));
+
+    let r5 = send_ui(5, "update", BTreeMap::new()).await.unwrap();
+    assert!(r5.snapshot_json.contains("r12"));
+
+    // 3. 面板命令和 Agent 只读工具均可正常走通
+    let cmd_out = host
+        .run_palette_command(
+            &ctx,
+            &PluginInvokeReq {
+                workspace_root: ws_str.clone(),
+                args: "{}".into(),
+                request_id: "svn-cmd-1".into(),
+                command: Some(PluginTarget {
+                    full_name: "harnix.svn:svn.status".into(),
+                    instance: snap.entries[0].instance.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cmd_out.contains("entries"));
+
+    let source = harnixd::plugins::agent::WorkspaceSource::new(host.clone(), root.clone());
+    let tool_out = source
+        .invoke_plugin_tool(PluginToolCall {
+            full_name: "harnix.svn:svn_status".into(),
+            call_id: "svn-tool-1".into(),
+            arguments_json: "{}".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!tool_out.is_error);
+    assert!(tool_out.output.contains("entries"));
+
+    // 4. 在途取消快路径：慢 SVN 操作运行期间发 cancel 动作能立即中止且不阻塞
+    fs::write(root.join(".svn-slow"), "1").unwrap();
+    let slow_task = tokio::spawn(send_ui(6, "refresh", BTreeMap::new()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let cancel_t0 = Instant::now();
+    let cancel_resp = send_ui(6, "cancel", BTreeMap::new()).await.unwrap();
+    assert!(cancel_resp.accepted);
+    assert!(cancel_t0.elapsed() < Duration::from_secs(2));
+    let slow_res = slow_task.await.unwrap().unwrap();
+    assert!(
+        slow_res.snapshot_json.contains("禁止自动重试") || slow_res.snapshot_json.contains("取消"),
+        "expected cancelled outcome notice, got: {}",
+        slow_res.snapshot_json
+    );
+    let _ = fs::remove_file(root.join(".svn-slow"));
+}

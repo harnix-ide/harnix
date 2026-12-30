@@ -305,6 +305,23 @@ impl DesktopState {
                 }
             }
         }
+        // 首次拿到 SVN 插件占位快照（revision == 1）时自动触发一次只读刷新，按实例代次去重避免循环。
+        let auto_refresh = self.svn_plugin_view().and_then(|snap| {
+            let key = (snap.identity.instance_id.clone(), snap.identity.generation);
+            if snap.identity.revision == 1
+                && self.can_edit()
+                && (self.svn_panel.detected || self.remote.is_some())
+                && self.svn_panel.auto_refreshed_instance.as_ref() != Some(&key)
+            {
+                Some((key, snap.identity.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((key, identity)) = auto_refresh {
+            self.svn_panel.auto_refreshed_instance = Some(key);
+            self.send_plugin_ui_action(identity, "refresh".into(), BTreeMap::new(), Vec::new());
+        }
     }
 
     pub(super) fn receive_plugin_ui_action(

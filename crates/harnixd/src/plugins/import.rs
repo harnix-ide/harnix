@@ -35,6 +35,18 @@ impl Default for ImportLimits {
     }
 }
 
+impl ImportLimits {
+    /// 启用 L3 独立进程运行时使用的导入限额，允许装入原生二进制并保留硬上限。
+    pub fn for_process_runtime() -> Self {
+        Self {
+            max_files: 1024,
+            max_file_bytes: 64 * 1024 * 1024,
+            max_total_bytes: 96 * 1024 * 1024,
+            ticket_ttl_ms: 5 * 60 * 1000,
+        }
+    }
+}
+
 /// 预览响应中展示的单条贡献摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewContribution {

@@ -121,3 +121,32 @@ L3 工具在 `contributions.tools` 中声明 `handler` 为 `process`。服务端
 此前并行全量测试中，`lsp_real_rust_analyzer_nfr_p6_cached_goto` 的首次查询超过了 5 秒。先前单跑进程测试时也有两次握手超时。串行复测全部通过，没有改动超时门槛。唯一默认跳过的是 `index::tests::bench_20050_files_cold_refresh_and_first_search`。
 
 macOS 使用本机沙箱、本地套接字、真实 WASM 组件和本机回环 HTTP 服务。模型、MCP、L3 和 SVN 使用测试服务、程序和脚本。本轮没有在 Windows 真机、真实 SVN 仓库、SSH 远端或 GPU 桌面窗口验收。
+
+## 续补：SVN 完整流程与 WASM 启动事件自动激活
+
+在上面那轮提交（`1fac017`）之后，继续补完了剩下的两项功能：
+
+1. **WASM 启动事件自动激活**
+   - [wasm.rs](../../crates/harnixd/src/plugins/wasm.rs) 支持 `*`、`onStartupFinished`、`onWorkspaceOpen`、`onWorkspaceContains:<path>`、`onLanguage:<lang>`、`onCommand:<id>`、`onView:<id>`、`onTool:<name>`。`onWorkspaceContains` 会逐级拦截 `..`、绝对路径、符号链接和越界路径。
+   - 后台自动激活只使用只读身份（`client_id = 0`、`has_write_control = false`），跳过已加载、已熔断和同代次已尝试过的实例，单个插件失败不影响其他插件，结果写入防篡改审计日志（`wasm_auto_activated`）。
+   - [rpc.rs](../../crates/harnixd/src/plugins/rpc.rs) 在目录拉取、确认变更、启用后异步触发工作区/启动事件，在 `PluginUiSnapshotReq` 返回前按需触发 `onView:<id>`（组件在 `activate()` 内发布的视图当次就能返回）；[lib.rs](../../crates/harnixd/src/lib.rs) 在 `FsReadReq`、`LspDocSyncReq`、`LspEnsureReq` 成功后按语言触发 `onLanguage:<lang>`。默认 `declarative_only` 不激活任何 WASM 插件。
+
+2. **第一方 SVN 插件与桌面端完整操作流程**
+   - [process.rs](../../crates/harnixd/src/plugins/process.rs) 仅对经宿主 `plugins/trust.json` 固定发布者（`required_publishers`）Ed25519 验签通过的官方 `harnix.svn` 且已获得未撤销 `vcs` 授权时放行 `for_first_party_vcs` 受控沙箱，第三方或未签名包即便冒用 ID 也会被挡回默认沙箱。macOS Seatbelt 仅在第一方 VCS 策略下额外放行 `/opt/homebrew` 和 `/usr/local` 只读访问。
+   - [import.rs](../../crates/harnixd/src/plugins/import.rs) 和 [mod.rs](../../crates/harnixd/src/plugins/mod.rs) 保持 `ImportLimits::default()` 不变（1 MiB / 8 MiB），只在启用 `runtimes.process` 时放宽导入限额（单文件 64 MiB、总计 96 MiB）以容纳原生 L3 二进制。
+   - 新增 [svn_ui.rs](../../crates/harnixd/src/plugins/svn_ui.rs)，并在 [harnix-svn-plugin.rs](../../crates/harnixd/src/bin/harnix-svn-plugin.rs) 接入 `views.on_ui_action`、`commands.run_command`、`tools.invoke_tool`，握手声明 `["svn", "views", "commands", "tools"]`。覆盖状态、差异（含 `+`/`-` 行）、日志、更新、提交、添加、还原、解决冲突、删除、移动、写后回查、缺少 `svn` 时的分平台安装引导（`brew` / `apt` / `winget`）以及结果未知禁止自动重试提示，同时同步更新状态栏徽章 `statusbar_item:svn.branch`。
+   - [mod.rs](../../crates/harnixd/src/plugins/mod.rs) 为 L3 `cancel` 动作提供不阻塞 `ui_actions` 锁的快路径，并严格校验 `extra_snapshots_json` / `private_modal_json` / `private_toast_json` / `client_effect_json`；[ui.rs](../../crates/harnixd/src/plugins/ui.rs) 的默认占位视图（`DrawerTab` / `SidebarSection`）带 `刷新` 按钮。
+   - [桌面端 ui.rs](../../crates/harnix-desktop/src/ui.rs)、[plugin_views.rs](../../crates/harnix-desktop/src/ui/plugin_views.rs) 和 [plugins.rs](../../crates/harnix-desktop/src/ui/plugins.rs) 打通了 VCS 抽屉 SVN 栏：插件已启用时显示状态摘要和刷新/差异/日志/取消按钮，仅检测到 `.svn` 未启用插件时引导打开插件设置；首次收到 `revision == 1` 占位快照时按实例代次自动刷新一次；收到 `RESULT_UNKNOWN` 只提示并拉最新状态，不重发原动作；只读窗口不发写操作。
+
+### 续补验证结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --offline --workspace --all-targets -- -D warnings` | 通过 |
+| `cargo check --offline --locked -p harnixd --no-default-features` | 通过（0 警告） |
+| Windows 交叉检查（`x86_64-pc-windows-msvc`） | `harnix-win-sandbox --tests` check 和 Clippy 均通过 |
+| Linux 虚拟机 `harnix-test`（`--no-default-features`，real `bwrap` + `seccomp`） | `plugin_p1c` 12 项、`plugin_p4_l3_svn` 21 项全部通过（含签名 `harnix.svn` 完整 L3 流程与在途取消） |
+| macOS 全量串行测试（`RUST_TEST_THREADS=1 cargo test --offline --workspace --all-features --no-fail-fast`） | 696 项通过，0 项失败，1 项默认跳过。19 个 `tests/plugin_*.rs` 共 128 项集成测试（含新增 [plugin_wasm_activation.rs](../../crates/harnixd/tests/plugin_wasm_activation.rs) 3 项和 [plugin_p4_l3_svn.rs](../../crates/harnixd/tests/plugin_p4_l3_svn.rs) 21 项）及 24 项桌面插件单元测试全部通过。 |
+
+仍未在本机实测：Windows 真机运行时、真实系统 `svn` / `svnadmin` CLI 与远端 SVN 仓库、桌面 GPU 窗口手工点击、SSH 远端工作区。

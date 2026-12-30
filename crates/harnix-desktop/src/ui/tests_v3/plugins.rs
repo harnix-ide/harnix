@@ -1310,3 +1310,185 @@ fn plugin_settings_renders_runtime_telemetry_and_scope_input() {
         }));
     let _tree = crate::ui::plugin_settings::build_plugin_settings(&s, &p);
 }
+
+#[test]
+fn svn_drawer_integrates_plugin_views_actions_missing_guide_and_unknown_outcome() {
+    use harnix_plugin::ui::{
+        DiffLineKind, SemanticTone, StackDirection, UiDiffLine, UiNode, UiPrimitive, UiSlot,
+        UiTableColumn, UiTableRow, UiViewIdentity, UiViewSnapshot,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(ws.join(".svn")).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+    let mut s = state();
+    let (client, mut commands) = DaemonClientHandle::test_connected_client_pair();
+    s.client = Some(client);
+    s.access.managed = false;
+    s.workspace_root = ws;
+    s.no_project = false;
+    s.snapshot.connected = true;
+    s.snapshot.plugin_ui = true;
+    s.plugins.bind(1, &ws_str);
+
+    // 1. 检测到 .svn 但未启用 SVN 插件时，提示引导去插件设置，不发 PluginUiActionReq
+    s.refresh_svn_status();
+    assert!(s.svn_panel.detected);
+    assert!(!s.svn_plugin_active());
+    assert!(s.svn_panel.summary.contains("未启用插件"));
+    assert!(!s.trigger_svn_plugin_action("refresh"));
+    assert!(commands.next_plugin().is_none());
+
+    // 2. 首次收到占位快照（revision == 1）时自动触发一次只读 refresh（同代次只发一次）
+    let panel_snap = |rev: u64, with_diff: bool| UiViewSnapshot {
+        identity: UiViewIdentity {
+            workspace_id: ws_str.clone(),
+            plugin_id: "harnix.svn".into(),
+            instance_id: "svn-inst-1".into(),
+            generation: 1,
+            view_id: "svn.panel".into(),
+            revision: rev,
+            client_id: None,
+        },
+        slot: UiSlot::DrawerTab,
+        title: "SVN".into(),
+        degraded: None,
+        root: UiNode {
+            key: "svn_root".into(),
+            visible: true,
+            primitive: UiPrimitive::Stack {
+                direction: StackDirection::Vertical,
+                gap: 6,
+                children: if with_diff {
+                    vec![
+                        UiNode {
+                            key: "tbl".into(),
+                            visible: true,
+                            primitive: UiPrimitive::Table {
+                                columns: vec![UiTableColumn {
+                                    id: "path".into(),
+                                    title: "路径".into(),
+                                }],
+                                rows: vec![UiTableRow {
+                                    id: "src/lib.rs".into(),
+                                    cells: vec!["src/lib.rs".into()],
+                                    tone: SemanticTone::Warning,
+                                }],
+                                selected_id: None,
+                            },
+                        },
+                        UiNode {
+                            key: "diff".into(),
+                            visible: true,
+                            primitive: UiPrimitive::CodeDiff {
+                                title: Some("diff".into()),
+                                lines: vec![
+                                    UiDiffLine {
+                                        kind: DiffLineKind::Removed,
+                                        old_line: Some(1),
+                                        new_line: None,
+                                        text: "old".into(),
+                                    },
+                                    UiDiffLine {
+                                        kind: DiffLineKind::Added,
+                                        old_line: None,
+                                        new_line: Some(1),
+                                        text: "new".into(),
+                                    },
+                                ],
+                            },
+                        },
+                    ]
+                } else {
+                    vec![UiNode {
+                        key: "ph".into(),
+                        visible: true,
+                        primitive: UiPrimitive::Text {
+                            value: "已挂载".into(),
+                            tone: SemanticTone::Muted,
+                            bold: false,
+                        },
+                    }]
+                },
+            },
+        },
+    };
+    let branch_snap = UiViewSnapshot {
+        identity: UiViewIdentity {
+            workspace_id: ws_str.clone(),
+            plugin_id: "harnix.svn".into(),
+            instance_id: "svn-inst-1".into(),
+            generation: 1,
+            view_id: "svn.branch".into(),
+            revision: 2,
+            client_id: None,
+        },
+        slot: UiSlot::StatusbarItem,
+        title: "SVN 状态".into(),
+        degraded: None,
+        root: UiNode {
+            key: "b".into(),
+            visible: true,
+            primitive: UiPrimitive::Badge {
+                label: "SVN r42 (1)".into(),
+                tone: SemanticTone::Warning,
+            },
+        },
+    };
+
+    s.receive_plugin_ui_snapshot(vec![serde_json::to_string(&panel_snap(1, false)).unwrap()]);
+    assert!(s.svn_plugin_active());
+    let Some(PluginRequest::UiAction(req)) = commands.next_plugin() else {
+        panic!("expected initial svn refresh action");
+    };
+    let act: harnix_plugin::ui::UiAction = serde_json::from_str(&req.action_json).unwrap();
+    assert_eq!(act.action_id, "refresh");
+
+    // 重复收到 revision == 1 不会再次自动刷新
+    s.receive_plugin_ui_snapshot(vec![serde_json::to_string(&panel_snap(1, false)).unwrap()]);
+    assert!(commands.next_plugin().is_none());
+
+    // 3. 收到完整 svn.panel + svn.branch 后正确渲染并支持快捷按钮动作
+    s.receive_plugin_ui_snapshot(vec![
+        serde_json::to_string(&panel_snap(2, true)).unwrap(),
+        serde_json::to_string(&branch_snap).unwrap(),
+    ]);
+    assert_eq!(s.svn_branch_label(), Some("SVN r42 (1)"));
+    let p = crate::ui::Palette::from_tokens(
+        harnix_theme::ThemeTokens::for_kind(harnix_theme::ThemeKind::Dark),
+        crate::ui::WorkbenchLayout::default(),
+    );
+    assert!(crate::ui::plugin_views::build_plugin_drawer_panels(&s, &p).is_some());
+    assert!(crate::ui::plugin_views::build_plugin_statusbar_items(&s, &p).is_some());
+
+    for action_id in ["diff", "log", "cancel"] {
+        assert!(s.trigger_svn_plugin_action(action_id));
+        let Some(PluginRequest::UiAction(req)) = commands.next_plugin() else {
+            panic!("expected svn action {action_id}");
+        };
+        let act: harnix_plugin::ui::UiAction = serde_json::from_str(&req.action_json).unwrap();
+        assert_eq!(act.action_id, action_id);
+    }
+
+    // 4. 收到 RESULT_UNKNOWN 时只提示并拉最新快照，不重发写动作
+    s.receive_plugin(crate::client::plugins::PluginReply {
+        epoch: 1,
+        root: ws_str.clone(),
+        id: "pui-1".into(),
+        result: Err(harnix_protocol::ErrorResp {
+            code: "RESULT_UNKNOWN".into(),
+            message: "unknown".into(),
+        }),
+    });
+    assert!(s.status_notice.contains("不会自动重试"));
+    assert!(matches!(
+        commands.next_plugin(),
+        Some(PluginRequest::UiSnapshot(_))
+    ));
+    assert!(commands.next_plugin().is_none());
+
+    // 5. 只读窗口拒绝触发 SVN 动作
+    s.access.managed = true;
+    assert!(!s.trigger_svn_plugin_action("commit"));
+    assert!(commands.next_plugin().is_none());
+}

@@ -643,7 +643,20 @@ impl L3ProcessClient {
         side_effectful: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<L3CallResult, PluginError> {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        let cancels: Vec<&AtomicBool> = cancel.into_iter().collect();
+        self.call_with_cancels(method, params_json, deadline_ms, side_effectful, &cancels)
+    }
+
+    pub fn call_with_cancels(
+        &mut self,
+        method: &str,
+        params_json: &str,
+        deadline_ms: u64,
+        side_effectful: bool,
+        cancels: &[&AtomicBool],
+    ) -> Result<L3CallResult, PluginError> {
+        let is_cancelled = || cancels.iter().any(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
             return Err(PluginError::new("CANCELLED", "请求已取消，未发送"));
         }
         let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
@@ -683,7 +696,7 @@ impl L3ProcessClient {
         let mut cancel_sent = false;
 
         loop {
-            if !cancel_sent && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if !cancel_sent && is_cancelled() {
                 cancel_sent = true;
                 let _ = self.send(
                     &L3Message::Cancel(L3Cancel {
@@ -958,6 +971,29 @@ impl L3Supervisor {
         side_effectful: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<L3CallResult, PluginError> {
+        let cancels: Vec<&AtomicBool> = cancel.into_iter().collect();
+        self.call_plugin_with_cancels(
+            workspace_root,
+            plugin_id,
+            method,
+            params_json,
+            deadline_ms,
+            side_effectful,
+            &cancels,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_plugin_with_cancels(
+        &self,
+        workspace_root: &std::path::Path,
+        plugin_id: &str,
+        method: &str,
+        params_json: &str,
+        deadline_ms: u64,
+        side_effectful: bool,
+        cancels: &[&AtomicBool],
+    ) -> Result<L3CallResult, PluginError> {
         let key = (workspace_root.to_path_buf(), plugin_id.to_owned());
         let entry_arc = self
             .entries
@@ -993,7 +1029,8 @@ impl L3Supervisor {
                 format!("插件 `{plugin_id}` L3 进程未就绪"),
             ));
         };
-        let res = client.call(method, params_json, deadline_ms, side_effectful, cancel);
+        let res =
+            client.call_with_cancels(method, params_json, deadline_ms, side_effectful, cancels);
         entry.last_log = client.recent_stderr();
         if let Err(ref err) = res
             && matches!(
@@ -1187,6 +1224,19 @@ impl super::PluginHost {
         })
     }
 
+    pub(super) fn cancel_process_action(
+        &self,
+        workspace_root: &std::path::Path,
+        plugin_id: &str,
+    ) -> bool {
+        let key = (workspace_root.to_path_buf(), plugin_id.to_owned());
+        if let Some(flag) = self.l3_action_cancels.lock().unwrap().get(&key) {
+            flag.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
     pub(super) async fn call_process(
         &self,
         ctx: &super::RequestContext,
@@ -1194,17 +1244,59 @@ impl super::PluginHost {
         method: &'static str,
         params: String,
     ) -> Result<L3CallResult, PluginError> {
+        self.call_process_with_options(ctx, id, method, params, 5000, true)
+            .await
+    }
+
+    pub(super) async fn call_process_with_options(
+        &self,
+        ctx: &super::RequestContext,
+        id: &str,
+        method: &'static str,
+        params: String,
+        deadline_ms: u64,
+        side_effectful: bool,
+    ) -> Result<L3CallResult, PluginError> {
         let launch = self.process_launch(ctx, id)?;
+        let action_cancel = Arc::new(AtomicBool::new(false));
+        let cancel_key = (launch.root.clone(), launch.reference.id.clone());
+        let cancels_map = Arc::clone(&self.l3_action_cancels);
+        cancels_map
+            .lock()
+            .unwrap()
+            .insert(cancel_key.clone(), Arc::clone(&action_cancel));
         tokio::task::spawn_blocking(move || {
+            struct Guard {
+                map: super::L3ActionCancelMap,
+                key: (std::path::PathBuf, String),
+                flag: Arc<AtomicBool>,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let mut map = self.map.lock().unwrap();
+                    if map
+                        .get(&self.key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &self.flag))
+                    {
+                        map.remove(&self.key);
+                    }
+                }
+            }
+            let _guard = Guard {
+                map: cancels_map,
+                key: cancel_key,
+                flag: Arc::clone(&action_cancel),
+            };
             launch.ensure()?;
-            launch.supervisor.call_plugin(
+            let cancels: [&AtomicBool; 2] = [&launch.token, &action_cancel];
+            launch.supervisor.call_plugin_with_cancels(
                 &launch.root,
                 &launch.reference.id,
                 method,
                 &params,
-                5000,
-                true,
-                Some(&launch.token),
+                deadline_ms,
+                side_effectful,
+                &cancels,
             )
         })
         .await
@@ -1275,6 +1367,39 @@ struct ProcessLaunch {
     args: Vec<String>,
     protocol: L3Protocol,
 }
+/// 仅对通过宿主信任公钥验签、匹配 `required_publishers` 官方来源且获授工作区 VCS 权限的第一方 `harnix.svn` 放行受控沙箱。
+pub fn is_verified_first_party_vcs(
+    verify_policy: &super::verify::VerifyPolicy,
+    verified: &super::verify::VerifiedPackage,
+    grants: &[harnix_plugin::CapabilityGrant],
+) -> bool {
+    let manifest = &verified.package.manifest;
+    let Some(expected_publisher) = verify_policy.expected_publisher.as_deref() else {
+        return false;
+    };
+    if verify_policy.origin_kind != harnix_plugin::SourceKind::Official
+        || verified.signature_status != format!("verified:{expected_publisher}")
+        || manifest.id != "harnix.svn"
+    {
+        return false;
+    }
+    let declares_vcs = manifest
+        .capabilities
+        .iter()
+        .any(|c| c.resource == "vcs" && matches!(c.action.as_str(), "read" | "write"));
+    if !declares_vcs {
+        return false;
+    }
+    grants.iter().any(|g| {
+        g.resource == "vcs"
+            && matches!(g.action.as_str(), "read" | "write")
+            && g.effect == harnix_plugin::GrantEffect::Allow
+            && !g.revoked
+            && g.plugin_id == manifest.id
+            && g.content_sha256 == verified.package.package_ref.content_sha256
+    })
+}
+
 impl ProcessLaunch {
     fn ensure(&self) -> Result<(), PluginError> {
         let id = &self.reference.id;
@@ -1288,7 +1413,8 @@ impl ProcessLaunch {
         if record.package != self.reference || self.token.load(Ordering::Acquire) {
             return Err(super::batch::stale());
         }
-        self.store
+        let verified = self
+            .store
             .verify_record(record, batch.approvals.get(id).copied().unwrap_or_default())?;
         let dir = self.store.object_dir(&self.reference.content_sha256);
         let program = dir.join(&self.entry);
@@ -1299,7 +1425,18 @@ impl ProcessLaunch {
             id,
             &self.reference.source,
         )?;
-        let policy = PluginSandboxPolicy::for_plugin(dir, private, &self.root, self.store.home());
+        let verify_policy = self.store.policy.verification(id, &self.reference.source);
+        let plugin_grants = batch
+            .grants
+            .grants
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let policy = if is_verified_first_party_vcs(&verify_policy, &verified, plugin_grants) {
+            PluginSandboxPolicy::for_first_party_vcs(dir, private, &self.root, self.store.home())
+        } else {
+            PluginSandboxPolicy::for_plugin(dir, private, &self.root, self.store.home())
+        };
         if self.token.load(Ordering::Acquire) {
             return Err(super::batch::stale());
         }
